@@ -146,9 +146,11 @@ impl WindowShell {
         self.refresh_cached_shell_config();
         let art = |path, max_side| {
             let active = active_plugin_theme.as_ref()?;
-            let bytes =
-                self.app
-                    .load_plugin_asset(&active.installation_id, active.content_digest, path)?;
+            let bytes = self.plugins().load_plugin_asset(
+                &active.installation_id,
+                active.content_digest,
+                path,
+            )?;
             decode_theme_art(&bytes, max_side)
         };
         let illustration = art("assets/theme/illustration.png", 768);
@@ -176,7 +178,7 @@ impl WindowShell {
                 .filter_map(|(slot, asset_path)| {
                     Some((
                         slot.as_str(),
-                        self.app.load_plugin_asset(
+                        self.plugins().load_plugin_asset(
                             &active.installation_id,
                             active.content_digest,
                             asset_path,
@@ -445,7 +447,7 @@ impl WindowShell {
         }
         if changes.deferred_save {
             self.schedule_deferred_memory_flush(cx);
-        } else if !self.app.has_deferred_memory_save() {
+        } else if !self.app.workbench().has_deferred_save() {
             self.memory_flush_task = None;
         }
         if changes.changed {
@@ -471,12 +473,12 @@ impl WindowShell {
 
     pub(in crate::ui) fn flush_deferred_memory_save(&mut self, cx: &mut Context<Self>) {
         self.memory_flush_task = None;
-        if !self.app.has_deferred_memory_save() {
+        if !self.app.workbench().has_deferred_save() {
             return;
         }
         let prev_pending = self.app.workbench().settings_save_pending();
         let prev_blocked = self.app.workbench().is_settings_write_blocked();
-        let _ = self.app.flush_deferred_memory_save();
+        let _ = self.app.workbench_mut().flush_deferred_save();
         WindowManager::defer_workbench_sync(self, cx);
         if prev_pending != self.app.workbench().settings_save_pending()
             || prev_blocked != self.app.workbench().is_settings_write_blocked()
@@ -538,7 +540,7 @@ impl WindowShell {
             WindowFrame::Standard => WindowFrame::Frameless,
             WindowFrame::Frameless => WindowFrame::Standard,
         };
-        let wb = self.app.set_window_frame(next);
+        let wb = self.app.workbench_mut().set_window_frame(next);
         self.apply_workbench_changes(wb, window, cx);
     }
 
@@ -617,7 +619,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_recent_and_os_history(&mut self, cx: &mut Context<Self>) {
-        let result = self.app.clear_recent();
+        let result = self.app.catalog_mut().clear_recent();
         if result.is_ok() {
             WindowManager::broadcast_history_cleared(self.window_id, cx);
             self.clear_history_previews(cx);
@@ -897,7 +899,7 @@ impl WindowShell {
             self.clear_plugin_slider_drag();
         }
         self.cancel_edge_hover_dwell();
-        self.app.set_sidebar_mode(mode);
+        self.app.catalog_mut().set_sidebar_mode(mode);
         if !self.opens_sidebar_as_overlay() {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
             if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {

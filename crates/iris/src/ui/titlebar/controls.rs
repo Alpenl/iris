@@ -491,7 +491,8 @@ pub(super) fn render_workbench_controls(
     } else {
         136. * t.ui_scale.max(1.0)
     };
-    m.app
+    m.plugins()
+        .window()
         .workbenches()
         .into_iter()
         .take(max_visible)
@@ -544,7 +545,7 @@ pub(super) fn render_preset_pill(
         .as_ref()
         .map(|p| p_str::preset_display_name(loc, p))
         .unwrap_or_else(|| p_str::default_preset_name(loc).to_owned());
-    let modified = m.app.is_preset_modified();
+    let modified = m.app.workbench().is_preset_modified();
     let open = m.overlays.popover == Some(PopoverKind::Presets);
     let non_default = active_id != "default";
     let icon_color = if open || non_default {
@@ -558,7 +559,7 @@ pub(super) fn render_preset_pill(
     );
     let tooltip_text = p_str::pill_tooltip(loc, &label, modified);
     let cycle_hint = m.key_hint("cycle_preset");
-    let slot = m.chrome.probes.anchor_presets.clone();
+    let slot = m.chrome.probes.popover_slot(PopoverKind::Presets);
     let scale = t.ui_scale.max(1.0);
     let pill = Button::surface(
         "win-preset-pill",

@@ -225,7 +225,7 @@ pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
         t,
         None,
         model_listener(model, |this, &next, _, cx| {
-            let change = this.app.set_telemetry_enabled(next);
+            let change = this.app.workbench_mut().set_telemetry_enabled(next);
             this.apply_workbench_changes(change, None, cx);
         }),
     );
@@ -238,7 +238,7 @@ pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
         (!enabled).then(|| copy::enable_first(loc).into()),
         model_listener(model, |this, &next, _, cx| {
             if this.settings().telemetry_enabled {
-                let change = this.app.set_telemetry_errors(next);
+                let change = this.app.workbench_mut().set_telemetry_errors(next);
                 this.apply_workbench_changes(change, None, cx);
             }
         }),

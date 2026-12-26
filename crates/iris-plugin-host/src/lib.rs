@@ -63,7 +63,7 @@ pub use official::smoke::check as check_embedded_runtime;
 pub use overlay::{OverlayFrame, OverlayGlyphLease, PaintCue, SharedStr};
 pub use package::{
     ArchiveCheckReport, ValidatedWorkbenchBundle, check_archive_bytes,
-    check_archive_bytes_with_options, check_archive_path, check_archive_path_with_options,
+    check_archive_bytes_with_options, check_archive_path_with_options,
 };
 pub use product::{PluginHost, plugins_dir};
 pub use subtitle_transfer::{
@@ -95,7 +95,7 @@ pub use ui::{
     REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment,
     ReadyEffect, ReadyMonitorLut, ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail,
     RevokedEnhancements, TextSession, ThumbnailReceiver, TimedTextFrame, TimelineLease,
-    WindowAction, WindowSession, snapshot_from_input,
+    WindowAction, WindowSession,
 };
 
 /// Formats a localized user-facing diagnostic when a plugin's declared `api_version`

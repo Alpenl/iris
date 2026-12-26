@@ -238,7 +238,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let modal_targets = |shell: &WindowShell| -> Vec<(String, Option<usize>)> {
-            let Some((pid, modal)) = shell.plugins().active_modal() else {
+            let Some((pid, modal)) = shell.plugins().window().active_modal() else {
                 return Vec::new();
             };
             shell.text_inputs.modal_input_targets(pid, modal)
@@ -352,7 +352,11 @@ impl WindowShell {
                     }
                     let direct_only = resolver == "direct"
                         || (resolver == "auto"
-                            && self.plugins().url_resolvers(Some(trimmed)).is_empty());
+                            && self
+                                .plugins()
+                                .window()
+                                .url_resolvers(Some(trimmed))
+                                .is_empty());
                     if direct_only
                         && matches!(
                             iris_app::parse_direct_stream_input(loc, trimmed, None),
@@ -540,7 +544,7 @@ impl WindowShell {
                     .import_portable_profile_from(&candidate, Instant::now(), |files| {
                         // The importer still holds records.lock here.
                         WindowManager::update_import_peers(wid, cx, |app| {
-                            app.retire_imported_edits(files)
+                            app.catalog_mut().retire_imported_edits(files)
                         })
                     }) {
                     Ok((outcome, plugin_out)) => {
@@ -620,7 +624,11 @@ impl WindowShell {
                     self.notify_ui(cx);
                     return;
                 }
-                match self.app.rename_custom_preset(&id, &name, &desc) {
+                match self
+                    .app
+                    .workbench_mut()
+                    .rename_custom_preset(&id, &name, &desc)
+                {
                     Ok(true) => {
                         let saved_name = self.app.find_preset(&id).map(|p| p.name).unwrap_or(name);
                         self.close_builtin_dialog(w, cx);

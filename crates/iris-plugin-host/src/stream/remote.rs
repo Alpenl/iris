@@ -165,6 +165,20 @@ impl RemoteFactory {
         }))
     }
 }
+#[derive(Clone, Copy)]
+pub(super) enum EtagPolicy {
+    Match { strict: bool },
+    Adopt { reset: bool },
+}
+
+pub(super) const fn status_error(status: u16) -> ErrorCode {
+    if matches!(status, 401 | 403) {
+        ErrorCode::AuthFailed
+    } else {
+        ErrorCode::IoError
+    }
+}
+
 #[derive(Clone)]
 struct Metadata {
     size: Option<u64>,
@@ -260,52 +274,53 @@ impl RemoteTarget {
             cancel,
         })
     }
-    fn remember(
+    pub(super) fn remember_with(
         &self,
         headers: &[(String, String)],
         size: Option<u64>,
-        require_etag_continuity: bool,
+        policy: EtagPolicy,
     ) -> Result<(), ErrorCode> {
         if self.expected.is_some() && size.is_some() && size != self.expected {
             return Err(ErrorCode::RangeInvalid);
         }
-        if self.verified {
-            let mut metadata = self.metadata.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(old) = metadata.as_ref()
-                && old.size.is_some()
-                && size.is_some()
-                && old.size != size
+        let etag = if self.verified {
+            None
+        } else {
+            unique(headers, "etag")?
+                .filter(|s| {
+                    s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && s.len() <= 1024
+                })
+                .map(str::to_owned)
+        };
+        let mut metadata = self.metadata.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = metadata.as_ref() {
+            if old.size.is_some() && size.is_some() && old.size != size {
+                return Err(ErrorCode::StaleHandle);
+            }
+            if !self.verified
+                && let EtagPolicy::Match { strict } = policy
+                && old.etag.is_some()
+                && (strict || etag.is_some())
+                && old.etag != etag
             {
                 return Err(ErrorCode::StaleHandle);
             }
-            let next_size = size.or_else(|| metadata.as_ref().and_then(|m| m.size));
-            *metadata = Some(Metadata {
-                size: next_size,
-                etag: None,
-            });
-            return Ok(());
         }
-        let etag = unique(headers, "etag")?
-            .filter(|s| s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && s.len() <= 1024)
-            .map(str::to_owned);
-        let mut metadata = self.metadata.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = metadata.as_ref()
-            && (old.size.is_some() && size.is_some() && old.size != size
-                || old.etag.is_some()
-                    && (require_etag_continuity || etag.is_some())
-                    && old.etag != etag)
-        {
-            return Err(ErrorCode::StaleHandle);
-        }
-        let size = size.or_else(|| metadata.as_ref().and_then(|m| m.size));
-        let etag = etag.or_else(|| {
-            if require_etag_continuity {
-                None
-            } else {
-                metadata.as_ref().and_then(|m| m.etag.clone())
+        let next_size = size.or_else(|| metadata.as_ref().and_then(|m| m.size));
+        let next_etag = if self.verified {
+            None
+        } else {
+            match policy {
+                EtagPolicy::Match { strict: true } | EtagPolicy::Adopt { reset: true } => etag,
+                EtagPolicy::Match { strict: false } | EtagPolicy::Adopt { reset: false } => {
+                    etag.or_else(|| metadata.as_ref().and_then(|m| m.etag.clone()))
+                }
             }
+        };
+        *metadata = Some(Metadata {
+            size: next_size,
+            etag: next_etag,
         });
-        *metadata = Some(Metadata { size, etag });
         Ok(())
     }
 }
@@ -370,7 +385,11 @@ impl RemoteReader {
                 .and_then(|v| v.strip_prefix("bytes */"))
                 .ok_or(ErrorCode::RangeInvalid)?;
             let total = super::range::decimal(total)?;
-            self.target.remember(&raw.headers, Some(total), false)?;
+            self.target.remember_with(
+                &raw.headers,
+                Some(total),
+                EtagPolicy::Match { strict: false },
+            )?;
             if offset != total {
                 return Err(ErrorCode::RangeInvalid);
             }
@@ -394,17 +413,14 @@ impl RemoteReader {
             let size = raw::content_length(&raw.headers)?;
             (size.map_or(len, |n| n.min(len)), size)
         } else {
-            return Err(if matches!(raw.status, 401 | 403) {
-                ErrorCode::AuthFailed
-            } else {
-                ErrorCode::IoError
-            });
+            return Err(status_error(raw.status));
         };
-        if retried {
-            self.target.remember_stream(&raw.headers, total, true)?;
+        let policy = if retried {
+            EtagPolicy::Adopt { reset: true }
         } else {
-            self.target.remember(&raw.headers, total, true)?;
-        }
+            EtagPolicy::Match { strict: true }
+        };
+        self.target.remember_with(&raw.headers, total, policy)?;
         let whole = raw.status == 200;
         let mut bytes = vec![0; expected as usize];
         let mut used = 0;
@@ -477,11 +493,7 @@ impl Reader for RemoteReader {
             return Ok(None);
         }
         if raw.status != 200 {
-            return Err(if matches!(raw.status, 401 | 403) {
-                ErrorCode::AuthFailed
-            } else {
-                ErrorCode::IoError
-            });
+            return Err(status_error(raw.status));
         }
         identity_encoding(&raw.headers)?;
         // Per RFC 9112 §6.3, Transfer-Encoding overrides Content-Length; if a
@@ -496,7 +508,8 @@ impl Reader for RemoteReader {
         } else {
             raw::content_length(&raw.headers)?
         };
-        self.target.remember(&raw.headers, size, true)?;
+        self.target
+            .remember_with(&raw.headers, size, EtagPolicy::Match { strict: true })?;
         Ok(size)
     }
     fn read_at(&self, offset: u64, len: u32, cancel: &HttpCancel) -> Result<ReadResult, ErrorCode> {

@@ -30,8 +30,8 @@ fn capture_order_drives_filtered_steps_and_auto_advance_but_not_the_queue() {
     stamp(&b, b"2023:01:02 12:00:00");
     stamp(&c, b"2025:01:02 12:00:00");
     sort(&mut app, SortOrder::Asc);
-    let job = app.begin_capture_sort().unwrap();
-    assert!(app.begin_capture_sort().is_none());
+    let job = app.catalog_mut().begin_capture_sort().unwrap();
+    assert!(app.catalog_mut().begin_capture_sort().is_none());
     app.set_search_query(".jpg".into());
     filter(&mut app, Rating::Unrated, Color::Any);
     app.begin_local_open(Some(b.clone()));
@@ -69,7 +69,7 @@ fn capture_order_drives_filtered_steps_and_auto_advance_but_not_the_queue() {
         destination(app.photo_step_target(1)),
         Some(MediaUri::from(c))
     );
-    assert!(app.begin_capture_sort().is_none());
+    assert!(app.catalog_mut().begin_capture_sort().is_none());
 
     filter(&mut app, Rating::Any, Color::Any);
     for name in ["a.jpg", "b.jpg", "c.jpg"] {
@@ -84,7 +84,10 @@ fn capture_order_drives_filtered_steps_and_auto_advance_but_not_the_queue() {
         destination(app.photo_step_target(1)),
         Some(MediaUri::from(b))
     );
-    assert_eq!(app.queue_items_snapshot()[0].uri, MediaUri::from(a));
+    assert_eq!(
+        app.catalog().queue_items_snapshot()[0].uri,
+        MediaUri::from(a)
+    );
 }
 
 #[test]
@@ -96,9 +99,9 @@ fn capture_sort_rejects_stale_results_and_refreshes_same_name_replacements() {
     stamp(&b, b"2024:02:29 20:00:00");
     stamp(&c, b"2024:02:29 20:00:00");
     sort(&mut app, SortOrder::Asc);
-    let old = app.begin_capture_sort().unwrap().run();
+    let old = app.catalog_mut().begin_capture_sort().unwrap().run();
     sort(&mut app, SortOrder::Desc);
-    let job = app.begin_capture_sort().unwrap();
+    let job = app.catalog_mut().begin_capture_sort().unwrap();
     assert!(!app.finish_capture_sort(old));
     // Reopening the same cached parent bumps the navigation generation,
     // but must neither cancel this pass nor schedule another for every photo.
@@ -114,9 +117,9 @@ fn capture_sort_rejects_stale_results_and_refreshes_same_name_replacements() {
             MediaUri::Local(a.clone()),
         ]
     );
-    assert!(app.begin_capture_sort().is_none());
+    assert!(app.catalog_mut().begin_capture_sort().is_none());
     sort(&mut app, SortOrder::Asc);
-    let asc = app.begin_capture_sort().unwrap().run();
+    let asc = app.catalog_mut().begin_capture_sort().unwrap().run();
     assert!(app.finish_capture_sort(asc));
     assert_eq!(
         app.catalog.photo_uris(),
@@ -139,7 +142,7 @@ fn capture_sort_rejects_stale_results_and_refreshes_same_name_replacements() {
         crate::catalog::LocalRefreshOutcome::Local(scan),
         generation
     ));
-    let refreshed = app.begin_capture_sort().unwrap().run();
+    let refreshed = app.catalog_mut().begin_capture_sort().unwrap().run();
     app.finish_capture_sort(refreshed);
     assert_eq!(
         app.catalog.photo_uris(),
@@ -147,13 +150,13 @@ fn capture_sort_rejects_stale_results_and_refreshes_same_name_replacements() {
     );
 
     sort(&mut app, SortOrder::Desc);
-    let stale = app.begin_capture_sort().unwrap().run();
+    let stale = app.catalog_mut().begin_capture_sort().unwrap().run();
     app.set_privacy_mode(true);
     assert!(!app.finish_capture_sort(stale));
-    let private = app.begin_capture_sort().unwrap().run();
+    let private = app.catalog_mut().begin_capture_sort().unwrap().run();
     app.set_privacy_mode(false);
     assert!(!app.finish_capture_sort(private));
-    let old_dir = app.begin_capture_sort().unwrap().run();
+    let old_dir = app.catalog_mut().begin_capture_sort().unwrap().run();
     app.catalog
         .install_local_directory(LocalDirectory::default());
     app.rebuild_directory_rows();

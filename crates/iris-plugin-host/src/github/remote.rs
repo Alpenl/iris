@@ -182,6 +182,10 @@ pub(crate) fn resolve_github_plugin_release(
     }))
 }
 
+fn canonical_semver(raw: &str) -> Option<String> {
+    parse_semver(raw).map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
+}
+
 fn build_tag_candidates(target: &GithubPluginTarget) -> Vec<Option<String>> {
     match target {
         GithubPluginTarget::Latest => vec![None],
@@ -242,11 +246,7 @@ fn try_resolve_via_cdn(
         )?;
         let inferred_ver = infer_version_from_asset_name(&chosen.name)
             .map(|(_, v)| v)
-            .or_else(|| {
-                known_tag
-                    .and_then(parse_semver)
-                    .map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
-            });
+            .or_else(|| known_tag.and_then(canonical_semver));
         let release_tag = known_tag
             .map(str::to_owned)
             .or_else(|| inferred_ver.as_ref().map(|v| format!("v{v}")));
@@ -293,8 +293,7 @@ fn try_resolve_via_cdn(
                         &spec.owner,
                         &spec.repo,
                     )?;
-                    let inferred_version = parse_semver(&doc.version)
-                        .map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
+                    let inferred_version = canonical_semver(&doc.version)
                         .or_else(|| infer_version_from_asset_name(&chosen.name).map(|(_, v)| v));
                     let release_tag = (!doc.tag.trim().is_empty())
                         .then(|| doc.tag.trim().to_owned())
@@ -431,8 +430,7 @@ fn try_resolve_via_github_api(
         &spec.owner,
         &spec.repo,
     )?;
-    let inferred_version = parse_semver(&rel.tag_name)
-        .map(|sv| format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
+    let inferred_version = canonical_semver(&rel.tag_name)
         .or_else(|| infer_version_from_asset_name(&chosen.name).map(|(_, v)| v));
 
     Ok(Some(ResolvedPluginRelease {
@@ -471,10 +469,10 @@ fn select_plugin_candidate(
         candidates.iter().collect()
     };
 
+    let no_match =
+        || format!("No matching .irisplugin package found in release for {owner}/{repo}");
     if filtered.is_empty() {
-        return Err(format!(
-            "No matching .irisplugin package found in release for {owner}/{repo}"
-        ));
+        return Err(no_match());
     }
 
     // Group by SHA-256 so `<id>.irisplugin` and `<id>-v0.0.2.irisplugin` (identical archive)
@@ -495,23 +493,15 @@ fn select_plugin_candidate(
         ));
     }
 
-    let Some(group) = by_sha.into_values().next() else {
-        return Err(format!(
-            "No matching .irisplugin package found in release for {owner}/{repo}"
-        ));
-    };
+    let group = by_sha.into_values().next().ok_or_else(no_match)?;
     // Prefer the `-vX.Y.Z.irisplugin` filename when available so version inference works on CDN path.
-    let Some(best) = group
+    group
         .iter()
         .copied()
         .find(|c| infer_version_from_asset_name(&c.name).is_some())
         .or_else(|| group.first().copied())
-    else {
-        return Err(format!(
-            "No matching .irisplugin package found in release for {owner}/{repo}"
-        ));
-    };
-    Ok(best.clone())
+        .cloned()
+        .ok_or_else(no_match)
 }
 
 pub(crate) fn download_verified_plugin_bytes(

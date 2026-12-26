@@ -200,7 +200,7 @@ impl WindowShell {
             }
         }
         if !self.panels.any_native() {
-            let mode = self.app.sidebar_mode();
+            let mode = self.catalog().sidebar_mode();
             for key in [Native(mode.cycled()), Native(mode)] {
                 if let Some(layout) = self.initial_layout(key) {
                     self.panels.deck.put(key, layout);
@@ -237,7 +237,7 @@ impl WindowShell {
             self.on_sidebar_hidden(None, cx);
         }
         if self.panels.any_native() {
-            self.app.set_sidebar_mode(mode.cycled());
+            self.app.catalog_mut().set_sidebar_mode(mode.cycled());
         } else {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
             if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(false) {

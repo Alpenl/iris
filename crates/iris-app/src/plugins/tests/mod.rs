@@ -284,7 +284,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
 
     wait_until("deferred command opens modal", || {
         let _ = rig.poll(Instant::now());
-        rig.ctrl.active_modal().is_some()
+        rig.ctrl.window().active_modal().is_some()
     });
     assert!(rig.ctrl.modal_mut().take_focus_pending());
     assert_eq!(
@@ -342,7 +342,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     );
     assert!(!rig.ctrl.modal().is_submitting("demo.modal", "login"));
     assert!(
-        rig.ctrl.active_modal().is_some(),
+        rig.ctrl.window().active_modal().is_some(),
         "modal must stay open on error"
     );
     assert_eq!(
@@ -368,7 +368,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     );
     wait_until("modal closed on valid submit", || {
         let _ = rig.poll(Instant::now());
-        rig.ctrl.active_modal().is_none()
+        rig.ctrl.window().active_modal().is_none()
     });
 }
 
@@ -647,7 +647,7 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
     rig.install_zip("demo.observer", &obs_zip);
     wait_until("sources registered", || {
         let _ = rig.poll(Instant::now());
-        !rig.ctrl.media_sources().is_empty()
+        !rig.ctrl.window().media_sources().is_empty()
     });
     assert_eq!(rig.ctrl.source_badge("demo.nas", "nas"), "NASBadge");
 
@@ -2222,7 +2222,7 @@ fn dirty_sources_preserves_active_plugin_catalog_unless_descriptor_or_availabili
     let (_server, mut rig) = nas_fixture();
     wait_until("sources registered", || {
         let _ = rig.poll(Instant::now());
-        !rig.ctrl.media_sources().is_empty()
+        !rig.ctrl.window().media_sources().is_empty()
     });
     let now = Instant::now();
     let (started, _) = rig.ctrl.browse_source(

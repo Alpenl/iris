@@ -43,6 +43,34 @@ pub(crate) use summaries::SourceSummaryStore;
 
 const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn object_filename(installation_id: &str, digest: &[u8; 32]) -> String {
+    format!(
+        "{}-{}.irisplugin",
+        installation_id,
+        crate::hex_encode(digest)
+    )
+}
+
+fn ignore_not_found(result: std::io::Result<()>) -> Result<(), ErrorCode> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ErrorCode::IoError),
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), ErrorCode> {
+    ignore_not_found(std::fs::remove_file(path))
+}
+
+fn encode_record(record: &Installed) -> Result<Vec<u8>, ErrorCode> {
+    let json = serde_json::to_vec(record).map_err(|_| ErrorCode::Internal)?;
+    if json.len() > MESSAGE_LIMIT {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    Ok(json)
+}
+
 pub(crate) fn panel_layout_dir(state_dir: &Path, installation: &str) -> PathBuf {
     state_dir.join("panel-layout").join(installation)
 }
@@ -57,13 +85,6 @@ pub(crate) fn remove_installation_data(
 ) -> Result<(), ErrorCode> {
     if !valid_identity(installation_id) {
         return Err(ErrorCode::InvalidArgument);
-    }
-    fn removed(result: std::io::Result<()>) -> Result<(), ErrorCode> {
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(ErrorCode::IoError),
-        }
     }
     let lock = |path: &Path| {
         iris_core::fs_util::lock_file(&path.with_extension("lock")).map_err(|e| {
@@ -82,16 +103,16 @@ pub(crate) fn remove_installation_data(
     let origins_guard = lock(&origins)?;
     crate::storage::remove_staged_files_locked(state_dir, installation_id)?;
     SourceSummaryStore::invalidate(state_dir, installation_id)?;
-    removed(std::fs::remove_dir_all(panel_layout_dir(
+    ignore_not_found(std::fs::remove_dir_all(panel_layout_dir(
         state_dir,
         installation_id,
     )))?;
-    removed(std::fs::remove_file(&state))?;
-    removed(std::fs::remove_file(&origins))?;
+    remove_file_if_exists(&state)?;
+    remove_file_if_exists(&origins)?;
     drop((origins_guard, state_guard));
-    removed(std::fs::remove_file(origins.with_extension("lock")))?;
-    removed(std::fs::remove_file(state.with_extension("lock")))?;
-    removed(std::fs::remove_dir_all(temp_dir.join(installation_id)))?;
+    remove_file_if_exists(&origins.with_extension("lock"))?;
+    remove_file_if_exists(&state.with_extension("lock"))?;
+    ignore_not_found(std::fs::remove_dir_all(temp_dir.join(installation_id)))?;
     if let Some(vault) = vault {
         vault
             .delete_scope(&format!("plugin-v2.{installation_id}"))
@@ -452,17 +473,11 @@ impl Installer {
             }
         }
         // A previous interrupted removal may already have removed the object.
-        if let Err(error) = std::fs::remove_file(self.root.join("objects").join(&current.object))
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(ErrorCode::IoError);
-        }
+        remove_file_if_exists(&self.root.join("objects").join(&current.object))?;
         if let Some(prev) = &current.previous_good
             && prev.object != current.object
-            && let Err(error) = std::fs::remove_file(self.root.join("objects").join(&prev.object))
-            && error.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(ErrorCode::IoError);
+            remove_file_if_exists(&self.root.join("objects").join(&prev.object))?;
         }
         std::fs::remove_file(self.root.join("installed").join(format!("{id}.json")))
             .map_err(|_| ErrorCode::IoError)
@@ -548,11 +563,7 @@ impl Installer {
         if unattended_upgrade && suspended {
             return Err(ErrorCode::Cancelled);
         }
-        let object = format!(
-            "{}-{}.irisplugin",
-            installation_id,
-            crate::hex_encode(&package.digest)
-        );
+        let object = object_filename(&installation_id, &package.digest);
         let objects = self.root.join("objects");
         let records = self.root.join("installed");
         std::fs::create_dir_all(&objects).map_err(|_| ErrorCode::IoError)?;
@@ -632,10 +643,7 @@ impl Installer {
             commit_state,
             previous_good,
         };
-        let json = serde_json::to_vec(&record).map_err(|_| ErrorCode::Internal)?;
-        if json.len() > MESSAGE_LIMIT {
-            return Err(ErrorCode::QuotaExceeded);
-        }
+        let json = encode_record(&record)?;
         let record_path = records.join(format!("{}.json", record.plugin_id));
         let archive_path = self
             .root
@@ -731,10 +739,7 @@ impl Installer {
     }
 
     fn write_record(&self, current: &Installed) -> Result<(), ErrorCode> {
-        let json = serde_json::to_vec(current).map_err(|_| ErrorCode::Internal)?;
-        if json.len() > MESSAGE_LIMIT {
-            return Err(ErrorCode::QuotaExceeded);
-        }
+        let json = encode_record(current)?;
         iris_core::fs_util::atomic_write_private(
             &self
                 .root
@@ -816,12 +821,7 @@ impl Installer {
         let Some(prev) = current.previous_good.as_deref() else {
             return Ok(None);
         };
-        let expected_obj = format!(
-            "{}-{}.irisplugin",
-            current.installation_id,
-            crate::hex_encode(&prev.digest)
-        );
-        if prev.object != expected_obj {
+        if prev.object != object_filename(&current.installation_id, &prev.digest) {
             return Ok(None);
         }
         let objects = self.root.join("objects");
@@ -955,19 +955,9 @@ impl Installer {
             || !valid_identity(&record.installation_id)
             || (record.commit_state == UpdateCommitState::Confirmed
                 && record.previous_good.is_some())
-            || record.object
-                != format!(
-                    "{}-{}.irisplugin",
-                    record.installation_id,
-                    crate::hex_encode(&record.digest)
-                )
+            || record.object != object_filename(&record.installation_id, &record.digest)
             || record.previous_good.as_ref().is_some_and(|prev| {
-                prev.object
-                    != format!(
-                        "{}-{}.irisplugin",
-                        record.installation_id,
-                        crate::hex_encode(&prev.digest)
-                    )
+                prev.object != object_filename(&record.installation_id, &prev.digest)
                     || prev
                         .github
                         .as_ref()

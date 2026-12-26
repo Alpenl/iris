@@ -762,30 +762,21 @@ impl Mailbox {
                     ),
                 ));
             }
-            if matches!(command, HostCommand::OpenDockPanel { .. }) && !user_initiated {
+            if !user_initiated
+                && matches!(
+                    command,
+                    HostCommand::OpenDockPanel { .. }
+                        | HostCommand::DeliverText { .. }
+                        | HostCommand::CopyToClipboard { .. }
+                        | HostCommand::ActivatePreset { .. }
+                )
+            {
                 return Err((
                     ErrorCode::Denied,
-                    "Opening a dock panel requires a user gesture".into(),
-                ));
-            }
-            if matches!(command, HostCommand::DeliverText { .. }) && !user_initiated {
-                return Err((
-                    ErrorCode::Denied,
-                    "Text delivery requires a user gesture".into(),
-                ));
-            }
-            if matches!(command, HostCommand::CopyToClipboard { .. }) && !user_initiated {
-                return Err((
-                    ErrorCode::Denied,
-                    "CopyToClipboard is only allowed during user-initiated interaction events"
-                        .to_owned(),
-                ));
-            }
-            if matches!(command, HostCommand::ActivatePreset { .. }) && !user_initiated {
-                return Err((
-                    ErrorCode::Denied,
-                    "ActivatePreset is only allowed during user-initiated interaction events"
-                        .to_owned(),
+                    format!(
+                        "{} is only allowed during user-initiated interaction events",
+                        command_name(command)
+                    ),
                 ));
             }
             if !command.authorized(&self.grants) {
@@ -826,109 +817,43 @@ pub(crate) fn is_global_command(command: &HostCommand) -> bool {
     )
 }
 
-pub(crate) fn command_name(command: &HostCommand) -> &'static str {
-    match command {
-        HostCommand::OpenDockPanel { .. } => "OpenDockPanel",
-        HostCommand::SetDockPanel { .. } => "SetDockPanel",
-        HostCommand::CloseDockPanel { .. } => "CloseDockPanel",
-        HostCommand::WriteTextArea { .. } => "WriteTextArea",
-        HostCommand::ResolveTextAreaSubmit { .. } => "ResolveTextAreaSubmit",
-        HostCommand::ComponentResult { .. } => "ComponentResult",
-        HostCommand::ComponentState { .. } => "ComponentState",
-        HostCommand::TogglePlayback => "TogglePlayback",
-        HostCommand::SetPaused { .. } => "SetPaused",
-        HostCommand::StopPlayback => "StopPlayback",
-        HostCommand::SeekRelative { .. } => "SeekRelative",
-        HostCommand::SeekAbsolute { .. } => "SeekAbsolute",
-        HostCommand::SeekPercent { .. } => "SeekPercent",
-        HostCommand::FrameStep => "FrameStep",
-        HostCommand::FrameBackStep => "FrameBackStep",
-        HostCommand::NextChapter => "NextChapter",
-        HostCommand::PrevChapter => "PrevChapter",
-        HostCommand::SelectChapter { .. } => "SelectChapter",
-        HostCommand::SubSeekPrev => "SubSeekPrev",
-        HostCommand::SubSeekNext => "SubSeekNext",
-        HostCommand::ApplyAutoRule { .. } => "ApplyAutoRule",
-        HostCommand::SetSpeed { .. } => "SetSpeed",
-        HostCommand::SetVolume { .. } => "SetVolume",
-        HostCommand::ToggleMute => "ToggleMute",
-        HostCommand::OpenNext => "OpenNext",
-        HostCommand::OpenPrevious => "OpenPrevious",
-        HostCommand::ToggleFavorite => "ToggleFavorite",
-        HostCommand::SetAbLoop { .. } => "SetAbLoop",
-        HostCommand::ClearAbLoop => "ClearAbLoop",
-        HostCommand::SelectSubtitleTrack { .. } => "SelectSubtitleTrack",
-        HostCommand::SelectSecondarySubtitleTrack { .. } => "SelectSecondarySubtitleTrack",
-        HostCommand::SelectAudioTrack { .. } => "SelectAudioTrack",
-        HostCommand::ToggleSubtitles => "ToggleSubtitles",
-        HostCommand::ToggleSecondarySubtitles => "ToggleSecondarySubtitles",
-        HostCommand::SetSubtitleDelay { .. } => "SetSubtitleDelay",
-        HostCommand::SetSubtitlePosition { .. } => "SetSubtitlePosition",
-        HostCommand::SetAudioDelay { .. } => "SetAudioDelay",
-        HostCommand::SetAudioEqPreset { .. } => "SetAudioEqPreset",
-        HostCommand::SetAudioChannels { .. } => "SetAudioChannels",
-        HostCommand::SetLoop { .. } => "SetLoop",
-        HostCommand::CycleAspect => "CycleAspect",
-        HostCommand::SetAspect { .. } => "SetAspect",
-        HostCommand::RotateMedia { .. } => "RotateMedia",
-        HostCommand::ToggleHFlip => "ToggleHFlip",
-        HostCommand::ToggleVFlip => "ToggleVFlip",
-        HostCommand::SetVideoEq { .. } => "SetVideoEq",
-        HostCommand::ResetVideoEq => "ResetVideoEq",
-        HostCommand::SetDeinterlace { .. } => "SetDeinterlace",
-        HostCommand::TakeScreenshot => "TakeScreenshot",
-        HostCommand::ToggleFullscreen => "ToggleFullscreen",
-        HostCommand::SetAlwaysOnTop { .. } => "SetAlwaysOnTop",
-        HostCommand::QueueRemove { .. } => "QueueRemove",
-        HostCommand::QueueClear => "QueueClear",
-        HostCommand::QueuePlayIndex { .. } => "QueuePlayIndex",
-        HostCommand::SetQueueOrder { .. } => "SetQueueOrder",
-        HostCommand::OpenSourceEntry { .. } => "OpenSourceEntry",
-        HostCommand::OpenSourceFolder { .. } => "OpenSourceFolder",
-        HostCommand::QueueAdd { .. } => "QueueAdd",
-        HostCommand::SwitchVariant { .. } => "SwitchVariant",
-        HostCommand::ShowToast { .. } => "ShowToast",
-        HostCommand::ShowOsd { .. } => "ShowOsd",
-        HostCommand::CollectionBatch { .. } => "CollectionBatch",
-        HostCommand::CollectionChanged { .. } => "CollectionChanged",
-        HostCommand::CollectionError { .. } => "CollectionError",
-        HostCommand::ContentResult { .. } => "ContentResult",
-        HostCommand::SetSidebar { .. } => "SetSidebar",
-        HostCommand::FocusSidebar { .. } => "FocusSidebar",
-        HostCommand::SetStatuses { .. } => "SetStatuses",
-        HostCommand::SetOverlay { .. } => "SetOverlay",
-        HostCommand::SetToolbar { .. } => "SetToolbar",
-        HostCommand::OpenModal { .. } => "OpenModal",
-        HostCommand::CloseModal { .. } => "CloseModal",
-        HostCommand::SetTheme { .. } => "SetTheme",
-        HostCommand::SetPreset { .. } => "SetPreset",
-        HostCommand::ActivatePreset { .. } => "ActivatePreset",
-        HostCommand::SetSources { .. } => "SetSources",
-        HostCommand::RefreshSource { .. } => "RefreshSource",
-        HostCommand::ProvideSourcePage { .. } => "ProvideSourcePage",
-        HostCommand::ResolveStream { .. } => "ResolveStream",
-        HostCommand::SourceError { .. } => "SourceError",
-        HostCommand::UpdateStreamContext { .. } => "UpdateStreamContext",
-        HostCommand::UpdateManifest { .. } => "UpdateManifest",
-        HostCommand::AttachSubtitle { .. } => "AttachSubtitle",
-        HostCommand::AttachAudioTrack { .. } => "AttachAudioTrack",
-        HostCommand::SetMonitorLut { .. } => "SetMonitorLut",
-        HostCommand::SetTimelineMeta { .. } => "SetTimelineMeta",
-        HostCommand::SetTimedText { .. } => "SetTimedText",
-        HostCommand::SetTimedOverlay { .. } => "SetTimedOverlay",
-        HostCommand::AppendTimedCues { .. } => "AppendTimedCues",
-        HostCommand::ClearTimedOverlay { .. } => "ClearTimedOverlay",
-        HostCommand::EditAnnotation { .. } => "EditAnnotation",
-        HostCommand::ReadAnnotation { .. } => "ReadAnnotation",
-        HostCommand::RequestOrigin { .. } => "RequestOrigin",
-        HostCommand::CheckDependency { .. } => "CheckDependency",
-        HostCommand::DeliverText { .. } => "DeliverText",
-        HostCommand::ResolveDelivery { .. } => "ResolveDelivery",
-        HostCommand::CopyToClipboard { .. } => "CopyToClipboard",
-        HostCommand::SetWorkbenchRegion { .. } => "SetWorkbenchRegion",
-        HostCommand::PublishSourceSummaries { .. } => "PublishSourceSummaries",
-        HostCommand::ExecuteScopedSubtitleTransfer { .. } => "ExecuteScopedSubtitleTransfer",
-        HostCommand::SubmitTranslatedSubtitle { .. } => "SubmitTranslatedSubtitle",
-        HostCommand::Log { .. } => "Log",
+pub(crate) fn command_name(command: &HostCommand) -> String {
+    struct VariantHead(String);
+    impl std::fmt::Write for VariantHead {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let head = s.split([' ', '{', '(']).next().unwrap_or("");
+            self.0.push_str(head);
+            if head.len() == s.len() && self.0.len() < 64 {
+                Ok(())
+            } else {
+                Err(std::fmt::Error)
+            }
+        }
+    }
+    let mut out = VariantHead(String::with_capacity(32));
+    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{command:?}"));
+    out.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_name;
+    use iris_api::v2::HostCommand;
+
+    #[test]
+    fn command_name_extracts_exact_variant_without_formatting_payload() {
+        assert_eq!(command_name(&HostCommand::TogglePlayback), "TogglePlayback");
+        assert_eq!(
+            command_name(&HostCommand::CopyToClipboard {
+                text: "sensitive secret payload".into(),
+            }),
+            "CopyToClipboard"
+        );
+        assert_eq!(
+            command_name(&HostCommand::OpenDockPanel {
+                panel_id: "notes".into(),
+            }),
+            "OpenDockPanel"
+        );
     }
 }

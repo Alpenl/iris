@@ -805,7 +805,7 @@ impl PluginController {
         {
             return false;
         }
-        let sources = self.media_sources();
+        let sources = self.window.media_sources();
         owns_media_source(&sources, plugin_id, source_id)
             && actual.is_none_or(|(source, _)| {
                 source == source_id || owns_media_source(&sources, plugin_id, source)

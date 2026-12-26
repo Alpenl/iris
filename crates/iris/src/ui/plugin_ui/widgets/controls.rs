@@ -440,7 +440,11 @@ impl WidgetCx<'_> {
             return div().into_any_element();
         };
         let shell = self.model.read(self.cx);
-        let owner = shell.plugins().content_owner(self.pid).unwrap_or_default();
+        let owner = shell
+            .plugins()
+            .window()
+            .content_owner(self.pid)
+            .unwrap_or_default();
         let key = text_area_key(self.pid, self.modal_id, id, draft_key);
         let state = shell
             .text_inputs
@@ -472,7 +476,8 @@ impl WidgetCx<'_> {
                 return;
             };
             if submit_owner.is_empty()
-                || shell.plugins().content_owner(&pid).as_deref() != Some(submit_owner.as_str())
+                || shell.plugins().window().content_owner(&pid).as_deref()
+                    != Some(submit_owner.as_str())
                 || !shell.is_form_key_visible(&field)
                 || submitting(shell, &pid, id, draft_key, submit_modal.as_deref())
             {
@@ -588,7 +593,7 @@ impl WidgetCx<'_> {
                         move |shell, _, window, cx| {
                             if !shell.is_form_key_visible(&field)
                                 || shell.text_inputs.active_form_key.as_deref() != Some(&field)
-                                || shell.plugins().content_owner(&pid).as_deref()
+                                || shell.plugins().window().content_owner(&pid).as_deref()
                                     != Some(owner.as_str())
                                 || !shell.text_inputs.owns_text_area(&pid, &owner)
                             {
@@ -640,7 +645,7 @@ impl WidgetCx<'_> {
                     self.model,
                     move |shell, _, window, cx| {
                         if !shell.is_form_key_visible(&key)
-                            || shell.plugins().content_owner(&pid).as_ref() != Some(&owner)
+                            || shell.plugins().window().content_owner(&pid).as_ref() != Some(&owner)
                             || !shell.text_inputs.owns_text_area(&pid, &owner)
                             || submitting(shell, &pid, &id, &draft_key, modal.as_deref())
                             || !shell.confirm_destructive(confirm.clone(), cx)
@@ -717,14 +722,14 @@ impl WidgetCx<'_> {
         let target_act = action_id.filter(|a| !a.is_empty()).unwrap_or(id);
         let fk_sub = field_key.clone();
         let submit_cb: FormEnterCallback = Rc::new(move |this, w, cx| {
-            let had_modal = this.plugins().active_modal().is_some();
+            let had_modal = this.plugins().window().active_modal().is_some();
             let val = this
                 .text_inputs
                 .form_fields
                 .get(&fk_sub)
                 .map_or_else(|| seed_sub.clone(), |s| s.text().to_string());
             pid_owned.dispatch(this, &target_act, Some(val), w, cx);
-            if had_modal || this.plugins().active_modal().is_none() {
+            if had_modal || this.plugins().window().active_modal().is_none() {
                 this.text_inputs.clear_form_key_here(w);
                 this.focus.focus(w, cx);
             }
@@ -802,6 +807,7 @@ impl WidgetCx<'_> {
                 if let Some(mid) = modal_id.as_deref()
                     && this
                         .plugins()
+                        .window()
                         .active_modal()
                         .is_none_or(|(pid, modal)| pid != pid_owned.plugin || modal.id != mid)
                 {

@@ -54,7 +54,7 @@ impl WindowShell {
     /// A provider picker shows panel titles; a source banner shows a settings
     /// button only while the source publishes a panel. Neither runs its timer.
     fn panel_surface_visible(&self) -> bool {
-        if self.sidebar_is_visible() && self.app.sidebar_mode() == SidebarMode::Browse {
+        if self.sidebar_is_visible() && self.catalog().sidebar_mode() == SidebarMode::Browse {
             return match self.effective_browse_page() {
                 BrowsePage::Home | BrowsePage::PluginPanel(_) => true,
                 BrowsePage::Location => {
@@ -78,6 +78,7 @@ impl WindowShell {
             && self.effective_browse_page() == BrowsePage::InlineForm
             && self
                 .plugins()
+                .window()
                 .active_modal()
                 .is_some_and(|(pid, _)| self.is_inline_form_expecting(pid))
     }
@@ -91,7 +92,7 @@ impl WindowShell {
     /// True when a plugin modal is open as a floating center dialog rather than hosted
     /// inline inside the Browse sidebar.
     pub(in crate::ui) fn has_floating_plugin_modal(&self) -> bool {
-        self.plugins().active_modal().is_some() && !self.is_plugin_modal_hosted_inline()
+        self.plugins().window().active_modal().is_some() && !self.is_plugin_modal_hosted_inline()
     }
 
     /// Single source of truth clearing `inline_form` and restoring the Browse page
@@ -183,13 +184,15 @@ impl WindowShell {
     /// Drains background plugin messages (`cx.spawn_in` wakeup), auto-focusing
     /// newly opened modals and repainting only when visible UI state changed.
     pub(super) fn poll_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prev_catalog_rev = self.plugins().catalog_revision();
+        let prev_catalog_rev = self.plugins().window().catalog_revision();
         let (outcome, wb) = self.app.poll_plugins(Instant::now());
         self.apply_plugin_outcome(outcome, Some(window), cx);
         if wb.changed {
             self.apply_workbench_changes(wb, Some(window), cx);
         }
-        if self.overlays.settings_open && self.plugins().catalog_revision() != prev_catalog_rev {
+        if self.overlays.settings_open
+            && self.plugins().window().catalog_revision() != prev_catalog_rev
+        {
             self.notify_ui(cx);
         }
         self.try_dispatch_pending_launch_action(Some(window), cx);
@@ -319,12 +322,13 @@ impl WindowShell {
             }
         }
         if d.modal_changed {
-            if self.plugins().active_modal().is_none() {
+            if self.plugins().window().active_modal().is_none() {
                 if self.clear_inline_plugin_form(None) {
                     flags.dirty = true;
                 }
             } else if self
                 .plugins()
+                .window()
                 .active_modal()
                 .is_some_and(|(pid, _)| self.is_inline_form_expecting(pid))
             {
@@ -344,14 +348,16 @@ impl WindowShell {
             d.close_overlays,
             self.has_trusted_modal(),
             self.plugins()
+                .window()
                 .active_modal()
                 .map(|(pid, modal)| (pid, modal.id.as_str())),
             sidebar_plugins_visible,
             |owner| {
                 self.displayed_panel_provider().as_deref() == Some(owner)
-                    && self.plugins().is_ready(owner)
+                    && self.plugins().window().is_ready(owner)
                     && self
                         .plugins()
+                        .window()
                         .sidebar_panels()
                         .iter()
                         .any(|(pid, _)| *pid == owner)
@@ -390,7 +396,7 @@ impl WindowShell {
         // without hijacking the user's scroll offset.
         if d.catalog_changed && self.catalog_ui.sidebar_kb_active {
             if Self::should_initial_sync_browse_kb_cursor(
-                self.app.sidebar_mode(),
+                self.catalog().sidebar_mode(),
                 d.catalog_pagination,
                 self.catalog_ui.dir_focus_index,
             ) {
@@ -529,9 +535,11 @@ impl WindowShell {
                         None => false,
                     };
                     let _ = weak.update(cx, |this, cx| {
-                        let out =
-                            this.app
-                                .confirm_delivery(id, approved, Self::append_general_note);
+                        let out = this.app.plugins_mut().confirm_delivery(
+                            id,
+                            approved,
+                            Self::append_general_note,
+                        );
                         this.apply_plugin_outcome(out, None, cx);
                     });
                 })
@@ -541,7 +549,7 @@ impl WindowShell {
                 let timer = cx.background_executor().timer(Duration::from_secs(15));
                 cx.spawn(async move |weak, cx| {
                     timer.await;
-                    let _ = weak.update(cx, |this, _| this.app.expire_delivery(id));
+                    let _ = weak.update(cx, |this, _| this.app.plugins_mut().expire_delivery(id));
                 })
                 .detach();
             }
@@ -608,15 +616,15 @@ impl WindowShell {
             } => {
                 self.reload_plugin_source(&plugin_id, &source_id, cx);
                 let ids: Vec<_> = self
-                    .app
-                    .catalog_visits()
+                    .plugins()
+                    .catalog_visits
                     .ordered_visits()
                     .into_iter()
                     .filter(|v| v.plugin_id == plugin_id && v.source_id == source_id)
                     .map(|v| v.visit_id)
                     .collect();
                 for id in ids {
-                    if self.app.catalog_visits_mut().prepare_refresh(id) {
+                    if self.app.plugins_mut().catalog_visits.prepare_refresh(id) {
                         self.browse_workbench_visit(id, None, cx);
                     }
                 }
@@ -769,7 +777,7 @@ impl WindowShell {
                 self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
                 self.clear_plugin_slider_drag();
             }
-            self.app.set_sidebar_mode(mode);
+            self.app.catalog_mut().set_sidebar_mode(mode);
         }
         if open == Some(false) {
             self.cancel_edge_hover_dwell();
@@ -794,7 +802,7 @@ impl WindowShell {
                     self.apply_workbench_changes(wb, window, cx);
                 }
             }
-            self.focus_native_panel(self.app.sidebar_mode(), cx);
+            self.focus_native_panel(self.catalog().sidebar_mode(), cx);
         }
     }
 
@@ -1009,8 +1017,8 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn plugin_modal_draft_changed(&mut self) {
-        self.app.plugin_modal_edited();
-        let Some((pid, modal)) = self.app.plugins().active_modal() else {
+        self.app.plugins_mut().modal_mut().on_edit();
+        let Some((pid, modal)) = self.app.plugins().window().active_modal() else {
             return;
         };
         if self.text_inputs.reconcile_modal_input(pid, modal, false) {
@@ -1026,15 +1034,15 @@ impl WindowShell {
             // reconcile_input_focus, including those opened by the workbench.
             return;
         }
-        if !self.app.take_plugin_modal_focus_pending() {
+        if !self.app.plugins_mut().modal_mut().take_focus_pending() {
             return;
         }
         let refreshing = self
-            .app
             .plugins()
+            .window()
             .active_modal()
             .is_some_and(|(pid, modal)| self.text_inputs.is_current_modal(pid, modal));
-        let focus_field = match self.app.plugins().active_modal() {
+        let focus_field = match self.plugins().window().active_modal() {
             Some(_) if refreshing => {
                 // Refreshing an existing inline form must not close a newer menu
                 // or promote the sidebar's first field over the current input.
@@ -1045,7 +1053,7 @@ impl WindowShell {
             }
             Some((pid, _)) if self.is_inline_form_expecting(pid) => {
                 self.overlays.close_overlays_keep_dir_popup();
-                self.app.set_sidebar_mode(SidebarMode::Browse);
+                self.app.catalog_mut().set_sidebar_mode(SidebarMode::Browse);
                 self.catalog_ui.browse_page = BrowsePage::InlineForm;
                 self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
                 self.catalog_ui
@@ -1060,12 +1068,13 @@ impl WindowShell {
             }
             None => None,
         };
-        let modal = self.app.plugins().active_modal();
+        let modal = self.app.plugins().window().active_modal();
         if let Some((pid, _)) = modal {
             self.text_inputs.bind_text_area_owner(
                 pid,
                 self.app
                     .plugins()
+                    .window()
                     .content_owner(pid)
                     .as_deref()
                     .unwrap_or_default(),
@@ -1127,7 +1136,7 @@ impl WindowShell {
         had_error_toast: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.plugins().active_modal().is_some() {
+        if self.plugins().window().active_modal().is_some() {
             self.plugin_ui.inline_form_timeout = None;
             return;
         }
@@ -1144,7 +1153,7 @@ impl WindowShell {
             let _ = this.update(cx, |this, cx| {
                 this.plugin_ui.inline_form_timeout = None;
                 if this.is_inline_form_expecting(&pid)
-                    && this.plugins().active_modal().is_none()
+                    && this.plugins().window().active_modal().is_none()
                     && !this.plugins().is_plugin_attaching_or_loading(&pid)
                     && this.clear_inline_plugin_form(Some(&pid))
                 {
@@ -1163,7 +1172,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.plugins().active_modal().is_some() {
+        if self.plugins().window().active_modal().is_some() {
             self.cancel_active_plugin_modal(Some(window), cx);
         }
         if self.app.is_safe_mode() || !self.is_plugin_enabled_live(plugin_id) {
@@ -1199,7 +1208,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.plugins().active_modal().is_some() {
+        if self.plugins().window().active_modal().is_some() {
             self.cancel_active_plugin_modal(Some(window), cx);
         }
         if self.app.is_safe_mode() || !self.is_plugin_enabled_live(plugin_id) {
@@ -1416,7 +1425,10 @@ impl WindowShell {
     }
 
     fn clear_plugin_workbench_pending(&mut self, plugin_id: &str) {
-        self.app.catalog_visits_mut().clear_for_plugin(plugin_id);
+        self.app
+            .plugins_mut()
+            .catalog_visits
+            .clear_for_plugin(plugin_id);
         self.trusted_modals.prune_for_plugin(|pid| pid != plugin_id);
     }
 
@@ -1520,11 +1532,11 @@ impl WindowShell {
     }
 
     pub(super) fn schedule_next_dependency(&self, cx: &mut Context<Self>) {
-        if self.app.dependency_ready() {
+        if self.plugins().dependency_ready() {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if let Some(dep) = this.app.next_dependency() {
+                    if let Some(dep) = this.app.plugins_mut().next_dependency() {
                         this.process_dependency(dep, cx);
                     }
                 });
@@ -1545,7 +1557,7 @@ impl WindowShell {
             }
             iris_app::DependencyStatus::Missing
             | iris_app::DependencyStatus::Outdated { pinned: false } => {
-                match self.app.download_dependency(dep) {
+                match self.app.plugins_mut().download_dependency(dep) {
                     Ok(out) => {
                         let wid = self.window_id;
                         self.apply_plugin_outcome(out, None, cx);
@@ -1689,7 +1701,8 @@ impl WindowShell {
         WindowManager::set_plugin_updater_target(wid, cx);
         let (started, count) =
             self.app
-                .check_github_plugin_updates(true, only_plugin, Instant::now());
+                .plugins_mut()
+                .check_github_updates(true, only_plugin, Instant::now());
         if started {
             cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
             if only_plugin.is_some() {

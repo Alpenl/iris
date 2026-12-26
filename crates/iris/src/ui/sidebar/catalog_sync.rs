@@ -95,7 +95,7 @@ impl WindowShell {
         if self.catalog_ui.capture_sort.is_some() {
             return;
         }
-        let Some(job) = self.app.begin_capture_sort() else {
+        let Some(job) = self.app.catalog_mut().begin_capture_sort() else {
             return;
         };
         let scan = cx.background_executor().spawn(async move { job.run() });
@@ -132,7 +132,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn scan_visible_favorites(&mut self, cx: &mut Context<Self>) {
-        let Some(job) = self.app.begin_favorite_scan() else {
+        let Some(job) = self.app.catalog_mut().begin_favorite_scan() else {
             return;
         };
         let scan = cx.background_executor().spawn(async move { job.run() });

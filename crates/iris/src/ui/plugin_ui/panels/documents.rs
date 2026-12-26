@@ -1041,7 +1041,7 @@ pub(in crate::ui) fn text_area(
         );
     let mut submit: Option<FormEnterCallback> = None;
     let key = if let Content::Form { .. } = content {
-        let Some((owner, m)) = shell.plugins().active_modal() else {
+        let Some((owner, m)) = shell.plugins().window().active_modal() else {
             return div().into_any_element();
         };
         submit = Some(Rc::new(|s, w, cx| {

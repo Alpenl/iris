@@ -59,7 +59,7 @@ pub(super) fn render(
     let choices = shell
         .visible_sidebar_panels()
         .into_iter()
-        .filter_map(|(pid, panel)| Some((pid, panel, shell.plugins().content_owner(pid)?)))
+        .filter_map(|(pid, panel)| Some((pid, panel, shell.plugins().window().content_owner(pid)?)))
         .collect::<Vec<_>>();
     let heading = if choices.is_empty() {
         loc.pick("暂无可用内容面板", "No active content panels")
@@ -82,7 +82,7 @@ pub(super) fn render(
             t,
         )
         .on_click(model_listener(ctx.model, move |shell, _, _, cx| {
-            if shell.plugins().content_owner(&pid).as_ref() == Some(&owner)
+            if shell.plugins().window().content_owner(&pid).as_ref() == Some(&owner)
                 && shell
                     .app
                     .active_custom_workbench()

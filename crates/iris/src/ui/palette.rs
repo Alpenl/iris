@@ -256,7 +256,7 @@ impl WindowShell {
                 "notes markdown 时间笔记 视频学习",
                 PaletteTarget::OpenNotes(true),
             ),
-            sidebar_mode_entry(loc, self.app.sidebar_mode()),
+            sidebar_mode_entry(loc, self.catalog().sidebar_mode()),
             item(
                 loc.pick(
                     "书签：固定当前目录到常驻书签",
@@ -582,7 +582,7 @@ impl WindowShell {
                 );
             }
         }
-        for (pid, pname, cmd) in self.plugins().commands() {
+        for (pid, pname, cmd) in self.plugins().window().commands() {
             let bound = self.live_key(&format!("plugin:{pid}:{}", cmd.id));
             let hint_note = if bound.is_none() {
                 cmd.shortcut_hint.as_deref().and_then(|s| {
@@ -615,7 +615,7 @@ impl WindowShell {
             secondary_dynamic.push(entry);
         }
 
-        for (pid, spec) in self.plugins().source_providers() {
+        for (pid, spec) in self.plugins().window().source_providers() {
             let title = match loc {
                 UiLocale::ZhHans => format_zh_prefix_label("媒体库：添加", &spec.label, "…"),
                 UiLocale::En => format!("Library: Add {}…", spec.label),
@@ -689,7 +689,7 @@ impl WindowShell {
             );
         }
 
-        for opt in self.app.selectable_plugin_themes() {
+        for opt in self.plugins().selectable_plugin_themes() {
             let cur = if self.settings().theme_id.eq_ignore_ascii_case(&opt.theme_id) {
                 active_tag
             } else {

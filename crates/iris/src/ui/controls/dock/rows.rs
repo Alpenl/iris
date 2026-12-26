@@ -197,7 +197,6 @@ fn build_av_tokens(
     if vis.show_subtitles && matches!(kind, Kind::Video | Kind::Audio) {
         let subs = state.subs_visible;
         let sub_pop = m.overlays.popover == Some(PopoverKind::Subtitles);
-        let slot = m.chrome.probes.anchor_sub.clone();
         let sub_btn = Button::icon("subs", Icon::Subtitles, t)
             .selected(subs || sub_pop)
             .tooltip(m.act_tip(
@@ -208,13 +207,16 @@ fn build_av_tokens(
                 this.toggle_popover(PopoverKind::Subtitles, w, cx);
             }));
         toks.push(DockToken::Item(
-            anchor_wrap(slot, sub_btn).into_any_element(),
+            anchor_wrap(
+                m.chrome.probes.popover_slot(PopoverKind::Subtitles),
+                sub_btn,
+            )
+            .into_any_element(),
         ));
     }
 
     if vis.show_audio_track {
         let audio_pop = m.overlays.popover == Some(PopoverKind::Audio);
-        let slot = m.chrome.probes.anchor_audio.clone();
         let audio_col = if audio_pop { t.text } else { t.text_dim };
         // A bare track number ("1") says nothing; label the button only with a language.
         let audio_lang = vis
@@ -259,7 +261,8 @@ fn build_av_tokens(
                 }))
         };
         toks.push(DockToken::Item(
-            anchor_wrap(slot, audio_btn).into_any_element(),
+            anchor_wrap(m.chrome.probes.popover_slot(PopoverKind::Audio), audio_btn)
+                .into_any_element(),
         ));
     }
 
@@ -467,7 +470,7 @@ fn build_photo_tokens(
                         }),
                     );
                 d.child(anchor_wrap(
-                    m.chrome.probes.anchor_photo_zoom.clone(),
+                    m.chrome.probes.popover_slot(PopoverKind::PhotoZoom),
                     button,
                 ))
             })

@@ -45,6 +45,38 @@ struct Snapshot {
     resources: BTreeMap<String, Arc<Entry>>,
     tokens: BTreeMap<String, Arc<Entry>>,
 }
+impl Snapshot {
+    fn build(
+        revision: Id,
+        profile: Option<Profile>,
+        resources: BTreeMap<String, Arc<Entry>>,
+    ) -> Result<Arc<Self>, ErrorCode> {
+        if resources.len() > manifest::RESOURCE_LIMIT || !resources.contains_key(manifest::ROOT) {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let tokens: BTreeMap<_, _> = resources
+            .values()
+            .map(|e| (format!("{}.{}", e.token, e.extension), e.clone()))
+            .collect();
+        if tokens.len() != resources.len() {
+            return Err(ErrorCode::Internal);
+        }
+        Ok(Arc::new(Self {
+            revision,
+            profile,
+            resources,
+            tokens,
+        }))
+    }
+
+    fn cancel_retired(&self, current: &Self) {
+        for (key, entry) in &self.tokens {
+            if !current.tokens.contains_key(key) {
+                entry.cancel.cancel();
+            }
+        }
+    }
+}
 pub(crate) struct Prepared {
     stamp: Id,
     expected: Id,
@@ -480,31 +512,10 @@ impl StreamSession {
                     resources.insert(k.clone(), v.clone());
                 }
             }
-            if resources.len() > manifest::RESOURCE_LIMIT || !resources.contains_key(manifest::ROOT)
-            {
-                return Err(ErrorCode::QuotaExceeded);
-            }
-            let tokens: BTreeMap<_, _> = resources
-                .values()
-                .map(|e| (format!("{}.{}", e.token, e.extension), e.clone()))
-                .collect();
-            if tokens.len() != resources.len() {
-                return Err(ErrorCode::Internal);
-            }
-            let next = Arc::new(Snapshot {
-                revision: state.revision,
-                profile: state.profile,
-                resources,
-                tokens,
-            });
-            std::mem::replace(&mut *state, next.clone())
+            let next = Snapshot::build(state.revision, state.profile, resources)?;
+            std::mem::replace(&mut *state, next)
         };
-        let current = self.snapshot();
-        for (key, entry) in &old.tokens {
-            if !current.tokens.contains_key(key) {
-                entry.cancel.cancel();
-            }
-        }
+        old.cancel_retired(&self.snapshot());
         Ok(())
     }
     fn entry(
@@ -563,26 +574,11 @@ impl StreamSession {
         profile: Option<Profile>,
         resources: BTreeMap<String, Arc<Entry>>,
     ) -> Result<Prepared, ErrorCode> {
-        if resources.len() > manifest::RESOURCE_LIMIT || !resources.contains_key(manifest::ROOT) {
-            return Err(ErrorCode::QuotaExceeded);
-        }
         let revision = Id(expected.0.checked_add(1).ok_or(ErrorCode::QuotaExceeded)?);
-        let tokens: BTreeMap<_, _> = resources
-            .values()
-            .map(|e| (format!("{}.{}", e.token, e.extension), e.clone()))
-            .collect();
-        if tokens.len() != resources.len() {
-            return Err(ErrorCode::Internal);
-        }
         Ok(Prepared {
             stamp: self.stamp,
             expected,
-            snapshot: Arc::new(Snapshot {
-                revision,
-                profile,
-                resources,
-                tokens,
-            }),
+            snapshot: Snapshot::build(revision, profile, resources)?,
         })
     }
     pub(crate) fn commit(&self, prepared: Prepared) -> Result<Id, ErrorCode> {
@@ -613,31 +609,15 @@ impl StreamSession {
                     resources.insert(k.clone(), v.clone());
                 }
             }
-            if resources.len() > manifest::RESOURCE_LIMIT || !resources.contains_key(manifest::ROOT)
-            {
-                return Err(ErrorCode::QuotaExceeded);
-            }
-            let tokens: BTreeMap<_, _> = resources
-                .values()
-                .map(|e| (format!("{}.{}", e.token, e.extension), e.clone()))
-                .collect();
-            if tokens.len() != resources.len() {
-                return Err(ErrorCode::Internal);
-            }
-            let committed = Arc::new(Snapshot {
-                revision: prepared.snapshot.revision,
-                profile: prepared.snapshot.profile,
+            let committed = Snapshot::build(
+                prepared.snapshot.revision,
+                prepared.snapshot.profile,
                 resources,
-                tokens,
-            });
+            )?;
             let old = std::mem::replace(&mut *state, committed.clone());
             (old, committed)
         };
-        for (key, old_entry) in &old.tokens {
-            if !committed.tokens.contains_key(key) {
-                old_entry.cancel.cancel();
-            }
-        }
+        old.cancel_retired(&committed);
         Ok(committed.revision)
     }
     pub(crate) fn refresh_context(

@@ -350,7 +350,7 @@ fn render_video_page(
             &s_media::screenshot_format_options(),
             s.screenshot_format,
             t,
-            |this, val| this.app.set_screenshot_format(val),
+            |this, val| this.app.workbench_mut().set_screenshot_format(val),
         ))
         .child(setting_row(
             s_media::screenshot_dir_title(loc),

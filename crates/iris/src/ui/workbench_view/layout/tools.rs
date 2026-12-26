@@ -383,7 +383,7 @@ pub(super) fn render_slot(
     };
     let t = ctx.rctx.tokens;
     let mut all = Vec::new();
-    for (pid, spec, bundle) in shell.app.component_slots(Some(accept)) {
+    for (pid, spec, bundle) in shell.plugins().window().component_slots(Some(accept)) {
         if !shell.plugin_control_visible(pid) {
             continue;
         }
@@ -607,7 +607,7 @@ pub(super) fn render_slot(
                         {
                             return;
                         }
-                        shell.app.unmount_component(generation);
+                        shell.app.plugins_mut().unmount_component(generation);
                         match shell.app.mount_component(instance, generation, &consent.2) {
                             Ok(()) => {
                                 shell.workbench_ui.tools.selected.insert(consent.clone());

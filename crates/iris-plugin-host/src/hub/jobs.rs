@@ -10,8 +10,7 @@ use crate::{
     diagnostics::DiagnosticSource,
     installation::{
         GithubUpgradeDecision, InitFailureCause, Installed, Installer,
-        NORMAL_INIT_FAILURE_THRESHOLD, PackageMetadata, Review, SourceSummaryStore,
-        UpdateCommitState,
+        NORMAL_INIT_FAILURE_THRESHOLD, PackageMetadata, Review, UpdateCommitState,
     },
     instance::{Blob, next_id},
     ledger::{Reservation, Resource},
@@ -352,11 +351,7 @@ impl Worker {
                         }
                         self.apply_installed_record(&record, meta, true);
                         self.publish();
-                        if let Some(window) = self.active_window(window)
-                            && let Err(err) = window.inbox.push(Notice::Installed(record))
-                        {
-                            log::warn!("failed to deliver Installed notice: {err:?}");
-                        }
+                        self.push_window_notice(window, Notice::Installed(record));
                     }
                     Err(error) => self.error(window, None, Some(id), error, None),
                 }
@@ -907,20 +902,7 @@ impl Worker {
         }
         let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
         let enabled = !self.config.disabled.contains(&installed.plugin_id);
-        let summaries = if !installed.grants.contains(&Capability::MediaSource) {
-            let _ = SourceSummaryStore::invalidate(
-                &self.config.runtime.state_directory,
-                &installed.installation_id,
-            );
-            BTreeMap::new()
-        } else if installed.commit_state != UpdateCommitState::Confirmed {
-            // Keep `previous_good`'s digest-pinned summary file intact on disk
-            // until the update is confirmed or rolled back.
-            BTreeMap::new()
-        } else {
-            self.summary_store
-                .load_for_version(&installed.installation_id, installed.digest)
-        };
+        let summaries = self.load_or_invalidate_summaries(installed);
         let fault = self.installation_fault(installed);
         let can_start = enabled && !fault.blocks_auto_start();
         let mut old_identity = None;

@@ -97,13 +97,14 @@ pub(super) fn validate_and_build_bundle(
     if let Some(spec) = &manifest.locales {
         default_locale = Some(spec.default_locale.clone());
         for (tag, path) in &spec.files {
+            let field = format!("locales.files.{tag}");
             let Some(bytes) = files.get(path) else {
-                diagnostics.push(WorkbenchDiagnostic {
-                    file: path.clone(),
-                    path: format!("locales.files.{tag}"),
-                    code: "missing_locale_file",
-                    message: format!("locale file `{path}` for `{tag}` does not exist in package"),
-                });
+                diagnostics.push(super::wb_diag(
+                    path.clone(),
+                    field,
+                    "missing_locale_file",
+                    format!("locale file `{path}` for `{tag}` does not exist in package"),
+                ));
                 continue;
             };
             match iris_core::bounded_json::decode_exact::<LocaleCatalog>(bytes, MESSAGE_LIMIT) {
@@ -111,23 +112,19 @@ pub(super) fn validate_and_build_bundle(
                     Ok(()) => {
                         locales.insert(tag.clone(), catalog);
                     }
-                    Err(reason) => {
-                        diagnostics.push(WorkbenchDiagnostic {
-                            file: path.clone(),
-                            path: format!("locales.files.{tag}"),
-                            code: "invalid_locale_catalog",
-                            message: reason.to_owned(),
-                        });
-                    }
+                    Err(reason) => diagnostics.push(super::wb_diag(
+                        path.clone(),
+                        field,
+                        "invalid_locale_catalog",
+                        reason,
+                    )),
                 },
-                Err(_) => {
-                    diagnostics.push(WorkbenchDiagnostic {
-                        file: path.clone(),
-                        path: format!("locales.files.{tag}"),
-                        code: "invalid_locale_json",
-                        message: format!("failed to parse locale catalog `{path}`"),
-                    });
-                }
+                Err(_) => diagnostics.push(super::wb_diag(
+                    path.clone(),
+                    field,
+                    "invalid_locale_json",
+                    format!("failed to parse locale catalog `{path}`"),
+                )),
             }
         }
     }
@@ -165,12 +162,12 @@ pub(super) fn validate_and_build_bundle(
         {
             collect_svg_decor_assets(&doc.root, &mut referenced_decor_assets);
             if scope.has_content_panel && !manifest.has_content_api() {
-                diagnostics.push(WorkbenchDiagnostic {
-                    file: wb.view.clone(),
-                    path: "root".into(),
-                    code: "content_panel_api",
-                    message: "content_panel requires API 0.1.3".into(),
-                });
+                diagnostics.push(super::wb_diag(
+                    wb.view.clone(),
+                    "root",
+                    "content_panel_api",
+                    "content_panel requires API 0.1.3",
+                ));
             }
             merge_scope(&mut derived_scope, scope, &wb.view, &mut diagnostics);
             main_view = Some(doc);
@@ -269,23 +266,23 @@ fn decode_and_validate_view(
     diagnostics: &mut Vec<WorkbenchDiagnostic>,
 ) -> Option<(WorkbenchViewDoc, DerivedWorkbenchScope)> {
     let Some(bytes) = files.get(file_path) else {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: file_path.to_owned(),
-            path: "$".to_owned(),
-            code: "missing_view_file",
-            message: format!("declared workbench view `{file_path}` does not exist in package"),
-        });
+        diagnostics.push(super::wb_diag(
+            file_path,
+            "$",
+            "missing_view_file",
+            format!("declared workbench view `{file_path}` does not exist in package"),
+        ));
         return None;
     };
     let doc: WorkbenchViewDoc = match iris_core::bounded_json::decode_exact(bytes, MESSAGE_LIMIT) {
         Ok(doc) => doc,
         Err(_) => {
-            diagnostics.push(WorkbenchDiagnostic {
-                file: file_path.to_owned(),
-                path: "$".to_owned(),
-                code: "invalid_view_json",
-                message: format!("failed to parse workbench view JSON `{file_path}`"),
-            });
+            diagnostics.push(super::wb_diag(
+                file_path,
+                "$",
+                "invalid_view_json",
+                format!("failed to parse workbench view JSON `{file_path}`"),
+            ));
             return None;
         }
     };
@@ -305,21 +302,21 @@ fn load_validated_font(
     diagnostics: &mut Vec<WorkbenchDiagnostic>,
 ) -> Option<Arc<[u8]>> {
     let Some(bytes) = files.get(asset_path) else {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: asset_path.to_owned(),
-            path: field_path.to_owned(),
-            code: "missing_font_asset",
-            message: format!("declared font asset `{asset_path}` does not exist in package"),
-        });
+        diagnostics.push(super::wb_diag(
+            asset_path,
+            field_path,
+            "missing_font_asset",
+            format!("declared font asset `{asset_path}` does not exist in package"),
+        ));
         return None;
     };
     if let Err(reason) = iris_api::validate_sfnt_font(bytes) {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: asset_path.to_owned(),
-            path: field_path.to_owned(),
-            code: "invalid_font_asset",
-            message: format!("font asset `{asset_path}` failed SFNT validation: {reason}"),
-        });
+        diagnostics.push(super::wb_diag(
+            asset_path,
+            field_path,
+            "invalid_font_asset",
+            format!("font asset `{asset_path}` failed SFNT validation: {reason}"),
+        ));
         return None;
     }
     Some(Arc::clone(bytes))
@@ -332,30 +329,30 @@ fn load_validated_svg(
     diagnostics: &mut Vec<WorkbenchDiagnostic>,
 ) -> Option<Arc<str>> {
     let Some(bytes) = files.get(asset_path) else {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: asset_path.to_owned(),
-            path: field_path.to_owned(),
-            code: "missing_svg_asset",
-            message: format!("declared SVG asset `{asset_path}` does not exist in package"),
-        });
+        diagnostics.push(super::wb_diag(
+            asset_path,
+            field_path,
+            "missing_svg_asset",
+            format!("declared SVG asset `{asset_path}` does not exist in package"),
+        ));
         return None;
     };
     let Ok(svg) = std::str::from_utf8(bytes) else {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: asset_path.to_owned(),
-            path: field_path.to_owned(),
-            code: "invalid_svg_utf8",
-            message: format!("SVG asset `{asset_path}` is not valid UTF-8"),
-        });
+        diagnostics.push(super::wb_diag(
+            asset_path,
+            field_path,
+            "invalid_svg_utf8",
+            format!("SVG asset `{asset_path}` is not valid UTF-8"),
+        ));
         return None;
     };
     if let Err(code) = crate::validation::validate_safe_svg(svg) {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: asset_path.to_owned(),
-            path: field_path.to_owned(),
-            code: "unsafe_svg_asset",
-            message: format!("SVG asset `{asset_path}` failed safety validation ({code:?})"),
-        });
+        diagnostics.push(super::wb_diag(
+            asset_path,
+            field_path,
+            "unsafe_svg_asset",
+            format!("SVG asset `{asset_path}` failed safety validation ({code:?})"),
+        ));
         return None;
     }
     Some(Arc::from(svg))
@@ -416,12 +413,12 @@ fn merge_scope(
     target.auxiliary_targets.extend(other.auxiliary_targets);
     for region_id in other.region_ids {
         if !target.region_ids.insert(region_id.clone()) {
-            diagnostics.push(WorkbenchDiagnostic {
-                file: file.to_owned(),
-                path: format!("region.{region_id}"),
-                code: "duplicate_region_id",
-                message: format!("duplicate region id `{region_id}` across workbench views"),
-            });
+            diagnostics.push(super::wb_diag(
+                file,
+                format!("region.{region_id}"),
+                "duplicate_region_id",
+                format!("duplicate region id `{region_id}` across workbench views"),
+            ));
         }
     }
     target.slot_accepts.extend(other.slot_accepts);

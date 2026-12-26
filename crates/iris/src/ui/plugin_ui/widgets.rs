@@ -284,13 +284,18 @@ fn dispatch_widget_value(
     let pid = target.plugin.as_str();
     let explicit_act = action_id.filter(|a| !a.is_empty());
     if let Some(mk) = modal_key {
-        if !this.plugins().active_modal().is_some_and(|(owner, modal)| {
-            owner == pid && mk == format!("modal:{pid}:{}:{id}", modal.id)
-        }) || this
-            .text_inputs
-            .form_fields
-            .get(mk)
-            .is_none_or(|field| field.text() == next_val)
+        if !this
+            .plugins()
+            .window()
+            .active_modal()
+            .is_some_and(|(owner, modal)| {
+                owner == pid && mk == format!("modal:{pid}:{}:{id}", modal.id)
+            })
+            || this
+                .text_inputs
+                .form_fields
+                .get(mk)
+                .is_none_or(|field| field.text() == next_val)
         {
             return;
         }

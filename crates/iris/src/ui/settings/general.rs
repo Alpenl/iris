@@ -251,7 +251,7 @@ fn data_section(
     let confirm_recent = m.is_confirming("clear-recent");
     let confirm_progress = m.is_confirming("clear-progress");
     let portable_import_probe = m.overlays.portable_import_probe.as_ref();
-    let has_deferred_save = m.app.has_deferred_memory_save();
+    let has_deferred_save = m.app.workbench().has_deferred_save();
     let log_files = [
         (
             "reveal-log",
@@ -306,7 +306,7 @@ fn data_section(
     )
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-progress", cx) {
-            let n = match this.app.clear_progress() {
+            let n = match this.app.catalog_mut().clear_progress() {
                 Ok(n) => n,
                 Err(err) => {
                     log::warn!("clearing playback progress failed: {err}");
@@ -364,7 +364,7 @@ fn data_section(
             .on_click(model_listener(model, |this, _, window, cx| {
                 this.refresh_portable_import_probe();
                 if let Some(mut candidate) = this.overlays.portable_import_probe.clone() {
-                    candidate.target_has_existing_data |= this.app.has_deferred_memory_save();
+                    candidate.target_has_existing_data |= this.app.workbench().has_deferred_save();
                     this.open_builtin_dialog(
                         BuiltinDialog::PortableConfigImport {
                             mode: PortableImportPromptMode::SettingsManual,

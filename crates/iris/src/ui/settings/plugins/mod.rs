@@ -270,6 +270,7 @@ impl<'a> PluginFacts<'a> {
             theme: m.app.plugin_theme_status(&info.id),
             source_count: m
                 .plugins()
+                .window()
                 .media_sources()
                 .into_iter()
                 .filter(|(pid, _, _)| *pid == info.id)

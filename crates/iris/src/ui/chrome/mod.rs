@@ -730,21 +730,13 @@ pub(super) struct LayoutProbes {
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) filmstrip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) info_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_sub: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_audio: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_speed: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_photo_zoom: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_loop: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_more: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_variants: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_plugin_overflow: Rc<Cell<Option<Bounds<Pixels>>>>,
+    popover_anchors: [Rc<Cell<Option<Bounds<Pixels>>>>; 9],
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) toolbar_buttons: PluginButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) toolbar_overflow_buttons: PluginButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) status_buttons: PluginButtonProbes,
-    pub(super) anchor_presets: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_frame_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sidebar_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -762,14 +754,9 @@ impl LayoutProbes {
         self.dock_bounds.set(None);
         self.filmstrip_bounds.set(None);
         self.info_bounds.set(None);
-        self.anchor_sub.set(None);
-        self.anchor_audio.set(None);
-        self.anchor_speed.set(None);
-        self.anchor_photo_zoom.set(None);
-        self.anchor_loop.set(None);
-        self.anchor_more.set(None);
-        self.anchor_variants.set(None);
-        self.anchor_plugin_overflow.set(None);
+        for slot in &self.popover_anchors {
+            slot.set(None);
+        }
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.directory_covers.borrow_mut().clear();
@@ -780,25 +767,21 @@ impl LayoutProbes {
             self.toolbar_overflow_buttons.borrow_mut().clear();
             self.status_buttons.borrow_mut().clear();
         }
-        self.anchor_presets.set(None);
         self.anchor_frame_toggle.set(None);
         self.anchor_settings.set(None);
         self.anchor_sidebar_toggle.set(None);
         self.anchor_titlebar_app_menu.set(None);
     }
 
+    pub(in crate::ui) fn popover_slot(
+        &self,
+        kind: PopoverKind,
+    ) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.popover_anchors[kind as usize].clone()
+    }
+
     pub(super) fn popover_anchor(&self, kind: PopoverKind) -> Option<Bounds<Pixels>> {
-        match kind {
-            PopoverKind::Subtitles => self.anchor_sub.get(),
-            PopoverKind::Audio => self.anchor_audio.get(),
-            PopoverKind::Speed => self.anchor_speed.get(),
-            PopoverKind::PhotoZoom => self.anchor_photo_zoom.get(),
-            PopoverKind::PlaybackMode => self.anchor_loop.get(),
-            PopoverKind::More => self.anchor_more.get(),
-            PopoverKind::Variants => self.anchor_variants.get(),
-            PopoverKind::PluginOverflow => self.anchor_plugin_overflow.get(),
-            PopoverKind::Presets => self.anchor_presets.get(),
-        }
+        self.popover_anchors[kind as usize].get()
     }
 }
 
@@ -1659,7 +1642,7 @@ impl WindowShell {
             preference: self.settings().open_window_size,
             loaded_video_generation: self.loaded_video_generation(),
             backing_scale: window.scale_factor(),
-            preset_owns_window_size: self.app.preset_owns_window_size(),
+            preset_owns_window_size: self.app.workbench().preset_owns_window_size(),
             custom_workbench: self.app.active_custom_workbench().is_some(),
         };
         match self.chrome.geometry.plan_open_window_size(
@@ -1710,7 +1693,7 @@ impl WindowShell {
         self.on_player_window(None, cx, move |this, window, cx| {
             if this.loaded_video_generation() != Some(generation)
                 || this.settings().open_window_size != OpenWindowSize::Fullscreen
-                || this.app.preset_owns_window_size()
+                || this.app.workbench().preset_owns_window_size()
                 || this.app.active_custom_workbench().is_some()
                 || window.is_fullscreen()
                 || this.chrome.geometry.is_pending_startup_fullscreen()
@@ -1927,7 +1910,7 @@ impl WindowShell {
             }
             return;
         }
-        self.app.set_window_fullscreen(fs);
+        self.app.plugins_mut().set_window_fullscreen(fs);
         let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
         self.apply_plugin_outcome(fs_out, Some(window), cx);
         self.broadcast_workspace_changed_now(Some(window), cx);

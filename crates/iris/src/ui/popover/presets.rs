@@ -178,7 +178,7 @@ fn build_presets_model_from_parts(
 pub(super) fn build_presets_model(m: &WindowShell) -> PopoverModel<PresetsStatic, PresetsRow> {
     let loc = m.ui_locale();
     let active_id = m.settings().active_preset.as_str();
-    let modified = m.app.is_preset_modified();
+    let modified = m.app.workbench().is_preset_modified();
     let all = m.app.all_presets();
     build_presets_model_from_parts(loc, all, active_id, modified, |id| {
         m.key_hint(&format!("preset:{id}"))

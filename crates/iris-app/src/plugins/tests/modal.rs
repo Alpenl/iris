@@ -60,7 +60,7 @@ fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
     );
     wait_until("active modal", || {
         rig.poll(Instant::now());
-        rig.ctrl.active_modal().is_some()
+        rig.ctrl.window().active_modal().is_some()
     });
 
     for changed in [true, false] {
@@ -74,7 +74,7 @@ fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
             assert_eq!(out.dirty_slots.modal, changed);
             !rig.ctrl.modal().is_submitting(pid, "connect")
         });
-        let modal = rig.ctrl.active_modal().unwrap().1;
+        let modal = rig.ctrl.window().active_modal().unwrap().1;
         assert_eq!(rig.ctrl.modal().status(modal).unwrap().text, "Online");
     }
 
@@ -133,7 +133,7 @@ fn modal_update_precedes_show_toast_while_toast_only_reply_stays_inline() {
     );
     wait_until("active modal", || {
         rig.poll(Instant::now());
-        rig.ctrl.active_modal().is_some()
+        rig.ctrl.window().active_modal().is_some()
     });
 
     // 1. Reply with BOTH updated OpenModal AND ShowToast: modal updates first, so ShowToast
@@ -150,7 +150,7 @@ fn modal_update_precedes_show_toast_while_toast_only_reply_stays_inline() {
         });
         saw_toast && !rig.ctrl.modal().is_submitting(pid, "connect")
     });
-    let modal = rig.ctrl.active_modal().unwrap().1;
+    let modal = rig.ctrl.window().active_modal().unwrap().1;
     assert_eq!(rig.ctrl.modal().status(modal).unwrap().text, "Updated");
     assert_eq!(rig.ctrl.modal().error(), None);
 
@@ -211,7 +211,7 @@ fn reset_theme_plugins_and_modals_delivers_modal_cancel_to_non_theme_plugin_and_
     );
     wait_until("active modal opened", || {
         rig.poll(Instant::now());
-        rig.ctrl.active_modal().is_some()
+        rig.ctrl.window().active_modal().is_some()
     });
 
     // 1. Oversized form submission localizes its inline error message under English and ZhHans.
@@ -242,7 +242,7 @@ fn reset_theme_plugins_and_modals_delivers_modal_cancel_to_non_theme_plugin_and_
     );
     assert!(disabled.is_empty());
     assert!(reset_out.domain.modal_changed);
-    assert!(rig.ctrl.active_modal().is_none());
+    assert!(rig.ctrl.window().active_modal().is_none());
 
     let mut saw_cancel_ack = reset_out.effects.iter().any(|e| {
         matches!(

@@ -123,11 +123,6 @@ impl<S> AppModel<S> {
         ids.swap_remove(next_ix)
     }
 
-    /// Returns whether the active non-default preset has been manually tweaked since activation.
-    pub fn is_preset_modified(&self) -> bool {
-        self.workbench.is_preset_modified()
-    }
-
     /// Returns the active preset's canonical display name if present in the catalog.
     pub fn active_preset_display_name(&self) -> Option<String> {
         let id = self.workbench.settings.active_preset.as_str();
@@ -139,16 +134,6 @@ impl<S> AppModel<S> {
                 .get(id)
                 .map(|p| p.localized_name(self.active_locale).to_owned())
         }
-    }
-
-    /// Updates a custom preset's display name and description.
-    pub fn rename_custom_preset(
-        &mut self,
-        id: &str,
-        name: &str,
-        description: &str,
-    ) -> Result<bool, String> {
-        self.workbench.rename_custom_preset(id, name, description)
     }
 }
 
@@ -253,6 +238,7 @@ impl<S: SessionPort> AppModel<S> {
         if let Some((src_pid, src_id)) = step.transition.open_source {
             let source_ready = self
                 .plugins
+                .window()
                 .media_sources()
                 .iter()
                 .any(|(pid, _, s)| *pid == src_pid && s.id == src_id);
@@ -278,7 +264,7 @@ impl<S: SessionPort> AppModel<S> {
             plugin_outcome.merge(self.browse_local_source());
         }
         if let Some(mode) = step.transition.sidebar_mode {
-            self.set_sidebar_mode(mode);
+            self.catalog.set_sidebar_mode(mode);
         }
 
         // 6. Notify incoming plugin preset of activation (deferred automatically until Ready).
@@ -567,7 +553,7 @@ impl<S: SessionPort> AppModel<S> {
                     || (wanted_enabled && p.status == PluginStatus::Disabled)
                     || ((p.enabled || wanted_enabled)
                         && p.status == PluginStatus::Ready
-                        && !self.plugins.is_synced(src_pid)))
+                        && !self.plugins.window().is_synced(src_pid)))
         })
     }
 
@@ -600,6 +586,7 @@ impl<S: SessionPort> AppModel<S> {
         if let Some((src_pid, src_id)) = self.workbench.pending_startup_open_source.clone() {
             let source_ready = self
                 .plugins
+                .window()
                 .media_sources()
                 .iter()
                 .any(|(pid, _, s)| *pid == src_pid && s.id == src_id);

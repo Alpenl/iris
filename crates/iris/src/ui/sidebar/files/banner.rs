@@ -547,6 +547,7 @@ pub(super) fn source_banner(
     let exclusive = m.app.exclusive_sidebar_plugin().is_some();
     let has_panel = m
         .plugins()
+        .window()
         .sidebar_panels()
         .iter()
         .any(|(p, _)| *p == ps.plugin_id);

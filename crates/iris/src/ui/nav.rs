@@ -535,7 +535,7 @@ impl WindowShell {
 
     pub(in crate::ui) fn sidebar_kb_nav_active(&self) -> bool {
         self.catalog_ui.sidebar_kb_active
-            && match self.app.sidebar_mode() {
+            && match self.catalog().sidebar_mode() {
                 SidebarMode::Playlist => self.native_panel_visible(SidebarMode::Playlist),
                 SidebarMode::Browse => {
                     self.native_panel_visible(SidebarMode::Browse)
@@ -547,7 +547,7 @@ impl WindowShell {
     /// True when keyboard focus is active on a Playlist page displaying an expanded 6-column
     /// episode grid, allowing `Left`/`Right` to move horizontally across grid cells without seeking video.
     pub(in crate::ui) fn sidebar_grid_nav_active(&self) -> bool {
-        if !self.sidebar_kb_nav_active() || self.app.sidebar_mode() != SidebarMode::Playlist {
+        if !self.sidebar_kb_nav_active() || self.catalog().sidebar_mode() != SidebarMode::Playlist {
             return false;
         }
         let view = self.app.playlist_view();
@@ -574,7 +574,7 @@ impl WindowShell {
 
     /// Clamps the active sidebar keyboard cursor in place without scrolling the viewport.
     pub(in crate::ui) fn clamp_sidebar_kb_cursor(&mut self) {
-        match self.app.sidebar_mode() {
+        match self.catalog().sidebar_mode() {
             SidebarMode::Browse => {
                 let len = self.catalog().rows().len();
                 self.catalog_ui.dir_focus_index =
@@ -587,7 +587,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self, cx: &mut Context<Self>) {
-        match self.app.sidebar_mode() {
+        match self.catalog().sidebar_mode() {
             SidebarMode::Browse => {
                 let len = self.catalog().rows().len();
                 if len == 0 {
@@ -635,13 +635,13 @@ impl WindowShell {
         self.cancel_inline_plugin_form(Some(window), cx);
         if reset_browse_home_if_same
             && target_mode == SidebarMode::Browse
-            && self.app.sidebar_mode() == target_mode
+            && self.catalog().sidebar_mode() == target_mode
         {
             // Clicking 浏览 again goes back to its root.
             self.catalog_ui.browse_page = BrowsePage::Home;
             self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
         }
-        self.app.set_sidebar_mode(target_mode);
+        self.app.catalog_mut().set_sidebar_mode(target_mode);
         self.focus_native_panel(target_mode, cx);
         if self.catalog_ui.sidebar_kb_active {
             self.sync_sidebar_kb_cursor(cx);
@@ -677,7 +677,7 @@ impl WindowShell {
         let tabs = [SidebarMode::Playlist, SidebarMode::Browse];
         let cur = tabs
             .iter()
-            .position(|&m| m == self.app.sidebar_mode())
+            .position(|&m| m == self.catalog().sidebar_mode())
             .unwrap_or(0);
         let next = (cur as isize + delta).rem_euclid(tabs.len() as isize) as usize;
         self.switch_visible_sidebar_mode(tabs[next], false, window, cx);
@@ -722,7 +722,7 @@ impl WindowShell {
             _ => {}
         }
 
-        match self.app.sidebar_mode() {
+        match self.catalog().sidebar_mode() {
             SidebarMode::Browse if self.effective_browse_page() == BrowsePage::Location => {
                 let len = self.catalog().rows().len();
                 match key {

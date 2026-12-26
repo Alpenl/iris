@@ -211,7 +211,7 @@ fn render_origin_consent_body(
                     model_listener(ctx.model, move |this, &next, _, cx| {
                         if this.plugins().active_consent_id() == Some(consent_id)
                             && this.plugins().insecure_auth() != next
-                            && this.app.toggle_insecure_auth(consent_id)
+                            && this.app.plugins_mut().toggle_insecure_auth(consent_id)
                         {
                             this.notify_ui(cx);
                         }
@@ -237,7 +237,7 @@ fn render_identity_inheritance_card(
             model_listener(ctx.model, move |this, &next, _, cx| {
                 if this.plugins().active_consent_id() == Some(consent_id)
                     && this.plugins().keep_identity() != next
-                    && this.app.toggle_keep_identity(consent_id)
+                    && this.app.plugins_mut().toggle_keep_identity(consent_id)
                 {
                     this.notify_ui(cx);
                 }
@@ -462,7 +462,9 @@ fn render_package_review_body(
                     t,
                     ctx.busy_reason.clone(),
                     model_listener(ctx.model, move |this, &next, _, cx| {
-                        this.app.select_dependency(consent_id, &id, next);
+                        this.app
+                            .plugins_mut()
+                            .select_dependency(consent_id, &id, next);
                         this.notify_ui(cx)
                     }),
                 ));

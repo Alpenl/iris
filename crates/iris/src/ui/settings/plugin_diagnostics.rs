@@ -311,8 +311,8 @@ pub(super) fn render_plugin_diagnostics_panel(
 ) -> AnyElement {
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
-    let snap = m.app.plugin_diagnostics(plugin_id);
-    let telemetry = m.app.plugin_lifecycle_telemetry();
+    let snap = m.plugins().window().plugin_diagnostics(plugin_id);
+    let telemetry = m.plugins().telemetry();
     let pid_copy = plugin_id.to_owned();
     let pid_clear = plugin_id.to_owned();
     let inst_short = snap.installation_id.as_deref().map(|id| {
@@ -357,7 +357,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                         {
                             return false;
                         }
-                        let report = this.app.format_plugin_diagnostics(&pid_copy);
+                        let report = this.plugins().window().format_plugin_diagnostics(&pid_copy);
                         cx.write_to_clipboard(ClipboardItem::new_string(report));
                         true
                     },
@@ -365,7 +365,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                 .child(
                     chip_button("pl-diag-clear", s_ws::diag_clear_btn(loc), false, t).on_click(
                         model_listener(model, move |this, _, _, cx| {
-                            this.app.clear_plugin_diagnostics(&pid_clear);
+                            this.plugins().window().clear_plugin_diagnostics(&pid_clear);
                             this.notify_ui(cx);
                         }),
                     ),

@@ -1,5 +1,8 @@
 use crate::actor::Update;
 use crate::hub::Binding;
+use crate::overlay::{
+    REF_VIEWPORT_H, REF_VIEWPORT_W, align_box_x, clamp01, estimate_text_px_width,
+};
 use iris_api::{
     Color, DecorNode, OverlayNode, PluginModal, PresetSpec, SidebarPanel, StatusBadge, TextAlign,
     ToolbarButton, UiThemeSpec,
@@ -281,19 +284,6 @@ impl Slots {
             generation: update.generation,
         };
         match &update.commands[index] {
-            HostCommand::OpenDockPanel { .. }
-            | HostCommand::SetDockPanel { .. }
-            | HostCommand::CloseDockPanel { .. }
-            | HostCommand::WriteTextArea { .. }
-            | HostCommand::ResolveTextAreaSubmit { .. }
-            | HostCommand::CollectionBatch { .. }
-            | HostCommand::CollectionChanged { .. }
-            | HostCommand::CollectionError { .. }
-            | HostCommand::ContentResult { .. }
-            | HostCommand::ComponentResult { .. }
-            | HostCommand::ComponentState { .. } => {
-                return false;
-            }
             HostCommand::SetSidebar { panel } => {
                 if self.adopt_sidebar(panel.as_deref(), update.generation) {
                     dirty.sidebar = true;
@@ -406,90 +396,9 @@ impl Slots {
                     }
                 }
             }
-            // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
-            // consumed it upstream. Listed explicitly so a new command must pick a route.
-            HostCommand::TogglePlayback
-            | HostCommand::SetPaused { .. }
-            | HostCommand::StopPlayback
-            | HostCommand::SeekRelative { .. }
-            | HostCommand::SeekAbsolute { .. }
-            | HostCommand::SeekPercent { .. }
-            | HostCommand::FrameStep
-            | HostCommand::FrameBackStep
-            | HostCommand::NextChapter
-            | HostCommand::PrevChapter
-            | HostCommand::SelectChapter { .. }
-            | HostCommand::SubSeekPrev
-            | HostCommand::SubSeekNext
-            | HostCommand::ApplyAutoRule { .. }
-            | HostCommand::SetSpeed { .. }
-            | HostCommand::SetVolume { .. }
-            | HostCommand::ToggleMute
-            | HostCommand::OpenNext
-            | HostCommand::OpenPrevious
-            | HostCommand::ToggleFavorite
-            | HostCommand::SetAbLoop { .. }
-            | HostCommand::ClearAbLoop
-            | HostCommand::SelectSubtitleTrack { .. }
-            | HostCommand::SelectSecondarySubtitleTrack { .. }
-            | HostCommand::SelectAudioTrack { .. }
-            | HostCommand::ToggleSubtitles
-            | HostCommand::ToggleSecondarySubtitles
-            | HostCommand::SetSubtitleDelay { .. }
-            | HostCommand::SetSubtitlePosition { .. }
-            | HostCommand::SetAudioDelay { .. }
-            | HostCommand::SetAudioEqPreset { .. }
-            | HostCommand::SetAudioChannels { .. }
-            | HostCommand::SetLoop { .. }
-            | HostCommand::CycleAspect
-            | HostCommand::SetAspect { .. }
-            | HostCommand::RotateMedia { .. }
-            | HostCommand::ToggleHFlip
-            | HostCommand::ToggleVFlip
-            | HostCommand::SetVideoEq { .. }
-            | HostCommand::ResetVideoEq
-            | HostCommand::SetDeinterlace { .. }
-            | HostCommand::TakeScreenshot
-            | HostCommand::ToggleFullscreen
-            | HostCommand::SetAlwaysOnTop { .. }
-            | HostCommand::QueueRemove { .. }
-            | HostCommand::QueueClear
-            | HostCommand::QueuePlayIndex { .. }
-            | HostCommand::SetQueueOrder { .. }
-            | HostCommand::OpenSourceEntry { .. }
-            | HostCommand::OpenSourceFolder { .. }
-            | HostCommand::QueueAdd { .. }
-            | HostCommand::SwitchVariant { .. }
-            | HostCommand::ShowToast { .. }
-            | HostCommand::ShowOsd { .. }
-            | HostCommand::FocusSidebar { .. }
-            | HostCommand::SetSources { .. }
-            | HostCommand::RefreshSource { .. }
-            | HostCommand::ProvideSourcePage { .. }
-            | HostCommand::ResolveStream { .. }
-            | HostCommand::SourceError { .. }
-            | HostCommand::UpdateStreamContext { .. }
-            | HostCommand::UpdateManifest { .. }
-            | HostCommand::AttachSubtitle { .. }
-            | HostCommand::AttachAudioTrack { .. }
-            | HostCommand::SetMonitorLut { .. }
-            | HostCommand::SetTimelineMeta { .. }
-            | HostCommand::SetTimedText { .. }
-            | HostCommand::SetTimedOverlay { .. }
-            | HostCommand::AppendTimedCues { .. }
-            | HostCommand::ClearTimedOverlay { .. }
-            | HostCommand::EditAnnotation { .. }
-            | HostCommand::ReadAnnotation { .. }
-            | HostCommand::RequestOrigin { .. }
-            | HostCommand::CheckDependency { .. }
-            | HostCommand::DeliverText { .. }
-            | HostCommand::ResolveDelivery { .. }
-            | HostCommand::CopyToClipboard { .. }
-            | HostCommand::ActivatePreset { .. }
-            | HostCommand::PublishSourceSummaries { .. }
-            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
-            | HostCommand::SubmitTranslatedSubtitle { .. }
-            | HostCommand::Log { .. } => return false,
+            // Not a UI slot: `effects::classify_command` and `validation::command`
+            // exhaustively route every non-slot `HostCommand` variant.
+            _ => return false,
         }
         true
     }
@@ -498,8 +407,6 @@ impl Slots {
 const OPAQUE_COVER_AREA_THRESHOLD: f32 = 0.65;
 const OPAQUE_COVER_OPACITY_THRESHOLD: f32 = 0.75;
 const OPAQUE_COVER_GRID_N: usize = 32;
-const REF_VIEWPORT_W: f32 = 960.0;
-const REF_VIEWPORT_H: f32 = 540.0;
 
 fn effective_fill_alpha(color: &Color, opacity: f32) -> f32 {
     if !opacity.is_finite() || opacity <= 0.0 {
@@ -514,28 +421,34 @@ fn effective_fill_alpha(color: &Color, opacity: f32) -> f32 {
     (color_alpha * opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0)
 }
 
-fn clamp01(v: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
+fn grid_bounds(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let n = OPAQUE_COVER_GRID_N as f32;
+    let r_start = ((y0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let r_end = ((y1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let c_start = ((x0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let c_end = ((x1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    (r_start..r_end, c_start..c_end)
 }
 
 fn point_in_polygon(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
-    let n = pts.len();
-    if n < 3 {
+    if pts.len() < 3 {
         return false;
     }
     let mut winding = 0i32;
-    for i in 0..n {
+    for i in 0..pts.len() {
         let (x1, y1) = pts[i];
-        let (x2, y2) = pts[(i + 1) % n];
+        let (x2, y2) = pts[(i + 1) % pts.len()];
+        let cross = (x2 - x1) * (py - y1) - (px - x1) * (y2 - y1);
         if y1 <= py {
-            if y2 > py && ((x2 - x1) * (py - y1) - (px - x1) * (y2 - y1)) > 0.0 {
+            if y2 > py && cross > 0.0 {
                 winding += 1;
             }
-        } else if y2 <= py && ((x2 - x1) * (py - y1) - (px - x1) * (y2 - y1)) < 0.0 {
+        } else if y2 <= py && cross < 0.0 {
             winding -= 1;
         }
     }
@@ -555,17 +468,14 @@ fn composite_rect(
     }
     let keep = 1.0 - alpha;
     let n = OPAQUE_COVER_GRID_N as f32;
-    let r_start = ((y0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let r_end = ((y1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let c_start = ((x0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let c_end = ((x1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    for row in r_start..r_end {
+    let (rows, cols) = grid_bounds(x0, y0, x1, y1);
+    for row in rows {
         let cy = (row as f32 + 0.5) / n;
         if cy < y0 || cy > y1 {
             continue;
         }
         let base = row * OPAQUE_COVER_GRID_N;
-        for col in c_start..c_end {
+        for col in cols.clone() {
             let cx = (col as f32 + 0.5) / n;
             if cx >= x0 && cx <= x1 {
                 transmittance[base + col] *= keep;
@@ -583,8 +493,7 @@ fn text_chip_bounds(
     padding: Option<f32>,
     max_width: Option<f32>,
 ) -> (f32, f32, f32, f32) {
-    let x = clamp01(x);
-    let y = clamp01(y);
+    let (x, y) = (clamp01(x), clamp01(y));
     let sz = if size.is_finite() {
         size.clamp(8.0, 160.0)
     } else {
@@ -615,11 +524,7 @@ fn text_chip_bounds(
     let mut widest = 0.0_f32;
     let mut total_lines = 0usize;
     for raw_line in text.split('\n') {
-        let line = raw_line.trim_end_matches('\r');
-        let line_px: f32 = line
-            .chars()
-            .map(|ch| if ch.is_ascii() { sz * 0.6 } else { sz })
-            .sum();
+        let line_px = estimate_text_px_width(raw_line.trim_end_matches('\r'), sz);
         widest = widest.max(line_px.min(wrap_w));
         total_lines += if line_px <= wrap_w {
             1
@@ -629,14 +534,8 @@ fn text_chip_bounds(
     }
     let chip_w = (widest + 2.0 * pad_x).min(avail_w.max(2.0 * pad_x));
     let chip_h = (total_lines.max(1) as f32) * (sz * 1.35) + 2.0 * pad_y;
-    let w_n = chip_w / REF_VIEWPORT_W;
-    let h_n = chip_h / REF_VIEWPORT_H;
-    let (x0, x1) = match align {
-        TextAlign::Left => (x, clamp01(x + w_n)),
-        TextAlign::Right => (clamp01(x - w_n), x),
-        TextAlign::Center => (clamp01(x - w_n * 0.5), clamp01(x + w_n * 0.5)),
-    };
-    (x0, y, x1, clamp01(y + h_n))
+    let (x0, x1) = align_box_x(x, chip_w / REF_VIEWPORT_W, align);
+    (x0, y, x1, clamp01(y + chip_h / REF_VIEWPORT_H))
 }
 
 fn button_bounds(
@@ -647,12 +546,8 @@ fn button_bounds(
     accent: bool,
     align: TextAlign,
 ) -> (f32, f32, f32, f32) {
-    let x = clamp01(x);
-    let y = clamp01(y);
-    let label_px: f32 = label
-        .chars()
-        .map(|ch| if ch.is_ascii() { 11.0 * 0.6 } else { 11.0 })
-        .sum();
+    let (x, y) = (clamp01(x), clamp01(y));
+    let label_px = estimate_text_px_width(label, 11.0);
     let gap = if label.is_empty() { 0.0 } else { 6.0 };
     let lead_px = if icon.is_some() {
         12.0 + gap
@@ -661,14 +556,8 @@ fn button_bounds(
     } else {
         0.0
     };
-    let w_n = (20.0 + lead_px + label_px) / REF_VIEWPORT_W;
-    let h_n = 24.0 / REF_VIEWPORT_H;
-    let (x0, x1) = match align {
-        TextAlign::Left => (x, clamp01(x + w_n)),
-        TextAlign::Right => (clamp01(x - w_n), x),
-        TextAlign::Center => (clamp01(x - w_n * 0.5), clamp01(x + w_n * 0.5)),
-    };
-    (x0, y, x1, clamp01(y + h_n))
+    let (x0, x1) = align_box_x(x, (20.0 + lead_px + label_px) / REF_VIEWPORT_W, align);
+    (x0, y, x1, clamp01(y + 24.0 / REF_VIEWPORT_H))
 }
 
 fn point_to_segment_dist_sq(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
@@ -721,19 +610,17 @@ fn composite_stroke_segments(
         return;
     }
     let n = OPAQUE_COVER_GRID_N as f32;
-    let x0 = ((min_x - half_w) / REF_VIEWPORT_W).clamp(0.0, 1.0);
-    let x1 = ((max_x + half_w) / REF_VIEWPORT_W).clamp(0.0, 1.0);
-    let y0 = ((min_y - half_w) / REF_VIEWPORT_H).clamp(0.0, 1.0);
-    let y1 = ((max_y + half_w) / REF_VIEWPORT_H).clamp(0.0, 1.0);
-    let r_start = ((y0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let r_end = ((y1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let c_start = ((x0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let c_end = ((x1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let (rows, cols) = grid_bounds(
+        ((min_x - half_w) / REF_VIEWPORT_W).clamp(0.0, 1.0),
+        ((min_y - half_w) / REF_VIEWPORT_H).clamp(0.0, 1.0),
+        ((max_x + half_w) / REF_VIEWPORT_W).clamp(0.0, 1.0),
+        ((max_y + half_w) / REF_VIEWPORT_H).clamp(0.0, 1.0),
+    );
     let keep = 1.0 - alpha;
-    for row in r_start..r_end {
+    for row in rows {
         let cy_px = ((row as f32 + 0.5) / n) * REF_VIEWPORT_H;
         let base = row * OPAQUE_COVER_GRID_N;
-        for col in c_start..c_end {
+        for col in cols.clone() {
             let cx_px = ((col as f32 + 0.5) / n) * REF_VIEWPORT_W;
             let hit = segments_px.iter().any(|&((x1, y1), (x2, y2))| {
                 ((x2 - x1).abs() >= 0.05 || (y2 - y1).abs() >= 0.05)

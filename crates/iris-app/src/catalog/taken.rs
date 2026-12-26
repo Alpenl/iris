@@ -121,7 +121,7 @@ impl CaptureSortJob {
 }
 
 impl CatalogController {
-    pub(crate) fn begin_capture_sort(&mut self) -> Option<CaptureSortJob> {
+    pub fn begin_capture_sort(&mut self) -> Option<CaptureSortJob> {
         if self.active_sort() != Some((SortBy::DateTaken, self.sort_order))
             || !matches!(self.jobs.capture_sort.state, CaptureSort::Idle)
             || self.cache.built_source_base

@@ -7,8 +7,8 @@ use iris_core::settings::{
     DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
     MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH,
     MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OpenWindowSize, OsdAnchor,
-    PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SpeedStep, SubLang, UiSize,
-    VideoWheel, WheelAction, WindowFrame,
+    PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SidebarRowDensity,
+    SlideshowInterval, SpeedStep, SubLang, UiSize, VideoWheel, WheelAction, WindowFrame,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -381,6 +381,12 @@ impl WorkbenchController {
         pub set set_fullscreen_hide_ms(ms: u64) => fullscreen_hide_ms = ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS), changed;
         pub set set_photo_default(val: PhotoDefault) => photo_default = val, changed;
         pub set set_photo_double_click_actual(val: bool) => photo_double_click_actual = val, changed;
+        pub set set_photo_keep_view(keep_view: bool) => photo_keep_view = keep_view, changed;
+        pub set set_slideshow_interval(interval: SlideshowInterval) => slideshow_interval = interval, changed;
+        pub set set_slideshow_shuffle(shuffle: bool) => slideshow_shuffle = shuffle, changed;
+        pub set set_screenshot_format(format: ScreenshotFormat) => screenshot_format = format, changed;
+        pub set set_telemetry_enabled(enabled: bool) => telemetry_enabled = enabled, changed;
+        pub set set_telemetry_errors(enabled: bool) => telemetry_errors = enabled, changed;
     }
 
     workbench_bool_toggles! {

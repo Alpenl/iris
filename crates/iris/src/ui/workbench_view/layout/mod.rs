@@ -592,7 +592,7 @@ fn mount_history(
         let weak = model.downgrade();
         cx.on_release(move |_, cx| {
             let _ = weak.update(cx, |shell, cx| {
-                shell.app.unmount_component(generation);
+                shell.app.plugins_mut().unmount_component(generation);
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && cancel_unmounted_range(&mut wb.range, generation)
                 {

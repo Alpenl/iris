@@ -32,11 +32,6 @@ use super::sources::{
 use super::{PluginController, WorkspaceEventDigest};
 
 impl PluginController {
-    /// Monotonic `HubWorker` catalog snapshot revision last observed by the window session.
-    pub fn catalog_revision(&self) -> u64 {
-        self.window.catalog_revision()
-    }
-
     /// Drains bounded `WindowSession` events, reconciles lifetimes, applies actions/effects/notices
     /// in deterministic order, and dispatches ready deferred commands.
     pub fn poll<P: SessionPort>(

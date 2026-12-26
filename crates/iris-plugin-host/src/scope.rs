@@ -96,6 +96,32 @@ pub(crate) fn media_update(command: &HostCommand) -> bool {
     )
 }
 
+/// Window-scoped presentation slot commands retained across seek/media updates
+/// within the same window context.
+pub(crate) fn is_slot_command(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::OpenDockPanel { .. }
+            | HostCommand::SetDockPanel { .. }
+            | HostCommand::CloseDockPanel { .. }
+            | HostCommand::WriteTextArea { .. }
+            | HostCommand::ResolveTextAreaSubmit { .. }
+            | HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
+            | HostCommand::SetSidebar { .. }
+            | HostCommand::SetStatuses { .. }
+            | HostCommand::SetToolbar { .. }
+            | HostCommand::SetOverlay { .. }
+            | HostCommand::OpenModal { .. }
+            | HostCommand::CloseModal { .. }
+            | HostCommand::SetTheme { .. }
+            | HostCommand::SetPreset { .. }
+            | HostCommand::SetWorkbenchRegion { .. }
+    )
+}
+
 /// Single authoritative scope classification for all [`HostEvent`] variants.
 pub(crate) fn event_scope<T>(event: &HostEvent<T>) -> EventScope {
     match event {

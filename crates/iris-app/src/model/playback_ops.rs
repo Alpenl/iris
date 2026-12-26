@@ -7,9 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use iris_core::catalog::QueueOrder;
-use iris_core::ownership::{
-    AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
-};
+use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
 use iris_core::photo::PhotoBackground;
 use iris_core::player::{Command, PlaybackState, SeekStatus, TrackKind};
 use iris_core::settings::{
@@ -19,8 +17,8 @@ use iris_core::settings::{
     DeinterlaceMode, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB, MAX_SECONDARY_SUB_GAP,
     MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
     MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY,
-    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof, ScreenshotFormat, Settings,
-    SlideshowInterval, SubLang, sanitize_sub_font,
+    MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof, Settings, SubLang,
+    sanitize_sub_font,
 };
 use iris_core::store::FolderSkip;
 
@@ -32,14 +30,6 @@ use crate::playback::{
 use crate::workbench::{PersistMode, WorkbenchDomainChanges};
 
 impl<S> AppModel<S> {
-    pub fn set_screenshot_format(&mut self, format: ScreenshotFormat) -> WorkbenchDomainChanges {
-        self.workbench.commit_field(
-            |s| &mut s.screenshot_format,
-            format,
-            WorkbenchDomainChanges::changed(),
-        )
-    }
-
     pub fn set_screenshot_dir(
         &mut self,
         dir: &str,
@@ -69,37 +59,6 @@ impl<S> AppModel<S> {
         self.workbench.preset_rt = runtime;
         Ok(WorkbenchDomainChanges::changed())
     }
-
-    /// Returns `true` when deferred high-frequency global memory edits await a disk flush.
-    pub fn has_deferred_memory_save(&self) -> bool {
-        self.workbench.has_deferred_save()
-    }
-
-    /// Flushes any pending deferred global memory edits to `settings.conf`.
-    pub fn flush_deferred_memory_save(&mut self) -> bool {
-        self.workbench.flush_deferred_save()
-    }
-
-    /// Remembers the global "keep zoom and pan on photo page turns" preference.
-    pub fn set_photo_keep_view(&mut self, keep_view: bool) -> WorkbenchDomainChanges {
-        self.workbench
-            .commit_settings_edit(PersistMode::Immediate, |s| s.photo_keep_view = keep_view)
-    }
-
-    /// Remembers the global photo slideshow interval (`3s` / `5s` / `10s`).
-    pub fn set_slideshow_interval(
-        &mut self,
-        interval: SlideshowInterval,
-    ) -> WorkbenchDomainChanges {
-        self.workbench
-            .commit_settings_edit(PersistMode::Immediate, |s| s.slideshow_interval = interval)
-    }
-
-    /// Remembers the global photo slideshow shuffle preference.
-    pub fn set_slideshow_shuffle(&mut self, shuffle: bool) -> WorkbenchDomainChanges {
-        self.workbench
-            .commit_settings_edit(PersistMode::Immediate, |s| s.slideshow_shuffle = shuffle)
-    }
 }
 
 impl<S: SessionPort> AppModel<S> {
@@ -121,10 +80,6 @@ impl<S: SessionPort> AppModel<S> {
             mode
         };
         self.playback.session_mut().set_audio_analysis_mode(mode);
-    }
-
-    pub fn audio_analysis_frame(&self) -> Option<iris_core::player::AudioAnalysisFrame> {
-        self.playback.view().audio_analysis_frame()
     }
 
     /// Executes a user-initiated playback action and, on success, commits the resulting
@@ -258,12 +213,6 @@ impl<S: SessionPort> AppModel<S> {
             PlaybackOrchestrator::toggle_subtitles,
             |st, s| s.sub_visible = st.subs_visible,
         )
-    }
-
-    /// Clears the current media's primary subtitle slot without altering persisted
-    /// global `settings.sub_visible` (symmetric with clearing the secondary slot).
-    pub fn clear_primary_subtitle(&mut self) -> PlaybackActionOutcome {
-        self.playback.clear_primary_subtitle()
     }
 
     fn sync_remembered_sub_lang_from_track(
@@ -1019,11 +968,6 @@ impl<S: SessionPort> AppModel<S> {
         self.run_seek(|pb| pb.seek_relative_large(step, forward))
     }
 
-    /// Returns this window's per-session playback automation ownership arbiter.
-    pub fn playback_ownership(&self) -> &SessionOwnership {
-        self.playback.ownership()
-    }
-
     /// Routes a plugin automation command through per-session ownership arbitration,
     /// returning `(outcome, playback_outcome, optional_conflict_notice)`.
     pub fn apply_plugin_automation_command(
@@ -1354,11 +1298,5 @@ impl<S: SessionPort> AppModel<S> {
     pub fn should_claim_playback_after_open(&self) -> bool {
         self.playback
             .should_claim_playback_after_open(self.has_media_load_pending())
-    }
-
-    /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
-    /// or unpausing timed playback claim (guards deferred cross-window claim tasks against races).
-    pub fn holds_active_playback_claim(&self) -> bool {
-        self.playback.holds_active_playback_claim()
     }
 }

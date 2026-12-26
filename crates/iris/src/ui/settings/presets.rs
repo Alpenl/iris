@@ -313,7 +313,7 @@ pub(super) fn render_presets_page(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let active_id = m.settings().active_preset.as_str();
-    let modified = m.app.is_preset_modified();
+    let modified = m.app.workbench().is_preset_modified();
     let all = m.app.all_presets();
     let active_preset = all.iter().find(|p| p.id == active_id);
 

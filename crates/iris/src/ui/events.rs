@@ -267,7 +267,7 @@ impl WindowShell {
         self.catalog_ui.store_flush = Some(cx.spawn(async move |this, cx| {
             let receipt = work.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(next_intent) = this.app.complete_store_flush(receipt) {
+                if let Some(next_intent) = this.app.catalog_mut().complete_store_flush(receipt) {
                     this.spawn_store_flush(next_intent, cx);
                 } else if !this.catalog().is_store_flush_in_flight() {
                     this.catalog_ui.store_flush = None;

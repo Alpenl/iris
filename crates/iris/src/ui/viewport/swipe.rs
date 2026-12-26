@@ -186,6 +186,7 @@ impl WindowShell {
                 .map(|row| row.title.clone())
                 .or_else(|| {
                     self.plugins()
+                        .window()
                         .commands()
                         .into_iter()
                         .find(|(pid, _, c)| *pid == s.owner && c.id == *id)

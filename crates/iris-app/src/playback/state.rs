@@ -607,6 +607,16 @@ impl PlaybackOrchestrator<Session> {
         self.surface_attached = true;
         Some(VideoAttachSlot::new(&self.session))
     }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub fn debug_mpv_property(&self, name: &str) -> Result<String> {
+        self.session.debug_property(name)
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub fn debug_mpv_command(&self, args: &[&str]) -> Result<()> {
+        self.session.debug_command(args)
+    }
 }
 
 impl<S> PlaybackOrchestrator<S> {
@@ -1036,6 +1046,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             }
             MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => false,
         }
+    }
+
+    /// Unified selection URI across local and archive photos.
+    pub fn photo_selection_uri(&self) -> Option<MediaUri> {
+        self.pending_uri()
+            .cloned()
+            .or_else(|| self.failed_photo_uri().cloned())
+            .or_else(|| self.session.current_media_uri())
     }
 
     /// Only repeated local or archive photo turns contend with an earlier still decode.

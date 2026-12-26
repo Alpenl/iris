@@ -149,13 +149,13 @@ impl CatalogRig {
                     p.id == id && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
                 })
         });
-        if !self.plugins.is_ready(id) {
+        if !self.plugins.window().is_ready(id) {
             let _ = self
                 .plugins
                 .activate_plugin(id, &self.player, self.catalog.store());
         }
         wait_until("plugin ready", || {
-            let ready = self.plugins.is_ready(id);
+            let ready = self.plugins.window().is_ready(id);
             let _ = self.poll(Instant::now());
             ready
                 && !self.plugins.has_host_consent()
@@ -171,6 +171,7 @@ impl CatalogRig {
         wait_until("media source registered", || {
             let _ = self.poll(Instant::now());
             self.plugins
+                .window()
                 .media_sources()
                 .iter()
                 .any(|(pid, _, desc)| *pid == plugin_id && desc.id == source_id)

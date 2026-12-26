@@ -554,7 +554,8 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
             // Strictly decorative: non-focusable, non-interactive!
             let live_nodes = ctx
                 .shell
-                .app
+                .plugins()
+                .window()
                 .workbench_region_nodes(&ctx.rctx.plugin_id, id);
             if !live_nodes.is_empty() {
                 for decor in live_nodes {

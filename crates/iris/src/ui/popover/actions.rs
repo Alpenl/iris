@@ -118,7 +118,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             PopoverAction::ClearSubtitleSlot(SubtitleSlot::Primary) => {
-                let out = self.app.clear_primary_subtitle();
+                let out = self.app.playback_mut().clear_primary_subtitle();
                 self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);

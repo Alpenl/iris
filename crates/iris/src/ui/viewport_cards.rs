@@ -875,7 +875,7 @@ pub(super) fn render_empty_state(
     let privacy_mode = m.settings().privacy_mode;
     // The docked Browse home already lists the same history as Continue Watching; don't repeat it here.
     let sidebar_lists_recents = m.docked_sidebar_open()
-        && m.app.sidebar_mode() == SidebarMode::Browse
+        && m.catalog().sidebar_mode() == SidebarMode::Browse
         && m.effective_browse_page() == BrowsePage::Home
         && !m.catalog_ui.recent_history_collapsed;
     let recents = if sidebar_lists_recents {

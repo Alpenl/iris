@@ -638,6 +638,7 @@ impl WindowShell {
         let ui_locale = app.set_system_locale_tag(platform::system_locale_tag());
         cx.set_global(ActiveLocale(ui_locale));
         let attach_slot = app
+            .playback_mut()
             .take_video_attach_slot()
             .expect("initial window video attach slot");
         let (video, video_reset_rx) = match crate::video::attach(window, attach_slot) {
@@ -1297,8 +1298,8 @@ impl WindowShell {
         // Record the desktop work area before GPUI's async initial `toggleFullScreen:`, so a
         // fullscreen launch's first exit has Dock-aware bounds.
         self.record_windowed_display(window, cx);
-        if self.plugins().active_modal().is_some() {
-            self.app.mark_plugin_modal_focus_pending();
+        if self.plugins().window().active_modal().is_some() {
+            self.app.plugins_mut().modal_mut().mark_focus_pending();
         }
         self.sync_plugin_modal_focus(window, cx);
         self.sync_theme_tokens(cx);
@@ -1477,7 +1478,8 @@ impl WindowShell {
         // Register active component-slot plugins strictly under EACH slot plugin's own
         // content digest so slot SVGs resolve cleanly with zero cross-package contamination.
         let slot_entries: Vec<(String, Arc<iris_plugin_host::ValidatedWorkbenchBundle>)> = self
-            .app
+            .plugins()
+            .window()
             .component_slots(None)
             .into_iter()
             .map(|(pid, _, bundle)| (pid.to_owned(), bundle))
@@ -1527,7 +1529,7 @@ impl WindowShell {
             | WindowLaunchAction::Folder {
                 uri: MediaUri::Plugin { plugin_id, .. },
                 ..
-            } => !self.plugins().is_ready(plugin_id),
+            } => !self.plugins().window().is_ready(plugin_id),
             WindowLaunchAction::UserUrl { resolver, .. } => {
                 resolver != "direct" && self.plugins().list().is_empty()
             }
@@ -1565,7 +1567,7 @@ impl WindowShell {
                     uri: MediaUri::Plugin { plugin_id, .. },
                     ..
                 },
-            ) => self.plugins().is_ready(plugin_id),
+            ) => self.plugins().window().is_ready(plugin_id),
             Some(WindowLaunchAction::UserUrl { .. }) => !self.plugins().list().is_empty(),
             Some(_) => true,
         };
@@ -1627,7 +1629,7 @@ impl WindowShell {
 
     /// Plugin sidebar panels on screen: only the owner's while an exclusive preset is active.
     pub(in crate::ui) fn visible_sidebar_panels(&self) -> Vec<(&str, &iris_api::SidebarPanel)> {
-        let mut panels = self.plugins().sidebar_panels();
+        let mut panels = self.plugins().window().sidebar_panels();
         panels.retain(|(pid, _)| self.app.plugin_surface_visible(pid));
         panels
     }
@@ -1635,14 +1637,14 @@ impl WindowShell {
     /// Plugin toolbar buttons on screen: only the owner's while an exclusive preset is
     /// active, and a source plugin's only while its own stream plays.
     pub(in crate::ui) fn visible_toolbar_buttons(&self) -> Vec<(&str, &iris_api::ToolbarButton)> {
-        let mut buttons = self.plugins().toolbar_buttons();
+        let mut buttons = self.plugins().window().toolbar_buttons();
         buttons.retain(|(pid, _)| self.plugin_control_visible(pid));
         buttons
     }
 
     /// Plugin status badges on screen, filtered like [`Self::visible_toolbar_buttons`].
     pub(in crate::ui) fn visible_status_badges(&self) -> Vec<(&str, &iris_api::StatusBadge)> {
-        let mut badges = self.plugins().status_badges();
+        let mut badges = self.plugins().window().status_badges();
         badges.retain(|(pid, _)| self.plugin_control_visible(pid));
         badges
     }
@@ -1678,7 +1680,7 @@ impl WindowShell {
 
     #[inline]
     pub(in crate::ui) fn keymap(&self) -> &Keymap {
-        self.app.keymap()
+        self.app.workbench().keymap()
     }
 
     #[inline]

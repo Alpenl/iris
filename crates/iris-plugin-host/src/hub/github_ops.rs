@@ -112,15 +112,14 @@ impl Worker {
                     return;
                 }
                 self.publish();
-                if let Some(win) = self.active_window(window)
-                    && let Err(err) = win.inbox.push(Notice::GithubUpdated {
+                self.push_window_notice(
+                    window,
+                    Notice::GithubUpdated {
                         installed,
                         version,
                         manual,
-                    })
-                {
-                    log::warn!("failed to deliver GithubUpdated notice: {err:?}");
-                }
+                    },
+                );
             }
             Ok((
                 GithubUpgradeDecision::Escalated {
@@ -151,17 +150,17 @@ impl Worker {
                 } else {
                     false
                 };
-                if !presented
-                    && let Some(win) = self.active_window(window)
-                    && let Err(err) = win.inbox.push(Notice::GithubEscalated {
-                        plugin_id,
-                        version,
-                        new_permissions,
-                        network_changed,
-                        prior_manifest_unavailable,
-                    })
-                {
-                    log::warn!("failed to deliver GithubEscalated notice: {err:?}");
+                if !presented {
+                    self.push_window_notice(
+                        window,
+                        Notice::GithubEscalated {
+                            plugin_id,
+                            version,
+                            new_permissions,
+                            network_changed,
+                            prior_manifest_unavailable,
+                        },
+                    );
                 }
             }
             Err((error, message)) => {
@@ -238,11 +237,7 @@ impl Worker {
                 self.scan_state.invalidate_running();
                 self.dirty = true;
                 let notice = active.clone();
-                if let Some(win) = self.active_window(window)
-                    && let Err(err) = win.inbox.push(Notice::GithubPolicyUpdated(notice))
-                {
-                    log::warn!("failed to deliver GithubPolicyUpdated notice: {err:?}");
-                }
+                self.push_window_notice(window, Notice::GithubPolicyUpdated(notice));
             }
             Err(error) => self.error(window, Some(plugin.to_owned()), None, error, None),
         }

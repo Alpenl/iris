@@ -232,7 +232,7 @@ fn detail_header_actions(
                 t,
             )
             .on_click(model_listener(model, move |this, _, _, cx| {
-                if let Err(code) = this.app.set_component_native(&pid, !active) {
+                if let Err(code) = this.app.plugins_mut().set_component_native(&pid, !active) {
                     this.show_error_toast(
                         iris_app::error_code_label(this.ui_locale(), code).to_owned(),
                         cx,
@@ -251,7 +251,7 @@ fn detail_header_actions(
         && matches!(f.info.status, PluginStatus::Dormant | PluginStatus::Ready)
         && f.manifest.is_some_and(|mf| mf.entry.is_some())
         && !component_provider
-        && !m.plugins().is_ready(&f.info.id)
+        && !m.plugins().window().is_ready(&f.info.id)
     {
         let pid = f.info.id.clone();
         let label = s_ws::plugin_start_btn(loc);
@@ -606,7 +606,7 @@ fn render_fault_suspended_banner(
             )
             .on_click(model_listener(model, move |this, _, _, cx| {
                 let cur = this.ui_locale();
-                match this.app.retry_suspended_plugin(&pid_retry) {
+                match this.plugins().retry_suspended_plugin(&pid_retry) {
                     Ok(()) => {
                         this.show_toast(s_ws::plugin_retry_started_toast(cur, &name_retry), cx);
                     }
@@ -767,7 +767,7 @@ fn render_contributions(
     }
 
     let active_preset = if enabled {
-        m.plugins().preset_for_plugin(&f.info.id)
+        m.plugins().window().preset_for(&f.info.id).cloned()
     } else {
         f.manifest.and_then(|mf| mf.preset.clone())
     };

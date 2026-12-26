@@ -120,7 +120,7 @@ impl WindowShell {
     /// Resolves what the player surface must do before this frame is laid out.
     pub(in crate::ui) fn sync_page_surface(&mut self) {
         let caption = self.page_shows_caption();
-        self.app.withhold_subtitles(caption);
+        self.app.playback_mut().withhold_subtitles(caption);
         if self.app.active_custom_workbench().is_none() {
             let hidden = self.page_hides_picture();
             self.active_mut().set_hidden_for_workbench(hidden);

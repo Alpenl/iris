@@ -478,7 +478,7 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
     }
     wait_until("both overlays published", || {
         let _ = rig.poll(Instant::now());
-        rig.ctrl.overlay_nodes().count() == 2
+        rig.ctrl.window().overlay_nodes().count() == 2
     });
 
     let (disabled_ids, reset_out) = rig.ctrl.reset_theme_plugins_and_modals(
@@ -489,7 +489,7 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
         Instant::now(),
     );
     assert!(reset_out.domain.overlay_changed);
-    assert_eq!(rig.ctrl.overlay_nodes().count(), 0);
+    assert_eq!(rig.ctrl.window().overlay_nodes().count(), 0);
     // Only the hijacking opaque cover plugin is disabled; benign guide stays enabled!
     assert_eq!(disabled_ids, vec!["demo.opaque".to_owned()]);
     assert!(

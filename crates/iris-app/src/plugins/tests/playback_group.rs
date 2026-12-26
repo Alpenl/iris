@@ -1066,7 +1066,12 @@ fn delayed_cover_does_not_replace_another_item_or_a_new_revision_of_the_same_ite
     ] {
         assert!(!format!("{:?}", current.key()).contains(secret));
         assert!(!serde_json::to_string(&snapshot).unwrap().contains(secret));
-        assert!(!rig.ctrl.format_plugin_diagnostics(PLUGIN).contains(secret));
+        assert!(
+            !rig.ctrl
+                .window()
+                .format_plugin_diagnostics(PLUGIN)
+                .contains(secret)
+        );
     }
     let bytes = rig.ctrl.host().host_bytes_used();
     cache.select_visible_covers(Vec::new());
@@ -1102,6 +1107,7 @@ fn attached_sibling(rig: &AppRig) -> AppRig {
         sibling.poll(Instant::now());
         sibling
             .ctrl
+            .window()
             .media_sources()
             .iter()
             .any(|(pid, _, _)| *pid == PLUGIN)

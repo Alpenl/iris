@@ -799,6 +799,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::SelectSubtitle(None), Some(label.into()))
     }
 
+    /// Whether the host shows the subtitle text itself, so mpv must not draw it.
+    pub fn withhold_subtitles(&mut self, withheld: bool) {
+        self.session.withhold_subtitles(withheld);
+    }
+
     pub fn cycle_subtitle_track(&mut self) -> PlaybackActionOutcome {
         self.record_user_ownership(ControlledStateKey::SubtitleSelection);
         if self.session.tracks_of(TrackKind::Sub).is_empty() {

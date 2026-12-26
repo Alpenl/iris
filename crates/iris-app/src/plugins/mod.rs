@@ -7,7 +7,6 @@ mod commands;
 mod consent;
 mod custom_workbench;
 mod delivery;
-mod diagnostics;
 mod directory;
 mod dispatch;
 mod enhance;
@@ -184,7 +183,7 @@ pub struct PluginController {
     deferred_preset_activation: Option<String>,
     subtitle_track_revisions: BTreeMap<i64, u64>,
     alive_workbench_ids: BTreeSet<Id>,
-    pub(crate) catalog_visits: CatalogVisitManager,
+    pub catalog_visits: CatalogVisitManager,
     pending_group: Option<catalog_visits::PendingPlaybackGroup>,
     browse: BrowseState,
     stream: StreamPlaybackState,
@@ -406,8 +405,16 @@ impl PluginController {
         }
         Ok(&mut self.window)
     }
-    pub fn content_owner(&self, plugin_id: &str) -> Option<String> {
-        self.window.content_owner(plugin_id)
+
+    pub fn unmount_component(&mut self, generation: u64) {
+        if let Ok(window) = self.component_window() {
+            window.unmount_component(generation);
+        }
+    }
+
+    pub fn set_component_native(&mut self, plugin: &str, active: bool) -> Result<(), ErrorCode> {
+        self.component_window()?
+            .set_component_native(plugin, active)
     }
 
     pub fn window(&self) -> &WindowSession {
@@ -431,16 +438,6 @@ impl PluginController {
             })
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| plugin_id.to_owned())
-    }
-
-    pub fn is_ready(&self, plugin_id: &str) -> bool {
-        self.window.is_ready(plugin_id)
-    }
-
-    /// Returns `true` only after this window has polled and synced `plugin_id`'s
-    /// attached state (including replayed global `SetTheme` / `SetPresets` commands).
-    pub fn is_synced(&self, plugin_id: &str) -> bool {
-        self.window.is_synced(plugin_id)
     }
 
     /// Keep the preset while an enabled plugin is transitioning. A pending

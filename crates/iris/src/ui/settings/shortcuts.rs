@@ -205,6 +205,7 @@ fn resolve_shortcut_target(app: &AppModel, rec: &str) -> Option<String> {
             .map(|p| p_str::preset_display_name(loc, &p))
     } else if let Some(rest) = rec.strip_prefix("plugin:") {
         app.plugins()
+            .window()
             .commands()
             .into_iter()
             .find(|(pid, _, spec)| {
@@ -886,6 +887,7 @@ pub(super) fn settings_shortcuts(
     let has_presets = !all_preset_rows.is_empty();
     let all_plugin_rows: Vec<(String, String)> = m
         .plugins()
+        .window()
         .commands()
         .into_iter()
         .map(|(pid, pname, spec)| {

@@ -759,9 +759,7 @@ fn validate(spec: &StreamSpec) -> Result<(), ErrorCode> {
                 || !ids.insert(&attachment.id)
                 || attachment.label.len() > 256
                 || attachment.label.chars().any(char::is_control)
-                || attachment.lang.as_ref().is_some_and(|v| {
-                    v.len() > 48 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
+                || crate::validation::validate_optional_lang(attachment.lang.as_deref()).is_err()
             {
                 log::warn!("stream prepare invalid argument: reason=invalid_attachment_metadata");
                 return Err(ErrorCode::InvalidArgument);

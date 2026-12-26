@@ -61,28 +61,25 @@ pub(crate) fn load_dev_candidate_detailed(
             &[(Resource::HostBytes, (EXPANDED_LIMIT + PACKAGE_LIMIT) as u64)],
         )
         .map_err(|e| (e, None))?;
-    if meta.is_dir() {
+    let (package, bytes) = if meta.is_dir() {
         let package =
             Package::from_dev_dir_detailed(path).map_err(|err| (err.code, err.format_summary()))?;
         let bytes = package.to_stored_zip().map_err(|e| (e, None))?;
-        lease
-            .replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])
-            .map_err(|e| (e, None))?;
-        let package = package.account(ledger, &owner).map_err(|e| (e, None))?;
-        Ok((package, bytes, lease))
+        (package, bytes)
     } else if meta.is_file() {
         let file = open_regular_nofollow(path).map_err(|e| (e, None))?;
         let bytes = read_bounded(file, PACKAGE_LIMIT).map_err(|e| (e, None))?;
         let package = Package::from_zip_detailed(&bytes, Provenance::User)
             .map_err(|err| (err.code, err.format_summary()))?;
-        lease
-            .replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])
-            .map_err(|e| (e, None))?;
-        let package = package.account(ledger, &owner).map_err(|e| (e, None))?;
-        Ok((package, bytes, lease))
+        (package, bytes)
     } else {
-        Err((ErrorCode::Unsupported, None))
-    }
+        return Err((ErrorCode::Unsupported, None));
+    };
+    lease
+        .replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])
+        .map_err(|e| (e, None))?;
+    let package = package.account(ledger, &owner).map_err(|e| (e, None))?;
+    Ok((package, bytes, lease))
 }
 
 impl Installer {

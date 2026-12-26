@@ -470,36 +470,19 @@ fn is_media_deliverable_command(command: &HostCommand) -> bool {
 }
 
 fn is_context_deliverable_command(command: &HostCommand) -> bool {
-    matches!(
-        command,
-        HostCommand::RequestOrigin { .. }
-            | HostCommand::ResolveDelivery { .. }
-            | HostCommand::ProvideSourcePage { .. }
-            | HostCommand::SourceError { .. }
-            | HostCommand::SetDockPanel { .. }
-            | HostCommand::OpenDockPanel { .. }
-            | HostCommand::CloseDockPanel { .. }
-            | HostCommand::WriteTextArea { .. }
-            | HostCommand::ResolveTextAreaSubmit { .. }
-            | HostCommand::CollectionBatch { .. }
-            | HostCommand::CollectionChanged { .. }
-            | HostCommand::CollectionError { .. }
-            | HostCommand::ContentResult { .. }
-            | HostCommand::SetSidebar { .. }
-            | HostCommand::SetStatuses { .. }
-            | HostCommand::SetToolbar { .. }
-            | HostCommand::SetOverlay { .. }
-            | HostCommand::OpenModal { .. }
-            | HostCommand::CloseModal { .. }
-            | HostCommand::SetTheme { .. }
-            | HostCommand::SetPreset { .. }
-            | HostCommand::SetWorkbenchRegion { .. }
-            | HostCommand::SetSources { .. }
-            | HostCommand::PublishSourceSummaries { .. }
-            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
-            | HostCommand::SubmitTranslatedSubtitle { .. }
-            | HostCommand::Log { .. }
-    )
+    crate::scope::is_slot_command(command)
+        || matches!(
+            command,
+            HostCommand::RequestOrigin { .. }
+                | HostCommand::ResolveDelivery { .. }
+                | HostCommand::ProvideSourcePage { .. }
+                | HostCommand::SourceError { .. }
+                | HostCommand::SetSources { .. }
+                | HostCommand::PublishSourceSummaries { .. }
+                | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+                | HostCommand::SubmitTranslatedSubtitle { .. }
+                | HostCommand::Log { .. }
+        )
 }
 
 impl super::super::Actor {

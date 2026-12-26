@@ -73,7 +73,7 @@ fn resolve_collection_visit_and_scroll(
     let visit_id = (bind == ViewBinding::SourceEntries)
         .then(|| {
             if source.is_some() {
-                m.app.catalog_visits().visit(fixed?).map(|v| v.visit_id)
+                m.plugins().catalog_visits.visit(fixed?).map(|v| v.visit_id)
             } else {
                 ctx.rctx.page_target().visit(m).map(|v| v.visit_id)
             }
@@ -83,7 +83,7 @@ fn resolve_collection_visit_and_scroll(
         ctx.rctx.element_id(kind, id),
         visit_id,
         columns,
-        m.app.catalog_visits(),
+        &m.plugins().catalog_visits,
     );
     (visit_id, scroll, reflow_keep_focus)
 }
@@ -116,7 +116,7 @@ pub(super) fn render_list(
     let (total, start_idx, items, top_spacer_h, bottom_spacer_h, pinned_row_h, loc, visit_footer) = {
         let m = model.read(cx);
         let loc = m.ui_locale();
-        let visit = visit_id.and_then(|vid| m.app.catalog_visits().visit(vid));
+        let visit = visit_id.and_then(|vid| m.plugins().catalog_visits.visit(vid));
         let compute_window = |total: usize| -> (usize, usize, f32, f32, Option<f32>) {
             if total > LIST_VIRTUALIZE_THRESHOLD
                 && let Some(row_h) = fixed_row_h
@@ -219,7 +219,7 @@ pub(super) fn render_list(
         .aria_label(id.clone())
         .when(total == 0, |d| {
             if bind == ViewBinding::MediaSources {
-                let providers = model.read(cx).plugins().source_providers();
+                let providers = model.read(cx).plugins().window().source_providers();
                 let prompt = if providers.is_empty() {
                     loc.pick(
                         "请先在设置中启用媒体源插件",
@@ -349,7 +349,7 @@ pub(super) fn render_grid(
     ) = {
         let m = model.read(cx);
         let loc = m.ui_locale();
-        let visit = visit_id.and_then(|vid| m.app.catalog_visits().visit(vid));
+        let visit = visit_id.and_then(|vid| m.plugins().catalog_visits.visit(vid));
         if bind != ViewBinding::SourceEntries {
             let sources = collect_media_source_items(m);
             let total = sources.len();
@@ -566,10 +566,10 @@ fn render_visit_footer(
         pages
             .visit(shell)
             .is_some_and(|visit| visit.visit_id == vid)
-            && shell.app.catalog_visits_mut().activate_visit(vid)
+            && shell.app.plugins_mut().catalog_visits.activate_visit(vid)
             || shell
-                .app
-                .catalog_visits()
+                .plugins()
+                .catalog_visits
                 .visit(vid)
                 .is_some_and(|v| v.fixed.is_some())
     };
@@ -613,7 +613,7 @@ fn render_visit_footer(
                     if !activate(shell, vid) {
                         return;
                     }
-                    shell.app.catalog_visits_mut().retry_visit(vid);
+                    shell.app.plugins_mut().catalog_visits.retry_visit(vid);
                     shell.browse_workbench_visit(vid, None, cx);
                 },
             ));

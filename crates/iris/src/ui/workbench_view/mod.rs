@@ -441,7 +441,7 @@ impl PageTarget {
         ) {
             return None;
         }
-        let bundle = shell.app.workbench_bundle(&key.plugin)?;
+        let bundle = shell.plugins().window().workbench_bundle(&key.plugin)?;
         match bundle
             .component_scopes
             .get(&key.contribution)?
@@ -563,7 +563,7 @@ impl PageTarget {
     fn visit<'a>(&self, shell: &'a WindowShell) -> Option<&'a iris_app::CatalogVisit> {
         let visit = self.bound_visit(
             shell.app.active_custom_workbench()?,
-            shell.app.catalog_visits(),
+            &shell.plugins().catalog_visits,
         )?;
         let (installation, _) = shell.plugins().plugin_identity(&visit.plugin_id)?;
         (visit.provider_installation_id == installation).then_some(visit)
@@ -585,7 +585,7 @@ impl PageTarget {
         item: Option<&ItemBindContext>,
     ) -> Option<&'a iris_app::CatalogVisit> {
         if let Some(id) = item.and_then(|it| it.visit_id)
-            && let Some(v) = shell.app.catalog_visits().visit(id)
+            && let Some(v) = shell.plugins().catalog_visits.visit(id)
             && v.fixed.is_some()
         {
             let wb = shell.app.active_custom_workbench()?;
@@ -621,7 +621,7 @@ impl PageTarget {
         let Some(page) = self.current(shell) else {
             return;
         };
-        let Some(visit) = shell.app.catalog_visits().visit(vid) else {
+        let Some(visit) = shell.plugins().catalog_visits.visit(vid) else {
             return;
         };
         if !shell
@@ -635,7 +635,7 @@ impl PageTarget {
         if page.visit_id != Some(vid) {
             shell.navigate_workbench_to(self, &page.page_id, Some(vid), selection, window, cx);
         }
-        shell.app.catalog_visits_mut().activate_visit(vid);
+        shell.app.plugins_mut().catalog_visits.activate_visit(vid);
         shell.notify_ui(cx);
     }
 
@@ -972,8 +972,8 @@ fn workbench_binding(
             let target =
                 pages.entry_target(shell, if binding.is_item_scoped() { item } else { None })?;
             let e = &shell
-                .app
-                .catalog_visits()
+                .plugins()
+                .catalog_visits
                 .visit(target.visit_id)?
                 .find_entry(&target.key)?
                 .entry;
@@ -1244,8 +1244,8 @@ fn button_target(
             action.as_str().to_owned()
         }
         ViewAction::TranslateTrack => {
-            let tracks = shell.app.readable_subtitle_tracks();
-            let translators = shell.app.subtitle_translators();
+            let tracks = shell.playback().readable_subtitle_tracks();
+            let translators = shell.plugins().window().subtitle_translators();
             let track_sig = tracks
                 .iter()
                 .find(|t| t.track.selected)
@@ -1495,7 +1495,7 @@ impl WindowShell {
         let wb = self.app.active_custom_workbench()?;
         (wb.workbench_instance_id == *instance
             && self.workbench_content_panel_visible()
-            && self.plugins().content_owner(pid).as_ref() == Some(owner)
+            && self.plugins().window().content_owner(pid).as_ref() == Some(owner)
             && self.visible_sidebar_panels().iter().any(|(p, _)| *p == pid))
         .then_some(pid.as_str())
     }
@@ -2194,24 +2194,28 @@ impl WindowShell {
                     return;
                 }
                 let folder_id = it.visit_id.and_then(|id| {
-                    self.app
-                        .catalog_visits()
+                    self.plugins()
+                        .catalog_visits
                         .visit(id)?
                         .fixed
                         .as_ref()?
                         .folder_id
                         .clone()
                 });
-                let visit_id = self.app.catalog_visits_mut().open_visit(NewCatalogVisit {
-                    tab_label: it.item_name.clone(),
-                    provider_installation_id: inst_id,
-                    plugin_id: pid.clone(),
-                    source_id: sid.clone(),
-                    folder_id,
-                    query: None,
-                    filter: BTreeMap::new(),
-                    sort: None,
-                });
+                let visit_id = self
+                    .app
+                    .plugins_mut()
+                    .catalog_visits
+                    .open_visit(NewCatalogVisit {
+                        tab_label: it.item_name.clone(),
+                        provider_installation_id: inst_id,
+                        plugin_id: pid.clone(),
+                        source_id: sid.clone(),
+                        folder_id,
+                        query: None,
+                        filter: BTreeMap::new(),
+                        sort: None,
+                    });
                 self.navigate_workbench_to(
                     pages,
                     target.unwrap_or("catalog"),
@@ -2249,21 +2253,25 @@ impl WindowShell {
                     let sid = visit.source_id.clone();
                     let tab_label = row.entry.name.clone();
                     let inst_id = key.provider_installation_id.clone();
-                    let next_vid = self.app.catalog_visits_mut().open_visit(NewCatalogVisit {
-                        tab_label,
-                        provider_installation_id: inst_id,
-                        plugin_id: pid.clone(),
-                        source_id: sid.clone(),
-                        folder_id: Some(key.entry_id.clone()),
-                        query: None,
-                        filter: BTreeMap::new(),
-                        sort: None,
-                    });
+                    let next_vid =
+                        self.app
+                            .plugins_mut()
+                            .catalog_visits
+                            .open_visit(NewCatalogVisit {
+                                tab_label,
+                                provider_installation_id: inst_id,
+                                plugin_id: pid.clone(),
+                                source_id: sid.clone(),
+                                folder_id: Some(key.entry_id.clone()),
+                                query: None,
+                                filter: BTreeMap::new(),
+                                sort: None,
+                            });
                     let dest_page = target
                         .map(String::from)
                         .or_else(|| pages.current(self).map(|e| e.page_id))
                         .unwrap_or_else(|| "catalog".into());
-                    if let Some(v) = self.app.catalog_visits_mut().visit_mut(next_vid) {
+                    if let Some(v) = self.app.plugins_mut().catalog_visits.visit_mut(next_vid) {
                         v.folder = Some(folder);
                     }
                     self.navigate_workbench_to(
@@ -2276,7 +2284,7 @@ impl WindowShell {
                     );
                     self.browse_workbench_visit(next_vid, None, cx);
                 } else {
-                    self.app.catalog_visits_mut().set_visit_focus(
+                    self.app.plugins_mut().catalog_visits.set_visit_focus(
                         vid,
                         Some(key.clone()),
                         Some(key.clone()),
@@ -2479,7 +2487,7 @@ impl WindowShell {
 
     fn entry_menu_for(&self, visit_id: u64, key: CatalogEntryKey) -> Option<EntryMenu> {
         let wb = self.app.active_custom_workbench()?;
-        let visit = self.app.catalog_visits().visit(visit_id)?;
+        let visit = self.plugins().catalog_visits.visit(visit_id)?;
         let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
         if key.provider_installation_id != installation
             || visit.provider_installation_id != installation
@@ -2659,7 +2667,7 @@ impl WindowShell {
         };
         self.workbench_page_changed(window, cx);
         if let Some(vid) = page.visit_id {
-            let visits = self.app.catalog_visits_mut();
+            let visits = &mut self.app.plugins_mut().catalog_visits;
             visits.activate_visit(vid);
             if let Some(sel) = page.selected_entry {
                 visits.set_visit_focus(vid, Some(sel.clone()), Some(sel.clone()), Some(sel));
@@ -2676,7 +2684,7 @@ impl WindowShell {
     ) {
         let loc = self.ui_locale();
         let mut routes = Vec::new();
-        for (id, name, spec) in self.app.subtitle_translators() {
+        for (id, name, spec) in self.plugins().window().subtitle_translators() {
             let Some((installation_id, digest)) = self.plugins().plugin_identity(id) else {
                 continue;
             };
@@ -2714,7 +2722,7 @@ impl WindowShell {
             );
             return;
         };
-        let tracks = self.app.readable_subtitle_tracks();
+        let tracks = self.playback().readable_subtitle_tracks();
         let Some(selected) = tracks.iter().find(|t| t.track.selected).cloned() else {
             self.show_toast(
                 loc.pick(
@@ -2780,16 +2788,21 @@ impl WindowShell {
                 == prompt.workbench_instance_id
             && self.plugins().plugin_identity(&route.plugin_id)
                 == Some((route.installation_id.as_str(), route.digest))
-            && self.app.subtitle_translators().iter().any(|(id, _, spec)| {
-                *id == route.plugin_id
-                    && spec.mode == route.mode
-                    && match &route.destination {
-                        Some(endpoint) => spec.endpoints.contains(endpoint),
-                        None => spec.mode == SubtitleTransferMode::LocalOnly,
-                    }
-            })
             && self
-                .app
+                .plugins()
+                .window()
+                .subtitle_translators()
+                .iter()
+                .any(|(id, _, spec)| {
+                    *id == route.plugin_id
+                        && spec.mode == route.mode
+                        && match &route.destination {
+                            Some(endpoint) => spec.endpoints.contains(endpoint),
+                            None => spec.mode == SubtitleTransferMode::LocalOnly,
+                        }
+                })
+            && self
+                .playback()
                 .readable_subtitle_tracks()
                 .iter()
                 .any(|t| t.track == prompt.track && t.content_revision == prompt.track_revision)
@@ -2888,6 +2901,7 @@ impl WindowShell {
         };
         match self
             .app
+            .plugins_mut()
             .request_subtitle_translation(params, Instant::now())
         {
             Ok(Some(_grant)) => {

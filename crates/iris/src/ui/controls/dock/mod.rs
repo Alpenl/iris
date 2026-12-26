@@ -683,7 +683,6 @@ pub(super) fn render_more_button(
 ) -> AnyElement {
     let loc = m.ui_locale();
     let more_pop = m.overlays.popover == Some(PopoverKind::More);
-    let slot = m.chrome.probes.anchor_more.clone();
     let more_tip = match kind {
         Kind::Photo => loc.pick(
             "更多工具 / 幻灯片 / 色彩调整 / 镜像 / 详情",
@@ -704,7 +703,7 @@ pub(super) fn render_more_button(
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::More, w, cx);
         }));
-    anchor_wrap(slot, btn).into_any_element()
+    anchor_wrap(m.chrome.probes.popover_slot(PopoverKind::More), btn).into_any_element()
 }
 
 pub(super) fn render_fullscreen_button(

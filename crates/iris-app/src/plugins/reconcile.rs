@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use iris_api::DecorNode;
 use iris_api::v2::{Capability, ErrorCode, Id, enhance::Chapter as ApiChapter};
 use iris_plugin_host::{BeginSubtitleTranslationParams, SubtitleTransferGrant};
 
@@ -130,14 +129,6 @@ impl PluginController {
         )
     }
 
-    /// Returns the currently active decorative nodes for `(plugin_id, region_id)`.
-    pub fn workbench_region_nodes(&self, plugin_id: &str, region_id: &str) -> &[DecorNode] {
-        if self.safe_mode {
-            return &[];
-        }
-        self.window.workbench_region_nodes(plugin_id, region_id)
-    }
-
     /// Advances the seek generation on `WindowSession` without advancing media generation
     /// (preserving active full-track subtitle translation grants across ordinary seeks).
     /// Returns whether the new position superseded a pending variant change.
@@ -258,6 +249,7 @@ impl PluginController {
             })
             .collect();
         let live_summaries: Vec<(String, String)> = self
+            .window
             .source_summaries()
             .into_iter()
             .flat_map(|(pid, _, entries)| {

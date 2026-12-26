@@ -354,7 +354,7 @@ fn build_context_entries(
     // Only the current viewport is a supported plugin context. Browsed
     // files are never passed to a command as an implicit selection grant.
     if matches!(target, ContextTarget::Viewport) {
-        let commands = m.plugins().commands();
+        let commands = m.plugins().window().commands();
         let contributions: Vec<_> = commands
             .into_iter()
             .filter(|(_, _, c)| c.context_menu)

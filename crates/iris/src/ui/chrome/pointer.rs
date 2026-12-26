@@ -181,8 +181,8 @@ pub(in crate::ui) fn render_top_pill(
     let placement = crate::ui::info::feedback_placement(m, fullscreen, window, top_margin, t);
     let insets = placement.insets;
     let anchor = placement.anchor;
-    let moved_to_bottom = anchor == OsdAnchor::BottomCenter
-        && m.app.effective_osd_anchor() != OsdAnchor::BottomCenter;
+    let moved_to_bottom =
+        anchor == OsdAnchor::BottomCenter && m.settings().osd_anchor != OsdAnchor::BottomCenter;
 
     if let Some((msg, is_toast, is_error)) = banner {
         let bottom_margin = if anchor == OsdAnchor::BottomCenter {

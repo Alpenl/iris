@@ -69,7 +69,7 @@ pub struct WorkbenchDomainChanges {
     /// Target logical window size `(width, height)` requested by a preset switch.
     pub window_resize: Option<(f32, f32)>,
     /// A high-frequency remembered setting updated `baseline` in memory and needs a
-    /// debounced disk flush (`AppModel::flush_deferred_memory_save`).
+    /// debounced disk flush (`WorkbenchController::flush_deferred_save`).
     pub deferred_save: bool,
 }
 

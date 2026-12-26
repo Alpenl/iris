@@ -63,6 +63,7 @@ pub(super) fn render(
     let generation = shell.plugins().generation();
     let identity = shell
         .plugins()
+        .window()
         .content_owner(rctx.pid)
         .map(|owner| (owner, generation.context.0, generation.media.0));
     let model = rctx.model.downgrade();

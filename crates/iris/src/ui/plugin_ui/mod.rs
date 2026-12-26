@@ -646,7 +646,7 @@ fn submit_callback(
     let modal_id = modal_id.to_owned();
     Rc::new(move |this, w, cx| {
         if matches_submission(
-            this.plugins().active_modal(),
+            this.plugins().window().active_modal(),
             &pid,
             &modal_id,
             action.as_deref(),
@@ -1016,7 +1016,7 @@ pub(in crate::ui) fn render_inline_plugin_form(
     let header =
         render_inline_form_header(model, inline.as_ref(), exclusive, hide_dividers, loc, t);
 
-    let active_modal = m.plugins().active_modal().and_then(|(pid, md)| {
+    let active_modal = m.plugins().window().active_modal().and_then(|(pid, md)| {
         inline
             .as_ref()
             .filter(|f| f.plugin_id == pid)
@@ -1075,6 +1075,7 @@ pub(in crate::ui) fn render_plugin_modal(
     }
     let (pid, modal) = m
         .plugins()
+        .window()
         .active_modal()
         .map(|(p, md)| (p.to_string(), md.clone()))?;
 

@@ -16,9 +16,9 @@ use iris_core::player::{Prepared, RemoteMediaRequest, Session, UnreadablePhoto};
 
 use super::AppModel;
 use crate::catalog::{
-    BookmarkAction, CaptureSortJob, CompletedCaptureSort, CompletedFavoriteScan, FavoriteScanJob,
-    LocalRefreshOutcome, LocalRefreshTicket, PlaylistImportOutcome, StepAction, StoreFlushIntent,
-    StoreFlushReceipt, TrashedPhotoOutcome, default_playlist_export_dir,
+    BookmarkAction, CompletedCaptureSort, CompletedFavoriteScan, LocalRefreshOutcome,
+    LocalRefreshTicket, PlaylistImportOutcome, StepAction, StoreFlushIntent, TrashedPhotoOutcome,
+    default_playlist_export_dir,
 };
 use crate::playback::{LocalOpenIntent, NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::{DialCancelReason, PluginBatchOutcome};
@@ -89,10 +89,6 @@ impl<S: SessionPort> AppModel<S> {
             self.plugins.scoped_released(),
             self.workbench.settings.privacy_mode,
         )
-    }
-
-    pub fn complete_store_flush(&mut self, receipt: StoreFlushReceipt) -> Option<StoreFlushIntent> {
-        self.catalog.complete_store_flush(receipt)
     }
 
     pub fn finish_media_open(&mut self) {
@@ -448,10 +444,6 @@ impl<S: SessionPort> AppModel<S> {
         self.move_queue_slot(from, boundary - usize::from(from < boundary))
     }
 
-    pub fn select_playlist_source(&mut self, uri: MediaUri) {
-        self.catalog.select_playlist_source(uri);
-    }
-
     pub fn can_step_media(&self, delta: isize) -> bool {
         let cur = self.navigation_uri();
         let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
@@ -611,10 +603,6 @@ impl<S: SessionPort> AppModel<S> {
         Some((ticket, self.playback.load_generation()))
     }
 
-    pub fn is_local_directory_refresh_in_flight(&self) -> bool {
-        self.catalog.is_local_directory_refresh_in_flight()
-    }
-
     pub fn finish_local_directory_refresh(
         &mut self,
         ticket: &LocalRefreshTicket,
@@ -635,10 +623,6 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
-    pub fn begin_capture_sort(&mut self) -> Option<CaptureSortJob> {
-        self.catalog.begin_capture_sort()
-    }
-
     pub fn finish_capture_sort(&mut self, completed: CompletedCaptureSort) -> bool {
         let current = self.playback.session().current_media_uri();
         let changed = self
@@ -648,10 +632,6 @@ impl<S: SessionPort> AppModel<S> {
             self.photo_edits.cancel_advance();
         }
         changed
-    }
-
-    pub fn begin_favorite_scan(&mut self) -> Option<FavoriteScanJob> {
-        self.catalog.begin_favorite_scan()
     }
 
     pub fn finish_favorite_scan(&mut self, completed: CompletedFavoriteScan) -> bool {
@@ -673,23 +653,6 @@ impl<S: SessionPort> AppModel<S> {
         Some((uri, now_fav))
     }
 
-    pub fn reset_progress(&mut self, uri: &MediaUri) -> std::io::Result<bool> {
-        self.catalog.reset_progress(uri)
-    }
-
-    pub fn clear_recent(&mut self) -> std::io::Result<()> {
-        self.catalog.clear_recent()
-    }
-
-    /// Discard this window's pre-clear recent edits after a sibling committed the clear.
-    pub fn observe_recent_clear(&mut self) {
-        self.catalog.observe_recent_clear();
-    }
-
-    pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
-        self.catalog.remove_recent(uri)
-    }
-
     pub fn prune_missing_local_records(&mut self) -> std::io::Result<usize> {
         let pruned = self.catalog.prune_missing_local_records();
         // A recent-list failure can follow a committed records change.
@@ -697,30 +660,6 @@ impl<S: SessionPort> AppModel<S> {
             self.rebuild_directory_rows();
         }
         pruned
-    }
-
-    pub fn clear_progress(&mut self) -> std::io::Result<usize> {
-        self.catalog.clear_progress()
-    }
-
-    pub fn pin_current_location(&mut self) -> std::result::Result<PinnedBookmark, &'static str> {
-        self.catalog.pin_current_location()
-    }
-
-    pub fn pin_bookmark(
-        &mut self,
-        name: String,
-        uri: MediaUri,
-        folder_id: Option<String>,
-    ) -> std::result::Result<PinnedBookmark, &'static str> {
-        self.catalog.pin_bookmark(name, uri, folder_id)
-    }
-
-    pub fn remove_bookmark(
-        &mut self,
-        expected: &PinnedBookmark,
-    ) -> std::result::Result<(), &'static str> {
-        self.catalog.remove_bookmark(expected)
     }
 
     pub fn prepare_open_bookmark(
@@ -840,10 +779,6 @@ impl<S: SessionPort> AppModel<S> {
         let ix = self.catalog.insert_queue_next(cur.as_ref(), item);
         self.save_queue_if_allowed();
         ix
-    }
-
-    pub fn queue_order(&self) -> QueueOrder {
-        self.catalog.queue_order()
     }
 
     pub fn set_queue_order(&mut self, order: QueueOrder) -> WorkbenchDomainChanges {
@@ -983,21 +918,8 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    pub fn queue_items_snapshot(&self) -> Vec<QueueItem> {
-        self.catalog.queue_items_snapshot()
-    }
-
     pub fn default_playlist_export_dir(&self) -> PathBuf {
         default_playlist_export_dir(self.catalog.local_dir().folder())
-    }
-
-    /// Unified selection URI across local and archive photos.
-    pub fn photo_selection_uri(&self) -> Option<MediaUri> {
-        self.playback
-            .pending_uri()
-            .cloned()
-            .or_else(|| self.playback.failed_photo_uri().cloned())
-            .or_else(|| self.playback.session().current_media_uri())
     }
 
     pub fn photo_queue_active(&self) -> bool {
@@ -1014,7 +936,9 @@ impl<S: SessionPort> AppModel<S> {
             if self.photo_queue_active() {
                 return None;
             }
-            return self.catalog.photo_index(&self.photo_selection_uri()?);
+            return self
+                .catalog
+                .photo_index(&self.playback.photo_selection_uri()?);
         }
         if session.kind() != Some(Kind::Photo)
             || (!self.catalog.queue().is_empty() && self.is_queue_active_for_current())
@@ -1075,7 +999,7 @@ impl<S: SessionPort> AppModel<S> {
 
     fn current_photo_uri(&self) -> Option<MediaUri> {
         if self.playback.failed_photo_uri().is_some() {
-            return self.photo_selection_uri();
+            return self.playback.photo_selection_uri();
         }
         let session = self.playback.session();
         if session.kind() != Some(Kind::Photo)
@@ -1114,7 +1038,7 @@ impl<S: SessionPort> AppModel<S> {
     /// without changing the playlist's playback mode or advancing a pending insert.
     pub fn slideshow_target(&self, slides: &mut SlideshowState) -> Option<StepAction> {
         let action = if slides.shuffled()
-            && let Some(current) = self.photo_selection_uri()
+            && let Some(current) = self.playback.photo_selection_uri()
         {
             let uri = if self.photo_queue_active() {
                 slides.shuffled_target(&self.filtered_photos(), &current)

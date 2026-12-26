@@ -192,7 +192,7 @@ impl WindowShell {
         }
         let next = !self.photos.keep_view;
         self.photos.keep_view = next;
-        let wb = self.app.set_photo_keep_view(next);
+        let wb = self.app.workbench_mut().set_photo_keep_view(next);
         self.apply_workbench_changes(wb, None, cx);
         let loc = self.ui_locale();
         self.show_osd(

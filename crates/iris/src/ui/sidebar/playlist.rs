@@ -566,7 +566,9 @@ impl WindowShell {
             modifiers.control || modifiers.platform,
             modifiers.shift,
         );
-        self.app.set_sidebar_mode(SidebarMode::Playlist);
+        self.app
+            .catalog_mut()
+            .set_sidebar_mode(SidebarMode::Playlist);
         self.catalog_ui.playlist_segment_menu = None;
         self.catalog_ui.playlist_jump = None;
         self.catalog_ui.sidebar_kb_active = true;
@@ -765,7 +767,7 @@ pub(super) fn render_playlist_page(
         },
         None => mode.to_owned(),
     };
-    let commands = m.plugins().commands();
+    let commands = m.plugins().window().commands();
     let actions = view
         .action_plugin()
         .map(|pid| plugin_action_buttons(&commands, pid))
@@ -1323,7 +1325,9 @@ fn render_queue_row(
             if !show_menu || !this.app.playlist_view().matches_row(&menu_key) {
                 return;
             }
-            this.app.set_sidebar_mode(SidebarMode::Playlist);
+            this.app
+                .catalog_mut()
+                .set_sidebar_mode(SidebarMode::Playlist);
             this.catalog_ui
                 .playlist_selection
                 .reset(Some(menu_key.clone()));

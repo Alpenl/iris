@@ -39,26 +39,19 @@ impl Client {
 
     /// A lightweight error-only client with no workers, ledger, condvar, or disk access.
     pub(crate) fn unavailable(code: ErrorCode) -> (Self, UnboundedReceiver<()>) {
-        let (wake, rx) = unbounded();
-        let _ = wake.unbounded_send(());
-        let catalog = Arc::new(Catalog {
-            revision: 0,
-            plugins: Vec::new(),
-        });
-        (
-            Self {
-                state: ClientState::Unavailable {
-                    error: Mutex::new(Some(code)),
-                    catalog,
-                },
-            },
-            rx,
-        )
+        Self::unavailable_with(Some(code))
     }
 
     /// A silent permanently disconnected client used by Safe Mode (emits no startup error toast).
     pub(crate) fn unavailable_silent() -> (Self, UnboundedReceiver<()>) {
-        let (_wake, rx) = unbounded();
+        Self::unavailable_with(None)
+    }
+
+    fn unavailable_with(code: Option<ErrorCode>) -> (Self, UnboundedReceiver<()>) {
+        let (wake, rx) = unbounded();
+        if code.is_some() {
+            let _ = wake.unbounded_send(());
+        }
         let catalog = Arc::new(Catalog {
             revision: 0,
             plugins: Vec::new(),
@@ -66,7 +59,7 @@ impl Client {
         (
             Self {
                 state: ClientState::Unavailable {
-                    error: Mutex::new(None),
+                    error: Mutex::new(code),
                     catalog,
                 },
             },
@@ -74,40 +67,78 @@ impl Client {
         )
     }
 
-    pub(super) fn live(&self) -> Result<(&Hub, &Arc<Inbox>), ErrorCode> {
+    pub(super) fn connected_hub(&self) -> Option<&Hub> {
+        match &self.state {
+            ClientState::Connected { hub, .. } => Some(hub),
+            ClientState::Unavailable { .. } => None,
+        }
+    }
+
+    fn connected_inbox(&self) -> Option<&Arc<Inbox>> {
+        match &self.state {
+            ClientState::Connected { inbox, .. } => Some(inbox),
+            ClientState::Unavailable { .. } => None,
+        }
+    }
+
+    fn live_or(&self, err: ErrorCode) -> Result<(&Hub, &Arc<Inbox>), ErrorCode> {
         match &self.state {
             ClientState::Connected { hub, inbox } => Ok((hub, inbox)),
-            ClientState::Unavailable { .. } => Err(ErrorCode::Cancelled),
+            ClientState::Unavailable { .. } => Err(err),
         }
+    }
+
+    pub(super) fn live(&self) -> Result<(&Hub, &Arc<Inbox>), ErrorCode> {
+        self.live_or(ErrorCode::Cancelled)
+    }
+
+    pub(super) fn queue_window(&self, build: impl FnOnce(Id) -> Command) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        self.queue(build(inbox.id))
+    }
+
+    pub(super) fn queue_plugin_window(
+        &self,
+        plugin: &str,
+        build: impl FnOnce(Id, String) -> Command,
+    ) -> Result<(), ErrorCode> {
+        let (_, inbox) = self.live()?;
+        super::super::validation::identifier(plugin)?;
+        self.queue(build(inbox.id, plugin.to_owned()))
+    }
+
+    pub(super) fn queue_path_review(
+        &self,
+        path: PathBuf,
+        build: impl FnOnce(Id, Id, PathBuf) -> Command,
+    ) -> Result<Id, ErrorCode> {
+        let (_, inbox) = self.live()?;
+        if path.as_os_str().len() > 32_768 {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let id = Id(super::super::instance::next_id()?);
+        self.queue(build(inbox.id, id, path))?;
+        Ok(id)
     }
 
     pub(crate) fn window_id(&self) -> Id {
-        match &self.state {
-            ClientState::Connected { inbox, .. } => inbox.id,
-            ClientState::Unavailable { .. } => Id(0),
-        }
+        self.connected_inbox().map_or(Id(0), |inbox| inbox.id)
     }
 
     pub(crate) fn set_queue_revision(&self, revision: u64) {
-        if let Ok((_, inbox)) = self.live() {
+        if let Some(inbox) = self.connected_inbox() {
             inbox.queue_revision.store(revision, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn generation(&self) -> Generation {
-        match &self.state {
-            ClientState::Connected { inbox, .. } => inbox.generation(),
-            ClientState::Unavailable { .. } => Generation::default(),
-        }
+        self.connected_inbox()
+            .map_or_else(Generation::default, |inbox| inbox.generation())
     }
 
     pub(crate) fn update_snapshot(&self, snapshot: PlaybackSnapshot) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
         crate::json_fits(&snapshot, iris_api::v2::MESSAGE_LIMIT - 1024)?;
-        self.queue(Command::Snapshot {
-            window: inbox.id,
-            snapshot,
-        })
+        self.queue_window(|window| Command::Snapshot { window, snapshot })
     }
 
     pub(crate) fn sync_chapters(
@@ -115,10 +146,9 @@ impl Client {
         duration: f64,
         chapters: Vec<iris_api::v2::enhance::Chapter>,
     ) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
         crate::json_fits(&chapters, iris_api::v2::MESSAGE_LIMIT - 2048)?;
-        self.queue(Command::SyncChapters {
-            window: inbox.id,
+        self.queue_window(|window| Command::SyncChapters {
+            window,
             duration,
             chapters,
         })
@@ -206,23 +236,16 @@ impl Client {
         content_digest: [u8; 32],
         normalized_path: &str,
     ) -> Option<Arc<[u8]>> {
-        let ClientState::Connected { hub, .. } = &self.state else {
-            return None;
-        };
-        hub.load_package_asset(installation_id, content_digest, normalized_path)
+        self.connected_hub()?
+            .load_package_asset(installation_id, content_digest, normalized_path)
     }
 
     pub(crate) fn subtitle_transfers(&self) -> Option<SubtitleTransferRegistry> {
-        let ClientState::Connected { hub, .. } = &self.state else {
-            return None;
-        };
-        Some(hub.subtitle_transfers())
+        Some(self.connected_hub()?.subtitle_transfers())
     }
 
     pub(crate) fn panel_layout_path(&self, installation: &str, panel: &str) -> Option<PathBuf> {
-        let ClientState::Connected { hub, .. } = &self.state else {
-            return None;
-        };
+        let hub = self.connected_hub()?;
         Some(
             crate::installation::panel_layout_dir(&hub.0.1, installation)
                 .join(format!("{}.tsv", crate::hex_encode(panel.as_bytes()))),
@@ -230,18 +253,13 @@ impl Client {
     }
 
     pub(crate) fn ledger(&self) -> Option<Ledger> {
-        let ClientState::Connected { hub, .. } = &self.state else {
-            return None;
-        };
-        Some(hub.0.0.ledger.clone())
+        Some(self.connected_hub()?.0.0.ledger.clone())
     }
 
     pub(crate) fn diagnostics_store(&self) -> Option<DiagnosticsStore> {
-        let ClientState::Connected { hub, .. } = &self.state else {
-            return None;
-        };
         Some(
-            hub.0
+            self.connected_hub()?
+                .0
                 .0
                 .gate
                 .lock()
@@ -252,30 +270,24 @@ impl Client {
     }
 
     pub(crate) fn activate_plugin(&self, plugin: &str, hold_ui: bool) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        super::super::validation::identifier(plugin)?;
-        self.queue(Command::Activate {
-            window: inbox.id,
-            plugin: plugin.into(),
+        self.queue_plugin_window(plugin, |window, plugin| Command::Activate {
+            window,
+            plugin,
             hold_ui,
         })
     }
 
     pub(crate) fn release_plugin_ui(&self, plugin: &str) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        super::super::validation::identifier(plugin)?;
-        self.queue(Command::ReleaseUi {
-            window: inbox.id,
-            plugin: plugin.into(),
+        self.queue_plugin_window(plugin, |window, plugin| Command::ReleaseUi {
+            window,
+            plugin,
         })
     }
 
     pub(crate) fn retry_suspended_plugin(&self, plugin: &str) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        super::super::validation::identifier(plugin)?;
-        self.queue(Command::RetrySuspended {
-            window: inbox.id,
-            plugin: plugin.into(),
+        self.queue_plugin_window(plugin, |window, plugin| Command::RetrySuspended {
+            window,
+            plugin,
         })
     }
 
@@ -287,7 +299,7 @@ impl Client {
         track_revisions: BTreeMap<i64, u64>,
         alive_workbenches: BTreeSet<Id>,
     ) {
-        let ClientState::Connected { inbox, .. } = &self.state else {
+        let Some(inbox) = self.connected_inbox() else {
             return;
         };
         let mut state = inbox.lock();
@@ -304,10 +316,7 @@ impl Client {
         &self,
         plugin: &str,
     ) -> Result<super::super::runtime::WindowAccess, ErrorCode> {
-        let (_, inbox) = match &self.state {
-            ClientState::Connected { hub, inbox } => (hub, inbox),
-            ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
-        };
+        let (_, inbox) = self.live_or(ErrorCode::StaleHandle)?;
         let binding = self.binding(plugin)?;
         let snap = inbox.snapshot();
         if snap.closed {
@@ -327,7 +336,7 @@ impl Client {
     }
 
     pub(crate) fn is_ready(&self, plugin: &str) -> bool {
-        let ClientState::Connected { inbox, .. } = &self.state else {
+        let Some(inbox) = self.connected_inbox() else {
             return false;
         };
         self.catalog()
@@ -345,30 +354,23 @@ impl Client {
     }
 
     pub(crate) fn ready_installations(&self) -> BTreeSet<String> {
-        match &self.state {
-            ClientState::Connected { inbox, .. } => inbox.lock().ready.clone(),
-            ClientState::Unavailable { .. } => BTreeSet::new(),
-        }
+        self.connected_inbox()
+            .map_or_else(BTreeSet::new, |inbox| inbox.lock().ready.clone())
     }
 
     pub(crate) fn notify_wake(&self) {
-        if let ClientState::Connected { inbox, .. } = &self.state {
+        if let Some(inbox) = self.connected_inbox() {
             inbox.notify();
         }
     }
 
     pub(crate) fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        match &self.state {
-            ClientState::Connected { inbox, .. } => {
-                let weak = Arc::downgrade(inbox);
-                Some(Arc::new(move || {
-                    if let Some(inbox) = weak.upgrade() {
-                        inbox.notify();
-                    }
-                }))
+        let weak = Arc::downgrade(self.connected_inbox()?);
+        Some(Arc::new(move || {
+            if let Some(inbox) = weak.upgrade() {
+                inbox.notify();
             }
-            ClientState::Unavailable { .. } => None,
-        }
+        }))
     }
 
     /// Drains up to `max_notices` live notices and `max_commands` live guest commands,
@@ -421,7 +423,7 @@ impl Client {
                         let same_media = batch.update.generation.media == generation.media;
                         batch.indices.retain(|&index| {
                             let cmd = &batch.update.commands[index];
-                            super::dispatch::is_slot_command(cmd)
+                            crate::scope::is_slot_command(cmd)
                                 || (same_media
                                     && (crate::scope::media_update(cmd)
                                         || matches!(
@@ -726,11 +728,8 @@ impl Client {
             .ok_or(ErrorCode::StaleHandle)?;
         match info.status {
             PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready => info
-                .binding
-                .as_ref()
-                .filter(|b| b.is_live())
-                .map(|b| b.installed.installation_id.clone())
-                .or_else(|| info.installed.as_ref().map(|i| i.installation_id.clone()))
+                .effective_installed()
+                .map(|i| i.installation_id.clone())
                 .ok_or(ErrorCode::StaleHandle),
             PluginStatus::FaultSuspended => Err(ErrorCode::Denied),
             PluginStatus::Failed(_) | PluginStatus::Disabled | PluginStatus::Stopping => {
@@ -740,10 +739,7 @@ impl Client {
     }
 
     pub(crate) fn browse(&self, plugin: &str, target: BrowseTarget) -> Result<(Id, Id), ErrorCode> {
-        let (_, inbox) = match &self.state {
-            ClientState::Connected { hub, inbox } => (hub, inbox),
-            ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
-        };
+        let (_, inbox) = self.live_or(ErrorCode::StaleHandle)?;
         let owner = self.target_installation(plugin)?;
         let (view, ticket) = {
             let mut state = inbox.lock();
@@ -755,18 +751,10 @@ impl Client {
                 .requests
                 .open_view(&owner, context_gen, target.clone())?
         };
-        let event = HostEvent::SourceBrowse {
-            request_id: ticket.id,
-            source_id: target.source,
-            folder_id: target.folder,
-            page: None,
-            query: target.query,
-            filters: target.filters,
-        };
         let id = ticket.id;
         if let Err(error) = self.send_request(
             plugin,
-            event,
+            source_browse_event(id, target, None),
             Some(ticket),
             crate::hub::EventOrigin::Ordinary {
                 user_initiated: false,
@@ -781,10 +769,7 @@ impl Client {
     }
 
     pub(crate) fn next_page(&self, plugin: &str, view: Id, cursor: &str) -> Result<Id, ErrorCode> {
-        let (_, inbox) = match &self.state {
-            ClientState::Connected { hub, inbox } => (hub, inbox),
-            ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
-        };
+        let (_, inbox) = self.live_or(ErrorCode::StaleHandle)?;
         let owner = self.target_installation(plugin)?;
         let (ticket, target) = {
             let mut state = inbox.lock();
@@ -797,14 +782,7 @@ impl Client {
         let id = ticket.id;
         let result = self.send_request(
             plugin,
-            HostEvent::SourceBrowse {
-                request_id: id,
-                source_id: target.source,
-                folder_id: target.folder,
-                page: Some(cursor.into()),
-                query: target.query,
-                filters: target.filters,
-            },
+            source_browse_event(id, target, Some(cursor.into())),
             Some(ticket),
             crate::hub::EventOrigin::Ordinary {
                 user_initiated: false,
@@ -858,10 +836,7 @@ impl Client {
         target: RequestTarget,
         event: impl FnOnce(Id) -> HostEvent<serde_json::Value>,
     ) -> Result<Id, ErrorCode> {
-        let (_, inbox) = match &self.state {
-            ClientState::Connected { hub, inbox } => (hub, inbox),
-            ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
-        };
+        let (_, inbox) = self.live_or(ErrorCode::StaleHandle)?;
         let owner = self.target_installation(plugin)?;
         let ticket = {
             let mut state = inbox.lock();
@@ -902,10 +877,7 @@ impl Client {
     }
 
     pub(crate) fn close_view(&self, plugin: &str, view: Id) -> Result<(), ErrorCode> {
-        let (hub, inbox) = match &self.state {
-            ClientState::Connected { hub, inbox } => (hub, inbox),
-            ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
-        };
+        let (hub, inbox) = self.live_or(ErrorCode::StaleHandle)?;
         let owner = self.target_installation(plugin)?;
         let ids = inbox.lock().requests.close_view(&owner, view)?;
         Self::cancel_notices(hub, inbox, plugin, ids);
@@ -913,13 +885,9 @@ impl Client {
     }
 
     pub(crate) fn cancel_request(&self, plugin: &str, request: Id) -> Result<(), ErrorCode> {
-        let (hub, inbox) = match &self.state {
-            ClientState::Connected { hub, inbox } => (hub, inbox),
-            ClientState::Unavailable { .. } => return Err(ErrorCode::StaleHandle),
-        };
+        let (hub, inbox) = self.live_or(ErrorCode::StaleHandle)?;
         let owner = self.target_installation(plugin)?;
-        let cancelled = inbox.lock().requests.cancel_request(&owner, request)?;
-        if cancelled {
+        if inbox.lock().requests.cancel_request(&owner, request)? {
             Self::cancel_notices(hub, inbox, plugin, vec![request]);
         }
         Ok(())
@@ -955,11 +923,9 @@ impl Client {
         installation_id: &str,
         keep_data: bool,
     ) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        super::super::validation::identifier(plugin)?;
-        self.queue(Command::Uninstall {
-            window: inbox.id,
-            plugin: plugin.into(),
+        self.queue_plugin_window(plugin, |window, plugin| Command::Uninstall {
+            window,
+            plugin,
             installation_id: installation_id.to_owned(),
             keep_data,
         })
@@ -972,17 +938,11 @@ impl Client {
     }
 
     pub(crate) fn review(&self, path: PathBuf) -> Result<Id, ErrorCode> {
-        let (_, inbox) = self.live()?;
-        if path.as_os_str().len() > 32_768 {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        let id = Id(super::super::instance::next_id()?);
-        self.queue(Command::Review {
-            window: inbox.id,
+        self.queue_path_review(path, |window, id, path| Command::Review {
+            window,
             id,
             path,
-        })?;
-        Ok(id)
+        })
     }
 
     pub(crate) fn review_github(
@@ -990,13 +950,12 @@ impl Client {
         bytes: Vec<u8>,
         github: Option<crate::github::GithubSourceRecord>,
     ) -> Result<Id, ErrorCode> {
-        let (_, inbox) = self.live()?;
         if bytes.len() > crate::package::PACKAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
         let id = Id(super::super::instance::next_id()?);
-        self.queue(Command::ReviewGithub {
-            window: inbox.id,
+        self.queue_window(|window| Command::ReviewGithub {
+            window,
             id,
             bytes,
             github,
@@ -1010,12 +969,11 @@ impl Client {
         github: crate::github::GithubSourceRecord,
         manual: bool,
     ) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
         if bytes.len() > crate::package::PACKAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
-        self.queue(Command::ApplyGithubUpdate {
-            window: inbox.id,
+        self.queue_window(|window| Command::ApplyGithubUpdate {
+            window,
             bytes,
             github,
             manual,
@@ -1028,11 +986,9 @@ impl Client {
         auto_update: bool,
         unpin: bool,
     ) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        super::super::validation::identifier(plugin)?;
-        self.queue(Command::SetGithubPolicy {
-            window: inbox.id,
-            plugin: plugin.into(),
+        self.queue_plugin_window(plugin, |window, plugin| Command::SetGithubPolicy {
+            window,
+            plugin,
             auto_update,
             unpin,
         })
@@ -1044,9 +1000,8 @@ impl Client {
         grants: BTreeSet<Capability>,
         keep_identity: bool,
     ) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        self.queue(Command::Approve {
-            window: inbox.id,
+        self.queue_window(|window| Command::Approve {
+            window,
             id,
             grants,
             keep_identity,
@@ -1054,11 +1009,7 @@ impl Client {
     }
 
     pub(crate) fn dismiss_review(&self, id: Id) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        self.queue(Command::DismissReview {
-            window: inbox.id,
-            id,
-        })
+        self.queue_window(|window| Command::DismissReview { window, id })
     }
 
     /// Called by the host consent sheet, never by a plugin-defined widget.
@@ -1068,9 +1019,8 @@ impl Client {
         allow: bool,
         insecure_auth: bool,
     ) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        self.queue(Command::ConfirmOrigin {
-            window: inbox.id,
+        self.queue_window(|window| Command::ConfirmOrigin {
+            window,
             id,
             allow,
             insecure_auth,
@@ -1116,6 +1066,21 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn source_browse_event(
+    request_id: Id,
+    target: BrowseTarget,
+    page: Option<String>,
+) -> HostEvent<serde_json::Value> {
+    HostEvent::SourceBrowse {
+        request_id,
+        source_id: target.source,
+        folder_id: target.folder,
+        page,
+        query: target.query,
+        filters: target.filters,
     }
 }
 

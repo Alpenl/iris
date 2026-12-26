@@ -301,7 +301,7 @@ fn window_layout_section(
             &s_str::window_frame_options(loc),
             settings.window_frame,
             t,
-            |this, val| this.app.set_window_frame(val),
+            |this, val| this.app.workbench_mut().set_window_frame(val),
         ))
         .child(wb_segmented_row(
             model,
@@ -310,7 +310,7 @@ fn window_layout_section(
             &s_str::dock_style_options(loc),
             settings.dock_style,
             t,
-            |this, val| this.app.set_dock_style(val),
+            |this, val| this.app.workbench_mut().set_dock_style(val),
         ))
         .child(wb_segmented_row(
             model,
@@ -319,7 +319,7 @@ fn window_layout_section(
             &s_str::timeline_visibility_options(loc),
             settings.timeline_visibility,
             t,
-            |this, val| this.app.set_timeline_visibility(val),
+            |this, val| this.app.workbench_mut().set_timeline_visibility(val),
         ))
         .child(wb_toggle_row(
             model,
@@ -329,7 +329,7 @@ fn window_layout_section(
             (settings.timeline_visibility == TimelineVisibility::Never)
                 .then(|| s_str::timeline_curve_hidden_reason(loc).into()),
             t,
-            |this, next| this.app.set_timeline_curve(next),
+            |this, next| this.app.workbench_mut().set_timeline_curve(next),
         ))
         .child(wb_segmented_row(
             model,
@@ -347,7 +347,7 @@ fn window_layout_section(
             settings.dock_precision_controls,
             None,
             t,
-            |this, next| this.app.set_dock_precision_controls(next),
+            |this, next| this.app.workbench_mut().set_dock_precision_controls(next),
         ))
         .into_any_element()
 }
@@ -437,7 +437,7 @@ fn render_layout_overlays_page(
             &s_str::fit_window_to_video_options(loc),
             s.fit_window_to_video,
             t,
-            |this, val| this.app.set_fit_window_to_video(val),
+            |this, val| this.app.workbench_mut().set_fit_window_to_video(val),
         ))
         .child(wb_segmented_row(
             model,
@@ -446,7 +446,7 @@ fn render_layout_overlays_page(
             &s_str::open_window_size_options(loc),
             s.open_window_size,
             t,
-            |this, val| this.app.set_open_window_size(val),
+            |this, val| this.app.workbench_mut().set_open_window_size(val),
         ))
         .child(wb_toggle_row(
             model,
@@ -455,7 +455,7 @@ fn render_layout_overlays_page(
             s.music_fit_window,
             None,
             t,
-            |this, next| this.app.set_music_fit_window(next),
+            |this, next| this.app.workbench_mut().set_music_fit_window(next),
         ))
         .child(setting_row(
             side_t,
@@ -640,7 +640,7 @@ pub(super) fn settings_appearance(
     let page = match view {
         AppearanceView::ThemeFonts => {
             let has_plugin_theme = m.app.active_plugin_theme().is_some();
-            let plugin_themes = m.app.selectable_plugin_themes();
+            let plugin_themes = m.plugins().selectable_plugin_themes();
             vstack(14.)
                 .w_full()
                 .child(ui_size_row(model, s.ui_size, loc, t))

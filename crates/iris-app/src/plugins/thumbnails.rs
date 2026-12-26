@@ -298,7 +298,7 @@ impl<T> ThumbnailCache<T> {
         ctrl: &'a PluginController,
         plugin_id: &str,
     ) -> Option<&'a Arc<Binding>> {
-        if !ctrl.is_ready(plugin_id) {
+        if !ctrl.window.is_ready(plugin_id) {
             return None;
         }
         ctrl.list()

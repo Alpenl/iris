@@ -205,7 +205,10 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     ));
 
     // 7. Bookmarks pin the backing `.cbz` path and open it back as OpenLocal; queue expands entries.
-    let bm = app.pin_current_location().expect("pin archive bookmark");
+    let bm = app
+        .catalog_mut()
+        .pin_current_location()
+        .expect("pin archive bookmark");
     assert_eq!(bm.uri, MediaUri::Local(archive_path.clone()));
     let (bm_action, _) = app.prepare_open_bookmark(&bm);
     assert_eq!(bm_action, BookmarkAction::OpenLocal(archive_path.clone()));

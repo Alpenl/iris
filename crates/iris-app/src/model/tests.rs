@@ -517,14 +517,14 @@ fn telemetry_gates_follow_the_profile_and_restores_cannot_reenable_uploads() {
         .export_profile_bundle_json("1.0.0", BackupSelection::default())
         .unwrap();
     assert_eq!(app.telemetry_policy(), Diagnostics);
-    assert!(app.set_telemetry_errors(false).changed);
+    assert!(app.workbench_mut().set_telemetry_errors(false).changed);
     assert_eq!(app.telemetry_policy(), Activity);
     app.set_privacy_mode(true);
     assert_eq!(app.telemetry_policy(), Off);
     app.set_privacy_mode(false);
     assert_eq!(app.telemetry_policy(), Activity);
-    assert!(app.set_telemetry_enabled(false).changed);
-    assert!(!app.set_telemetry_enabled(false).changed);
+    assert!(app.workbench_mut().set_telemetry_enabled(false).changed);
+    assert!(!app.workbench_mut().set_telemetry_enabled(false).changed);
     peer.apply_workbench_sync_snapshot(&app.export_workbench_sync_snapshot());
     assert_eq!(peer.telemetry_policy(), Off);
     assert!(!peer.settings().telemetry_errors);
@@ -537,7 +537,7 @@ fn telemetry_gates_follow_the_profile_and_restores_cannot_reenable_uploads() {
     assert_eq!(app.telemetry_policy(), Off);
     let persisted = Settings::load_from(&path);
     assert!(!persisted.telemetry_enabled && !persisted.telemetry_errors);
-    app.set_telemetry_enabled(true);
+    app.workbench_mut().set_telemetry_enabled(true);
     assert_eq!(app.telemetry_policy(), Activity);
     app.launch_mode = crate::LaunchMode::SafeMode(crate::SafeModeReason::CliFlag);
     assert_eq!(app.telemetry_policy(), Off);
@@ -553,7 +553,7 @@ fn telemetry_gates_follow_the_profile_and_restores_cannot_reenable_uploads() {
             StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
         assert!(app.workbench.is_settings_write_blocked());
         assert_eq!(app.telemetry_policy(), Off);
-        app.set_telemetry_enabled(false);
+        app.workbench_mut().set_telemetry_enabled(false);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
     }
 }
@@ -573,7 +573,7 @@ fn telemetry_follows_save_failure_retry_and_write_protection_across_windows() {
     assert_eq!(first.telemetry_policy(), Diagnostics);
 
     std::fs::create_dir(&path).unwrap();
-    assert!(first.set_telemetry_errors(false).changed);
+    assert!(first.workbench_mut().set_telemetry_errors(false).changed);
     assert!(first.workbench().settings_save_pending());
     assert_eq!(first.telemetry_policy(), Off);
     peer.apply_workbench_sync_snapshot(&first.export_workbench_sync_snapshot());
@@ -597,7 +597,7 @@ fn telemetry_follows_save_failure_retry_and_write_protection_across_windows() {
 
     let corrupt = "telemetry_enabled = malformed\n";
     std::fs::write(&path, corrupt).unwrap();
-    assert!(peer.set_telemetry_errors(true).changed);
+    assert!(peer.workbench_mut().set_telemetry_errors(true).changed);
     assert!(peer.workbench().is_settings_write_blocked());
     first.apply_workbench_sync_snapshot(&peer.export_workbench_sync_snapshot());
     assert_eq!(first.telemetry_policy(), Off);
@@ -859,7 +859,7 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
         peer.apply_workbench_sync_snapshot(&old);
         peer.refresh_shared_stores();
         assert!(peer.workbench().is_settings_write_blocked());
-        assert!(peer.keymap().is_write_blocked());
+        assert!(peer.workbench().keymap().is_write_blocked());
         assert!(peer.workbench().is_presets_write_blocked());
         assert!(peer.catalog().locations().is_write_blocked());
         assert!(!LocationStore::load_from(&locations).is_write_blocked());
@@ -1048,7 +1048,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert!(!app.settings().directory_open);
     assert_eq!(app.settings().window_frame, WindowFrame::Standard);
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
-    assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
+    assert_eq!(app.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(app.set_speed(1.25).0.error.is_none());
     assert!(app.set_volume(72.0, now).0.error.is_none());
 
@@ -1168,7 +1168,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     );
     // Clearing the current media's primary subtitle slot does not mutate persisted `sub_visible`.
     assert!(app.settings().sub_visible);
-    let clear_primary = app.clear_primary_subtitle();
+    let clear_primary = app.playback_mut().clear_primary_subtitle();
     assert_eq!(clear_primary.osd.as_deref(), Some("主字幕已关闭"));
     assert!(app.settings().sub_visible);
     assert!(Settings::load_from(&settings_file).sub_visible);
@@ -1201,15 +1201,15 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
 
     // 3. `ResetAppearance` restores Graphite defaults and keeps `WindowSession` healthy.
     let _ = app.set_theme_id("oled").expect("built-in theme");
-    let _ = app.set_window_frame(WindowFrame::Frameless);
-    let _ = app.set_dock_style(DockStyle::Floating);
+    let _ = app.workbench_mut().set_window_frame(WindowFrame::Frameless);
+    let _ = app.workbench_mut().set_dock_style(DockStyle::Floating);
     let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::BottomCenter);
     let _ = app.workbench_mut().toggle_always_on_top();
     let _ = app.workbench_mut().step_ui_size(1);
     let _ = app.workbench_mut().set_ui_font("Inter");
     let _ = app.workbench_mut().set_mono_font("Fira Code");
     assert_eq!(app.effective_shell_config().dock_style, DockStyle::Floating);
-    assert_eq!(app.effective_osd_anchor(), OsdAnchor::BottomCenter);
+    assert_eq!(app.settings().osd_anchor, OsdAnchor::BottomCenter);
 
     let reset = app.reset_appearance(now);
     assert!(reset.workbench.theme_changed);
@@ -1218,7 +1218,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert_eq!(app.settings().theme_id, "graphite");
     assert_eq!(app.settings().window_frame, WindowFrame::Standard);
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
-    assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
+    assert_eq!(app.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(!app.settings().always_on_top_mode.should_pin(false));
     assert_eq!(app.settings().ui_size, UiSize::Standard);
     assert!(app.settings().ui_font.is_empty());
@@ -1616,7 +1616,12 @@ fn untitled_plugin_media_uses_display_locale_without_inventing_source_metadata()
     ] {
         app.playback.set_locale(locale);
         assert_eq!(app.playback_view().current_title(), Some(expected));
-        assert_eq!(app.current_now_playing_snapshot().unwrap().title, expected);
+        assert_eq!(
+            crate::playback::compute_now_playing(app.playback_view())
+                .unwrap()
+                .title,
+            expected
+        );
         assert_eq!(app.playback_view().source_title(), None);
     }
     app.playback.session_mut().title = Some("Plugin Media".into());
@@ -1795,13 +1800,13 @@ fn install_plugin_with_grants(
                 p.id == plugin_id && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
             })
     });
-    if !app.plugins().is_ready(plugin_id) {
+    if !app.plugins().window().is_ready(plugin_id) {
         let _ = app.activate_plugin(plugin_id);
     }
     wait_until_app("plugin ready", || {
         let _ = app.poll_plugins(Instant::now());
         !app.plugins().has_host_consent()
-            && app.plugins().is_ready(plugin_id)
+            && app.plugins().window().is_ready(plugin_id)
             && app
                 .plugins()
                 .list()
@@ -1833,7 +1838,7 @@ fn pending_directory_play_suppresses_only_the_same_row_and_start() {
     let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
     let pid = install_slow_source(&mut app, &dir);
     let installation = app.plugins().plugin_identity(pid).unwrap().0.to_owned();
-    let visits = app.catalog_visits_mut();
+    let visits = &mut app.plugins_mut().catalog_visits;
     let visit_id = visits.open_visit(crate::NewCatalogVisit {
         plugin_id: pid.into(),
         provider_installation_id: installation.clone(),
@@ -1943,6 +1948,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
 
     // 1. Settings UI helper lists ONLY enabled plugins that provide a theme AND have `UiTheme` grant.
     let selectable_ids: Vec<String> = app
+        .plugins()
         .selectable_plugin_themes()
         .into_iter()
         .map(|o| o.plugin_id)
@@ -1968,9 +1974,9 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
     assert_eq!(shell.frame, WindowFrame::Standard);
     assert_eq!(shell.dock_style, DockStyle::Standard);
 
-    let _ = app.set_dock_style(DockStyle::Floating);
+    let _ = app.workbench_mut().set_dock_style(DockStyle::Floating);
     assert_eq!(app.effective_shell_config().dock_style, DockStyle::Floating);
-    let _ = app.set_window_frame(WindowFrame::Frameless);
+    let _ = app.workbench_mut().set_window_frame(WindowFrame::Frameless);
     assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
 
     app.set_theme_id("plugin:demo.plain-theme")
@@ -1994,7 +2000,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
 
     // 4. `reset_appearance` disables UiTheme plugins, clears active plugin theme immediately,
     // and resets all appearance fields cleanly.
-    let _ = app.set_dock_style(DockStyle::Floating);
+    let _ = app.workbench_mut().set_dock_style(DockStyle::Floating);
     let _ = app.workbench_mut().set_osd_anchor(OsdAnchor::TopLeft);
     let _ = app.workbench_mut().toggle_always_on_top();
     let _ = app.workbench_mut().step_ui_size(1);
@@ -2011,7 +2017,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
     assert_eq!(app.settings().theme_id, "graphite");
     assert_eq!(app.settings().window_frame, WindowFrame::Standard);
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
-    assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
+    assert_eq!(app.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(!app.settings().always_on_top_mode.should_pin(false));
     assert_eq!(app.settings().ui_size, UiSize::Standard);
     assert!(app.settings().ui_font.is_empty());
@@ -2027,10 +2033,13 @@ fn sidebar_has_two_pages_and_cycling_toggles_between_them() {
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, _, _, _) = build_test_app_model(&dir, trace);
 
-    assert_eq!(app.sidebar_mode(), SidebarMode::Browse);
-    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Playlist);
-    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Browse);
-    app.set_sidebar_mode(SidebarMode::Playlist);
+    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Browse);
+    assert_eq!(
+        app.catalog_mut().cycle_sidebar_mode(),
+        SidebarMode::Playlist
+    );
+    assert_eq!(app.catalog_mut().cycle_sidebar_mode(), SidebarMode::Browse);
+    app.catalog_mut().set_sidebar_mode(SidebarMode::Playlist);
     assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Playlist);
 }
 
@@ -2112,11 +2121,11 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
     let plain = iris_core::preset::plugin_preset_id("demo.other");
     wait_until_app("both panels and the presets published", || {
         let _ = app.poll_plugins(Instant::now());
-        app.plugins().sidebar_panels().len() == 2
+        app.plugins().window().sidebar_panels().len() == 2
             && app.find_preset(&binge).is_some()
             && app.find_preset(&plain).is_some()
     });
-    app.set_sidebar_mode(SidebarMode::Playlist);
+    app.catalog_mut().set_sidebar_mode(SidebarMode::Playlist);
     assert_eq!(app.exclusive_sidebar_plugin(), None);
 
     // A preset without the flag keeps the normal sidebar.
@@ -2125,14 +2134,14 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
     assert!(app.plugin_surface_visible("demo.other"));
 
     // The exclusive preset keeps both pages but hides other plugins.
-    app.set_sidebar_mode(SidebarMode::Playlist);
+    app.catalog_mut().set_sidebar_mode(SidebarMode::Playlist);
     let _ = app.switch_preset(&binge, None, Instant::now()).unwrap();
     assert_eq!(app.exclusive_sidebar_plugin(), Some("demo.owner"));
     assert!(app.plugin_surface_visible("demo.owner"));
     assert!(!app.plugin_surface_visible("demo.other"));
-    app.set_sidebar_mode(SidebarMode::Playlist);
-    assert_eq!(app.sidebar_mode(), SidebarMode::Playlist);
-    assert_eq!(app.cycle_sidebar_mode(), SidebarMode::Browse);
+    app.catalog_mut().set_sidebar_mode(SidebarMode::Playlist);
+    assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Playlist);
+    assert_eq!(app.catalog_mut().cycle_sidebar_mode(), SidebarMode::Browse);
 
     // Leaving the preset gives the sidebar back.
     let _ = app.switch_preset("default", None, Instant::now()).unwrap();
@@ -2189,7 +2198,7 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     // Default setting is `OnEof::Pause`, yet playing inside a non-empty PlayQueue must
     // auto-advance instead of halting on Track 1.
     assert_eq!(app.settings().on_eof, OnEof::Pause);
-    assert_eq!(app.queue_order(), QueueOrder::Sequential);
+    assert_eq!(app.catalog().queue_order(), QueueOrder::Sequential);
     assert_eq!(
         fire_eof(&mut app, &t1, false),
         EofOutcome::SaveAndStepNext {
@@ -2540,7 +2549,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
     let _ = app.workbench_mut().set_seek_step(10.0);
     let _ = app.workbench_mut().set_directory_side(Side::Left);
     let _ = app.set_on_eof(OnEof::Pause);
-    let _ = app.set_dock_style(DockStyle::Standard);
+    let _ = app.workbench_mut().set_dock_style(DockStyle::Standard);
 
     // Install & approve the Bilibili preset plugin.
     let _ = app.review_plugin_package(pkg_path);
@@ -2573,7 +2582,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
     assert!(app.settings().directory_open);
     assert_eq!(app.settings().on_eof, OnEof::Next);
     assert_eq!(app.settings().seek_step, 5.0);
-    assert!(!app.is_preset_modified());
+    assert!(!app.workbench().is_preset_modified());
     // Personal baseline remains untouched!
     assert_eq!(app.workbench().baseline_settings().theme_id, "graphite");
     assert_eq!(app.workbench().baseline_settings().seek_step, 10.0);
@@ -2594,7 +2603,7 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
     assert_eq!(app.settings().seek_step, 10.0);
 
     // Save custom preset, tweak, update, rename, duplicate, and delete cleanly.
-    let _ = app.set_dock_style(DockStyle::Floating);
+    let _ = app.workbench_mut().set_dock_style(DockStyle::Floating);
     let saved = app
         .save_current_as_preset(
             "我的双行影院".into(),
@@ -2606,10 +2615,10 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
         )
         .expect("save custom preset");
     assert_eq!(app.settings().active_preset, saved.saved_id);
-    assert!(!app.is_preset_modified());
+    assert!(!app.workbench().is_preset_modified());
 
     let _ = app.workbench_mut().set_seek_step(15.0);
-    assert!(app.is_preset_modified());
+    assert!(app.workbench().is_preset_modified());
     assert!(
         app.update_preset_from_current(
             &saved.saved_id,
@@ -2619,10 +2628,11 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
         .unwrap()
         .is_some()
     );
-    assert!(!app.is_preset_modified());
+    assert!(!app.workbench().is_preset_modified());
 
     assert!(
-        app.rename_custom_preset(&saved.saved_id, "双行观影", "已更新说明")
+        app.workbench_mut()
+            .rename_custom_preset(&saved.saved_id, "双行观影", "已更新说明")
             .unwrap()
     );
     assert_eq!(app.find_preset(&saved.saved_id).unwrap().name, "双行观影");
@@ -2854,7 +2864,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     assert_eq!(app.settings().active_preset, "cinema");
     assert_eq!(app.settings().theme_id, "oled");
     assert_eq!(app.workbench().baseline_settings().theme_id, "nord");
-    assert!(!app.is_preset_modified());
+    assert!(!app.workbench().is_preset_modified());
     // Switching back to default restores imported `"nord"` baseline!
     let _ = app
         .switch_preset("default", Some((1280., 800.)), now)
@@ -3310,7 +3320,7 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     // 4. Focused/MRU Window B shuts down with `persist_settings = true`, persisting its own
     //    authoritative geometry & deferred volume cleanly.
     assert!(win_b.set_volume(88.0, Instant::now()).0.error.is_none());
-    assert!(win_b.has_deferred_memory_save());
+    assert!(win_b.workbench().has_deferred_save());
     let mut coord_b = WindowShutdownCoordinator::default();
     assert!(win_b.shutdown_with_coordinator_and_persist(
         &mut coord_b,
@@ -3413,12 +3423,12 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let _ = win1.approve_host_consent();
-    while !win1.plugins().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
+    while !win1.plugins().window().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
         let _ = win1.poll_plugins(Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(
-        win1.plugins().is_synced("vendor.dyn-preset"),
+        win1.plugins().window().is_synced("vendor.dyn-preset"),
         "Window 1 must sync vendor.dyn-preset"
     );
 
@@ -3439,7 +3449,7 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             .any(|p| p.id == "vendor.dyn-preset" && p.status == PluginStatus::Ready),
         "shared Catalog already reports vendor.dyn-preset as Ready on Window 2"
     );
-    assert!(!win2.plugins().is_synced("vendor.dyn-preset"));
+    assert!(!win2.plugins().window().is_synced("vendor.dyn-preset"));
     assert!(
         win2.plugins()
             .is_plugin_attaching_or_loading("vendor.dyn-preset")
@@ -3475,11 +3485,11 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
 
     // 4. Once Window 2 finishes syncing `vendor.dyn-preset` (and the dynamic preset genuinely
     //    does not exist in its replayed slots), `reconcile_plugin_presets` DOES fall back to default.
-    while !win2.plugins().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
+    while !win2.plugins().window().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
         let _ = win2.poll_plugins(Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(win2.plugins().is_synced("vendor.dyn-preset"));
+    assert!(win2.plugins().window().is_synced("vendor.dyn-preset"));
     assert!(
         !win2
             .plugins()
@@ -3556,7 +3566,7 @@ fn unified_playback_modes_cycle_toggle_loop_queue_pause_after_each_and_snapshot(
 
     let (_, q_changed) = app.set_playback_mode(OnEof::RepeatAll);
     assert!(q_changed);
-    assert_eq!(app.queue_order(), QueueOrder::RepeatAll);
+    assert_eq!(app.catalog().queue_order(), QueueOrder::RepeatAll);
     assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
     assert!(!app.settings().on_eof.is_loop_file());
     assert!(!app.playback_view().state().loop_file);
@@ -3661,11 +3671,11 @@ fn queue_bulk_removal_rejects_invalid_sets_and_persists_only_survivors() {
     let saved = || iris_core::store::QueueStore::load_from(&store.join("queue.json"));
     assert!(!app.remove_queue_indices(&Default::default()));
     assert!(!app.remove_queue_indices(&[1, 4].into()));
-    assert_eq!(app.queue_items_snapshot(), items);
+    assert_eq!(app.catalog().queue_items_snapshot(), items);
     assert_eq!(saved().items(), items);
     assert!(app.remove_queue_indices(&[0, 2].into()));
     assert_eq!(saved().items(), &[items[1].clone(), items[3].clone()]);
-    assert_eq!(app.queue_items_snapshot(), saved().items());
+    assert_eq!(app.catalog().queue_items_snapshot(), saved().items());
     assert!(app.remove_queue_indices(&[0, 1].into()));
     assert!(saved().items().is_empty());
     assert!(paths.iter().all(|path| path.is_file()));
@@ -3687,7 +3697,7 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
         (2, None)
     );
     let expected = [a, b, c, d];
-    assert_eq!(app.queue_items_snapshot(), expected);
+    assert_eq!(app.catalog().queue_items_snapshot(), expected);
     assert_eq!(
         iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
         &expected
@@ -3696,7 +3706,7 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
         app.insert_queue_items(vec![item("e")], Some(&item("missing").uri), true),
         (0, None)
     );
-    assert_eq!(app.queue_items_snapshot(), expected);
+    assert_eq!(app.catalog().queue_items_snapshot(), expected);
     let key =
         |app: &AppModel<MockAppSession>, slot| app.playlist_view().queue_key_at_slot(slot).unwrap();
     let first = key(&app, 0);
@@ -3712,7 +3722,7 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
         &reordered
     );
     assert!(app.move_queue_before(&key(&app, 3), Some(&key(&app, 0))));
-    assert_eq!(app.queue_items_snapshot(), expected);
+    assert_eq!(app.catalog().queue_items_snapshot(), expected);
     app.set_queue_order(QueueOrder::Shuffle);
     let anchor_slot = app.playlist_view().queue_slot(1).unwrap();
     let [e, f] = ["e", "f"].map(item);
@@ -3729,12 +3739,12 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
         let index = view.queue_index(anchor_slot + offset).unwrap();
         assert_eq!(view.queue_item_by_index(index), Some(expected_row));
     }
-    assert_eq!(app.queue_items_snapshot()[1..=2], [e, f]);
-    let base = app.queue_items_snapshot();
+    assert_eq!(app.catalog().queue_items_snapshot()[1..=2], [e, f]);
+    let base = app.catalog().queue_items_snapshot();
     let shuffled_first = key(&app, 0);
     assert!(app.move_queue_before(&shuffled_first, None));
     assert_eq!(key(&app, 5).uri(), shuffled_first.uri());
-    assert_eq!(app.queue_items_snapshot(), base);
+    assert_eq!(app.catalog().queue_items_snapshot(), base);
 }
 
 #[test]
@@ -3771,7 +3781,7 @@ fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     app.shutdown_plugins();
     drop(app);
     let (reopened, _, _, _) = build_test_app_model(&dir, Default::default());
-    assert_eq!(reopened.queue_items_snapshot().len(), 2);
+    assert_eq!(reopened.catalog().queue_items_snapshot().len(), 2);
     reopened.shutdown_plugins();
 }
 
@@ -3818,7 +3828,7 @@ fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target()
     )
     .unwrap();
     assert!(!app.settings().privacy_mode);
-    assert_eq!(app.queue_items_snapshot(), vec![public.clone()]);
+    assert_eq!(app.catalog().queue_items_snapshot(), vec![public.clone()]);
     assert!(
         matches!(app.step_media(1, false, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == public.uri)
     );
@@ -3890,9 +3900,9 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
         assert_eq!(std::fs::read(&settings).unwrap(), written);
         if enabled {
             peer.clear_queue();
-            assert!(peer.queue_items_snapshot().is_empty());
+            assert!(peer.catalog().queue_items_snapshot().is_empty());
         } else {
-            assert_eq!(peer.queue_items_snapshot(), vec![item.clone()]);
+            assert_eq!(peer.catalog().queue_items_snapshot(), vec![item.clone()]);
         }
         assert_eq!(std::fs::read(&queue).unwrap(), original);
     }
@@ -3921,7 +3931,7 @@ fn privacy_startup_and_sibling_sync_restore_the_public_queue() {
         app.clear_queue();
         app.apply_workbench_sync_snapshot(&normal);
         assert!(!app.settings().privacy_mode);
-        assert_eq!(app.queue_items_snapshot().len(), 1);
+        assert_eq!(app.catalog().queue_items_snapshot().len(), 1);
     }
     assert!(
         std::fs::read_to_string(store.join("queue.json"))
@@ -4242,7 +4252,7 @@ fn apply_plugin_playback_stopped_clears_playback_orchestrator_and_rebuilds_rows(
     let (auto_out, _, _) =
         app.apply_plugin_automation_command("vendor.auto", "r1", Command::SetSpeed(1.5));
     assert_eq!(auto_out, AutomationOutcome::Applied);
-    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    assert!(app.playback().ownership().is_speed_owned_by_automation());
     assert!(app.current_folder_skip().is_some());
     assert_eq!(app.catalog().current_playable_number(), Some(1));
 
@@ -4251,9 +4261,10 @@ fn apply_plugin_playback_stopped_clears_playback_orchestrator_and_rebuilds_rows(
     app.playback.session_mut().local_path = None;
     app.apply_plugin_media_side_effect(&PluginSideEffect::PlaybackStopped, now);
 
-    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert!(!app.playback().ownership().is_speed_owned_by_automation());
     assert!(
-        !app.playback_ownership()
+        !app.playback()
+            .ownership()
             .is_manual_takeover(ControlledStateKey::PlaybackSpeed)
     );
     assert_eq!(app.current_folder_skip(), None);
@@ -4368,7 +4379,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     w2.playback.session_mut().commands.clear();
 
     // 1. Window 1 is actively playing Video; Window 2 opens a Photo -> never claims or yields Window 1.
-    assert!(w1.holds_active_playback_claim());
+    assert!(w1.playback().holds_active_playback_claim());
     let photo_gen = w2.begin_local_open(Some(dir2.join("still.jpg")));
     assert!(w2.playback.accept_prepared_load(photo_gen));
     w2.playback.session_mut().kind = Some(Kind::Photo);
@@ -4376,7 +4387,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     w2.playback.session_mut().state.paused = false;
     w2.finish_media_open();
     assert!(!w2.should_claim_playback_after_open());
-    assert!(!w2.holds_active_playback_claim());
+    assert!(!w2.playback().holds_active_playback_claim());
     assert!(w1.playback.session().commands.is_empty());
 
     // 2. Window 2 opens a Video unpaused -> claims playback and silently yields Window 1.
@@ -4387,10 +4398,10 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     w2.playback.session_mut().state.paused = false;
     w2.finish_media_open();
     assert!(w2.should_claim_playback_after_open());
-    assert!(w2.holds_active_playback_claim());
+    assert!(w2.playback().holds_active_playback_claim());
     assert!(w1.yield_playback_to_sibling());
     assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
-    assert!(!w1.holds_active_playback_claim());
+    assert!(!w1.playback().holds_active_playback_claim());
     // Yielding a photo window is a no-op.
     w1.playback.session_mut().kind = Some(Kind::Photo);
     assert!(!w1.yield_playback_to_sibling());
@@ -4416,7 +4427,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     w1.finish_media_open();
     assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
     assert!(!w1.should_claim_playback_after_open());
-    assert!(!w1.holds_active_playback_claim());
+    assert!(!w1.playback().holds_active_playback_claim());
     assert!(
         !w1.process_session_updates(vec![SessionEvent::Loaded], false, now)
             .became_actively_playing
@@ -4451,7 +4462,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     w1.finish_media_open();
     assert!(w1.playback.session().commands.is_empty());
     assert!(w1.should_claim_playback_after_open());
-    assert!(w1.holds_active_playback_claim());
+    assert!(w1.playback().holds_active_playback_claim());
 
     w1.shutdown_plugins();
     w2.shutdown_plugins();
@@ -4557,12 +4568,12 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     // 1. Plugin `SetPaused(false)` on paused Video claims playback and marks unpause pending.
     let res = run_cmd(&mut app, "cmd_resm");
     assert!(res.claimed_playback);
-    assert!(app.holds_active_playback_claim());
+    assert!(app.playback().holds_active_playback_claim());
     assert_eq!(app.playback.session().commands, ["SetPaused(false)"]);
 
     // 2. Sibling yield during async unpause still pauses; stale `Paused(false)` is suppressed.
     assert!(app.yield_playback_to_sibling());
-    assert!(!app.holds_active_playback_claim());
+    assert!(!app.playback().holds_active_playback_claim());
     assert!(
         !app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now())
             .became_actively_playing
@@ -4572,10 +4583,10 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     // 3. Plugin `TogglePlayback` while paused claims playback; `SetPaused(true)` does not.
     let tog = run_cmd(&mut app, "cmd_togl");
     assert!(tog.claimed_playback);
-    assert!(app.holds_active_playback_claim());
+    assert!(app.playback().holds_active_playback_claim());
     let pau = run_cmd(&mut app, "cmd_paus");
     assert!(!pau.claimed_playback);
-    assert!(!app.holds_active_playback_claim());
+    assert!(!app.playback().holds_active_playback_claim());
     let _ = app.process_session_updates(
         vec![SessionEvent::Paused(false), SessionEvent::Paused(true)],
         false,
@@ -4586,10 +4597,10 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     //     unpauses in mpv and claims playback cleanly.
     let _ = app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now());
     assert!(app.yield_playback_to_sibling());
-    assert!(!app.holds_active_playback_claim());
+    assert!(!app.playback().holds_active_playback_claim());
     let tog_mid_yield = run_cmd(&mut app, "cmd_togl");
     assert!(tog_mid_yield.claimed_playback);
-    assert!(app.holds_active_playback_claim());
+    assert!(app.playback().holds_active_playback_claim());
     let _ = app.process_session_updates(
         vec![SessionEvent::Paused(true), SessionEvent::Paused(false)],
         false,
@@ -4600,7 +4611,7 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     // 4. Same-batch `[SetPaused(false), SetPaused(true)]` never claims and suppresses stale ack.
     let both = run_cmd(&mut app, "cmd_both");
     assert!(!both.claimed_playback);
-    assert!(!app.holds_active_playback_claim());
+    assert!(!app.playback().holds_active_playback_claim());
     assert!(
         !app.process_session_updates(vec![SessionEvent::Paused(false)], false, Instant::now())
             .became_actively_playing
@@ -4627,7 +4638,7 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     app.playback.session_mut().kind = Some(Kind::Photo);
     let photo_res = run_cmd(&mut app, "cmd_resm");
     assert!(!photo_res.claimed_playback);
-    assert!(!app.holds_active_playback_claim());
+    assert!(!app.playback().holds_active_playback_claim());
 
     // 6. Plugin `StopPlayback` clears any pending yield/unpause claim.
     app.playback.session_mut().kind = Some(Kind::Video);
@@ -4637,14 +4648,14 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
         app.playback.playback_claim_state(),
         crate::PlaybackClaimState::UnpausePending
     );
-    assert!(app.holds_active_playback_claim());
+    assert!(app.playback().holds_active_playback_claim());
     let stop = run_cmd(&mut app, "cmd_stop");
     assert!(!stop.claimed_playback);
     assert_eq!(
         app.playback.playback_claim_state(),
         crate::PlaybackClaimState::Active
     );
-    assert!(!app.holds_active_playback_claim());
+    assert!(!app.playback().holds_active_playback_claim());
 
     app.shutdown_plugins();
 }
@@ -4777,7 +4788,7 @@ fn sibling_clear_before_pause_receipt_survives_blur_and_window_shutdown() {
     // The worker committed, but its receipt is still queued when the peer clears.
     assert_eq!(peer.clear_progress().unwrap(), 1);
     app.refresh_shared_stores();
-    assert!(app.complete_store_flush(receipt).is_none());
+    assert!(app.catalog_mut().complete_store_flush(receipt).is_none());
     app.process_session_updates(
         vec![SessionEvent::Paused(true), SessionEvent::Position(64.5)],
         false,
@@ -4906,7 +4917,7 @@ fn cleared_progress_accepts_a_settled_seek_resume_playback_tick_or_new_media() {
     let now = Instant::now();
     app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
     app.save_current_progress_sync();
-    assert!(app.reset_progress(&uri).unwrap());
+    assert!(app.catalog_mut().reset_progress(&uri).unwrap());
     app.process_session_updates(vec![SessionEvent::Seek], false, now);
     app.save_current_progress_sync();
     assert_eq!(Store::load_from_dir(&store_dir).watched_ratio(&uri), None);
@@ -4914,15 +4925,15 @@ fn cleared_progress_accepts_a_settled_seek_resume_playback_tick_or_new_media() {
     app.save_current_progress_sync();
     assert_eq!(Store::load_from_dir(&store_dir).resume(&uri), 64.5);
 
-    assert_eq!(app.clear_progress().unwrap(), 1);
+    assert_eq!(app.catalog_mut().clear_progress().unwrap(), 1);
     app.process_session_updates(vec![SessionEvent::Paused(false)], false, now);
     app.save_current_progress_sync();
-    assert_eq!(app.clear_progress().unwrap(), 1);
+    assert_eq!(app.catalog_mut().clear_progress().unwrap(), 1);
     app.process_session_updates(vec![SessionEvent::Position(72.)], false, now);
     app.save_current_progress_sync();
     assert_eq!(Store::load_from_dir(&store_dir).resume(&uri), 72.);
 
-    assert!(app.reset_progress(&uri).unwrap());
+    assert!(app.catalog_mut().reset_progress(&uri).unwrap());
     let next = dir.join("episode-02.mp4");
     app.playback.session_mut().local_path = Some(next.clone());
     app.finish_media_open();
@@ -4939,7 +4950,7 @@ fn a_resume_and_pause_in_one_batch_restore_cleared_progress_only_after_movement(
     app.playback.session_mut().async_pause = true;
     app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
     app.save_current_progress_sync();
-    assert!(app.reset_progress(&uri).unwrap());
+    assert!(app.catalog_mut().reset_progress(&uri).unwrap());
 
     let mut brief_play = |position| {
         assert!(app.playback.toggle_pause().claimed_playback);
@@ -4960,7 +4971,7 @@ fn a_resume_and_pause_in_one_batch_restore_cleared_progress_only_after_movement(
     };
     assert!(brief_play(64.5).is_none());
     let receipt = brief_play(65.).unwrap().run();
-    assert!(app.complete_store_flush(receipt).is_none());
+    assert!(app.catalog_mut().complete_store_flush(receipt).is_none());
     assert_eq!(Store::load_from_dir(&store_dir).resume(&uri), 65.);
 }
 
@@ -5005,7 +5016,11 @@ fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_bound
         .expect("pause must schedule async StoreFlushIntent");
     let pause_receipt = pause_intent.run();
     assert!(pause_receipt.succeeded());
-    assert!(app.complete_store_flush(pause_receipt).is_none());
+    assert!(
+        app.catalog_mut()
+            .complete_store_flush(pause_receipt)
+            .is_none()
+    );
     assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 30.0);
 
     // 3. Redundant window blur immediately after pause performs 0 writes.
@@ -5036,7 +5051,11 @@ fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_bound
         .expect("window blur must schedule async StoreFlushIntent");
     let blur_receipt = blur_intent.run();
     assert!(blur_receipt.succeeded());
-    assert!(app.complete_store_flush(blur_receipt).is_none());
+    assert!(
+        app.catalog_mut()
+            .complete_store_flush(blur_receipt)
+            .is_none()
+    );
     assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 48.0);
 
     // 5. Seek flushes settled post-seek position (92.0s) without flushing stale pre-seek (55.0s).
@@ -5060,7 +5079,11 @@ fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_bound
         .expect("settled seek must schedule async StoreFlushIntent");
     let seek_receipt = seek_intent.run();
     assert!(seek_receipt.succeeded());
-    assert!(app.complete_store_flush(seek_receipt).is_none());
+    assert!(
+        app.catalog_mut()
+            .complete_store_flush(seek_receipt)
+            .is_none()
+    );
     assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 92.0);
 
     // 6. File switch / open-next flushes synchronously before replacing media.
@@ -5324,14 +5347,14 @@ fn global_memory_persists_playback_subtitles_and_photo_prefs_across_restart() {
     let (vol_out, vol_wb) = app.set_volume(62.0, now);
     assert!(vol_out.error.is_none());
     assert!(vol_wb.changed && vol_wb.deferred_save);
-    assert!(app.has_deferred_memory_save());
+    assert!(app.workbench().has_deferred_save());
     assert!(!app.workbench().settings_save_pending());
 
     let (mute_out, mute_wb) = app.toggle_mute();
     assert!(mute_out.error.is_none());
     assert!(mute_wb.changed && !mute_wb.deferred_save);
     // Immediate save also flushes pending deferred volume cleanly.
-    assert!(!app.has_deferred_memory_save());
+    assert!(!app.workbench().has_deferred_save());
     let saved_audio = Settings::load_from(&settings_file);
     assert_eq!(saved_audio.volume, Some(62.0));
     assert!(saved_audio.muted);
@@ -5383,9 +5406,13 @@ fn global_memory_persists_playback_subtitles_and_photo_prefs_across_restart() {
     app.playback_mut().session_mut().kind = Some(Kind::Photo);
     let bg_wb = app.set_photo_background(PhotoBackground::Checker).unwrap();
     assert!(bg_wb.changed);
-    assert!(app.set_photo_keep_view(true).changed);
-    assert!(app.set_slideshow_interval(SlideshowInterval::Sec10).changed);
-    assert!(app.set_slideshow_shuffle(true).changed);
+    assert!(app.workbench_mut().set_photo_keep_view(true).changed);
+    assert!(
+        app.workbench_mut()
+            .set_slideshow_interval(SlideshowInterval::Sec10)
+            .changed
+    );
+    assert!(app.workbench_mut().set_slideshow_shuffle(true).changed);
 
     // 4. Cold relaunch restores EVERY remembered dimension onto a brand-new session in exact order
     //    (`SetVolume` BEFORE `SetMute(true)` so mute is never accidentally cleared).
@@ -5490,9 +5517,11 @@ fn global_memory_multi_window_a3_syncs_baseline_without_mutating_open_sibling() 
     assert!(win_a.toggle_mute().0.error.is_none());
     win_a.playback_mut().session_mut().kind = Some(Kind::Photo);
     win_a.set_photo_background(PhotoBackground::Light).unwrap();
-    let _ = win_a.set_photo_keep_view(true);
-    let _ = win_a.set_slideshow_interval(SlideshowInterval::Sec3);
-    let _ = win_a.set_slideshow_shuffle(true);
+    let _ = win_a.workbench_mut().set_photo_keep_view(true);
+    let _ = win_a
+        .workbench_mut()
+        .set_slideshow_interval(SlideshowInterval::Sec3);
+    let _ = win_a.workbench_mut().set_slideshow_shuffle(true);
     // Deferred volume edit (keeps muted = false since volume > 0).
     let (_, vol_wb) = win_a.set_volume(45.0, now);
     assert!(vol_wb.deferred_save);
@@ -5713,9 +5742,13 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
     assert_eq!(app.settings().theme_id, "daylight");
     assert_eq!(app.settings().window_frame, WindowFrame::Frameless);
     assert_eq!(app.active_ui_locale(), UiLocale::En);
-    assert_eq!(app.keymap().scheme, KeymapScheme::Iina);
+    assert_eq!(app.workbench().keymap().scheme, KeymapScheme::Iina);
     assert_eq!(
-        app.keymap().overrides.get("play_pause").map(String::as_str),
+        app.workbench()
+            .keymap()
+            .overrides
+            .get("play_pause")
+            .map(String::as_str),
         Some("p")
     );
     assert!(app.workbench().presets().get("desk").is_some());

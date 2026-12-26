@@ -112,7 +112,11 @@ impl Origin {
         };
         Self {
             pid: ctx.pid.to_owned(),
-            owner: shell.plugins().content_owner(ctx.pid).unwrap_or_default(),
+            owner: shell
+                .plugins()
+                .window()
+                .content_owner(ctx.pid)
+                .unwrap_or_default(),
             target,
             panel: match ctx.surface {
                 WidgetSurface::Row { panel, .. } => panel.map(|(id, _)| id),
@@ -124,7 +128,7 @@ impl Origin {
 
     fn visible(&self, shell: &WindowShell) -> bool {
         if shell.has_trusted_modal()
-            || shell.plugins().content_owner(&self.pid).as_deref() != Some(&self.owner)
+            || shell.plugins().window().content_owner(&self.pid).as_deref() != Some(&self.owner)
         {
             return false;
         }
@@ -134,6 +138,7 @@ impl Origin {
             }
             | ContentTarget::Modal { modal_id: id, .. } => shell
                 .plugins()
+                .window()
                 .active_modal()
                 .is_some_and(|(pid, modal)| pid == self.pid && modal.id == *id),
             _ => {
@@ -339,7 +344,7 @@ pub(super) fn submitting(
     draft_key: &str,
     modal_id: Option<&str>,
 ) -> bool {
-    let Some(owner) = shell.plugins().content_owner(pid) else {
+    let Some(owner) = shell.plugins().window().content_owner(pid) else {
         return false;
     };
     let key = target(id, draft_key, modal_id);
@@ -371,7 +376,11 @@ pub(super) fn editor_footer(
     let shell = model.read(cx);
     let t = ThemeTokens::of(cx);
     let key = target(id, draft_key, modal_id);
-    let owner = shell.plugins().content_owner(pid).unwrap_or_default();
+    let owner = shell
+        .plugins()
+        .window()
+        .content_owner(pid)
+        .unwrap_or_default();
     let revision = shell
         .text_inputs
         .form_fields
@@ -597,7 +606,13 @@ impl WindowShell {
             keep
         });
         for receipt in self.plugins().window().take_content_results() {
-            if self.plugins().content_owner(&receipt.plugin).as_deref() != Some(&receipt.owner) {
+            if self
+                .plugins()
+                .window()
+                .content_owner(&receipt.plugin)
+                .as_deref()
+                != Some(&receipt.owner)
+            {
                 // Detaching an owner ends its timer, but cannot replace a live
                 // plugin's retry warning in the bounded result history.
                 self.plugin_ui

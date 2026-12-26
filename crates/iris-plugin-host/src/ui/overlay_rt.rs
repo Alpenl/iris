@@ -300,11 +300,10 @@ impl WindowSession {
         Some(self.client.window_id())
     }
 
-    fn source_thumbnail_access(
+    fn live_thumbnail_access(
         &self,
         plugin_id: &str,
         binding: &Arc<Binding>,
-        resource: &RemoteResource,
     ) -> Option<WindowAccess> {
         if !binding.is_live()
             || !self
@@ -315,10 +314,20 @@ impl WindowSession {
             return None;
         }
         let access = self.client.access(plugin_id).ok()?;
+        access.check(access.generation, Capability::NetHttp).ok()?;
+        Some(access)
+    }
+
+    fn source_thumbnail_access(
+        &self,
+        plugin_id: &str,
+        binding: &Arc<Binding>,
+        resource: &RemoteResource,
+    ) -> Option<WindowAccess> {
+        let access = self.live_thumbnail_access(plugin_id, binding)?;
         access
             .check(access.generation, Capability::MediaSource)
             .ok()?;
-        access.check(access.generation, Capability::NetHttp).ok()?;
         access.network.check_live().ok()?;
         if let Some(grant) = resource.origin_grant {
             access.network.confirmed_origin(grant).ok()?;
@@ -357,24 +366,12 @@ impl WindowSession {
         decode: impl FnOnce(&[u8], &mut dyn FnMut(u64) -> bool) -> Option<T> + Send + 'static,
     ) -> Result<Option<(Generation, ThumbnailReceiver<T>)>, ErrorCode> {
         crate::validation::remote(&resource)?;
-        if !binding.is_live()
-            || !self
-                .binding(plugin_id)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &binding))
-            || !self.client.is_ready(plugin_id)
-        {
-            return Ok(None);
-        }
-        let Ok(access) = self.client.access(plugin_id) else {
+        let Some(access) = self
+            .live_thumbnail_access(plugin_id, &binding)
+            .filter(|access| widget_thumbnail_authorized(&access.capabilities))
+        else {
             return Ok(None);
         };
-        if !widget_thumbnail_authorized(&access.capabilities)
-            || access
-                .check(access.generation, Capability::NetHttp)
-                .is_err()
-        {
-            return Ok(None);
-        }
         Self::spawn_thumbnail_worker(access, binding, resource, parent_cancel, decode)
     }
 

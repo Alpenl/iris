@@ -132,6 +132,7 @@ pub(super) fn render_plugin_panel_page(
         .map(|s| s.plugin_name.to_owned())
         .or_else(|| {
             m.plugins()
+                .window()
                 .sidebar_panels()
                 .into_iter()
                 .find(|(p, _)| *p == plugin_id)
@@ -465,7 +466,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
         bookmark_card(model, m, bm, glyph, t)
     });
 
-    let providers = m.plugins().source_providers();
+    let providers = m.plugins().window().source_providers();
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let single_provider = providers.len() == 1;
     let provider_buttons = providers.into_iter().map(|(pid, spec)| {
@@ -600,7 +601,7 @@ impl WindowShell {
             index,
             uri,
             self.settings().privacy_mode,
-        ) || !self.app.remove_recent(uri)
+        ) || !self.app.catalog_mut().remove_recent(uri)
         {
             return false;
         }

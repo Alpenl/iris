@@ -91,7 +91,10 @@ fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture(
     app.playback
         .remember_failed_photo(MediaUri::Local(b.clone()));
 
-    assert_eq!(app.photo_selection_uri(), Some(MediaUri::from(b.as_path())));
+    assert_eq!(
+        app.playback().photo_selection_uri(),
+        Some(MediaUri::from(b.as_path()))
+    );
     assert_eq!(app.selected_photo_index(), Some(1));
     assert_eq!(app.playback.view().current(), Some(a.as_path()));
     assert_eq!(
@@ -115,7 +118,10 @@ fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture(
     assert_eq!(app.selected_photo_index(), Some(1));
     app.playback.commit_media_open_generation();
     assert!(app.playback.failed_photo().is_none());
-    assert_eq!(app.photo_selection_uri(), Some(MediaUri::from(a.as_path())));
+    assert_eq!(
+        app.playback().photo_selection_uri(),
+        Some(MediaUri::from(a.as_path()))
+    );
     assert!(app.can_access_photo_annotations());
 }
 
@@ -676,7 +682,7 @@ fn photo_rejection_filters_the_folder_and_queue_without_removing_or_rerating_fil
                 )));
             }
         }
-        let queue = app.queue_items_snapshot();
+        let queue = app.catalog().queue_items_snapshot();
         assert_eq!(app.is_queue_active_for_current(), queued);
         let selected = PhotoFilter {
             rating: Rating::AtLeast(4),
@@ -708,7 +714,7 @@ fn photo_rejection_filters_the_folder_and_queue_without_removing_or_rerating_fil
         replay(&mut app, Redo);
         assert_eq!(app.matching_photo_count(), 1);
         assert!(app.catalog.store().annotations(&uri).unwrap().rejected);
-        assert_eq!(app.queue_items_snapshot(), queue);
+        assert_eq!(app.catalog().queue_items_snapshot(), queue);
         let disk = Store::load_from_dir(&dir.join("store"));
         assert_eq!(
             disk.annotations(&uri),
@@ -934,14 +940,14 @@ fn photo_gallery_and_export_share_local_order_and_freeze_the_selected_paths() {
         assert!(app.push_queue_item(QueueItem::new(uri, "same title", kind)));
     }
     app.set_queue_order(QueueOrder::Shuffle);
-    let before = app.queue_items_snapshot();
+    let before = app.catalog().queue_items_snapshot();
     assert_eq!(app.filtered_local_photos(), [c.clone(), a, b.clone()]);
     assert_eq!(app.matching_photo_count(), 3);
     filter(&mut app, Rating::Unrated, Color::Any);
     assert_eq!(app.filtered_local_photos(), [c, b.clone()]);
     filter(&mut app, Rating::AtLeast(5), Color::Any);
     assert!(app.filtered_local_photos().is_empty());
-    assert_eq!(before, app.queue_items_snapshot());
+    assert_eq!(before, app.catalog().queue_items_snapshot());
     assert_eq!(snapshot, [b]);
 }
 
@@ -963,7 +969,7 @@ fn photo_filter_steps_the_queue_without_consuming_it_or_falling_through_to_the_f
     filter(&mut app, Rating::Unrated, Color::Any);
     assert_eq!(app.matching_photo_count(), 2);
     assert_eq!(app.selected_photo_index(), None);
-    let before = app.queue_items_snapshot();
+    let before = app.catalog().queue_items_snapshot();
     for order in [
         QueueOrder::Sequential,
         QueueOrder::RepeatAll,
@@ -988,7 +994,7 @@ fn photo_filter_steps_the_queue_without_consuming_it_or_falling_through_to_the_f
     assert!(!app.can_step_photo(1));
     assert!(rate(&mut app, 2).advance.is_none());
     assert_eq!(app.matching_photo_count(), 0);
-    assert_eq!(app.queue_items_snapshot(), before);
+    assert_eq!(app.catalog().queue_items_snapshot(), before);
     filter(&mut app, Rating::Exact(1), Color::Any);
     assert_eq!(
         destination(app.photo_step_target(1)),

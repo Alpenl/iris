@@ -136,7 +136,7 @@ impl WindowManager {
             .collect();
         for sibling in siblings {
             sibling.update(cx, |shell, cx| {
-                shell.app.observe_recent_clear();
+                shell.app.catalog_mut().observe_recent_clear();
                 shell.clear_history_previews(cx);
                 shell.notify_ui(cx);
             });
@@ -269,7 +269,7 @@ impl WindowManager {
             .iter()
             .find(|w| w.id == source_id)
             .and_then(|w| w.shell.upgrade())
-            .map(|e| e.read(cx).app.export_plugin_github_mirror());
+            .map(|e| e.read(cx).plugins().export_github_mirror());
         let Some(mirror) = mirror else {
             return;
         };
@@ -279,7 +279,7 @@ impl WindowManager {
             }
             if let Some(shell) = win.shell.upgrade() {
                 shell.update(cx, |shell, cx| {
-                    if shell.app.apply_plugin_github_mirror(&mirror) {
+                    if shell.app.plugins_mut().apply_github_mirror(&mirror) {
                         shell.schedule_next_dependency(cx);
                         if shell.overlays.settings_open {
                             shell.notify_ui(cx);
@@ -382,7 +382,10 @@ impl WindowManager {
         cx.global_mut::<Self>().plugin_updater_target = Some(mru_id);
         if let Some(shell) = windows[0].shell.upgrade() {
             shell.update(cx, |shell, cx| {
-                let (started_plg, _) = shell.app.check_github_plugin_updates(false, None, now);
+                let (started_plg, _) = shell
+                    .app
+                    .plugins_mut()
+                    .check_github_updates(false, None, now);
                 if started_plg && shell.overlays.settings_open {
                     shell.notify_ui(cx);
                 }
@@ -641,7 +644,7 @@ impl WindowManager {
                 .iter()
                 .find(|w| w.id == id)
                 .and_then(|w| w.shell.upgrade())
-                .is_some_and(|shell| shell.read(cx).app.holds_active_playback_claim())
+                .is_some_and(|shell| shell.read(cx).playback().holds_active_playback_claim())
         });
         if let Some(winner_id) = winner {
             Self::claim_active_playback(winner_id, cx);
@@ -666,10 +669,10 @@ impl WindowManager {
             .find(|w| w.id == active_window_id)
             .and_then(|w| w.shell.upgrade())
             .map(|shell| {
-                let app = &shell.read(cx).app;
+                let shell = shell.read(cx);
                 (
-                    app.holds_active_playback_claim(),
-                    app.settings().simultaneous_playback,
+                    shell.playback().holds_active_playback_claim(),
+                    shell.settings().simultaneous_playback,
                 )
             })
             .unwrap_or((false, false));
@@ -714,12 +717,12 @@ impl WindowManager {
         for w in &windows {
             if let Some(shell) = w.shell.upgrade() {
                 let m = shell.read(cx);
-                let np = m.app.current_now_playing_snapshot();
                 let view = m.playback_view();
+                let np = iris_app::compute_now_playing(view);
                 let loaded = view.is_loaded();
                 let st = view.state().clone();
                 let has_media = np.is_some();
-                let playing = has_media && m.app.holds_active_playback_claim();
+                let playing = has_media && m.playback().holds_active_playback_claim();
                 candidates.push((w.id, has_media, playing));
                 snapshots.push((w.id, np, loaded, st));
             }

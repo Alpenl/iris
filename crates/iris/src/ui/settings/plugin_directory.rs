@@ -218,7 +218,7 @@ fn render_directory_filter_row(
                 t,
             )
             .on_click(model_listener(model, |this, _, _, cx| {
-                this.app.set_plugin_directory_category(None);
+                this.app.plugins_mut().set_plugin_directory_category(None);
                 this.notify_ui(cx);
             })),
         )
@@ -230,7 +230,9 @@ fn render_directory_filter_row(
                 t,
             )
             .on_click(model_listener(model, move |this, _, _, cx| {
-                this.app.set_plugin_directory_category(Some(kind));
+                this.app
+                    .plugins_mut()
+                    .set_plugin_directory_category(Some(kind));
                 this.notify_ui(cx);
             }))
         }))

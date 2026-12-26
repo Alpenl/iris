@@ -192,7 +192,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if let Native(mode) = id {
-            self.app.set_sidebar_mode(mode);
+            self.app.catalog_mut().set_sidebar_mode(mode);
         } else if let Mounted(mount) = id
             && !self.panels.mounts.contains_key(&mount)
         {
@@ -574,7 +574,7 @@ fn detached_content(
                             {
                                 return;
                             }
-                            s.app.set_sidebar_mode(mode);
+                            s.app.catalog_mut().set_sidebar_mode(mode);
                             s.catalog_ui.sidebar_kb_active = true;
                             if s.handle_sidebar_workspace_key(&e.keystroke.key, w, cx) {
                                 cx.stop_propagation();

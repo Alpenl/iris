@@ -61,7 +61,7 @@ fn app_menu_layout(m: &WindowShell) -> Vec<Option<AppMenuAction>> {
             Some(AppMenuAction::Dispatch("relaunch_normal_mode")),
         ]);
     } else {
-        let workbenches = m.app.workbenches();
+        let workbenches = m.plugins().window().workbenches();
         let active_workbench = m.app.active_custom_workbench().is_some();
         if !workbenches.is_empty() || active_workbench {
             items.push(None);

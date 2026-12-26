@@ -21,7 +21,7 @@ pub(super) fn ensure_fixed(
 ) -> Option<u64> {
     let pid = &ctx.rctx.plugin_id;
     let shell = ctx.model.read(cx);
-    if let Some(v) = shell.app.catalog_visits().fixed_visit(pid, src) {
+    if let Some(v) = shell.plugins().catalog_visits.fixed_visit(pid, src) {
         return Some(v.visit_id);
     }
     let installation = shell.plugins().plugin_identity(pid)?.0.to_owned();
@@ -43,14 +43,14 @@ pub(super) fn ensure_fixed(
                 .active_custom_workbench()
                 .is_none_or(|wb| pages.read(wb, |_| ()).is_none())
                 || shell
-                    .app
-                    .catalog_visits()
+                    .plugins()
+                    .catalog_visits
                     .fixed_visit(&spec.plugin_id, &src)
                     .is_some()
             {
                 return;
             }
-            let vid = shell.app.catalog_visits_mut().open_fixed(spec, src);
+            let vid = shell.app.plugins_mut().catalog_visits.open_fixed(spec, src);
             shell.browse_workbench_visit(vid, None, cx);
         });
     });
@@ -63,7 +63,7 @@ pub(super) fn source_item(
     cx: &mut Context<IrisWindow>,
 ) -> Option<ItemBindContext> {
     let id = ensure_fixed(ctx, src, cx)?;
-    let v = ctx.model.read(cx).app.catalog_visits().visit(id)?;
+    let v = ctx.model.read(cx).plugins().catalog_visits.visit(id)?;
     Some(ItemBindContext {
         item_name: v.tab_label.clone(),
         source_plugin_id: Some(v.plugin_id.clone()),
@@ -95,12 +95,22 @@ fn change_page(
         return;
     }
     let id = if let Some(old) = page.visit_id {
-        shell.app.catalog_visits_mut().open_refinement(old, spec)
+        shell
+            .app
+            .plugins_mut()
+            .catalog_visits
+            .open_refinement(old, spec)
     } else {
-        shell.app.catalog_visits_mut().open_visit(spec)
+        shell.app.plugins_mut().catalog_visits.open_visit(spec)
     };
     let selected = folder.as_ref().map(|e| e.key.clone());
-    shell.app.catalog_visits_mut().visit_mut(id).unwrap().folder = folder;
+    shell
+        .app
+        .plugins_mut()
+        .catalog_visits
+        .visit_mut(id)
+        .unwrap()
+        .folder = folder;
     if let Some(dest) = dest {
         shell.navigate_workbench_to(pages, dest, Some(id), selected, window, cx);
     } else if let Some(wb) = shell.app.active_custom_workbench_mut() {
@@ -117,7 +127,7 @@ fn change_page(
                 })
             }) == Some(true)
         {
-            shell.app.catalog_visits_mut().close_visit(old);
+            shell.app.plugins_mut().catalog_visits.close_visit(old);
         }
     }
     shell.browse_workbench_visit(id, None, cx);
@@ -141,7 +151,7 @@ pub(super) fn render(
     };
     let shell = model.read(cx);
     let visit = match fixed {
-        Some(id) => id.and_then(|id| shell.app.catalog_visits().visit(id)),
+        Some(id) => id.and_then(|id| shell.plugins().catalog_visits.visit(id)),
         None => pages.visit(shell),
     };
     let Some(v) = visit else {
@@ -177,7 +187,7 @@ pub(super) fn render(
                 move |shell: &mut WindowShell,
                       window: &mut Window,
                       cx: &mut Context<WindowShell>| {
-                    let Some(v) = shell.app.catalog_visits().visit(id) else {
+                    let Some(v) = shell.plugins().catalog_visits.visit(id) else {
                         return;
                     };
                     let mut spec = v.request();
@@ -421,13 +431,13 @@ fn episodes(
     let shell = model.read(cx);
     let t = ctx.rctx.tokens;
     let loc = shell.ui_locale();
-    let v = shell.app.catalog_visits().visit(id).unwrap();
+    let v = shell.plugins().catalog_visits.visit(id).unwrap();
     if let Some(cursor) = v.episode_page_cursor().map(String::from) {
         let weak = model.downgrade();
         cx.defer(move |cx| {
             let _ = weak.update(cx, |s, cx| {
-                if s.app
-                    .catalog_visits()
+                if s.plugins()
+                    .catalog_visits
                     .visit(id)
                     .and_then(|v| v.episode_page_cursor())
                     == Some(&cursor)
@@ -438,7 +448,7 @@ fn episodes(
         });
     }
     let shell = model.read(cx);
-    let v = shell.app.catalog_visits().visit(id).unwrap();
+    let v = shell.plugins().catalog_visits.visit(id).unwrap();
     let current = shell
         .plugins()
         .active_stream_meta()
@@ -524,7 +534,7 @@ fn episodes(
                 cx,
                 move |index, shell, _, cx| {
                     if target_page.visit(shell).is_some_and(|v| v.visit_id == id)
-                        && let Some(v) = shell.app.catalog_visits_mut().visit_mut(id)
+                        && let Some(v) = shell.app.plugins_mut().catalog_visits.visit_mut(id)
                     {
                         v.episode_segment = Some(groups[index]);
                         v.jump = None;
@@ -560,7 +570,12 @@ fn episodes(
                     };
                     let item = catalog_item(v, row);
                     let play = v.jump == Some(n);
-                    let v = shell.app.catalog_visits_mut().visit_mut(id).unwrap();
+                    let v = shell
+                        .app
+                        .plugins_mut()
+                        .catalog_visits
+                        .visit_mut(id)
+                        .unwrap();
                     v.episode_segment = Some((n - 1) / 100);
                     v.jump = Some(n);
                     if play {
@@ -624,7 +639,7 @@ fn episodes(
             cx,
             move |index, shell, _, cx| {
                 if target_page.visit(shell).is_some_and(|v| v.visit_id == id)
-                    && let Some(v) = shell.app.catalog_visits_mut().visit_mut(id)
+                    && let Some(v) = shell.app.plugins_mut().catalog_visits.visit_mut(id)
                 {
                     v.episode_segment = Some(index as u32);
                     v.jump = None;
@@ -672,7 +687,7 @@ fn episodes(
                     {
                         return;
                     }
-                    if let Some(v) = shell.app.catalog_visits_mut().visit_mut(id) {
+                    if let Some(v) = shell.app.plugins_mut().catalog_visits.visit_mut(id) {
                         v.episode_segment = None;
                         v.jump = None;
                     }

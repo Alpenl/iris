@@ -259,12 +259,16 @@ impl WindowShell {
                     self.is_active_plugin_modal_inline() && self.overlays.has_menu_or_modal();
                 !self.has_trusted_modal()
                     && !blocked_by_overlay
-                    && self.plugins().active_modal().is_some_and(|(pid, modal)| {
-                        self.text_inputs.is_current_modal(pid, modal)
-                            && self
-                                .text_inputs
-                                .modal_has_visible_input_key(pid, modal, key)
-                    })
+                    && self
+                        .plugins()
+                        .window()
+                        .active_modal()
+                        .is_some_and(|(pid, modal)| {
+                            self.text_inputs.is_current_modal(pid, modal)
+                                && self
+                                    .text_inputs
+                                    .modal_has_visible_input_key(pid, modal, key)
+                        })
             }
             FormKeyScope::SidebarPlugin {
                 plugin_id,
@@ -329,7 +333,7 @@ impl WindowShell {
                         .app
                         .active_custom_workbench()
                         .is_some_and(|wb| wb.workbench_instance_id.0 == instance)
-                    && self.app.catalog_visits().visit(visit).is_some()
+                    && self.plugins().catalog_visits.visit(visit).is_some()
             }
             FormKeyScope::Other(_) => false,
         }
@@ -496,7 +500,8 @@ impl WindowShell {
                 if let Some(area) = click.area {
                     if let Some((pid, owner)) = &area.owner {
                         if owner.is_empty()
-                            || self.plugins().content_owner(pid).as_deref() != Some(owner.as_str())
+                            || self.plugins().window().content_owner(pid).as_deref()
+                                != Some(owner.as_str())
                         {
                             return;
                         }

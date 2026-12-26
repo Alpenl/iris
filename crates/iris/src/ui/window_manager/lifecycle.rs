@@ -1248,7 +1248,7 @@ impl WindowManager {
                     .and_then(|w| w.shell.upgrade())
             })
             .flatten();
-        let gh_mirror = initial_gh_mirror.map(|e| e.read(cx).app.export_plugin_github_mirror());
+        let gh_mirror = initial_gh_mirror.map(|e| e.read(cx).plugins().export_github_mirror());
 
         // Session creation and GPUI's window creation both yield. Snapshot
         // geometry here, but inherit preferences only when registering the
@@ -1307,7 +1307,7 @@ impl WindowManager {
                 }
                 let _ = m.app.mirror_updater_state(current_updater_state);
                 if let Some(mirror) = gh_mirror {
-                    let _ = m.app.apply_plugin_github_mirror(&mirror);
+                    let _ = m.app.plugins_mut().apply_github_mirror(&mirror);
                 }
                 m.notify_ui(cx);
             });

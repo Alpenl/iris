@@ -18,8 +18,56 @@ use std::{
 };
 
 const MAX_DURATION: u64 = 30_000;
-const REF_VIEWPORT_W: f32 = 960.0;
-const REF_VIEWPORT_H: f32 = 540.0;
+pub(crate) const REF_VIEWPORT_W: f32 = 960.0;
+pub(crate) const REF_VIEWPORT_H: f32 = 540.0;
+
+pub(crate) fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn estimate_text_px_width(text: &str, font_size: f32) -> f32 {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                font_size * 0.6
+            } else {
+                font_size
+            }
+        })
+        .sum()
+}
+
+pub(crate) fn align_box_x(x: f32, w_n: f32, align: iris_api::TextAlign) -> (f32, f32) {
+    match align {
+        iris_api::TextAlign::Left => (x, clamp01(x + w_n)),
+        iris_api::TextAlign::Right => (clamp01(x - w_n), x),
+        iris_api::TextAlign::Center => (clamp01(x - w_n * 0.5), clamp01(x + w_n * 0.5)),
+    }
+}
+
+fn cue_layout_group(layout: &CueLayout) -> Option<usize> {
+    match layout {
+        CueLayout::Scroll => Some(0),
+        CueLayout::Top => Some(1),
+        CueLayout::Bottom => Some(2),
+        CueLayout::Positioned { .. } => None,
+    }
+}
+
+fn pick_least_used_row(rows: &mut [(usize, u64); 12], start: u64) -> usize {
+    let (idx, (count, newest)) = rows
+        .iter_mut()
+        .enumerate()
+        .min_by_key(|(_, usage)| **usage)
+        .expect("nonempty rows");
+    *count += 1;
+    *newest = (*newest).max(start);
+    idx
+}
 
 /// Zero-copy reference-counted UTF-8 string slice shared across active [`PaintCue`] frames.
 pub type SharedStr = Arc<str>;
@@ -334,12 +382,7 @@ impl OverlayBank {
                     if active.len() >= 256 {
                         break;
                     }
-                    let group = match cue.value.layout {
-                        CueLayout::Scroll => Some(0),
-                        CueLayout::Top => Some(1),
-                        CueLayout::Bottom => Some(2),
-                        CueLayout::Positioned { .. } => None,
-                    };
+                    let group = cue_layout_group(&cue.value.layout);
                     if let (Some(g), Some(r)) = (group, cue.row) {
                         let (count, newest) = &mut rows[g][r.min(11)];
                         *count += 1;
@@ -356,19 +399,9 @@ impl OverlayBank {
                 let dur = cue.value.duration_ms.0.max(1);
                 let progress = ((ts - start) as f32 / dur as f32).clamp(0.0, 1.0);
                 let y_anchor = group.map_or(0.0, |g| {
-                    let row = cue.row.map_or_else(
-                        || {
-                            let (idx, (count, newest)) = rows[g]
-                                .iter_mut()
-                                .enumerate()
-                                .min_by_key(|(_, usage)| **usage)
-                                .expect("nonempty rows");
-                            *count += 1;
-                            *newest = (*newest).max(start);
-                            idx
-                        },
-                        |r| r.min(11),
-                    );
+                    let row = cue
+                        .row
+                        .map_or_else(|| pick_least_used_row(&mut rows[g], start), |r| r.min(11));
                     0.05 + row as f32 * 0.07
                 });
                 if matches!(cue.value.content, CueContent::Text { .. })
@@ -459,12 +492,7 @@ impl OverlayBank {
                     continue;
                 }
                 owner_count += 1;
-                let group = match cue.value.layout {
-                    CueLayout::Scroll => Some(0),
-                    CueLayout::Top => Some(1),
-                    CueLayout::Bottom => Some(2),
-                    CueLayout::Positioned { .. } => None,
-                };
+                let group = cue_layout_group(&cue.value.layout);
                 if let (Some(group), Some(row)) = (group, cue.row) {
                     let (count, newest) = &mut rows[group][row];
                     *count += 1;
@@ -481,14 +509,7 @@ impl OverlayBank {
         for (owner, name, cue, group) in selected {
             let y = group.map_or(0., |group| {
                 let row = cue.row.get_or_insert_with(|| {
-                    let (index, (count, newest)) = rows[group]
-                        .iter_mut()
-                        .enumerate()
-                        .min_by_key(|(_, usage)| **usage)
-                        .expect("nonempty rows");
-                    *count += 1;
-                    *newest = (*newest).max(cue.value.start_ms.0);
-                    index
+                    pick_least_used_row(&mut rows[group], cue.value.start_ms.0)
                 });
                 0.05 + *row as f32 * 0.07
             });
@@ -538,32 +559,26 @@ fn window(revision: Id, position: u64) -> OverlayWindow {
         end_ms: WireU64(position.saturating_add(120_000)),
     }
 }
-fn is_block_fill_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{2580}'..='\u{259F}' | '\u{25A0}'..='\u{25A9}' | '\u{2B1B}'..='\u{2B1C}'
-    )
+fn has_dense_block_fill(text: &str) -> bool {
+    let (mut non_ws, mut blocks) = (0usize, 0usize);
+    for ch in text.chars() {
+        if !ch.is_whitespace() {
+            non_ws += 1;
+            if matches!(
+                ch,
+                '\u{2580}'..='\u{259F}' | '\u{25A0}'..='\u{25A9}' | '\u{2B1B}'..='\u{2B1C}'
+            ) {
+                blocks += 1;
+            }
+        }
+    }
+    non_ws > 0 && blocks * 2 >= non_ws
 }
 fn cue_can_contribute_opaque_cover(cue: &TimedCue) -> bool {
     match &cue.content {
         CueContent::Vector { nodes } => !nodes.is_empty(),
         CueContent::Text { text, size, bg, .. } => {
-            if text.is_empty() {
-                return false;
-            }
-            if bg.is_some() || *size >= 72 {
-                return true;
-            }
-            let (mut non_ws, mut blocks) = (0usize, 0usize);
-            for ch in text.chars() {
-                if !ch.is_whitespace() {
-                    non_ws += 1;
-                    if is_block_fill_char(ch) {
-                        blocks += 1;
-                    }
-                }
-            }
-            non_ws > 0 && blocks * 2 >= non_ws
+            !text.is_empty() && (bg.is_some() || *size >= 72 || has_dense_block_fill(text))
         }
     }
 }
@@ -586,44 +601,21 @@ fn synthesize_cue_text_box(
     if text.is_empty() {
         return None;
     }
-    let op = opacity
-        .filter(|v| v.is_finite())
-        .map_or(1.0, |v| v.clamp(0.0, 1.0));
+    let op = opacity.map_or(1.0, clamp01);
     if op <= 0.0 {
         return None;
     }
     let (fill_color, fill_opacity) = if let Some(bg_col) = bg {
         (bg_col.clone(), op)
+    } else if has_dense_block_fill(text) {
+        (color.clone(), op * 0.92)
+    } else if *size >= 72 {
+        (color.clone(), op * 0.35)
     } else {
-        let (mut non_ws, mut blocks) = (0usize, 0usize);
-        for ch in text.chars() {
-            if !ch.is_whitespace() {
-                non_ws += 1;
-                if is_block_fill_char(ch) {
-                    blocks += 1;
-                }
-            }
-        }
-        if non_ws > 0 && blocks * 2 >= non_ws {
-            (color.clone(), op * 0.92)
-        } else if *size >= 72 {
-            (color.clone(), op * 0.35)
-        } else {
-            return None;
-        }
+        return None;
     };
     let sz = f32::from((*size).clamp(8, 160));
-    let width_px: f32 = text
-        .chars()
-        .map(|ch| {
-            if matches!(ch, '\r' | '\n') || ch.is_ascii() {
-                sz * 0.6
-            } else {
-                sz
-            }
-        })
-        .sum();
-    let w_n = (width_px / REF_VIEWPORT_W).clamp(0.0, 2.0);
+    let w_n = (estimate_text_px_width(text, sz) / REF_VIEWPORT_W).clamp(0.0, 2.0);
     let h_n = ((sz * 1.35) / REF_VIEWPORT_H).clamp(0.0, 1.0);
     let (left_n, top_n) = match cue.layout {
         CueLayout::Scroll => ((1.0 - progress) - w_n * progress, y_anchor),
@@ -631,14 +623,9 @@ fn synthesize_cue_text_box(
         CueLayout::Bottom => (0.5 - w_n * 0.5, 1.0 - y_anchor),
         CueLayout::Positioned { x, y } => (x - w_n * 0.5, y),
     };
-    let x0 = left_n.clamp(0.0, 1.0);
-    let x1 = (left_n + w_n).clamp(0.0, 1.0);
-    let y0 = top_n.clamp(0.0, 1.0);
-    let y1 = (top_n + h_n).clamp(0.0, 1.0);
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    Some(iris_api::OverlayNode::Box {
+    let (x0, x1) = (left_n.clamp(0.0, 1.0), (left_n + w_n).clamp(0.0, 1.0));
+    let (y0, y1) = (top_n.clamp(0.0, 1.0), (top_n + h_n).clamp(0.0, 1.0));
+    (x1 > x0 && y1 > y0).then_some(iris_api::OverlayNode::Box {
         x: x0,
         y: y0,
         w: x1 - x0,
@@ -650,30 +637,32 @@ fn synthesize_cue_text_box(
         opacity: fill_opacity,
     })
 }
-fn estimate_overlay_node_bytes(node: &iris_api::OverlayNode) -> usize {
-    use iris_api::OverlayNode;
-    let color = |c: &iris_api::Color| match c {
+fn color_wire_bytes(c: &iris_api::Color) -> usize {
+    match c {
         iris_api::Color::Hex(s) => s.len() + 2,
         _ => 10,
-    };
-    let opt_color = |c: &Option<iris_api::Color>| c.as_ref().map_or(4, color);
+    }
+}
+fn estimate_overlay_node_bytes(node: &iris_api::OverlayNode) -> usize {
+    use iris_api::OverlayNode;
+    let opt_color = |c: &Option<iris_api::Color>| c.as_ref().map_or(4, color_wire_bytes);
     match node {
         OverlayNode::Box { fill, border, .. } => 128 + opt_color(fill) + opt_color(border),
-        OverlayNode::Line { color: c, .. } => 112 + color(c),
-        OverlayNode::Grid { color: c, .. } => 72 + color(c),
-        OverlayNode::Crosshair { color: c, .. } => 96 + color(c),
+        OverlayNode::Line { color: c, .. } => 112 + color_wire_bytes(c),
+        OverlayNode::Grid { color: c, .. } => 72 + color_wire_bytes(c),
+        OverlayNode::Crosshair { color: c, .. } => 96 + color_wire_bytes(c),
         OverlayNode::Text {
             text, color: c, bg, ..
-        } => 128 + text.len() + color(c) + opt_color(bg),
+        } => 128 + text.len() + color_wire_bytes(c) + opt_color(bg),
         OverlayNode::Bars {
             values, color: c, ..
-        } => 96 + color(c) + values.len().saturating_mul(12),
+        } => 96 + color_wire_bytes(c) + values.len().saturating_mul(12),
         OverlayNode::Polyline {
             points,
             color: c,
             fill,
             ..
-        } => 96 + color(c) + opt_color(fill) + points.len().saturating_mul(16),
+        } => 96 + color_wire_bytes(c) + opt_color(fill) + points.len().saturating_mul(16),
         OverlayNode::Circle { fill, border, .. } => 112 + opt_color(fill) + opt_color(border),
         OverlayNode::Button {
             id,
@@ -691,20 +680,10 @@ fn estimate_cue_bytes(cue: &TimedCue) -> Result<u64, ErrorCode> {
         CueLayout::Positioned { .. } => 56,
     };
     let content_bytes: usize = match &cue.content {
-        CueContent::Text { text, color, .. } => {
-            let color_len = match color {
-                iris_api::Color::Hex(s) => s.len() + 2,
-                _ => 10,
-            };
-            72 + text.len() + color_len
-        }
-        CueContent::Vector { nodes } => {
-            let mut sum = 32usize;
-            for node in nodes {
-                sum = sum.saturating_add(estimate_overlay_node_bytes(node));
-            }
-            sum
-        }
+        CueContent::Text { text, color, .. } => 72 + text.len() + color_wire_bytes(color),
+        CueContent::Vector { nodes } => nodes.iter().fold(32usize, |sum, node| {
+            sum.saturating_add(estimate_overlay_node_bytes(node))
+        }),
     };
     let total = base
         .saturating_add(layout_bytes)

@@ -283,6 +283,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     wait_until("guest received browse request_id", || {
         let _ = rig.poll(Instant::now());
         rig.plugins
+            .window()
             .status_badges()
             .iter()
             .any(|(_, b)| b.text == "browse_seen")
@@ -314,6 +315,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     wait_until("late page reply flushed through FIFO actor", || {
         let _ = rig.poll(Instant::now());
         rig.plugins
+            .window()
             .status_badges()
             .iter()
             .any(|(_, b)| b.text == "late_flushed")
@@ -858,6 +860,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         !rig.plugins.has_host_consent()
             && rig
                 .plugins
+                .window()
                 .active_modal()
                 .is_some_and(|(p, m)| p == "demo.playlist" && m.id == "origin_ack")
     });

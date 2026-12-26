@@ -53,13 +53,14 @@ fn activation_after_a_paused_seek_seeds_the_confirmed_position() {
     );
     rig.player.state.time_pos = 5.291667;
     rig.ctrl.notify_seek_advanced();
-    assert!(!rig.ctrl.is_ready(pid));
+    assert!(!rig.ctrl.window().is_ready(pid));
     rig.ctrl
         .activate_plugin(pid, &rig.player, &rig.store)
         .unwrap();
     wait_until("WindowOpened includes the new paused position", || {
         rig.poll(Instant::now());
         rig.ctrl
+            .window()
             .media_sources()
             .iter()
             .any(|(id, _, s)| *id == pid && s.id == "confirmed")
@@ -376,7 +377,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
     rig.install_zip("demo.race", &zip);
     wait_until("source ready", || {
         let _ = rig.poll(Instant::now());
-        !rig.ctrl.media_sources().is_empty()
+        !rig.ctrl.window().media_sources().is_empty()
     });
 
     let t0 = Instant::now();
@@ -408,6 +409,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
     wait_until("browse #1 request ID saved", || {
         let _ = rig.poll(t0);
         rig.ctrl
+            .window()
             .media_sources()
             .iter()
             .any(|(_, _, source)| source.name == "Browse One Saved")
@@ -1048,7 +1050,7 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
 
     let mut rig = AppRig::new("resolve-entry-lazy-wake");
     rig.install_zip_dormant("demo.lazy_src", &zip);
-    assert!(!rig.ctrl.is_ready("demo.lazy_src"));
+    assert!(!rig.ctrl.window().is_ready("demo.lazy_src"));
 
     // 1. Rejected resolve_entry (empty entry_id / unknown plugin) must emit MediaLoadCancelled.
     let bad_empty = rig.ctrl.resolve_entry(
@@ -1125,7 +1127,7 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
 
     wait_until("dormant source wakes and dispatches ResolveEntry", || {
         let _ = rig.poll(Instant::now());
-        rig.ctrl.is_ready("demo.lazy_src") && rig.ctrl.pending_intents().is_empty()
+        rig.ctrl.window().is_ready("demo.lazy_src") && rig.ctrl.pending_intents().is_empty()
     });
 }
 
@@ -1623,8 +1625,8 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
         let _ = rig.poll(Instant::now());
         // The hub can become ready just after poll. Widget lookups also
         // require this window's catalog to have observed Ready.
-        rig.ctrl.is_ready("demo.thumb")
-            && rig.ctrl.is_synced("demo.thumb")
+        rig.ctrl.window().is_ready("demo.thumb")
+            && rig.ctrl.window().is_synced("demo.thumb")
             && rig
                 .ctrl
                 .list()
@@ -1819,7 +1821,8 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
                 },
                 Instant::now(),
             );
-            !ctrl.media_sources().is_empty() && !ctrl.source_summaries().is_empty()
+            !ctrl.window().media_sources().is_empty()
+                && !ctrl.window().source_summaries().is_empty()
         });
         ctrl.shutdown();
     }
@@ -1847,12 +1850,13 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
             .list()
             .iter()
             .any(|p| p.id == "demo.dav_dormant" && p.status == PluginStatus::Dormant)
-            && !ctrl2.source_summaries().is_empty()
+            && !ctrl2.window().source_summaries().is_empty()
     });
 
     assert_eq!(ctrl2.telemetry().wasm_instantiations, 0);
     assert!(
         ctrl2
+            .window()
             .media_sources()
             .iter()
             .all(|(pid, _, _)| *pid != "demo.dav_dormant"),
@@ -1962,12 +1966,14 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
             Instant::now(),
         );
         ctrl2
+            .window()
             .media_sources()
             .iter()
             .all(|(pid, _, _)| *pid != "demo.dav_dormant")
     });
     assert!(
         ctrl2
+            .window()
             .source_summaries()
             .iter()
             .any(|(pid, _, entries)| *pid == "demo.dav_dormant" && !entries.is_empty()),
@@ -2162,6 +2168,7 @@ fn paused_seek_updates_window_snapshot_for_newly_activated_plugin() {
     wait_until("newly activated plugin observed post-seek snapshot", || {
         rig.poll(Instant::now());
         rig.ctrl
+            .window()
             .status_badges()
             .into_iter()
             .any(|(owner, item)| owner == pid && item.text == "matched-15.5")

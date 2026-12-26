@@ -361,7 +361,7 @@ pub(super) fn render_pages(
                 })
             })
             .unwrap_or_else(|| (start.to_owned(), false, false));
-        let visits = m.app.catalog_visits();
+        let visits = &m.plugins().catalog_visits;
         let active_vid = target.visit(m).map(|v| v.visit_id);
         let tabs: Vec<(u64, String, bool)> = visits
             .ordered_visits()
@@ -645,8 +645,8 @@ pub(super) fn render_flow_button(
                 .is_none(),
             ViewAction::EntryActions => shell.entry_menu(&rctx.page_target(), item).is_none(),
             ViewAction::TranslateTrack => {
-                shell.app.subtitle_translators().is_empty()
-                    || shell.app.readable_subtitle_tracks().is_empty()
+                shell.plugins().window().subtitle_translators().is_empty()
+                    || shell.playback().readable_subtitle_tracks().is_empty()
             }
             ViewAction::NavigateBack => !shell
                 .app
@@ -740,8 +740,8 @@ pub(super) fn render_flow_button(
             .as_ref()
             .and_then(|(id, key)| {
                 shell
-                    .app
-                    .catalog_visits()
+                    .plugins()
+                    .catalog_visits
                     .visit(*id)?
                     .find_entry(key)?
                     .entry

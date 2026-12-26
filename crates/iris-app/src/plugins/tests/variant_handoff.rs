@@ -86,7 +86,7 @@ fn variant_handoff_inherits_pause_resume_and_sibling_yield_in_either_ack_order()
             complete_open(&mut app);
             assert_eq!(app.playback.session().state.paused, pause);
             assert_eq!(app.should_claim_playback_after_open(), !pause);
-            assert_eq!(app.holds_active_playback_claim(), !pause);
+            assert_eq!(app.playback().holds_active_playback_claim(), !pause);
         }
     }
     app.shutdown_plugins();
@@ -124,7 +124,7 @@ fn only_the_last_pause_receipt_can_release_a_handoff_claim() {
             if paused {
                 assert!(!report.became_actively_playing);
             }
-            assert_eq!(app.holds_active_playback_claim(), !paused);
+            assert_eq!(app.playback().holds_active_playback_claim(), !paused);
             assert_eq!(app.playback.session().state.pause_receipt, Some(last));
         }
         complete_open(&mut app);
@@ -138,7 +138,7 @@ fn only_the_last_pause_receipt_can_release_a_handoff_claim() {
             false,
             now,
         );
-        assert_eq!(app.holds_active_playback_claim(), !paused);
+        assert_eq!(app.playback().holds_active_playback_claim(), !paused);
     }
     app.shutdown_plugins();
 }
@@ -178,7 +178,7 @@ fn pause_ack_handles_coalesced_properties_rejection_failure_and_overflow() {
     app.playback.session_mut().fail_execute = Some(PlayerActionError::NotSeekable);
     assert!(app.playback.toggle_pause().error.is_some());
     assert_eq!(app.playback.session().state.pause_receipt, Some(pause));
-    assert!(!app.holds_active_playback_claim());
+    assert!(!app.playback().holds_active_playback_claim());
     app.process_session_updates(
         vec![SessionEvent::CommandReply {
             id: pause,
@@ -187,7 +187,7 @@ fn pause_ack_handles_coalesced_properties_rejection_failure_and_overflow() {
         false,
         now,
     );
-    assert!(app.holds_active_playback_claim());
+    assert!(app.playback().holds_active_playback_claim());
     app.playback.session_mut().fail_execute = None;
     toggle(&mut app);
     app.process_session_updates(vec![SessionEvent::QueueOverflow], false, now);
@@ -570,6 +570,7 @@ fn removing_the_resolved_child_source_retires_opening_playing_and_retrying_strea
             !app.plugins.has_pending_resolve()
                 && app
                     .plugins
+                    .window()
                     .media_sources()
                     .iter()
                     .map(|(_, _, s)| s.id.as_str())
