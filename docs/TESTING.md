@@ -7,7 +7,8 @@
 ```sh
 python3 -B scripts/build-example-plugins.py
 python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/catalog-acceptance --screenshots
-python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/catalog-advance --screenshots --advance --locale zh-hans --width 824
+python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/catalog-advance --screenshots --advance workbench --locale zh-hans --width 824
+python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/sidebar-advance --screenshots --advance sidebar --locale zh-hans --width 824
 ```
 
 Windows 将二进制路径改为对应的 iris.exe，并让配套的 mpv DLL 可用。每组独立启动。通过真实输入打开工作台，搜索 1，点海报进入详情，尝试缺失的 57，输入 398，首次回车仍在选集页，第二次回车播放。暂停后返回，选择第二季，检查媒体仍处于已加载状态，再跳到 1000 播放，后退两次回到搜索结果。结果保存在 results.json，截图供核对文字和选中状态。
@@ -17,7 +18,9 @@ Windows 将二进制路径改为对应的 iris.exe，并让配套的 mpv DLL 可
 | macOS Apple 芯片 | 3 / 3 | 3 / 3 | 9 / 9 通过（首次表盘悬停超时，单独及整套复测均通过） |
 | Windows 10 x64 | 3 / 3 | 3 / 3 | 9 / 9 通过（一次表盘方向键计数不符，单项三次及整套复测通过） |
 
-另测了第 3–7 季的 1、30、31、100 和 101 集目录，均可选集播放。0 和 399 提示缺集，空输入和字母不触发播放。开启播完下一集时，两端原先均在第 100 集结束后暂停。为不可变的示例目录声明修订，并让号码格在有修订时使用已有的整组播放。两端用 --advance 在第 7 季从 100 自动切换至 101，脚本核对已提交的媒体代次增加，截图核对分段与当前集同时切换。
+另测了第 3–7 季的 1、30、31、100 和 101 集目录，均可选集播放。0 和 399 提示缺集，空输入和字母不触发播放。开启播完下一集时，两端原先均在第 100 集结束后暂停。为不可变的示例目录声明修订，并让号码格在有修订时使用已有的整组播放。两端用 --advance workbench 在第 7 季从 100 自动切换至 101，脚本核对已提交的媒体代次增加，截图核对分段与当前集同时切换。
+
+使用 --advance sidebar 播放第 30 集后退出工作台，展开播放列表。两端初次测试均出现标题为第 31 集而号码格仍停在 1–30 段的问题。用播放位置计算默认焦点后，两端均自动切换至 31–60 段并高亮 31。另测在连播前手动切到 61–90 段，播放第 31 集时浏览位置仍保留在 61–90 段。
 
 两端另测了 812 px 中文窗口，海报实测宽 180 px，完成同一流程。分别从 cc8e6432、d9277421、d43b38eb 和 3162f91f 取出当时的 example.slate-minimal 清单打包，在全新配置中安装和切换主题。接口 0.0.3、0.1.0、0.1.1、0.1.2 均返回对应主题 ID 和 active_plugin_theme_loaded 为真。这项检查不覆盖历史 Wasm 的全部调用。
 

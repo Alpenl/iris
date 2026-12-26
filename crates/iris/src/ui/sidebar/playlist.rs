@@ -68,6 +68,15 @@ pub(in crate::ui) enum PlaylistFocusTarget {
 }
 
 impl PlaylistFocusTarget {
+    /// Opening the sidebar does not pin an episode. Resolve its default focus
+    /// from the live playback anchor until the user navigates to a specific row.
+    pub(in crate::ui) fn initial_key(self, view: &PlaylistView<'_>) -> Option<PlaylistRowKey> {
+        match self {
+            Self::Source(_) if view.number_grid() => None,
+            _ => self.key(view),
+        }
+    }
+
     pub(in crate::ui) fn key(self, view: &PlaylistView<'_>) -> Option<PlaylistRowKey> {
         view.row_key(match self {
             Self::Queue(queue_index) => PlaylistVirtualRow::Queue { queue_index },
@@ -337,6 +346,13 @@ impl WindowShell {
         view: &PlaylistView<'_>,
     ) -> Option<PlaylistFocusTarget> {
         let expansion = self.playlist_expansion(view);
+        if self.catalog_ui.playlist_focus.is_none()
+            && self.catalog_ui.sidebar_kb_active
+            && view.number_grid()
+        {
+            return initial_playlist_focus(view, None, expansion.upcoming)
+                .filter(|target| matches!(target, PlaylistFocusTarget::Source(_)));
+        }
         let key = self
             .catalog_ui
             .playlist_focus
@@ -2019,6 +2035,20 @@ mod tests {
         );
         assert_eq!(kinds(&rows).last(), Some(&"src"));
         assert!(!kinds(&rows).contains(&"sec-played"));
+    }
+
+    #[test]
+    fn opening_a_number_grid_follows_playback_but_manual_focus_pins_the_row() {
+        let titles: Vec<_> = (1..=40).map(|n| format!("第{n}集")).collect();
+        let refs: Vec<_> = titles.iter().map(String::as_str).collect();
+        for slot in [29, 30] {
+            let (rig, cur) = TestPlaylistRig::new("follow", &refs, Some(slot), &[]);
+            let view = rig.view(cur.as_ref());
+            let target = initial_playlist_focus(&view, None, true).unwrap();
+            assert_eq!(target, PlaylistFocusTarget::Source(slot));
+            assert!(target.initial_key(&view).is_none());
+            assert!(target.key(&view).is_some());
+        }
     }
 
     #[test]

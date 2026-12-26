@@ -70,20 +70,32 @@ def exercise(binary, package, locale, width, output, advance):
             capture("details")
             left, top = back["x"] + 32, back["y"]
             if advance:
-                # Season 7 ends at 101. The next load must come from EOF alone.
-                type_field(left, top + 207, "100")
+                # Season 7 spans both the sidebar and workbench segment boundaries.
+                number = 30 if advance == "sidebar" else 100
+                type_field(left, top + 207, str(number))
                 check(state()["page"] == "series" and not interaction()["media_ready"], "jump played")
                 ui["key"](session, "enter")
                 player_back = button("player", "back")
-                first = wait(interaction, lambda s: s["media_ready"], "episode 100")
-                ui["click"](session, player_back)
-                button("series", "back")
+                first = wait(interaction, lambda s: s["media_ready"], f"episode {number}")
+                if advance == "sidebar":
+                    reply(session, "workbench exit")
+                    wait(state, lambda s: s["active_workbench"] is None, "native player")
+                    if not session.query_ui_json()["directory_open"]:
+                        ui["key"](session, "tab")
+                    reply(session, "sidebar playlist")
+                else:
+                    ui["click"](session, player_back)
+                    button("series", "back")
                 capture("before-eof")
                 wait(interaction, lambda s: s["media_ready"] and
-                     s["committed_generation"] > first["committed_generation"], "auto-advance to 101")
-                check(state()["page"] == "series", "auto-advance left the episode grid")
+                     s["committed_generation"] > first["committed_generation"], "auto-advance")
+                session.pause_playback()
+                if advance == "sidebar":
+                    check(session.query_ui_json()["directory_open"], "auto-advance closed sidebar")
+                else:
+                    check(state()["page"] == "series", "auto-advance left the episode grid")
                 capture("after-eof")
-                return {"locale": locale, "window": size, "auto_advance": [100, 101]}
+                return {"locale": locale, "window": size, "auto_advance": [number, number + 1]}
             type_field(left, top + 207, "57")
             check(state()["page"] == "series" and not interaction()["media_ready"], "missing episode")
             capture("missing")
@@ -130,7 +142,7 @@ def main():
     parser.add_argument("--package", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--screenshots", action="store_true")
-    parser.add_argument("--advance", action="store_true", help="Test automatic playback across 100–101")
+    parser.add_argument("--advance", choices=["workbench", "sidebar"], help="Test automatic playback across a segment boundary")
     parser.add_argument("--width", type=int, action="append")
     parser.add_argument("--locale", choices=["zh-hans", "en"], action="append")
     args = parser.parse_args()
