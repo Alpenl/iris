@@ -1102,6 +1102,27 @@ fn decode_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<Arc<RenderImag
     Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
 }
 
+/// Hour of the local wall clock, 0 to 23.
+#[cfg(target_os = "macos")]
+pub(crate) fn local_hour() -> u32 {
+    // SAFETY: `time` accepts a null pointer. `localtime_r` writes only to the
+    // zero-initialised `tm` on this stack; the zone pointer is never read.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        tm.tm_hour as u32
+    }
+}
+
+/// Hour of the local wall clock, 0 to 23.
+#[cfg(target_os = "windows")]
+pub(crate) fn local_hour() -> u32 {
+    // SAFETY: no arguments; returns the time by value.
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    u32::from(now.wHour)
+}
+
 /// Wraps a tightly-packed straight-BGRA pixel buffer (such as [`iris_core::player::PreviewFrame`])
 /// into a GPUI [`RenderImage`] without swapping channels.
 pub(crate) fn render_image_from_bgra(

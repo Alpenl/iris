@@ -2262,7 +2262,7 @@ impl LiveImageSet for AudioCoverState {
 #[derive(Default)]
 pub(super) struct PresentedImages {
     ticks: [u64; 5],
-    illustration_id: Option<gpui::ImageId>,
+    theme_art_ids: [Option<gpui::ImageId>; 2],
     images: HashMap<gpui::ImageId, Arc<RenderImage>>,
 }
 
@@ -2279,7 +2279,7 @@ impl PresentedImages {
         svgs: &S,
         audio_cover: &AudioCoverState,
         timeline_curve: &C,
-        illustration: Option<&Arc<RenderImage>>,
+        theme_art: [Option<&Arc<RenderImage>>; 2],
     ) -> Vec<Arc<RenderImage>> {
         let ticks = [
             video.live_image_revision(),
@@ -2288,12 +2288,12 @@ impl PresentedImages {
             audio_cover.live_image_revision(),
             timeline_curve.live_image_revision(),
         ];
-        let illustration_id = illustration.map(|image| image.id);
-        if self.ticks == ticks && self.illustration_id == illustration_id {
+        let theme_art_ids = theme_art.map(|art| art.map(|image| image.id));
+        if self.ticks == ticks && self.theme_art_ids == theme_art_ids {
             return Vec::new();
         }
         self.ticks = ticks;
-        self.illustration_id = illustration_id;
+        self.theme_art_ids = theme_art_ids;
         let mut next = HashMap::with_capacity(self.images.len());
         let mut record = |image: &Arc<RenderImage>| {
             next.entry(image.id).or_insert_with(|| {
@@ -2307,9 +2307,7 @@ impl PresentedImages {
         svgs.for_each_live_image(&mut record);
         audio_cover.for_each_live_image(&mut record);
         timeline_curve.for_each_live_image(&mut record);
-        if let Some(image) = illustration {
-            record(image);
-        }
+        theme_art.into_iter().flatten().for_each(&mut record);
         std::mem::replace(&mut self.images, next)
             .into_values()
             .collect()
@@ -2513,7 +2511,8 @@ mod tests {
         let svgs = super::BoundedImageCache::<u32>::default();
         let audio = super::AudioCoverState::default();
         let mut window = super::PresentedImages::default();
-        let mut update = |art| window.take_retired(&video, &photos, &svgs, &audio, &audio, art);
+        let mut update =
+            |art| window.take_retired(&video, &photos, &svgs, &audio, &audio, [art, None]);
         let first = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
         let second = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
         assert!(update(Some(&first)).is_empty());
@@ -2543,12 +2542,26 @@ mod tests {
         photos.finish(job_id, uri, Some(image));
         assert!(
             first
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .is_empty()
         );
         assert!(
             second
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .is_empty()
         );
         assert_eq!(first.images.len(), 1);
@@ -2558,28 +2571,62 @@ mod tests {
         video.insert_hover_image(4, replacement);
         assert!(
             first
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .is_empty()
         );
         video.prepare_hover_request(&PathBuf::from("new.mp4"), 0);
-        let retired = first.take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None);
+        let retired = first.take_retired(
+            &video,
+            &photos,
+            &svgs,
+            &audio_cover,
+            &audio_cover,
+            [None; 2],
+        );
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, replaced_id);
         video.clear_caches();
         assert!(
             first
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .is_empty()
         );
         photos.clear();
         for window in [&mut first, &mut second] {
-            let retired =
-                window.take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None);
+            let retired = window.take_retired(
+                &video,
+                &photos,
+                &svgs,
+                &audio_cover,
+                &audio_cover,
+                [None; 2],
+            );
             assert_eq!(retired.len(), 1);
             assert_eq!(retired[0].id, shared);
             assert!(
                 window
-                    .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                    .take_retired(
+                        &video,
+                        &photos,
+                        &svgs,
+                        &audio_cover,
+                        &audio_cover,
+                        [None; 2]
+                    )
                     .is_empty()
             );
         }
@@ -2602,20 +2649,41 @@ mod tests {
         let next = video.cached_hover(&path, 1).unwrap();
         assert!(
             window
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .is_empty()
         );
         video.prepare_hover_request(&path, 0);
         assert_eq!(video.cached_hover(&path, 999).unwrap().id, oldest.id);
         video.insert_hover_image(999, make());
-        let retired = window.take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None);
+        let retired = window.take_retired(
+            &video,
+            &photos,
+            &svgs,
+            &audio_cover,
+            &audio_cover,
+            [None; 2],
+        );
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, next.id);
         assert!(window.images.contains_key(&oldest.id));
         video.clear_hover();
         assert_eq!(
             window
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .len(),
             super::MAX_HOVER_CACHE
         );
@@ -2724,7 +2792,7 @@ mod tests {
             .id;
         assert!(
             window
-                .take_retired(&video, &cache, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(&video, &cache, &svgs, &audio_cover, &audio_cover, [None; 2])
                 .is_empty()
         );
         cache.enqueue_window(photo_uris(&["0", "new"]));
@@ -2735,12 +2803,13 @@ mod tests {
                 .get(&super::MediaUri::Local(PathBuf::from("0")))
                 .is_some()
         );
-        let retired = window.take_retired(&video, &cache, &svgs, &audio_cover, &audio_cover, None);
+        let retired =
+            window.take_retired(&video, &cache, &svgs, &audio_cover, &audio_cover, [None; 2]);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, evicted);
         assert!(
             window
-                .take_retired(&video, &cache, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(&video, &cache, &svgs, &audio_cover, &audio_cover, [None; 2])
                 .is_empty()
         );
     }
@@ -2860,7 +2929,14 @@ mod tests {
 
         assert!(
             presented
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .is_empty()
         );
         let rev_before = (video.image_revision(), photos.image_revision());
@@ -2887,17 +2963,37 @@ mod tests {
         assert!(audio_cover.current_for(11).is_none());
         assert!(
             presented
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .is_empty()
         );
         audio_cover.clear_if_stale(11);
-        let retired =
-            presented.take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None);
+        let retired = presented.take_retired(
+            &video,
+            &photos,
+            &svgs,
+            &audio_cover,
+            &audio_cover,
+            [None; 2],
+        );
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, cover_a_id);
         assert!(
             presented
-                .take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None)
+                .take_retired(
+                    &video,
+                    &photos,
+                    &svgs,
+                    &audio_cover,
+                    &audio_cover,
+                    [None; 2]
+                )
                 .is_empty()
         );
 
@@ -2906,8 +3002,14 @@ mod tests {
         video.clear_hover();
         assert!(photos.image_revision() > rev_before.1);
         assert!(video.image_revision() > rev_before.0);
-        let retired =
-            presented.take_retired(&video, &photos, &svgs, &audio_cover, &audio_cover, None);
+        let retired = presented.take_retired(
+            &video,
+            &photos,
+            &svgs,
+            &audio_cover,
+            &audio_cover,
+            [None; 2],
+        );
         assert_eq!(retired.len(), 2);
         assert!(retired.iter().any(|img| img.id == photo_img.id));
         assert!(retired.iter().any(|img| img.id == hover_img.id));
@@ -3290,7 +3392,7 @@ mod tests {
         assert!(video.cached_first_frame(&clip).is_some());
         assert!(
             presented
-                .take_retired(&video, &photos, &svgs, &audio, &audio, None)
+                .take_retired(&video, &photos, &svgs, &audio, &audio, [None; 2])
                 .is_empty()
         );
 
@@ -3299,7 +3401,7 @@ mod tests {
         let epoch = video.begin_photo_first_frame(&pic).expect("start decode");
         assert!(video.begin_photo_first_frame(&pic).is_none());
         video.clear_caches();
-        let retired = presented.take_retired(&video, &photos, &svgs, &audio, &audio, None);
+        let retired = presented.take_retired(&video, &photos, &svgs, &audio, &audio, [None; 2]);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].id, img_id);
         assert!(!video.finish_photo_first_frame(epoch, pic.clone(), Some(make())));

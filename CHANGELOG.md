@@ -4,6 +4,7 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Let a theme supply `assets/theme/home.png` for an illustrated home: a greeting, the open actions and the last three items on the left, the art on the right. Small windows and other themes keep the current home.
 - Keep the sidebar scroll position when a plugin refreshes its open directory after a row action. Explicit refresh still starts at the top.
 - Show the cover, title, artist and album of audio beside its lyrics. The current line stays centered; click a line to jump to it, or scroll away and return with Back to Current Line. Lyrics come from the selected subtitle track, including an LRC file with the same name, or from the file itself. A secondary subtitle track appears below each line as a translation. Formats that cannot be read in full, such as ASS, show it below the current line only. `V` hides the lyrics. Shaping the window like the cover is now off by default.
 - Show embedded covers for audio again after opening a file.
