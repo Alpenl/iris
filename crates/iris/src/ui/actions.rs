@@ -495,6 +495,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     for (context, keys) in [
         ("WorkbenchRange", &["left", "right", "up", "down"][..]),
         ("WorkbenchButton", &["enter", "space"][..]),
+        ("EpisodeButton", &["enter", "space"][..]),
         ("WorkbenchNavigation", &["tab", "shift-tab"][..]),
     ] {
         bindings.extend(

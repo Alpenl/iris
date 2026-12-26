@@ -7,9 +7,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    div, prelude::FluentBuilder, px, relative, uniform_list,
+    AccessibleAction, AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Role, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, div, prelude::FluentBuilder, px, relative, uniform_list,
 };
 use iris_app::UiLocale;
 use iris_app::sidebar_pages::{
@@ -395,6 +395,7 @@ impl WindowShell {
             return false;
         }
         self.app.set_sidebar_mode(SidebarMode::Playlist);
+        self.catalog_ui.playlist_segment_menu = None;
         self.catalog_ui.playlist_jump = None;
         self.catalog_ui.playlist_focus = Some(key);
         self.catalog_ui.sidebar_kb_active = true;
@@ -525,6 +526,7 @@ impl WindowShell {
             }
             _ => return false,
         }
+        self.catalog_ui.playlist_segment_menu = None;
         self.catalog_ui.playlist_jump = None;
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.playlist_focus = None;
@@ -1350,6 +1352,160 @@ fn render_source_row(
     .into_any_element()
 }
 
+/// Keep accessibility activation on the same guarded path as a pointer or
+/// keyboard click, including when these rows are embedded in a workbench.
+fn episode_button(
+    ctx: &PlaylistRowCtx<'_>,
+    cell: gpui::Stateful<Div>,
+    label: SharedString,
+    selected: bool,
+    activate: impl Fn(&mut WindowShell, &mut Context<WindowShell>) + Clone + 'static,
+) -> gpui::Stateful<Div> {
+    let weak = ctx.model.downgrade();
+    let accent = ctx.t.accent;
+    let guard = ctx.guard.cloned();
+    let run = move |cx: &mut App| {
+        let _ = weak.update(cx, |shell, cx| {
+            if guard.as_ref().is_none_or(|check| check(shell)) {
+                activate(shell, cx);
+            }
+        });
+    };
+    let click = run.clone();
+    cell.role(Role::Button)
+        .aria_label(label)
+        .aria_selected(selected)
+        .focusable()
+        .tab_stop(true)
+        .key_context("EpisodeButton")
+        .focus_visible(move |s| s.border_2().border_color(accent))
+        .on_click(move |_, _, cx| click(cx))
+        .on_a11y_action(AccessibleAction::Click, move |_, _, cx| run(cx))
+}
+
+fn render_episode_ranges(ctx: &PlaylistRowCtx<'_>, ix: usize, from: usize) -> AnyElement {
+    let t = ctx.t;
+    let loc = ctx.m.ui_locale();
+    let ranges: Vec<_> = ctx.view.episode_segments().collect();
+    let Some(current) = ranges.iter().position(|&(_, start, _)| start == from) else {
+        return div().into_any_element();
+    };
+    let mut bar = div()
+        .id(("pl-grid-label", ix))
+        .relative()
+        .h(px(ctx.row_h))
+        .w_full()
+        .flex()
+        .gap(px(4.))
+        .items_center();
+    if ranges.len() < 2 {
+        return bar.into_any_element();
+    }
+    let chip = |id: gpui::ElementId, label: SharedString, selected: bool| {
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(7.))
+            .py(px(3.))
+            .rounded(t.radius_sm)
+            .cursor_pointer()
+            .border_1()
+            .text_size(t.text_xs)
+            .border_color(if selected { t.accent } else { t.line })
+            .when(selected, |d| d.bg(t.selected))
+            .hover(|d| d.bg(t.hover))
+            .child(label)
+    };
+    let choose = |i: usize, step: Option<(&'static str, &'static str)>| {
+        let (slot, lo, hi) = ranges[i];
+        let key = PlaylistFocusTarget::Source(slot).key(ctx.view)?;
+        let (id, label, name) = if let Some((arrow, name)) = step {
+            (
+                gpui::ElementId::from(arrow),
+                SharedString::from(arrow),
+                SharedString::from(name),
+            )
+        } else {
+            let range = SharedString::from(format!("{lo}–{hi}"));
+            (("pl-segment", slot).into(), range.clone(), range)
+        };
+        Some(episode_button(
+            ctx,
+            chip(id, label, i == current),
+            name,
+            i == current,
+            move |this, cx| {
+                if this.select_playlist_row(key.clone(), cx) {
+                    this.scroll_playlist_to_target(
+                        PlaylistFocusTarget::Source(slot),
+                        gpui::ScrollStrategy::Center,
+                    );
+                }
+            },
+        ))
+    };
+    let options = || (0..ranges.len()).filter_map(|i| choose(i, None));
+    if ranges.len() as f32 * 76. <= ctx.m.effective_sidebar_width() {
+        return bar.children(options()).into_any_element();
+    }
+    let (slot, lo, hi) = ranges[current];
+    let Some(key) = PlaylistFocusTarget::Source(slot).key(ctx.view) else {
+        return bar.into_any_element();
+    };
+    let open = ctx.m.catalog_ui.playlist_segment_menu.as_ref() == Some(&key);
+    let toggle = episode_button(
+        ctx,
+        chip("pl-ranges".into(), format!("{lo}–{hi} ▾").into(), true).flex_1(),
+        format!("{lo}–{hi}").into(),
+        true,
+        move |this, cx| {
+            this.catalog_ui.playlist_segment_menu = (!open).then(|| key.clone());
+            this.notify_ui(cx);
+        },
+    )
+    .aria_expanded(open);
+    if current > 0 {
+        bar = bar.children(choose(
+            current - 1,
+            Some(("‹", loc.pick("上一段", "Previous range"))),
+        ));
+    }
+    bar = bar.child(toggle);
+    if current + 1 < ranges.len() {
+        bar = bar.children(choose(
+            current + 1,
+            Some(("›", loc.pick("下一段", "Next range"))),
+        ));
+    }
+    if open {
+        // A uniform list row cannot expand. Anchor the scrollable choices
+        // outside its clip while retaining the same row identity checks.
+        let menu = div()
+            .id("pl-range-options")
+            .w(px(152.))
+            .max_h(px(180.))
+            .occlude()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .gap(px(4.))
+            .p(px(4.))
+            .bg(t.panel)
+            .on_mouse_down_out(model_listener(ctx.model, |this, _, _, cx| {
+                this.catalog_ui.playlist_segment_menu = None;
+                this.notify_ui(cx);
+            }))
+            .children(options());
+        bar = bar.child(gpui::deferred(
+            gpui::anchored()
+                .offset(gpui::point(px(0.), px(ctx.row_h)))
+                .snap_to_window()
+                .child(menu),
+        ));
+    }
+    bar.into_any_element()
+}
+
 fn render_grid_cell(
     ctx: &PlaylistRowCtx<'_>,
     six: usize,
@@ -1371,61 +1527,67 @@ fn render_grid_cell(
     let key = ctx
         .view
         .row_key(PlaylistVirtualRow::Source { source_index: six })?;
-    let guard = ctx.guard.cloned();
     let cell = div().id(stable_element_id("pl-src", &key));
-    let cell = if guard.is_none() {
+    let cell = if ctx.guard.is_none() {
         draggable_source(cell, &r.target, ctx.m)
     } else {
         cell
     };
-    Some(
-        cell.relative()
-            .overflow_hidden()
-            .flex_1()
-            .h(px(cell_h))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(t.radius_sm)
-            .cursor_pointer()
-            .text_size(t.text_sm)
-            .when(current, |d| {
-                d.bg(t.accent)
-                    .text_color(t.window_bg)
-                    .when(kb_focused, |d| d.border_2().border_color(t.text))
-            })
-            .when(!current, |d| {
-                d.bg(if kb_focused { t.hover } else { t.card_bg })
-                    .text_color(if kb_focused {
-                        t.text
-                    } else if watched {
-                        t.text_faint
-                    } else {
-                        t.text_muted
-                    })
-                    .when(kb_focused, |d| d.border_1().border_color(t.accent))
-                    .when(watched && !kb_focused, |d| d.opacity(0.55))
-                    .hover(|s| s.bg(t.hover).text_color(t.text))
-            })
-            .child(label)
-            .when_some(partial_ratio, |d, ratio| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(GRID_PROGRESS_H))
-                        .bg(t.line)
-                        .child(div().h_full().w(relative(ratio)).bg(t.text_faint)),
-                )
-            })
-            .on_click(model_listener(ctx.model, move |this, _, _, cx| {
-                if guard.as_ref().is_none_or(|check| check(this)) {
-                    this.activate_playlist_row(&key, PlaylistEdit::Play, cx);
-                }
-            })),
-    )
+    let name = match ctx.m.ui_locale() {
+        UiLocale::ZhHans => format!("第 {label} 集"),
+        UiLocale::En => format!("Episode {label}"),
+    };
+    let cell = cell
+        .relative()
+        .overflow_hidden()
+        .flex_1()
+        .h(px(cell_h))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .text_size(t.text_sm)
+        .when(current, |d| {
+            d.bg(t.accent)
+                .text_color(t.window_bg)
+                .when(kb_focused, |d| d.border_2().border_color(t.text))
+        })
+        .when(!current, |d| {
+            d.bg(if kb_focused { t.hover } else { t.card_bg })
+                .text_color(if kb_focused {
+                    t.text
+                } else if watched {
+                    t.text_faint
+                } else {
+                    t.text_muted
+                })
+                .when(kb_focused, |d| d.border_1().border_color(t.accent))
+                .when(watched && !kb_focused, |d| d.opacity(0.55))
+                .hover(|s| s.bg(t.hover).text_color(t.text))
+        })
+        .child(label)
+        .when_some(partial_ratio, |d, ratio| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(GRID_PROGRESS_H))
+                    .bg(t.line)
+                    .child(div().h_full().w(relative(ratio)).bg(t.text_faint)),
+            )
+        });
+    Some(episode_button(
+        ctx,
+        cell,
+        name.into(),
+        current || ctx.m.catalog_ui.playlist_jump.as_ref() == Some(&key),
+        move |this, cx| {
+            this.activate_playlist_row(&key, PlaylistEdit::Play, cx);
+        },
+    ))
 }
 
 fn render_grid_row(
@@ -1512,44 +1674,7 @@ fn render_row(ctx: &PlaylistRowCtx<'_>, ix: usize, row: PlaylistVirtualRow) -> A
         PlaylistVirtualRow::Source { source_index } => {
             render_source_row(ctx, source_index, kb_focus)
         }
-        PlaylistVirtualRow::GridLabel { from, .. } => {
-            let mut bar = div()
-                .id(("pl-grid-label", ix))
-                .h(px(ctx.row_h))
-                .w_full()
-                .flex()
-                .gap(px(4.))
-                .items_center()
-                .overflow_x_scroll();
-            for (slot, lo, hi) in ctx.view.episode_segments() {
-                let Some(key) = PlaylistFocusTarget::Source(slot).key(ctx.view) else {
-                    continue;
-                };
-                let guard = ctx.guard.cloned();
-                bar = bar.child(
-                    crate::ui::kit::form::chip_button(
-                        ("pl-segment", slot),
-                        format!("{lo}–{hi}"),
-                        lo == from,
-                        t,
-                    )
-                    .on_click(model_listener(
-                        ctx.model,
-                        move |this, _, _, cx| {
-                            if guard.as_ref().is_none_or(|check| check(this))
-                                && this.select_playlist_row(key.clone(), cx)
-                            {
-                                this.scroll_playlist_to_target(
-                                    PlaylistFocusTarget::Source(slot),
-                                    gpui::ScrollStrategy::Center,
-                                );
-                            }
-                        },
-                    )),
-                );
-            }
-            bar.into_any_element()
-        }
+        PlaylistVirtualRow::GridLabel { from, .. } => render_episode_ranges(ctx, ix, from),
         PlaylistVirtualRow::Grid { start, end } => {
             render_grid_row(ctx, start, end, cell_h, kb_focus)
         }

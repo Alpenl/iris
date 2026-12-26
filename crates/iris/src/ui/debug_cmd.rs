@@ -1255,6 +1255,25 @@ impl WindowShell {
                     self.debug_media_views()
                 );
             }
+            "workbench-catalog" => {
+                // Expose only counts and episode numbers. Do not log the query,
+                // filter values, titles, plugin-provided ids or remote locations.
+                let visit = self.app.catalog_visits().active_visit();
+                let playlist = self.app.playlist_view();
+                let playing = playlist
+                    .anchor()
+                    .and_then(|i| playlist.source_title_at(i))
+                    .and_then(iris_app::sidebar_pages::episode_number);
+                eprintln!(
+                    "[iris/control] workbench-catalog {{\"entries\":{},\"seasons\":{},\"ready\":{},\"jump\":{},\"playing\":{},\"segments\":{}}}",
+                    visit.map_or(0, |v| v.entries.len()),
+                    visit.map_or(0, |v| v.siblings.len()),
+                    visit.is_some_and(|v| v.is_exhausted() && !v.loading()),
+                    visit.and_then(|v| v.jump).unwrap_or(0),
+                    playing.unwrap_or(0),
+                    playlist.episode_segments().count(),
+                );
+            }
             "workbench-subtitle" => {
                 let wb = self.app.active_custom_workbench();
                 let translators = self

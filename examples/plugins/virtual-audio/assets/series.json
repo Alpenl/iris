@@ -57,7 +57,30 @@
             "folder_id": "series"
           },
           "title": "听辨练习",
-          "max_rows": 2
+          "max_rows": 1
+        },
+        {
+          "kind": "grid",
+          "id": "continue",
+          "title": "继续看",
+          "max_rows": 1,
+          "bind": "source.entries",
+          "min_column_width": 180.0,
+          "gap": 12.0,
+          "prefetch_rows": 1,
+          "source": {
+            "source_id": "audio",
+            "folder_id": "continue"
+          },
+          "item": {
+            "kind": "button",
+            "id": "resume",
+            "action": "play_entry",
+            "target": "player",
+            "label": {
+              "bind": "item.name"
+            }
+          }
         }
       ]
     },
@@ -129,12 +152,35 @@
       "padding": 16.0,
       "children": [
         {
-          "kind": "button",
-          "id": "back",
-          "action": "navigate_back",
-          "label": {
-            "value": "返回"
-          }
+          "kind": "flow",
+          "id": "tools",
+          "direction": "row",
+          "gap": 6.0,
+          "children": [
+            {
+              "kind": "button",
+              "id": "back",
+              "action": "navigate_back",
+              "label": {
+                "value": "返回"
+              }
+            },
+            {
+              "kind": "button",
+              "id": "favorite",
+              "action": "run_entry_action",
+              "target": "favorite"
+            },
+            {
+              "kind": "button",
+              "id": "listen",
+              "action": "play_entry",
+              "target": "player",
+              "label": {
+                "value": "继续听"
+              }
+            }
+          ]
         },
         {
           "kind": "text",

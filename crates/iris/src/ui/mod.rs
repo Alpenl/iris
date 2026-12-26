@@ -129,6 +129,7 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) gallery: photo_gallery::Gallery,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
     pub(in crate::ui) dir_focus_index: Option<usize>,
+    pub(in crate::ui) playlist_segment_menu: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) playlist_jump: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) playlist_focus: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) sidebar_kb_active: bool,
