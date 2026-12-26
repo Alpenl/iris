@@ -4,10 +4,10 @@
 
 ## 目录与分季工作台（接口 0.1.8）
 
-- 列表和网格的 source 由 source_id 和可选的 folder_id 组成，必须来自本包声明。每页最多引用四个不同的固定目录。title 设置区块标题，网格 max_rows 取 1 到 16，空的限行区块隐藏标题。固定目录不出现在顶部标签中。
+- 列表和网格的 source 由 source_id 和可选的 folder_id 组成，必须来自本包声明。每页最多引用四个不同的固定目录。title 设置区块标题，网格 max_rows 取 1 到 16，空的限行区块隐藏标题。限行网格按实际行高参与排版，多个限行区块由外层页面一起滚动。固定目录不出现在顶部标签中。
 - 海报按钮可用 item.subtitle、item.badge、item.description。subtitle 和 badge 接受 TextSpec，show_progress 使用 watched_ratio。open_entry 用 folder_target 为文件夹单独指定目标，详情页可读 selection.name、selection.subtitle、selection.description、selection.badge、selection.thumbnail。
 - run_entry_action 以 target 指定本插件条目的动作 ID，名称由来源提供。其他来源通过 entry_actions 选择操作。play_entry 使用来源的起播设置。
-- search_field 提交到 target 页面。source_filters 根据来源给出的选项更新过滤条件。number_grid 绑定 source.entries，按实际集号每 100 集分段。侧栏每 30 集分段。多段时第一次回车定位，第二次回车播放。号码格在来源提供稳定的 PageBuilder.revision 时使用宿主的 play_group，跨页按同一快照收集整季，播完后的动作由用户的播放模式决定。没有快照版本时按单集解析，连播列表由来源在 ResolvedMedia.playlist 提供。
+- search_field 提交到 target 页面。source_filters 根据来源给出的选项更新过滤条件。number_grid 绑定 source.entries，按实际集号每 100 集分段。侧栏每 30 集分段，空间不足时可用当前范围的下拉列表和相邻段按钮。多段时第一次回车定位，第二次回车播放。号码格在来源提供稳定的 PageBuilder.revision 时使用宿主的 play_group，跨页按同一快照收集整季，播完后的动作由用户的播放模式决定。没有快照版本时按单集解析，连播列表由来源在 ResolvedMedia.playlist 提供。
 - PageBuilder.siblings 按展示顺序接收至多 64 个 ID 唯一的文件夹，非空时必须包含当前季。sibling_picker 换季只替换当前页，不启动播放。完整 JSON 见[虚拟音频工作台](../examples/plugins/virtual-audio/assets/series.json)。
 
 > 写插件请从 [`iris-plugins`](https://github.com/iris-plugins) 组织开始：[插件文档](https://iris-plugins.github.io/iris-website/plugins/overview/)、[插件模板](https://github.com/iris-plugins/iris-plugin-template)、[主题模板](https://github.com/iris-plugins/iris-theme-template)。本文记录宿主侧契约与实现细节。

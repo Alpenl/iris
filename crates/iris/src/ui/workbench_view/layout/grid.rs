@@ -434,13 +434,17 @@ pub(super) fn render_grid(
 
     let grid = div()
         .id(ctx.rctx.element_id("grid", spec.id))
-        .flex_1()
         .min_w(px(0.))
-        .min_h(px(0.))
         .w_full()
-        .max_h(px(ctx.allocated_h.max(120.0)))
+        // A capped grid is a section of the outer scrolling page. Its title
+        // and actual rows must reserve their full height before the next one.
+        .when_some(spec.max_rows, |d, _| d.flex_none())
         .when(spec.max_rows.is_none(), |d| {
-            d.overflow_y_scroll().track_scroll(&grid_scroll)
+            d.flex_1()
+                .min_h_0()
+                .max_h(px(ctx.allocated_h.max(120.0)))
+                .overflow_y_scroll()
+                .track_scroll(&grid_scroll)
         })
         .flex()
         .flex_col()
@@ -460,8 +464,8 @@ pub(super) fn render_grid(
         div()
             .flex()
             .flex_col()
-            .min_h_0()
-            .flex_1()
+            .when_some(spec.max_rows, |d, _| d.flex_none())
+            .when(spec.max_rows.is_none(), |d| d.min_h_0().flex_1())
             .w_full()
             .child(title.to_owned())
             .child(grid)

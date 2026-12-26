@@ -129,16 +129,30 @@ const TONE_PRESETS: &[TonePreset] = &[
     },
 ];
 
+// Four independent series. The episode id is stable across search, history
+// and playlist re-resolution, even when two seasons use the same tone.
+const SERIES: [std::ops::RangeInclusive<usize>; 4] = [1..=16, 17..=17, 18..=19, 20..=22];
+
+fn season_id(id: &str) -> Option<usize> {
+    let season = id.strip_prefix("season-")?.parse().ok()?;
+    (SERIES.iter().any(|group| group.contains(&season)) && id == format!("season-{season}"))
+        .then_some(season)
+}
+
+fn episode_id(id: &str) -> Option<(usize, usize)> {
+    let (season, episode) = id.strip_prefix("season-")?.split_once('-')?;
+    let season = season.parse::<usize>().ok()?;
+    let episode = episode.parse::<usize>().ok()?;
+    (SERIES.iter().any(|group| group.contains(&season))
+        && (1..=season_count(season)).contains(&episode)
+        && !(season == 1 && episode == 57)
+        && id == format!("season-{season}-{episode}"))
+    .then_some((season, episode))
+}
+
 fn find_preset_by_entry(entry_id: &str) -> Option<&'static TonePreset> {
-    if let Some(pair) = entry_id.strip_prefix("season-") {
-        let (season, episode) = pair.split_once('-')?;
-        let season = season.parse::<usize>().ok()?;
-        let episode = episode.parse::<usize>().ok()?;
-        return ((1..=16).contains(&season)
-            && (1..=season_count(season)).contains(&episode)
-            && !(season == 1 && episode == 57)
-            && entry_id == format!("season-{season}-{episode}"))
-        .then(|| &TONE_PRESETS[episode % TONE_PRESETS.len()]);
+    if let Some((_, episode)) = episode_id(entry_id) {
+        return Some(&TONE_PRESETS[episode % TONE_PRESETS.len()]);
     }
     TONE_PRESETS.iter().find(|p| p.entry_id == entry_id)
 }
@@ -237,12 +251,50 @@ fn season_count(season: usize) -> usize {
         4 => 30,
         5 => 31,
         6 => 100,
-        7 => 101,
+        7 | 20 => 101,
         _ => 12,
     }
 }
 
+#[derive(Default)]
+struct Practice {
+    last: Option<usize>,
+    watched: std::collections::BTreeMap<usize, usize>,
+    favorites: std::collections::BTreeSet<usize>,
+    related_ready: bool,
+}
+
+impl Practice {
+    fn progress(&self, season: usize) -> usize {
+        self.watched
+            .get(&season)
+            .copied()
+            .unwrap_or(if season == 1 { 142 } else { 0 })
+    }
+
+    fn folder(&self, i: usize) -> SourceEntry {
+        let count = season_count(i);
+        let watched = self.progress(i);
+        let favorite = self.favorites.contains(&i);
+        SourceEntryBuilder::folder(format!("season-{i}"), format!("听辨练习 · 第 {i} 季"))
+            .subtitle(format!("第 {i} 组 · 虚拟 PCM"))
+            .description(format!("第 {i} 季 · {count} 集 · 已试听 {watched}"))
+            .badge(format!("{count} 集"))
+            .action("favorite", if favorite { "取消收藏" } else { "收藏" }, None)
+            .playable_folder(true)
+            .watched_ratio(watched as f32 / count as f32)
+            .build()
+    }
+}
+
+fn refresh() -> HostCommand {
+    HostCommand::RefreshSource {
+        source_id: "audio".into(),
+    }
+}
+
 fn series_page(
+    practice: &Practice,
     request: Id,
     folder: &str,
     cursor: Option<&str>,
@@ -250,20 +302,29 @@ fn series_page(
     length: Option<&str>,
 ) -> Result<HostCommand, ErrorCode> {
     use iris_plugin_sdk::api::{SelectOption, v2::source::SourceFilter};
-    let seasons = (1..=16)
-        .map(|i| {
-            let count = season_count(i);
-            SourceEntryBuilder::folder(format!("season-{i}"), format!("听辨练习 · 第 {i} 季"))
-                .subtitle(format!("第 {i} 组 · 虚拟 PCM"))
-                .description(format!("第 {i} 季，选择集号试听三秒测试音。"))
-                .badge(format!("{count} 集"))
-                .watched_ratio(if i == 1 { 142.0 / 398.0 } else { 0.0 })
-                .build()
-        })
+    let seasons = SERIES
+        .into_iter()
+        .flatten()
+        .map(|i| practice.folder(i))
         .collect::<Vec<_>>();
     let offset = cursor.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
     let page = PageBuilder::new("audio", "听辨练习").folder_id(Some(folder.into()));
+    if folder == "continue" {
+        return Ok(page
+            .push_paged(practice.last.map(|i| practice.folder(i)), 0, |n| {
+                n.to_string()
+            })?
+            .into_command(request));
+    }
     if folder == "series" {
+        if query == Some("error") {
+            return Ok(source_error(
+                request,
+                "离线失败示例",
+                SourceErrorKind::Network,
+                None,
+            ));
+        }
         let filter = SourceFilter {
             id: "length".into(),
             label: "长度".into(),
@@ -315,12 +376,20 @@ fn series_page(
                 format!("第 {n} 集"),
                 SourceEntryKind::Audio,
             )
-            .watched_ratio(if i == 1 && n == 142 { 0.5 } else { 0.0 })
+            .watched_ratio(if n == practice.progress(i) { 0.5 } else { 0.0 })
             .build()
         });
+    let group = SERIES.into_iter().find(|group| group.contains(&i)).unwrap();
+    // Season 20 lets the tester release the late metadata with a favorite
+    // action, after scrolling or jumping, without sleeping in the Wasm guest.
+    let siblings = if i == 20 && !practice.related_ready {
+        vec![]
+    } else {
+        seasons[group.start() - 1..*group.end()].to_vec()
+    };
     Ok(page
         .revision(folder)
-        .siblings(seasons)
+        .siblings(siblings)
         .max_entries(100)
         .push_paged(rows.skip(offset), offset, |n| n.to_string())?
         .into_command(request))
@@ -431,19 +500,26 @@ pub fn read_at(offset: u64, len: u32) -> Option<Vec<u8>> {
     read(start, len as usize)
 }
 
+struct ResolvedTone {
+    profile: ToneProfile,
+    episode: Option<(usize, usize)>,
+}
+
 struct WindowState {
+    practice: Practice,
     profile: ToneProfile,
     active_entry: &'static str,
     show_thumbnails: bool,
     current_media: Option<(Id, Generation)>,
-    resolving: Option<(Id, ToneProfile)>,
-    admitted: Option<ToneProfile>,
+    resolving: Option<(Id, ResolvedTone)>,
+    admitted: Option<ResolvedTone>,
 }
 
 impl Default for WindowState {
     fn default() -> Self {
         Self {
             profile: ToneProfile::default(),
+            practice: Practice::default(),
             active_entry: "tone",
             show_thumbnails: true,
             current_media: None,
@@ -633,7 +709,10 @@ fn handle_window(
             ..
         } => {
             if generation.media == window_gen.media
-                && state.resolving.is_some_and(|(id, _)| id == request)
+                && state
+                    .resolving
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == request)
             {
                 state.admitted = state.resolving.take().map(|(_, profile)| profile);
             }
@@ -649,16 +728,22 @@ fn handle_window(
                 && generation.seek <= window_gen.seek
                 && snapshot.media == Some(generation.media)
                 && init.supports("0.1.3", Capability::MediaSource)
-                && let Some(profile) = state.admitted.take()
+                && let Some(tone) = state.admitted.take()
             {
-                return Ok(vec![playback::set_timed_text(
+                let text = playback::set_timed_text(
                     host,
                     generation.media,
                     generation,
                     "lesson",
                     Id(1),
-                    &lesson_text(profile),
-                )?]);
+                    &lesson_text(tone.profile),
+                )?;
+                if let Some((season, episode)) = tone.episode {
+                    state.practice.last = Some(season);
+                    state.practice.watched.insert(season, episode);
+                    return Ok(vec![text, refresh()]);
+                }
+                return Ok(vec![text]);
             }
             Ok(Vec::new())
         }
@@ -697,6 +782,7 @@ fn handle_window(
                 && let Some(folder) = &folder_id
             {
                 return Ok(vec![series_page(
+                    &state.practice,
                     request_id,
                     folder,
                     page.as_deref(),
@@ -726,7 +812,11 @@ fn handle_window(
             variant,
             ..
         } => {
-            if let Some(message) = resolve_error(&source_id, &entry_id, variant.as_deref()) {
+            let resource = season_id(&entry_id).map_or_else(
+                || entry_id.clone(),
+                |season| format!("{entry_id}-{}", state.practice.progress(season).max(1)),
+            );
+            if let Some(message) = resolve_error(&source_id, &resource, variant.as_deref()) {
                 let kind = if variant.is_some() {
                     SourceErrorKind::Config
                 } else {
@@ -734,7 +824,7 @@ fn handle_window(
                 };
                 return Ok(vec![source_error(request_id, message, kind, None)]);
             }
-            let preset = find_preset_by_entry(&entry_id).expect("validated by resolve_error");
+            let preset = find_preset_by_entry(&resource).expect("validated by resolve_error");
             let mut profile = if entry_id == "tone" {
                 state.profile
             } else {
@@ -750,10 +840,16 @@ fn handle_window(
                 _ => PlaybackStart::Beginning,
             };
             let context = host.scoped_blob(&profile.encode_context())?.transfer();
-            state.resolving = Some((request_id, profile));
+            state.resolving = Some((
+                request_id,
+                ResolvedTone {
+                    profile,
+                    episode: episode_id(&resource),
+                },
+            ));
             Ok(vec![
                 StreamBuilder::random_access(
-                    entry_id.clone(),
+                    resource,
                     Some(SIZE as u64),
                     StreamContext {
                         version: Id(1),
@@ -784,6 +880,17 @@ fn handle_entry_action(
 ) -> Result<Vec<HostCommand>, ErrorCode> {
     if source_id != "audio" {
         return Ok(Vec::new());
+    }
+    if action_id == "favorite"
+        && let Some(i) = season_id(entry_id)
+    {
+        if !state.practice.favorites.insert(i) {
+            state.practice.favorites.remove(&i);
+        }
+        if i == 20 {
+            state.practice.related_ready = true;
+        }
+        return Ok(vec![refresh()]);
     }
     let Some(preset) = find_preset_by_entry(entry_id) else {
         return Ok(Vec::new());
@@ -1521,6 +1628,51 @@ mod tests {
 #[cfg(test)]
 mod series_tests {
     use super::*;
+    fn page(state: &WindowState, folder: &str) -> iris_plugin_sdk::api::v2::source::SourcePage {
+        let HostCommand::ProvideSourcePage { page, .. } =
+            series_page(&state.practice, Id(1), folder, None, None, None).unwrap()
+        else {
+            panic!("missing page")
+        };
+        *page
+    }
+
+    #[test]
+    fn related_seasons_arrive_after_the_first_page_without_changing_episodes() {
+        let mut state = WindowState::default();
+        assert!(page(&state, "continue").entries.is_empty());
+        for (id, count) in [(1, 16), (17, 1), (18, 2), (21, 3)] {
+            assert_eq!(page(&state, &format!("season-{id}")).siblings.len(), count);
+        }
+        let first = page(&state, "season-20");
+        assert!(first.siblings.is_empty());
+        assert_eq!(first.entries.len(), 100);
+        assert!(matches!(
+            handle_entry_action(&mut state, "audio", "season-20", "favorite")
+                .unwrap()
+                .as_slice(),
+            [HostCommand::RefreshSource { .. }]
+        ));
+        let updated = page(&state, "season-20");
+        assert_eq!(first.entries, updated.entries);
+        assert_eq!(first.next_page, updated.next_page);
+        assert_eq!(updated.siblings.len(), 3);
+        assert_eq!(updated.siblings[0].actions[0].label, "取消收藏");
+        assert_eq!(updated.siblings[1].actions[0].label, "收藏");
+        assert!(
+            handle_entry_action(&mut state, "audio", "season-23", "favorite")
+                .unwrap()
+                .is_empty()
+        );
+        state.practice.last = Some(20);
+        state.practice.watched.insert(20, 101);
+        assert_eq!(
+            page(&state, "continue").entries,
+            vec![state.practice.folder(20)]
+        );
+        assert_eq!(state.practice.progress(21), 0);
+    }
+
     #[test]
     fn season_pages_preserve_episode_numbers_and_distinct_playback_targets() {
         for season in 1..=16 {
@@ -1528,9 +1680,15 @@ mod series_tests {
             let mut cursor = None;
             let mut numbers = Vec::new();
             loop {
-                let HostCommand::ProvideSourcePage { page, .. } =
-                    series_page(Id(1), &folder, cursor.as_deref(), None, None).unwrap()
-                else {
+                let HostCommand::ProvideSourcePage { page, .. } = series_page(
+                    &Practice::default(),
+                    Id(1),
+                    &folder,
+                    cursor.as_deref(),
+                    None,
+                    None,
+                )
+                .unwrap() else {
                     panic!()
                 };
                 assert_eq!(page.siblings.len(), 16);
@@ -1562,9 +1720,15 @@ mod series_tests {
         }
         assert!(resolve_error("audio", "season-1-57", None).is_some());
         assert!(resolve_error("audio", "season-2-1001", None).is_some());
-        let HostCommand::ProvideSourcePage { page, .. } =
-            series_page(Id(1), "series", None, Some("missing"), None).unwrap()
-        else {
+        let HostCommand::ProvideSourcePage { page, .. } = series_page(
+            &Practice::default(),
+            Id(1),
+            "series",
+            None,
+            Some("missing"),
+            None,
+        )
+        .unwrap() else {
             panic!()
         };
         assert!(page.entries.is_empty());

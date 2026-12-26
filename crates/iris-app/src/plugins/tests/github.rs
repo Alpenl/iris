@@ -253,7 +253,25 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
                 .iter()
                 .any(|effect| matches!(effect, PluginSideEffect::ShowToast { is_error: true, .. }))
         });
-        release.state.lock().unwrap().override_sha = None;
+        // The companion points back to the already installed main plugin
+        // and also suggests another missing plugin. Neither may be implicitly
+        // queued as a result of approving this second, independent review.
+        {
+            let mut state = release.state.lock().unwrap();
+            state.override_sha = None;
+            let nested = ["demo.main", "demo.other"].map(|id| {
+                json!({
+                    "id":id,"github_spec":format!("Alpenl/{id}"), "min_version":"0.0.1","feature":id
+                })
+            });
+            let companion = json!({
+                "id":"demo.github", "name":"Companion", "version":"0.0.1",
+                "api_version":iris_api::PLUGIN_API_VERSION, "protocol":2, "abi":2,
+                "entry":"plugin.wasm","permissions":[],
+                "dependencies":nested
+            });
+            state.zip_bytes = wasm_zip(companion, &build_routed_wat(&[], r#"{"ok":[]}"#));
+        }
         let second = rig.ctrl.next_dependency().unwrap();
         assert_eq!(second.id, "demo.github");
         rig.ctrl.download_dependency(second).unwrap();
@@ -264,6 +282,9 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
                 .is_some_and(|r| r.manifest.id == "demo.github")
         });
         assert!(!rig.ctrl.list().iter().any(|p| p.id == "demo.github"));
+        for id in ["demo.main", "demo.other"] {
+            assert!(!rig.ctrl.dependency_selected(id));
+        }
         match decision {
             "approve" => {
                 rig.ctrl.approve_host_consent();

@@ -84,7 +84,7 @@ fn needs_viewport_space(node: &ViewNode) -> bool {
         | ViewNode::TimedText { .. }
         | ViewNode::List { .. }
         | ViewNode::NumberGrid { .. }
-        | ViewNode::Grid { .. }
+        | ViewNode::Grid { max_rows: None, .. }
         | ViewNode::Pages { .. } => true,
         ViewNode::Flow { children, .. } => children.iter().any(needs_viewport_space),
         _ => false,

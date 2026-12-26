@@ -574,9 +574,9 @@ impl CatalogVisitManager {
         let Some(v) = self.visit_mut(id) else {
             return false;
         };
-        if v.pending.is_some() {
-            return false;
-        }
+        // Refresh supersedes even an in-flight page. Retire the old view and
+        // request together so a late reply cannot replace the new snapshot.
+        v.bump_page_generation();
         v.pagination = VisitPaginationState::Idle;
         self.release_view(id);
         true
@@ -1310,6 +1310,40 @@ mod tests {
             actions: Vec::new(),
             playable_folder: false,
         }
+    }
+
+    #[test]
+    fn refresh_retires_pending_pages_without_losing_the_episode_anchor() {
+        let mut visits = CatalogVisitManager::new();
+        let id = visits.open_visit(NewCatalogVisit {
+            plugin_id: "video".into(),
+            source_id: "shows".into(),
+            folder_id: Some("season".into()),
+            ..Default::default()
+        });
+        let other = visits.open_visit(NewCatalogVisit::default());
+        let v = visits.visit_mut(id).unwrap();
+        let generation = v.page_generation();
+        v.episode_segment = Some(3);
+        v.jump = Some(398);
+        v.view = Some(Id(42));
+        v.pending = Some(VisitRequest {
+            id: Id(43),
+            generation,
+            cursor: Some("next".into()),
+            deadline: Instant::now() + SOURCE_TIMEOUT,
+        });
+        assert!(visits.prepare_refresh(id));
+        assert!(visits.take_request("video", Id(43)).is_none());
+        assert_eq!(visits.retired_views, vec![("video".to_string(), Id(42))]);
+        assert_eq!(visits.active_visit_id(), Some(other));
+        assert_eq!(
+            visits.apply_page(id, generation, None, vec![], None),
+            PageApplyOutcome::StaleGeneration
+        );
+        let v = visits.visit(id).unwrap();
+        assert!(!v.loading());
+        assert_eq!((v.episode_segment, v.jump), (Some(3), Some(398)));
     }
 
     #[test]
