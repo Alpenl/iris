@@ -1514,14 +1514,25 @@ def check_workbench_dial(session, package, movie):
         wait(position, lambda p: abs(p - target) < 0.4, "UI Automation seek")
         dispatched += 1
         check(dial()[0] == dispatched, "SetValue did not dispatch exactly once")
-    # Enter from inside the canvas so the hover transition is independent
-    # of the physical pointer location when AppKit activated this window.
-    session.move_mouse(320, 200)
+    # A pinned window can still be inactive. On macOS the chrome timer
+    # clears hover on deactivation, even when the window stays visible.
+    def hover_header():
+        session.focus_main_window()
+        session.move_mouse(308, 8)
+        session.move_mouse(320, 8)
+
+    def header_frame():
+        frame = session.query_ui_json()
+        if (sys.platform == "darwin" and not frame["shell"]["titlebar_visible"]
+                and " tb_hover=false " in session.query_ui_line()):
+            hover_header()
+        return frame
+
     rendered = session.query_ui_json()["renders"]
-    session.move_mouse(320, 8)
-    wait(session.query_ui_json, lambda s: s["renders"] > rendered
+    hover_header()
+    wait(header_frame, lambda s: s["renders"] > rendered
          and s["shell"]["titlebar_visible"] and s["bounds"]["presets"],
-         "exit controls reachable without a video viewport")
+         "exit controls reachable without a video viewport", interval=0.1)
     session.move_mouse(320, 200)
     wait(session.query_ui_json, lambda s: not s["shell"]["titlebar_visible"],
          "pointer left the header before the next drag")
