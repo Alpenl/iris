@@ -2,6 +2,7 @@
 
 mod drop_target;
 mod imageio;
+mod pdf;
 pub(super) mod photo_transfer;
 mod save_dialog;
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -52,6 +53,7 @@ pub(crate) fn open_web_window(url: &url::Url) {
 
 pub(crate) use drop_target::install_external_drop_target;
 pub(crate) use imageio::{PhotoPixels, decode_photo, decode_photo_bytes, photo_from_bgra};
+pub(super) use pdf::render_pdf_page;
 pub(super) use imageio::{decode_thumbnail_imageio, decode_thumbnail_imageio_bytes};
 pub(crate) use save_dialog::prompt_for_save_path;
 #[cfg(any(debug_assertions, feature = "devtools"))]

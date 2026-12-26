@@ -520,10 +520,29 @@ impl WindowShell {
 
     pub(crate) fn open_paths_in(
         &mut self,
-        paths: Vec<PathBuf>,
+        mut paths: Vec<PathBuf>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(index) = paths
+            .iter()
+            .position(|path| super::document_viewer::is_document_path(path))
+        {
+            let document = paths.remove(index);
+            let ignored = paths.len();
+            self.open_document(document, cx);
+            if ignored > 0 {
+                let loc = self.ui_locale();
+                self.show_toast(
+                    loc.pick(
+                        "一次只能打开一个文档，已打开第一个文档",
+                        "Only one document can be opened at a time; opened the first document",
+                    ),
+                    cx,
+                );
+            }
+            return;
+        }
         self.open_launch_paths(LaunchPaths::new(paths), window, cx);
     }
 
@@ -533,6 +552,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.close_document(cx);
         let LaunchPaths { plan, opening } = paths;
         if self.settings().privacy_mode
             && (plan.package_to_review.is_some() || !plan.subtitles.is_empty())

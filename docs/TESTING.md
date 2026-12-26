@@ -826,3 +826,12 @@ Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，基�
 运行工作区测试，并用 scripts/build-example-plugins.py 生成示例。运行 scripts/test-plugin-v2-examples.py --no-build --debug 检查真实 Wasm 包，运行 scripts/test-window-interactions.py --bin target/debug/iris --workbench-suite target/plugin-v2/examples 回归桌面工作台。调试版宿主需启用 iris/devtools。
 
 虚拟音频第一季缺第 57 集，第 142 集有观看进度，第二季有 1000 集。检查缺集提示、跨段跳转、搜索和返回。再用影音纪要与学习笔记检查拒绝、补装、确认、追加和卸载提示。桌面自动化通过不代表这组人工检查或 Windows 实机已完成。
+
+
+## 内置 PDF / PPTX 查看器新增验证项
+
+候选构建需在 Windows 与 macOS 实机分别验证：打开多页 PDF、上一页/下一页、首页/末页、页码跳转、滚轮翻页、点击翻页、空格播放/暂停、播放间隔循环（3/5/10/15/30 秒）、末页停止、全屏、隐藏/显示控制栏、Esc 退出全屏/关闭查看器，以及关闭查看器后继续播放普通媒体。
+
+PPTX 需在安装 LibreOffice 的环境中测试，确认中文字体、图片、宽高比与多页输出；无 LibreOffice 时必须给出清晰提示，且 PDF 功能保持可用。另测损坏文件、密码保护 PDF、中文/空格路径、512 MiB 输入限制、异常大的 PPTX 包、超时和临时目录清理。
+
+本次开发容器没有安装 Rust 工具链，因此没有运行 `cargo fmt`、`cargo test` 或 `cargo clippy`。必须由 GitHub Actions 的 Windows/macOS 构建验证后，再进行实机验收。最近文档与上次页码持久化尚未完成。

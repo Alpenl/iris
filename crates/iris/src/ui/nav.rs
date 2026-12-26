@@ -402,6 +402,32 @@ impl WindowShell {
             return;
         }
 
+        if layer == RootNavLayer::Workspace && self.document_viewer.is_open() {
+            let handled = match key {
+                "left" | "pageup" => {
+                    self.previous_document_page(cx);
+                    true
+                }
+                "right" | "pagedown" => {
+                    self.next_document_page(cx);
+                    true
+                }
+                "home" => {
+                    self.first_document_page(cx);
+                    true
+                }
+                "end" => {
+                    self.last_document_page(cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         let handled = match layer {
             RootNavLayer::Blocked
             | RootNavLayer::Palette

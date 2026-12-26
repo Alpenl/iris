@@ -461,3 +461,12 @@ Windows 目录增量与便携更新交接时，由与 `iris.exe` 同目录分发
 | `platform/` 下按 OS 分目录，加 `VideoUnderlay` trait | `video/{mod,mac,windows}.rs`（共用 `VideoSurfaceBackend` trait）+ `platform/{mod,macos/,windows.rs}` | 编译期统一跨平台视频层接口签名，内部实现按 OS 隔离 |
 | `ui/` 拆成 workspace / titlebar / toolbar / sidebar / osd | `ui/` 下按区域与共用 `ui/kit/` 原语拆分 | `ui/kit/` 提供无宿主耦合原语，`check-project.py` 统一守卫分层依赖与模块零环棘轮 |
 | `control.rs`（原 `debug.rs`） | 仍叫 `debug.rs` | 只在 debug / `devtools` 构建启用 |
+
+
+## 内置 PDF / PPTX 演示查看器
+
+PDF 和 PPTX 由 `iris/src/ui/document_viewer.rs` 中独立的文档查看器处理，不扩展 `iris-core::library::Kind`，也不进入视频、音频或照片的播放状态机。文档通过本地文件打开入口进入查看器；新窗口启动参数也会保留文档路径。页面图像加入窗口既有的 RenderImage 生命周期跟踪。
+
+PDF 页面栅格化由系统原生框架提供：Windows 使用 Windows.Data.Pdf，macOS 使用 PDFKit。PPTX 通过本机 LibreOffice 的 `soffice --headless` 转成临时 PDF，再复用同一页面查看器。LibreOffice 是可选外部依赖，不会由 Iris 静默下载；可以通过 `IRIS_LIBREOFFICE_PATH` 指定可执行文件。
+
+首期支持 PDF 与 PPTX。当前功能包括首页/末页、上一页/下一页、页码跳转、自动翻页（3/5/10/15/30 秒）、点击翻页、滚轮翻页、全屏和控制栏显隐。最近文档列表与上次页码持久化恢复尚未实现，完成前不得宣称与完整产品规格全部一致。

@@ -1467,6 +1467,16 @@ pub(in crate::ui) fn render_viewport(
                 super::controls::render_dock(model, kind, window, cx),
             ))
         })
+        .when(m.document_viewer.is_open(), |d| {
+            d.child(super::document_viewer::render_overlay(
+                model,
+                &m.document_viewer,
+                t,
+                m.ui_locale(),
+                window,
+                cx,
+            ))
+        })
 }
 
 /// One half of the subtitle drop overlay. Both halves stay visible for the whole

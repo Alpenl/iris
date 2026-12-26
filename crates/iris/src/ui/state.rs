@@ -2281,7 +2281,7 @@ impl LiveImageSet for AudioCoverState {
 /// rendered frame nor the next frame references the image).
 #[derive(Default)]
 pub(super) struct PresentedImages {
-    ticks: [u64; 5],
+    ticks: [u64; 6],
     illustration_id: Option<gpui::ImageId>,
     images: HashMap<gpui::ImageId, Arc<RenderImage>>,
 }
@@ -2292,13 +2292,14 @@ impl PresentedImages {
         self.images.len()
     }
 
-    pub(super) fn take_retired<S: LiveImageSet, C: LiveImageSet>(
+    pub(super) fn take_retired<S: LiveImageSet, C: LiveImageSet, D: LiveImageSet>(
         &mut self,
         video: &VideoPreviewUiState,
         photos: &ThumbCache,
         svgs: &S,
         audio_cover: &AudioCoverState,
         timeline_curve: &C,
+        documents: &D,
         illustration: Option<&Arc<RenderImage>>,
     ) -> Vec<Arc<RenderImage>> {
         let ticks = [
@@ -2307,6 +2308,7 @@ impl PresentedImages {
             svgs.live_image_revision(),
             audio_cover.live_image_revision(),
             timeline_curve.live_image_revision(),
+            documents.live_image_revision(),
         ];
         let illustration_id = illustration.map(|image| image.id);
         if self.ticks == ticks && self.illustration_id == illustration_id {
@@ -2327,6 +2329,7 @@ impl PresentedImages {
         svgs.for_each_live_image(&mut record);
         audio_cover.for_each_live_image(&mut record);
         timeline_curve.for_each_live_image(&mut record);
+        documents.for_each_live_image(&mut record);
         if let Some(image) = illustration {
             record(image);
         }

@@ -5,6 +5,7 @@ mod appearance;
 mod dialogs;
 mod drop_target;
 mod photo;
+mod pdf;
 pub(super) mod photo_transfer;
 pub(crate) mod pipe;
 mod smtc;
@@ -34,6 +35,7 @@ pub(super) use dialogs::{
 };
 pub(super) use drop_target::install_external_drop_target;
 pub(crate) use photo::{PhotoPixels, decode_photo, decode_photo_bytes};
+pub(super) use pdf::render_pdf_page;
 pub(crate) use smtc::MediaKeyBridge;
 pub(crate) use subclass::{
     WinVideoHost, is_window_resizing, sync_window_aspect_lock, touchscreen_pinches,
