@@ -20,7 +20,7 @@ def exercise(binary, package, locale, width, output, advance, season=None):
     profile = tempfile.TemporaryDirectory(prefix="iris-series-")
     with profile as folder:
         (Path(folder) / "settings.conf").write_text(
-            f"locale={locale}\nmuted=true\nvolume=0\nauto_update=off\n"
+            f"locale={locale}\nmuted=true\nvolume=0\naudio_device=null\nauto_update=off\n"
             f"on_eof={'next' if advance else 'pause'}\n", encoding="utf-8")
         with ui["IrisHarnessSession"](binary, profile=profile) as session:
             def state():

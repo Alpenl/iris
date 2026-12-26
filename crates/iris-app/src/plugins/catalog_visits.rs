@@ -278,6 +278,44 @@ impl CatalogVisit {
         self.loading() && matches!(self.pagination, VisitPaginationState::Idle)
     }
 
+    /// Several clicks can arrive from one frame. Rebase each filter choice on
+    /// the latest visit, but never replay it on another query or provider.
+    pub fn filter_request(
+        &self,
+        origin: &NewCatalogVisit,
+        field: &str,
+        value: &str,
+    ) -> Option<NewCatalogVisit> {
+        if self.provider_installation_id != origin.provider_installation_id
+            || self.plugin_id != origin.plugin_id
+            || self.source_id != origin.source_id
+            || self.folder_id != origin.folder_id
+            || self.query != origin.query
+            || self.sort != origin.sort
+        {
+            return None;
+        }
+        let filter = self.filters.iter().find(|f| f.id == field)?;
+        if !filter.options.iter().any(|o| o.value == value) {
+            return None;
+        }
+        let mut next = self.request();
+        if self
+            .filter
+            .get(field)
+            .or(filter.selected.as_ref())
+            .is_some_and(|v| v == value)
+        {
+            if filter.required {
+                return None;
+            }
+            next.filter.remove(field);
+        } else {
+            next.filter.insert(field.to_owned(), value.to_owned());
+        }
+        Some(next)
+    }
+
     pub fn request(&self) -> NewCatalogVisit {
         NewCatalogVisit {
             tab_label: self.tab_label.clone(),
@@ -1344,6 +1382,57 @@ mod tests {
         let v = visits.visit(id).unwrap();
         assert!(!v.loading());
         assert_eq!((v.episode_segment, v.jump), (Some(3), Some(398)));
+    }
+
+    #[test]
+    fn three_filter_clicks_from_one_frame_use_the_latest_visit_and_live_options() {
+        let mut visits = CatalogVisitManager::new();
+        let origin = NewCatalogVisit {
+            source_id: "audio".into(),
+            query: Some("1".into()),
+            ..Default::default()
+        };
+        let mut id = visits.open_visit(origin.clone());
+        visits
+            .visit_mut(id)
+            .unwrap()
+            .filters
+            .push(iris_api::v2::source::SourceFilter {
+                id: "length".into(),
+                label: "Length".into(),
+                selected: None,
+                required: false,
+                options: ["short", "all", "long"]
+                    .map(|v| iris_api::SelectOption {
+                        value: v.into(),
+                        label: v.into(),
+                    })
+                    .into(),
+            });
+        for value in ["short", "all", "long"] {
+            let next = visits
+                .visit(id)
+                .unwrap()
+                .filter_request(&origin, "length", value)
+                .unwrap();
+            let old = id;
+            id = visits.open_refinement(old, next);
+            visits.close_visit(old);
+        }
+        let v = visits.visit_mut(id).unwrap();
+        assert_eq!(v.filter["length"], "long");
+        assert!(
+            v.filter_request(&origin, "length", "long")
+                .unwrap()
+                .filter
+                .is_empty()
+        );
+        v.filters[0].required = true;
+        assert!(v.filter_request(&origin, "length", "long").is_none());
+        v.filters[0].options.remove(0);
+        assert!(v.filter_request(&origin, "length", "short").is_none());
+        v.query = None;
+        assert!(v.filter_request(&origin, "length", "all").is_none());
     }
 
     #[test]
