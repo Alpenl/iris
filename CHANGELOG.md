@@ -5,6 +5,7 @@ All notable changes to Iris are documented in this file.
 ## [Unreleased]
 
 - Fix intermittent failures when scanning loudness or extracting study audio from short clips.
+- Raise the contrast of secondary and faint text in all six built-in themes, including theme-card descriptions, settings hints and metadata, so every text tier stays readable on dark and light surfaces (#444).
 - Keep the episode list when playing from a versioned season so automatic playback can continue across episode ranges. The playlist follows the playing episode until you select a different range.
 - Fix keyboard focus for workbench search and episode jumps in the workbench and playlist. Enter now stays in the active field.
 - Show which features will stop working in the final confirmation before removing a companion plugin.
