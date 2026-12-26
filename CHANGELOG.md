@@ -4,6 +4,7 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Fix intermittent failures when scanning loudness or extracting study audio from short clips.
 - Keep the episode list when playing from a versioned season so automatic playback can continue across episode ranges. The playlist follows the playing episode until you select a different range.
 - Fix keyboard focus for workbench search and episode jumps in the workbench and playlist. Enter now stays in the active field.
 - Show which features will stop working in the final confirmation before removing a companion plugin.

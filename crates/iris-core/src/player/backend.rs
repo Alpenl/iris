@@ -4,8 +4,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Result;
-use iris_mpv::{Format, Mpv};
+use anyhow::{Context, Result};
+use iris_mpv::{Event, Format, Mpv};
 
 use crate::library::Kind;
 use crate::photo::MAX_SIDE;
@@ -95,6 +95,33 @@ pub(super) fn create() -> Result<Arc<Mpv>> {
 
 pub(super) fn create_headless(paused: bool) -> Result<Arc<Mpv>> {
     create_with_options(true, paused)
+}
+
+/// PCM output runs without a playback clock. Block teardown at on_unload
+/// until this decoder's event loop has consumed FileLoaded and checked the
+/// track and duration. A short clip can otherwise reach EOF and reset aid first.
+pub(super) fn initialize_pcm_output(mpv: &mut Mpv, path: &Path, sample_rate: u32) -> Result<()> {
+    mpv.set_option("ao", "pcm")?;
+    mpv.set_option("ao-pcm-waveheader", "no")?;
+    mpv.set_option("ao-pcm-file", path.to_str().context("invalid temp path")?)?;
+    mpv.set_option("audio-format", "s16")?;
+    mpv.set_option("audio-channels", "mono")?;
+    mpv.set_option("audio-samplerate", &sample_rate.to_string())?;
+    mpv.initialize()?;
+    mpv.add_hook(0, "on_unload")?;
+    Ok(())
+}
+
+pub(super) fn poll_pcm(mpv: &Mpv, timeout: f64) -> Result<Option<Event>> {
+    match mpv.wait_event(timeout) {
+        Some(Event::Hook { id, .. }) => {
+            // SAFETY: This private decoder has only the unload hook. Its id was
+            // just dequeued from the same handle and is continued exactly once.
+            unsafe { mpv.continue_hook(id)? };
+            Ok(None)
+        }
+        event => Ok(event),
+    }
 }
 
 /// Disables mpv's optional built-in scripts and UI overlays, ignoring `-5`
