@@ -210,6 +210,13 @@ pub struct CatalogVisit {
     pub scroll_anchor_entry_id: Option<CatalogEntryKey>,
     pub focus_entry_id: Option<CatalogEntryKey>,
     pub entries: Vec<CatalogVisitEntry>,
+    pub filters: Vec<iris_api::v2::source::SourceFilter>,
+    pub siblings: Vec<SourceEntry>,
+    pub folder: Option<CatalogVisitEntry>,
+    pub fixed: Option<iris_api::CatalogSource>,
+    pub episode_segment: Option<u32>,
+    pub jump: Option<u32>,
+
     pub(crate) provider_digest: Option<[u8; 32]>,
     pub(crate) page_leases: Vec<iris_plugin_host::SourcePageLease>,
     pub(super) revision: Option<String>,
@@ -264,6 +271,25 @@ impl CatalogVisit {
         self.pending.is_none() && self.is_exhausted()
     }
 
+    pub fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn replacing_entries(&self) -> bool {
+        self.loading() && matches!(self.pagination, VisitPaginationState::Idle)
+    }
+
+    pub fn request(&self) -> NewCatalogVisit {
+        NewCatalogVisit {
+            tab_label: self.tab_label.clone(),
+            provider_installation_id: self.provider_installation_id.clone(),
+            plugin_id: self.plugin_id.clone(),
+            source_id: self.source_id.clone(),
+            folder_id: self.folder_id.clone(),
+            query: self.query.clone(),
+            filter: self.filter.clone(),
+            sort: self.sort.clone(),
+        }
+    }
     pub fn pagination(&self) -> &VisitPaginationState {
         &self.pagination
     }
@@ -277,6 +303,19 @@ impl CatalogVisit {
             visit_id: self.visit_id,
             page_generation: self.page_generation,
             key,
+        }
+    }
+
+    /// Never chase an unbounded stream of empty pages or bypass recovery prompts.
+    pub fn episode_page_cursor(&self) -> Option<&str> {
+        if !self.loading()
+            && self.entries.len() < 2000
+            && self.seen_cursors.len() < 64
+            && let VisitPaginationState::Paging { next_cursor } = &self.pagination
+        {
+            Some(next_cursor)
+        } else {
+            None
         }
     }
 
@@ -333,7 +372,10 @@ impl CatalogVisit {
 
     /// Looks up an entry by strict provenance key `(provider_installation_id, source_id, entry_id)`.
     pub fn find_entry(&self, key: &CatalogEntryKey) -> Option<&CatalogVisitEntry> {
-        self.entries.iter().find(|item| &item.key == key)
+        self.entries
+            .iter()
+            .chain(self.folder.iter())
+            .find(|item| &item.key == key)
     }
 
     /// Returns the index of `key` in `self.entries`, if present.
@@ -453,6 +495,12 @@ impl CatalogVisitManager {
             scroll_anchor_entry_id: None,
             focus_entry_id: None,
             entries: Vec::new(),
+            filters: vec![],
+            siblings: vec![],
+            folder: None,
+            fixed: None,
+            episode_segment: None,
+            jump: None,
             provider_digest: None,
             page_leases: Vec::new(),
             revision: None,
@@ -466,6 +514,67 @@ impl CatalogVisitManager {
         self.tab_order.push(visit_id);
         self.active_visit_id = Some(visit_id);
         visit_id
+    }
+
+    pub fn fixed_visit(
+        &self,
+        plugin: &str,
+        source: &iris_api::CatalogSource,
+    ) -> Option<&CatalogVisit> {
+        self.visits
+            .values()
+            .find(|v| v.plugin_id == plugin && v.fixed.as_ref() == Some(source))
+    }
+
+    /// Keep the previous result visible during first-page search/filter I/O. The
+    /// new visit owns its request, so a late reply can only update the old page.
+    pub fn open_refinement(&mut self, previous: u64, spec: NewCatalogVisit) -> u64 {
+        let snapshot = self
+            .visit(previous)
+            .filter(|v| {
+                v.provider_installation_id == spec.provider_installation_id
+                    && v.plugin_id == spec.plugin_id
+                    && v.source_id == spec.source_id
+                    && v.folder_id == spec.folder_id
+            })
+            .map(|v| {
+                (
+                    v.entries.clone(),
+                    v.filters.clone(),
+                    v.page_leases.clone(),
+                    v.provider_digest,
+                )
+            });
+        let id = self.open_visit(spec);
+        if let Some((entries, filters, leases, digest)) = snapshot
+            && let Some(v) = self.visit_mut(id)
+        {
+            v.entries = entries;
+            v.filters = filters;
+            v.page_leases = leases;
+            v.provider_digest = digest;
+        }
+        id
+    }
+
+    pub fn open_fixed(&mut self, spec: NewCatalogVisit, source: iris_api::CatalogSource) -> u64 {
+        let old = self.active_visit_id;
+        let id = self.open_visit(spec);
+        self.visits.get_mut(&id).unwrap().fixed = Some(source);
+        self.active_visit_id = old;
+        id
+    }
+
+    pub fn prepare_refresh(&mut self, id: u64) -> bool {
+        let Some(v) = self.visit_mut(id) else {
+            return false;
+        };
+        if v.pending.is_some() {
+            return false;
+        }
+        v.pagination = VisitPaginationState::Idle;
+        self.release_view(id);
+        true
     }
 
     /// Closes a visit/tab, moving focus to an adjacent tab if it was active and
@@ -1084,6 +1193,14 @@ impl PluginController {
             let visit = self.catalog_visits.visit_mut(id)?;
             visit.folder_id.clone_from(&page.page.folder_id);
             visit.revision.clone_from(&page.page.revision);
+            visit.filters.clone_from(&page.page.filters);
+            visit.siblings.clone_from(&page.page.siblings);
+            if let Some(folder) = &mut visit.folder
+                && let Some(updated) = visit.siblings.iter().find(|row| row.id == folder.entry.id)
+            {
+                folder.entry.clone_from(updated);
+                visit.tab_label.clone_from(&updated.name);
+            }
         }
         let result = self.catalog_visits.apply_page(
             id,
@@ -1093,7 +1210,8 @@ impl PluginController {
             page.page.next_page.clone(),
         );
         if let PageApplyOutcome::Applied { added_entries, .. } = result {
-            if added_entries > 0 {
+            if added_entries > 0 || !page.page.siblings.is_empty() || !page.page.filters.is_empty()
+            {
                 self.catalog_visits
                     .visit_mut(id)?
                     .page_leases
@@ -1187,6 +1305,39 @@ mod tests {
             actions: Vec::new(),
             playable_folder: false,
         }
+    }
+
+    #[test]
+    fn refining_a_catalog_keeps_old_content_but_never_accepts_an_old_reply() {
+        let mut visits = CatalogVisitManager::new();
+        let spec = NewCatalogVisit {
+            source_id: "audio".into(),
+            ..Default::default()
+        };
+        let root = visits.open_visit(spec.clone());
+        let gen0 = visits.visit(root).unwrap().page_generation();
+        visits.apply_page(root, gen0, None, vec![sample_entry("first", "First")], None);
+        let search = visits.open_refinement(
+            root,
+            NewCatalogVisit {
+                query: Some("Second".into()),
+                ..spec.clone()
+            },
+        );
+        let latest = visits.open_refinement(
+            search,
+            NewCatalogVisit {
+                query: Some("Third".into()),
+                ..spec
+            },
+        );
+        assert_eq!(visits.visit(latest).unwrap().entries[0].entry.id, "first");
+        for (id, key) in [(latest, "third"), (search, "second")] {
+            let generation = visits.visit(id).unwrap().page_generation();
+            visits.apply_page(id, generation, None, vec![sample_entry(key, key)], None);
+        }
+        assert_eq!(visits.visit(root).unwrap().entries[0].entry.id, "first");
+        assert_eq!(visits.visit(latest).unwrap().entries[0].entry.id, "third");
     }
 
     #[test]

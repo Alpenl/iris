@@ -20,9 +20,9 @@ use crate::{Color, LayoutDirection, PresetWindowFrame, is_valid_hex_color, is_va
 
 pub use geometry::{ArcDragSample, ArcEdge, ArcSpec, GridMetrics};
 pub use schema::{
-    ButtonShape, ComponentFormat, ComponentPresentation, DecorClock, DecorNode, FlowAlign,
-    FlowDirection, ImageBindSpec, RangeShape, TextFormat, TextSpec, ViewAction, ViewBinding,
-    ViewNode, WorkbenchViewDoc, validate_decor_nodes,
+    ButtonShape, CatalogSource, ComponentFormat, ComponentPresentation, DecorClock, DecorNode,
+    FlowAlign, FlowDirection, ImageBindSpec, RangeShape, TextFormat, TextSpec, ViewAction,
+    ViewBinding, ViewNode, WorkbenchViewDoc, validate_decor_nodes,
 };
 pub use validate::{
     ComponentContract, ComponentField, ComponentOperation, DerivedWorkbenchScope,

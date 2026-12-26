@@ -39,6 +39,8 @@ pub(in crate::ui) fn plugins_summary(
 l10n! {
     pub(in crate::ui), {
         dependency_title => ("可选功能", "Optional features");
+        dependency_update => ("更新", "Update");
+        dependency_enable => ("启用", "Enable");
         dependency_view => ("查看插件", "View plugin");
         plugins_empty_title => ("还没有安装插件", "No plugins installed yet");
         plugins_empty_hint => ("在「发现」中浏览社区主题与数据源插件，或从 GitHub 仓库安装。", "Browse community themes and source plugins in Discover, or install from a GitHub repository.");

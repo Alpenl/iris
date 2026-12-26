@@ -1068,7 +1068,20 @@ fn optional_features(
             description.push_str(facts.origin_label(loc));
         }
         let id = target.map(|p| p.id.clone());
-        let action = if id.is_some() {
+        let direct = match status {
+            iris_app::DependencyStatus::Missing if dep.github_spec.is_some() => {
+                Some(s_ws::plugin_dir_install_btn(loc))
+            }
+            iris_app::DependencyStatus::Outdated { pinned: false } if dep.github_spec.is_some() => {
+                Some(s_ws::dependency_update(loc))
+            }
+            iris_app::DependencyStatus::Disabled => Some(s_ws::dependency_enable(loc)),
+            _ => None,
+        };
+        let dep = dep.clone();
+        let action = if let Some(action) = direct {
+            action
+        } else if id.is_some() {
             s_ws::dependency_view(loc)
         } else {
             s_ws::plugins_view_label(loc, PluginsView::Discover)
@@ -1085,7 +1098,7 @@ fn optional_features(
                             div()
                                 .text_size(t.text_sm)
                                 .text_color(t.text)
-                                .child(s_ws::plugin_dependency_label(loc, dep)),
+                                .child(s_ws::plugin_dependency_label(loc, &dep)),
                         )
                         .child(
                             div()
@@ -1097,7 +1110,9 @@ fn optional_features(
                 .child(
                     chip_button(("plugin-feature", idx), action, false, t).on_click(
                         model_listener(model, move |this, _, w, cx| {
-                            if let Some(id) = &id {
+                            if direct.is_some() {
+                                this.process_dependency(dep.clone(), cx);
+                            } else if let Some(id) = &id {
                                 this.open_plugin_detail(id, w, cx);
                             } else {
                                 this.show_plugins_view(PluginsView::Discover, w, cx);

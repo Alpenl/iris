@@ -89,6 +89,20 @@ impl PluginDomainChanges {
 /// Minimal ordered platform/cross-controller side effects emitted by [`super::PluginController`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum PluginSideEffect {
+    OfferDependency {
+        sender: String,
+        installation: String,
+        digest: [u8; 32],
+        dep: Box<iris_api::v2::PluginDependency>,
+    },
+    ConfirmDelivery {
+        id: Id,
+        sender: String,
+        receiver: String,
+        contract: String,
+        bytes: usize,
+    },
+    DeliveryTimeout(Id),
     ShowToast {
         message: String,
         is_error: bool,

@@ -637,6 +637,7 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     .unwrap();
 
     let search_page = page_json_with_req_echo(&SourcePage {
+        siblings: Vec::new(),
         revision: None,
         source_id: "drive".into(),
         folder_id: None,
@@ -668,6 +669,7 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
 
     let filtered_page = page_json_with_req_echo(&SourcePage {
+        siblings: Vec::new(),
         revision: None,
         source_id: "drive".into(),
         folder_id: None,
@@ -708,6 +710,7 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
 
     let sub_page = page_json_with_req_echo(&SourcePage {
+        siblings: Vec::new(),
         revision: None,
         source_id: "drive".into(),
         folder_id: Some("sub1".into()),
@@ -739,6 +742,7 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
 
     let page_two = page_json_with_req_echo(&SourcePage {
+        siblings: Vec::new(),
         revision: None,
         source_id: "drive".into(),
         folder_id: None,
@@ -769,6 +773,7 @@ fn open_cloud_root(label: &str) -> CatalogRig {
         breadcrumbs: Vec::new(),
     });
     let page_three = page_json_with_req_echo(&SourcePage {
+        siblings: Vec::new(),
         revision: None,
         source_id: "drive".into(),
         folder_id: None,
@@ -799,6 +804,7 @@ fn open_cloud_root(label: &str) -> CatalogRig {
         breadcrumbs: Vec::new(),
     });
     let page_four = page_json_with_req_echo(&SourcePage {
+        siblings: Vec::new(),
         revision: None,
         source_id: "drive".into(),
         folder_id: None,
@@ -830,6 +836,7 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
 
     let page_one = page_json_with_req_echo(&SourcePage {
+        siblings: Vec::new(),
         revision: None,
         source_id: "drive".into(),
         folder_id: None,

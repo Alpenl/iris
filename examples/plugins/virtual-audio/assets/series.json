@@ -1,0 +1,203 @@
+{
+  "kind": "pages",
+  "id": "cinema",
+  "start": "home",
+  "children": [
+    {
+      "kind": "flow",
+      "id": "home",
+      "direction": "column",
+      "gap": 12.0,
+      "padding": 24.0,
+      "background": "#07121C",
+      "children": [
+        {
+          "kind": "search_field",
+          "id": "search",
+          "placeholder": "搜索 / Search",
+          "target": "catalog",
+          "source": {
+            "source_id": "audio",
+            "folder_id": "series"
+          }
+        },
+        {
+          "kind": "grid",
+          "id": "posters",
+          "bind": "source.entries",
+          "min_column_width": 180.0,
+          "gap": 12.0,
+          "prefetch_rows": 1,
+          "item": {
+            "kind": "button",
+            "id": "poster",
+            "action": "open_entry",
+            "target": "player",
+            "folder_target": "series",
+            "subtitle": {
+              "bind": "item.subtitle"
+            },
+            "badge": {
+              "bind": "item.badge"
+            },
+            "show_progress": true,
+            "label": {
+              "bind": "item.name"
+            },
+            "image": {
+              "bind": "item.thumbnail",
+              "aspect": [
+                2,
+                3
+              ]
+            }
+          },
+          "source": {
+            "source_id": "audio",
+            "folder_id": "series"
+          },
+          "title": "听辨练习",
+          "max_rows": 2
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "catalog",
+      "direction": "column",
+      "gap": 12.0,
+      "padding": 24.0,
+      "background": "#07121C",
+      "children": [
+        {
+          "kind": "button",
+          "id": "back",
+          "action": "navigate_back",
+          "label": {
+            "value": "返回"
+          }
+        },
+        {
+          "kind": "search_field",
+          "id": "search",
+          "placeholder": "搜索 / Search",
+          "target": "catalog"
+        },
+        {
+          "kind": "source_filters",
+          "id": "filters"
+        },
+        {
+          "kind": "grid",
+          "id": "posters",
+          "bind": "source.entries",
+          "min_column_width": 180.0,
+          "gap": 12.0,
+          "prefetch_rows": 1,
+          "item": {
+            "kind": "button",
+            "id": "poster",
+            "action": "open_entry",
+            "target": "player",
+            "folder_target": "series",
+            "subtitle": {
+              "bind": "item.subtitle"
+            },
+            "badge": {
+              "bind": "item.badge"
+            },
+            "show_progress": true,
+            "label": {
+              "bind": "item.name"
+            },
+            "image": {
+              "bind": "item.thumbnail",
+              "aspect": [
+                2,
+                3
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "series",
+      "direction": "column",
+      "gap": 12.0,
+      "padding": 16.0,
+      "children": [
+        {
+          "kind": "button",
+          "id": "back",
+          "action": "navigate_back",
+          "label": {
+            "value": "返回"
+          }
+        },
+        {
+          "kind": "text",
+          "id": "series-name",
+          "bind": "selection.name",
+          "font_size": 22.0
+        },
+        {
+          "kind": "text",
+          "id": "description",
+          "bind": "selection.description"
+        },
+        {
+          "kind": "sibling_picker",
+          "id": "seasons"
+        },
+        {
+          "kind": "number_grid",
+          "id": "episodes",
+          "bind": "source.entries",
+          "target": "player"
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "player",
+      "direction": "column",
+      "gap": 0.0,
+      "background": "#000000",
+      "children": [
+        {
+          "kind": "viewport",
+          "id": "screen"
+        },
+        {
+          "kind": "flow",
+          "id": "controls",
+          "direction": "row",
+          "compact_below": 640.0,
+          "gap": 8.0,
+          "padding": 12.0,
+          "background": "#07121CE6",
+          "children": [
+            {
+              "kind": "button",
+              "id": "back",
+              "action": "navigate_back",
+              "label": {
+                "value": "返回"
+              }
+            },
+            {
+              "kind": "button",
+              "id": "transport",
+              "action": "toggle_playback",
+              "label": {
+                "value": "播放 / 暂停"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

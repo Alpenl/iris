@@ -47,7 +47,7 @@ fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
         .collect()
 }
 
-fn catalog_item(visit: &CatalogVisit, row: &CatalogVisitEntry) -> ItemBindContext {
+pub(super) fn catalog_item(visit: &CatalogVisit, row: &CatalogVisitEntry) -> ItemBindContext {
     ItemBindContext {
         item_name: row.entry.name.clone(),
         source_plugin_id: Some(visit.plugin_id.clone()),
@@ -63,6 +63,8 @@ pub(super) struct ListSpec<'a> {
     pub(super) id: &'a str,
     pub(super) bind: ViewBinding,
     pub(super) item_tpl: &'a ViewNode,
+    pub(super) source: Option<&'a iris_api::CatalogSource>,
+    pub(super) title: Option<&'a str>,
 }
 
 pub(super) fn render_list(
@@ -73,11 +75,20 @@ pub(super) fn render_list(
 ) -> AnyElement {
     let model = ctx.model;
     let t = ctx.rctx.tokens;
+    let fixed = spec
+        .source
+        .and_then(|src| super::catalog::ensure_fixed(ctx, src, cx));
     let (items, loc, list_scroll, visit_footer) = {
         let m = model.read(cx);
         let loc = m.ui_locale();
         let visit = (spec.bind == ViewBinding::SourceEntries)
-            .then(|| ctx.rctx.page_target().visit(m))
+            .then(|| {
+                if spec.source.is_some() {
+                    m.app.catalog_visits().visit(fixed?)
+                } else {
+                    ctx.rctx.page_target().visit(m)
+                }
+            })
             .flatten();
         let (scroll, _) = m.workbench_ui.collection_scroll(
             ctx.rctx.element_id("list", spec.id),
@@ -200,18 +211,22 @@ pub(super) fn render_list(
                     .child(loc.pick("暂无内容", "No items")),
             )
         })
+        .when_some(spec.title, |d, title| d.child(title.to_owned()))
         .children(rows)
         .children(footer_el)
         .into_any_element()
 }
 
 pub(super) struct GridSpec<'a> {
+    pub(super) max_rows: Option<u8>,
     pub(super) id: &'a str,
     pub(super) bind: ViewBinding,
     pub(super) min_column_width: f32,
     pub(super) gap: f32,
     pub(super) prefetch_rows: u8,
     pub(super) item_tpl: &'a ViewNode,
+    pub(super) source: Option<&'a iris_api::CatalogSource>,
+    pub(super) title: Option<&'a str>,
 }
 
 /// Virtualized `ViewNode::Grid` backed by [`iris_app::CatalogVisitManager`] and
@@ -239,9 +254,18 @@ pub(super) fn render_grid(
     );
     let col_w = probe_metrics.column_width.max(48.0);
     let columns = probe_metrics.columns.max(1) as usize;
+    let fixed = spec
+        .source
+        .and_then(|src| super::catalog::ensure_fixed(ctx, src, cx));
     let m = model.read(cx);
     let visit = (spec.bind == ViewBinding::SourceEntries)
-        .then(|| ctx.rctx.page_target().visit(m))
+        .then(|| {
+            if spec.source.is_some() {
+                m.app.catalog_visits().visit(fixed?)
+            } else {
+                ctx.rctx.page_target().visit(m)
+            }
+        })
         .flatten();
     let (grid_scroll, reflow_keep_focus) = m.workbench_ui.collection_scroll(
         ctx.rctx.element_id("grid", spec.id),
@@ -313,7 +337,17 @@ pub(super) fn render_grid(
                 let target_y = -(grid_win.first_visible_row as f32 * row_stride);
                 grid_scroll.set_offset(gpui::point(px(0.), px(target_y)));
             }
-            let (s, e) = grid_win.visible_range;
+            let total = spec.max_rows.map_or(visit.entries.len(), |n| {
+                visit.entries.len().min(n as usize * columns)
+            });
+            if total == 0 && spec.max_rows.is_some() && visit.error().is_none() {
+                return div().into_any_element();
+            }
+            let (s, e) = if spec.max_rows.is_some() {
+                (0, total)
+            } else {
+                grid_win.visible_range
+            };
             let slice: Vec<ItemBindContext> = visit.entries[s..e]
                 .iter()
                 .map(|row| catalog_item(visit, row))
@@ -321,11 +355,12 @@ pub(super) fn render_grid(
             (
                 grid_win.metrics.columns.max(1) as usize,
                 grid_win.metrics.column_width,
-                visit.entries.len(),
+                total,
                 s,
                 slice,
                 visit.selected_entry_id.clone(),
-                build_visit_footer_state(visit),
+                build_visit_footer_state(visit)
+                    .filter(|_| spec.max_rows.is_none() || visit.error().is_some()),
                 loc,
             )
         }
@@ -333,6 +368,7 @@ pub(super) fn render_grid(
 
     // Virtualization top & bottom spacers so GPUI only mounts `visible_range` cards.
     let start_row = start_idx / columns;
+    let empty_result = total_items == 0 && visit.is_some_and(|v| v.is_exhausted());
     let total_rows = if total_items == 0 {
         0
     } else {
@@ -396,15 +432,16 @@ pub(super) fn render_grid(
     let footer_el =
         visit_footer.map(|st| render_visit_footer(model, ctx.rctx.page_target(), st, loc, t));
 
-    div()
+    let grid = div()
         .id(ctx.rctx.element_id("grid", spec.id))
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
         .w_full()
         .max_h(px(ctx.allocated_h.max(120.0)))
-        .overflow_y_scroll()
-        .track_scroll(&grid_scroll)
+        .when(spec.max_rows.is_none(), |d| {
+            d.overflow_y_scroll().track_scroll(&grid_scroll)
+        })
         .flex()
         .flex_col()
         .gap(px(safe_gap))
@@ -413,12 +450,25 @@ pub(super) fn render_grid(
         .when(top_spacer_h > 0.5, |d| {
             d.child(div().w_full().flex_none().h(px(top_spacer_h)))
         })
+        .when(empty_result, |d| d.child(loc.pick("无结果", "No results")))
         .children(row_elements)
         .when(bottom_spacer_h > 0.5, |d| {
             d.child(div().w_full().flex_none().h(px(bottom_spacer_h)))
         })
-        .children(footer_el)
-        .into_any_element()
+        .children(footer_el);
+    if let Some(title) = spec.title.filter(|_| total_items > 0) {
+        div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .flex_1()
+            .w_full()
+            .child(title.to_owned())
+            .child(grid)
+            .into_any_element()
+    } else {
+        grid.into_any_element()
+    }
 }
 
 struct VisitFooterState {
@@ -454,6 +504,11 @@ fn render_visit_footer(
             .visit(shell)
             .is_some_and(|visit| visit.visit_id == vid)
             && shell.app.catalog_visits_mut().activate_visit(vid)
+            || shell
+                .app
+                .catalog_visits()
+                .visit(vid)
+                .is_some_and(|v| v.fixed.is_some())
     };
     let mut wrap = div()
         .w_full()
@@ -592,6 +647,7 @@ fn poster_card_height(node: &ViewNode, width: f32, text_size: gpui::Pixels) -> O
         ViewNode::Button {
             image: Some(image),
             label,
+            subtitle,
             shape: None,
             ..
         } => {
@@ -600,7 +656,16 @@ fn poster_card_height(node: &ViewNode, width: f32, text_size: gpui::Pixels) -> O
             } else {
                 0.0
             };
-            Some(super::flow::poster_height(width, image.aspect) + caption + 2.0)
+            Some(
+                super::flow::poster_height(width, image.aspect)
+                    + caption
+                    + if subtitle.is_some() {
+                        super::flow::caption_height(text_size)
+                    } else {
+                        0.
+                    }
+                    + 2.0,
+            )
         }
         ViewNode::Flow { children, .. } => children
             .iter()
@@ -624,7 +689,7 @@ mod tests {
         for (width, poster) in [(180., 270.), (420., 380.)] {
             let actual = super::super::flow::poster_height(width, None);
             assert_eq!(actual, poster);
-            let height = actual + super::super::flow::caption_height(px(14.)) + 2.;
+            let height = actual + 2. * super::super::flow::caption_height(px(14.)) + 2.;
             let stride = height + gap;
             for first in 0..=495 {
                 let after = 500 - first - 5;

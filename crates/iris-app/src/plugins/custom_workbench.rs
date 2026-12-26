@@ -205,6 +205,7 @@ pub fn build_workbench_consent_prompt(
                 | ViewAction::PlayFromBeginning
                 | ViewAction::ResumeEntry
                 | ViewAction::PlayEntry
+                | ViewAction::RunEntryAction
                 | ViewAction::EntryActions
         )
     }) {
@@ -416,6 +417,14 @@ impl WorkbenchPageState {
             selected_entry,
         });
         true
+    }
+
+    pub fn replace_visit(&mut self, id: u64, selection: Option<CatalogEntryKey>) {
+        if let Some(mut entry) = self.current().cloned() {
+            entry.visit_id = Some(id);
+            entry.selected_entry = selection;
+            self.history.replace(entry);
+        }
     }
 
     /// Pops the previous page snapshot without replaying any side-effect actions.

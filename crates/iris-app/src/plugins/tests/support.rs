@@ -670,7 +670,6 @@ pub(super) fn package_zip_with_sources(
     theme: Option<UiThemeSpec>,
     wat_src: &str,
 ) -> Vec<u8> {
-    let wasm = wat::parse_str(wat_src).expect("valid WAT");
     let mut manifest = serde_json::json!({
         "id": id,
         "name": format!("Plugin {id}"),
@@ -687,6 +686,11 @@ pub(super) fn package_zip_with_sources(
     if let Some(t) = theme {
         manifest["theme"] = serde_json::to_value(t).unwrap();
     }
+    wasm_zip(manifest, wat_src)
+}
+
+pub(super) fn wasm_zip(manifest: serde_json::Value, wat_src: &str) -> Vec<u8> {
+    let wasm = wat::parse_str(wat_src).expect("valid WAT");
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default();
     zip.start_file("plugin.json", opts).unwrap();

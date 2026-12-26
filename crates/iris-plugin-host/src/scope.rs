@@ -99,7 +99,10 @@ pub(crate) fn media_update(command: &HostCommand) -> bool {
 /// Single authoritative scope classification for all [`HostEvent`] variants.
 pub(crate) fn event_scope<T>(event: &HostEvent<T>) -> EventScope {
     match event {
-        HostEvent::CollectionRead { .. }
+        HostEvent::DependencyAvailability { .. }
+        | HostEvent::ReceiveText { .. }
+        | HostEvent::DeliveryResult { .. }
+        | HostEvent::CollectionRead { .. }
         | HostEvent::ContentAction { .. }
         | HostEvent::ComponentUse { .. }
         | HostEvent::ComponentCommand { .. }

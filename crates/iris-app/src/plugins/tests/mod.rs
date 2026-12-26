@@ -1,4 +1,5 @@
 mod concurrency;
+mod delivery;
 mod github;
 mod modal;
 mod playback_group;
@@ -397,6 +398,7 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(1),
             page: Box::new(SourcePage {
+                siblings: Vec::new(),
                 revision: None,
                 source_id: "nas".into(),
                 folder_id: None,
@@ -1851,6 +1853,7 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
             summary: summary.clone(),
             created_at: created,
             keep_identity: false,
+            selected: Default::default(),
         }),
         ..Default::default()
     };

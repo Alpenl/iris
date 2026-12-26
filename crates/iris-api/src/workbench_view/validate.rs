@@ -75,6 +75,7 @@ impl ComponentContract {
 /// Validation context supplied by the host or packager CLI when validating a workbench view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchValidationContext {
+    pub source_ids: BTreeSet<String>,
     pub role: WorkbenchRole,
     /// Auxiliary window IDs declared in `WorkbenchSpec.auxiliary`.
     pub auxiliary_ids: BTreeSet<String>,
@@ -107,6 +108,7 @@ impl fmt::Display for WorkbenchDiagnostic {
 /// host's native install/activation consent UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DerivedWorkbenchScope {
+    pub uses_catalog: bool,
     pub component: ComponentContract,
     pub bindings: BTreeSet<ViewBinding>,
     pub actions: BTreeSet<ViewAction>,
@@ -227,6 +229,7 @@ struct Validator<'a> {
     diagnostics: Vec<WorkbenchDiagnostic>,
     scope: DerivedWorkbenchScope,
     region_ids: BTreeSet<String>,
+    fixed_sources: BTreeSet<(String, Option<String>)>,
     reported_max_nodes: bool,
 }
 
@@ -324,10 +327,22 @@ impl<'a> Validator<'a> {
             );
             return;
         }
+        self.scope.uses_catalog |= matches!(
+            bind,
+            ViewBinding::ItemSubtitle
+                | ViewBinding::ItemBadge
+                | ViewBinding::ItemDescription
+                | ViewBinding::SelectionSubtitle
+                | ViewBinding::SelectionBadge
+                | ViewBinding::SelectionDescription
+        );
         if collection != Some(ViewBinding::SourceEntries)
             && matches!(
                 bind,
                 ViewBinding::ItemCreator
+                    | ViewBinding::ItemSubtitle
+                    | ViewBinding::ItemBadge
+                    | ViewBinding::ItemDescription
                     | ViewBinding::ItemCollection
                     | ViewBinding::ItemUnavailableReason
             )
@@ -382,6 +397,76 @@ impl<'a> Validator<'a> {
         vctx: VisitCtx<'_>,
         page_ids: &mut BTreeSet<String>,
     ) -> usize {
+        let source = match node {
+            ViewNode::List {
+                source,
+                title,
+                bind,
+                ..
+            }
+            | ViewNode::Grid {
+                source,
+                title,
+                bind,
+                ..
+            } => {
+                if source.is_some() && *bind != ViewBinding::SourceEntries {
+                    self.err(path, "catalog_source", "expected source.entries");
+                }
+                if let Some(t) = title {
+                    self.scope.uses_catalog = true;
+                    self.check_text_literal(path, t);
+                }
+                if let ViewNode::Grid {
+                    max_rows: Some(n), ..
+                } = node
+                {
+                    self.scope.uses_catalog = true;
+                    if !(1..=16).contains(n) || *bind != ViewBinding::SourceEntries {
+                        self.err(path, "max_rows", "expected 1..16 rows of source.entries");
+                    }
+                }
+                source
+            }
+            ViewNode::Button { source, action, .. } => {
+                if source.is_some()
+                    && (*action != ViewAction::BrowseSource || vctx.collection.is_some())
+                {
+                    self.err(path, "catalog_source", "expected standalone browse_source");
+                }
+                source
+            }
+            ViewNode::SearchField { source, .. } => source,
+            _ => &None,
+        };
+        if let Some(source) = source {
+            if self
+                .fixed_sources
+                .insert((source.source_id.clone(), source.folder_id.clone()))
+                && self.fixed_sources.len() == 5
+            {
+                self.err(
+                    path,
+                    "catalog_source_limit",
+                    "at most four distinct fixed directories per page",
+                );
+            }
+            self.scope.uses_catalog = true;
+            self.scope.bindings.insert(ViewBinding::SourceEntries);
+            if self.ctx.role != WorkbenchRole::Main
+                || !self.ctx.source_ids.contains(&source.source_id)
+                || source
+                    .folder_id
+                    .as_ref()
+                    .is_some_and(|s| s.is_empty() || s.len() > 4096 || s.contains('\0'))
+            {
+                self.err(
+                    path,
+                    "catalog_source",
+                    "use a declared source and a valid folder",
+                );
+            }
+        }
         self.scope.node_count += 1;
         if self.scope.node_count > WORKBENCH_MAX_NODES {
             if !self.reported_max_nodes {
@@ -409,6 +494,55 @@ impl<'a> Validator<'a> {
             }
             ViewNode::List { .. } | ViewNode::Grid { .. } => {
                 self.visit_collection(node, path, vctx, page_ids)
+            }
+            ViewNode::SearchField { id, .. }
+            | ViewNode::SourceFilters { id }
+            | ViewNode::NumberGrid { id, .. }
+            | ViewNode::SiblingPicker { id } => {
+                self.scope.uses_catalog = true;
+                self.scope.bindings.insert(ViewBinding::SourceEntries);
+                self.check_interactive_id(path, id, page_ids);
+                if self.ctx.role != WorkbenchRole::Main
+                    || vctx.collection.is_some()
+                    || vctx.in_region_fallback
+                    || vctx.in_canvas
+                    || vctx.enclosing_pages.is_empty()
+                {
+                    self.err(
+                        path,
+                        "catalog_context",
+                        "catalog controls require a main flow inside pages",
+                    );
+                }
+                match node {
+                    ViewNode::SearchField {
+                        placeholder,
+                        target,
+                        ..
+                    } => {
+                        self.check_text_literal(path, placeholder);
+                        self.validate_button_target(
+                            path,
+                            ViewAction::NavigateTo,
+                            Some(target),
+                            vctx.enclosing_pages,
+                        );
+                    }
+                    ViewNode::NumberGrid { bind, target, .. } => {
+                        if *bind != ViewBinding::SourceEntries {
+                            self.err(path, "number_grid", "requires source.entries");
+                        }
+                        self.scope.actions.insert(ViewAction::PlayEntry);
+                        self.validate_button_target(
+                            path,
+                            ViewAction::PlayEntry,
+                            target.as_deref(),
+                            vctx.enclosing_pages,
+                        );
+                    }
+                    _ => {}
+                }
+                0
             }
             ViewNode::TimedText { id }
             | ViewNode::AudioLevels { id }
@@ -725,7 +859,9 @@ impl<'a> Validator<'a> {
         for (idx, child) in children.iter().enumerate() {
             let child_path = format!("{path}.children[{idx}]");
             let mut child_scope_ids = page_ids.clone();
+            let outer_sources = std::mem::take(&mut self.fixed_sources);
             let child_vp = self.visit(child, &child_path, child_ctx, &mut child_scope_ids);
+            self.fixed_sources = outer_sources;
             max_viewports = max_viewports.max(child_vp);
         }
         max_viewports
@@ -781,7 +917,7 @@ impl<'a> Validator<'a> {
         page_ids: &mut BTreeSet<String>,
     ) -> usize {
         match node {
-            ViewNode::List { id, bind, item } => {
+            ViewNode::List { id, bind, item, .. } => {
                 self.check_collection_common("list", path, id, *bind, vctx, page_ids);
                 let item_path = format!("{path}.item");
                 let mut item_ids = BTreeSet::new();
@@ -794,6 +930,7 @@ impl<'a> Validator<'a> {
                 gap,
                 prefetch_rows,
                 item,
+                ..
             } => {
                 self.check_collection_common("grid", path, id, *bind, vctx, page_ids);
                 if !min_column_width.is_finite()
@@ -950,7 +1087,53 @@ impl<'a> Validator<'a> {
                 fill,
                 foreground,
                 icon,
+                folder_target,
+                subtitle,
+                badge,
+                show_progress,
+                ..
             } => {
+                if let Some(dest) = folder_target {
+                    self.scope.uses_catalog = true;
+                    if *action != ViewAction::OpenEntry
+                        || vctx.collection != Some(ViewBinding::SourceEntries)
+                    {
+                        self.err(
+                            path,
+                            "folder_target",
+                            "requires open_entry on a source entry",
+                        );
+                    }
+                    self.validate_button_target(
+                        path,
+                        ViewAction::NavigateTo,
+                        Some(dest),
+                        vctx.enclosing_pages,
+                    );
+                }
+                if subtitle.is_some() || badge.is_some() || *show_progress {
+                    self.scope.uses_catalog = true;
+                    if image.is_none() || vctx.collection != Some(ViewBinding::SourceEntries) {
+                        self.err(path, "poster_context", "requires a source entry poster");
+                    }
+                    for text in [subtitle, badge].into_iter().flatten() {
+                        self.check_text_spec(path, text, vctx.collection);
+                    }
+                }
+                if *action == ViewAction::RunEntryAction {
+                    self.scope.uses_catalog = true;
+                    if label.is_some()
+                        || self.ctx.role != WorkbenchRole::Main
+                        || vctx.in_canvas
+                        || target.as_deref().is_none_or(|t| !is_valid_id(t))
+                    {
+                        self.err(
+                            path,
+                            "entry_action",
+                            "use a declared action id and its original label",
+                        );
+                    }
+                }
                 if vctx.in_region_fallback {
                     self.err(
                         path,
@@ -1168,6 +1351,7 @@ impl<'a> Validator<'a> {
                     }
                 }
             }
+            ViewAction::RunEntryAction => {}
             ViewAction::NavigateTo => match target {
                 Some(page_id) if resolves_enclosing_page(enclosing_pages, page_id) => {}
                 Some(page_id) => {
@@ -1223,13 +1407,14 @@ impl<'a> Validator<'a> {
                     img.bind.as_str()
                 ),
             );
-        } else if !in_item {
+        } else if in_item != (img.bind == ViewBinding::ItemThumbnail) {
             self.err(
                 &img_path,
                 "item_binding_outside_template",
                 "`item.thumbnail` is only valid inside `list.item` or `grid.item`",
             );
         } else {
+            self.scope.uses_catalog |= img.bind == ViewBinding::SelectionThumbnail;
             self.scope.bindings.insert(img.bind);
         }
         if let Some([aw, ah]) = img.aspect
@@ -1585,6 +1770,7 @@ pub fn validate_workbench_view(
         diagnostics: Vec::new(),
         scope: DerivedWorkbenchScope::default(),
         region_ids: BTreeSet::new(),
+        fixed_sources: BTreeSet::new(),
         reported_max_nodes: false,
     };
     let mut root_ids = BTreeSet::new();

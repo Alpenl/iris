@@ -24,6 +24,15 @@ pub use manifest::{
 use serde::{Deserialize, Serialize};
 pub use source::SourceEntrySummary;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+    Completed,
+    Rejected,
+    Failed,
+    Unknown,
+}
+
 pub const ABI_VERSION: u32 = 2;
 pub const MESSAGE_LIMIT: usize = 64 * 1024;
 pub const CHUNK_LIMIT: usize = 1024 * 1024;

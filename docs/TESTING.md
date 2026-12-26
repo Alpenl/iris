@@ -745,3 +745,9 @@ Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，基�
 ### 历史实测归档（v0.0.1 – v0.0.29）
 
 `v0.0.39` 之前的历史回归日志（含早期 `GPUI 0.2.2`、前 Wasm 时代插件运行时、首版自建 LGPL SDK 及 `v0.0.29` 实窗验证记录）已归档至 [docs/archive/TESTING-HISTORY.md](archive/TESTING-HISTORY.md)，保留完整证据供审计追溯。
+
+## 目录与可选依赖的本地验收
+
+运行工作区测试，并用 scripts/build-example-plugins.py 生成示例。运行 scripts/test-plugin-v2-examples.py --no-build --debug 检查真实 Wasm 包，运行 scripts/test-window-interactions.py --bin target/debug/iris --workbench-suite target/plugin-v2/examples 回归桌面工作台。调试版宿主需启用 iris/devtools。
+
+虚拟音频第一季缺第 57 集，第 142 集有观看进度，第二季有 1000 集。检查缺集提示、跨段跳转、搜索和返回。再用影音纪要与学习笔记检查拒绝、补装、确认、追加和卸载提示。桌面自动化通过不代表这组人工检查或 Windows 实机已完成。

@@ -507,6 +507,29 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
     );
     assert!(!shared.is_update_deliverable(Some(Id(1)), gen0, &set_preset));
 
+    // An incoming delivery and its async completion both have no click authority.
+    let send = HostCommand::DeliverText {
+        request_id: Id(5),
+        dependency: "vendor.notes".into(),
+        text: "Hi".into(),
+    };
+    for (window, clicked, allowed) in [
+        (Some(Id(1)), true, true),
+        (Some(Id(1)), false, false),
+        (None, true, false),
+    ] {
+        assert_eq!(
+            shared
+                .validate_commands_detailed(std::slice::from_ref(&send), window, clicked)
+                .is_ok(),
+            allowed
+        );
+    }
+    assert!(
+        shared
+            .validate_commands_detailed(&[send.clone(), send], Some(Id(1)), true)
+            .is_err()
+    );
     // CopyToClipboard is allowed ONLY when user_initiated is true and within a window.
     let copy_cmd = [HostCommand::CopyToClipboard {
         text: "hello".into(),

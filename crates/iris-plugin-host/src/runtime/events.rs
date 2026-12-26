@@ -94,6 +94,9 @@ pub(super) fn filter(
     let read = grants.contains(&Capability::ReadState);
     let read_chapters = grants.contains(&Capability::ReadChapters);
     let required = match &mut event {
+        HostEvent::DependencyAvailability { .. }
+        | HostEvent::ReceiveText { .. }
+        | HostEvent::DeliveryResult { .. } => None,
         HostEvent::CollectionRead { .. } | HostEvent::ContentAction { .. } => {
             if !subscribe_events.iter().any(|e| e == "content") {
                 return Err(ErrorCode::Denied);

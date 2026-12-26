@@ -42,6 +42,19 @@ impl EnhancementRequest {
 
 /// Application-facing typed plugin action surfaced by [`super::WindowSession::poll`].
 pub enum ActionKind {
+    CheckDependency {
+        request_id: iris_api::v2::Id,
+        dependency: String,
+    },
+    DeliverText {
+        request_id: iris_api::v2::Id,
+        dependency: String,
+        text: String,
+    },
+    ResolveDelivery {
+        delivery_id: iris_api::v2::Id,
+        outcome: iris_api::v2::DeliveryOutcome,
+    },
     Player(PlayerCommand),
     StopPlayback,
     StepQueue {
@@ -371,6 +384,34 @@ pub(super) fn classify_command(
         HostCommand::FocusSidebar { open, mode } => ActionKind::FocusSidebar {
             open: *open,
             mode: mode.map(map_sidebar_tab),
+        },
+        HostCommand::CheckDependency {
+            request_id,
+            dependency,
+        } => ActionKind::CheckDependency {
+            request_id: *request_id,
+            dependency: dependency.clone(),
+        },
+        HostCommand::DeliverText {
+            request_id,
+            dependency,
+            text,
+        } => {
+            if !update.user_initiated {
+                return None;
+            }
+            ActionKind::DeliverText {
+                request_id: *request_id,
+                dependency: dependency.clone(),
+                text: text.clone(),
+            }
+        }
+        HostCommand::ResolveDelivery {
+            delivery_id,
+            outcome,
+        } => ActionKind::ResolveDelivery {
+            delivery_id: *delivery_id,
+            outcome: *outcome,
         },
         HostCommand::CopyToClipboard { text } => {
             if !update.user_initiated {

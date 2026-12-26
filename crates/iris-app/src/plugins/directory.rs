@@ -53,6 +53,21 @@ pub enum DependencyStatus {
     Available,
 }
 
+pub(super) fn supports_dependency_contract(
+    dep: &iris_api::v2::PluginDependency,
+    manifest: &Manifest,
+) -> bool {
+    dep.contract.as_ref().is_none_or(|required| {
+        manifest.delivery_contracts.contains(required)
+            && manifest.entry.is_some()
+            && manifest
+                .api_version
+                .as_deref()
+                .and_then(iris_api::ApiVersion::parse)
+                .is_some_and(|v| v >= iris_api::CATALOG_API)
+    })
+}
+
 pub fn dependency_status(
     dep: &iris_api::v2::PluginDependency,
     info: Option<&PluginInfo>,
@@ -111,11 +126,7 @@ pub fn dependency_status(
     {
         return Status::Suspended;
     }
-    if dep
-        .contract
-        .as_ref()
-        .is_some_and(|required| !manifest.delivery_contracts.contains(required))
-    {
+    if !supports_dependency_contract(dep, manifest) {
         return Status::UnsupportedContract;
     }
     Status::Available
@@ -596,6 +607,9 @@ mod tests {
         plugin.manifest = Some(Arc::new(manifest.clone()));
         assert_eq!(state(&plugin), State::UnsupportedContract);
         manifest.delivery_contracts[0].version = 1;
+        plugin.manifest = Some(Arc::new(manifest.clone()));
+        assert_eq!(state(&plugin), State::UnsupportedContract);
+        manifest.api_version = Some("0.1.8".into());
         plugin.manifest = Some(Arc::new(manifest));
         for status in [
             PluginStatus::Dormant,

@@ -170,6 +170,7 @@ pub(super) fn validate_and_build_bundle(
     if let Some(wb) = &manifest.workbench {
         let auxiliary_ids = wb.auxiliary_id_set();
         let main_ctx = WorkbenchValidationContext {
+            source_ids: manifest.sources.iter().map(|s| s.id.clone()).collect(),
             role: iris_api::WorkbenchRole::Main,
             auxiliary_ids: auxiliary_ids.clone(),
             available_assets: Some(available_assets.clone()),
@@ -192,6 +193,7 @@ pub(super) fn validate_and_build_bundle(
         }
 
         let aux_ctx = WorkbenchValidationContext {
+            source_ids: manifest.sources.iter().map(|s| s.id.clone()).collect(),
             role: iris_api::WorkbenchRole::Auxiliary,
             auxiliary_ids,
             available_assets: Some(available_assets.clone()),
@@ -231,6 +233,7 @@ pub(super) fn validate_and_build_bundle(
     }
 
     let slot_ctx = WorkbenchValidationContext {
+        source_ids: manifest.sources.iter().map(|s| s.id.clone()).collect(),
         role: manifest.component_role(),
         auxiliary_ids: BTreeSet::new(),
         available_assets: Some(available_assets),
@@ -407,6 +410,10 @@ fn collect_svg_decor_assets(node: &ViewNode, out: &mut BTreeSet<String>) {
         | ViewNode::TimedText { .. }
         | ViewNode::AudioLevels { .. }
         | ViewNode::AudioSpectrum { .. }
+        | ViewNode::SearchField { .. }
+        | ViewNode::SiblingPicker { .. }
+        | ViewNode::SourceFilters { .. }
+        | ViewNode::NumberGrid { .. }
         | ViewNode::Line { .. } => {}
     }
 }

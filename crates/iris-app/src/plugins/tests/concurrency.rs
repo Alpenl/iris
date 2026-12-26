@@ -292,6 +292,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
+                siblings: Vec::new(),
                 revision: None,
                 source_id: "src".into(),
                 folder_id: Some("folder_2".into()),
@@ -329,6 +330,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_992),
             page: Box::new(SourcePage {
+                siblings: Vec::new(),
                 revision: None,
                 source_id: "src".into(),
                 folder_id: Some("folder_1".into()),
@@ -1321,6 +1323,7 @@ fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_err
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
+                siblings: Vec::new(),
                 revision: None,
                 source_id: "feed".into(),
                 folder_id: Some("folder_a".into()),
@@ -1684,6 +1687,7 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
+                siblings: Vec::new(),
                 revision: None,
                 source_id: "6pan".into(),
                 folder_id: None,

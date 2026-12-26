@@ -291,6 +291,16 @@ fn mode_phrase(loc: UiLocale, mode: OnEof) -> &'static str {
 }
 
 impl WindowShell {
+    fn visible_playlist(&self) -> PlaylistView<'_> {
+        let mut view = self.app.playlist_view();
+        if self.catalog_ui.sidebar_kb_active
+            && let Some(PlaylistFocusTarget::Source(slot)) = self.focused_playlist_target(&view)
+        {
+            view.show_episode_slot(slot);
+        }
+        view
+    }
+
     pub(in crate::ui) fn playlist_expansion(&self, view: &PlaylistView<'_>) -> PlaylistExpansion {
         PlaylistExpansion {
             upcoming: self
@@ -307,7 +317,7 @@ impl WindowShell {
         target: PlaylistFocusTarget,
         strategy: gpui::ScrollStrategy,
     ) {
-        let view = self.app.playlist_view();
+        let view = self.visible_playlist();
         let expansion = self.playlist_expansion(&view);
         let has_now = self.playback_view().current_title().is_some()
             || self.playback_view().current_media_uri().is_some();
@@ -369,6 +379,7 @@ impl WindowShell {
             return false;
         }
         self.app.set_sidebar_mode(SidebarMode::Playlist);
+        self.catalog_ui.playlist_jump = None;
         self.catalog_ui.playlist_focus = Some(key);
         self.catalog_ui.sidebar_kb_active = true;
         self.request_playlist_preview_for_focus(cx);
@@ -498,6 +509,7 @@ impl WindowShell {
             }
             _ => return false,
         }
+        self.catalog_ui.playlist_jump = None;
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.playlist_focus = None;
         self.dismiss_floating_sidebar_if_open(cx);
@@ -524,7 +536,7 @@ pub(super) fn render_playlist_page(
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let row_h = playlist_row_height(compact_header);
-    let view = m.app.playlist_view();
+    let view = m.visible_playlist();
     let now_title: Option<SharedString> = m
         .playback_view()
         .current_title()
@@ -591,6 +603,56 @@ pub(super) fn render_playlist_page(
                 .text_color(t.text_dim)
                 .child(subtitle),
         )
+        .when(view.episode_segments().nth(1).is_some(), |d| {
+            use crate::ui::kit::text_field::{TextFieldSpec, render_text_field};
+            let enter = Rc::new(
+                move |this: &mut WindowShell,
+                      _: &mut gpui::Window,
+                      cx: &mut Context<WindowShell>| {
+                    let Ok(n) = this.form_value("playlist-episode").trim().parse::<u32>() else {
+                        return;
+                    };
+                    let view = this.app.playlist_view();
+                    let Some(slot) = (0..view.source_len()).find(|&i| {
+                        n != 0 && view.source_title_at(i).and_then(episode_number) == Some(n)
+                    }) else {
+                        this.show_toast(
+                            match loc {
+                                UiLocale::ZhHans => format!("没有第 {n} 集"),
+                                UiLocale::En => format!("No episode {n}"),
+                            },
+                            cx,
+                        );
+                        return;
+                    };
+                    let target = PlaylistFocusTarget::Source(slot);
+                    let Some(key) = target.key(&view) else { return };
+                    if this.catalog_ui.playlist_jump.as_ref() == Some(&key)
+                        && this.catalog_ui.sidebar_kb_active
+                        && this.focused_playlist_target(&view) == Some(target)
+                    {
+                        this.activate_playlist_row(&key, PlaylistEdit::Play, cx);
+                    } else {
+                        this.catalog_ui.upcoming_expanded = Some(true);
+                        this.select_playlist_row(key.clone(), cx);
+                        this.catalog_ui.playlist_jump = Some(key);
+                        this.scroll_playlist_to_target(target, gpui::ScrollStrategy::Center);
+                    }
+                },
+            );
+            d.child(render_text_field(
+                model,
+                TextFieldSpec::form(
+                    "playlist-episode".into(),
+                    None,
+                    loc.pick("跳到第 N 集", "Go to episode"),
+                    false,
+                    Some(enter),
+                ),
+                None,
+                cx,
+            ))
+        })
         .when(!actions.is_empty(), |d| {
             d.child(
                 div()
@@ -729,7 +791,7 @@ pub(in crate::ui) fn render_workbench_playlist(
                 .current_media_uri()
                 .map(|u| SharedString::from(u.display_name()))
         });
-    let view = m.app.playlist_view();
+    let view = m.visible_playlist();
     let count = view.virtual_row_count(now_title.is_some(), m.playlist_expansion(&view));
     playlist_rows(model, count, now_title, PLAYLIST_ROW_H, Some(guard)).size_full()
 }
@@ -755,7 +817,7 @@ fn playlist_rows(
                 return vec![];
             };
             let m = model.read(cx);
-            let view = m.app.playlist_view();
+            let view = m.visible_playlist();
             let expansion = m.playlist_expansion(&view);
             let t = ThemeTokens::of(cx);
             let ctx = PlaylistRowCtx {
@@ -1430,11 +1492,44 @@ fn render_row(ctx: &PlaylistRowCtx<'_>, ix: usize, row: PlaylistVirtualRow) -> A
         PlaylistVirtualRow::Source { source_index } => {
             render_source_row(ctx, source_index, kb_focus)
         }
-        PlaylistVirtualRow::GridLabel { from, to } => base_row(("pl-grid-label", ix), ctx.row_h)
-            .text_size(t.text_xs)
-            .text_color(t.text_faint)
-            .child(format!("{from}–{to}"))
-            .into_any_element(),
+        PlaylistVirtualRow::GridLabel { from, .. } => {
+            let mut bar = div()
+                .id(("pl-grid-label", ix))
+                .h(px(ctx.row_h))
+                .w_full()
+                .flex()
+                .gap(px(4.))
+                .items_center()
+                .overflow_x_scroll();
+            for (slot, lo, hi) in ctx.view.episode_segments() {
+                let Some(key) = PlaylistFocusTarget::Source(slot).key(ctx.view) else {
+                    continue;
+                };
+                let guard = ctx.guard.cloned();
+                bar = bar.child(
+                    crate::ui::kit::form::chip_button(
+                        ("pl-segment", slot),
+                        format!("{lo}–{hi}"),
+                        lo == from,
+                        t,
+                    )
+                    .on_click(model_listener(
+                        ctx.model,
+                        move |this, _, _, cx| {
+                            if guard.as_ref().is_none_or(|check| check(this))
+                                && this.select_playlist_row(key.clone(), cx)
+                            {
+                                this.scroll_playlist_to_target(
+                                    PlaylistFocusTarget::Source(slot),
+                                    gpui::ScrollStrategy::Center,
+                                );
+                            }
+                        },
+                    )),
+                );
+            }
+            bar.into_any_element()
+        }
         PlaylistVirtualRow::Grid { start, end } => {
             render_grid_row(ctx, start, end, cell_h, kb_focus)
         }
@@ -1944,11 +2039,12 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // 30 → 5 rows of 6; the remaining 10 → 6 + 4.
-        assert_eq!(grid.len(), 7);
+        assert_eq!(grid.len(), 5);
         assert_eq!(grid[4], (24, 30));
-        assert_eq!(grid[5], (30, 36));
-        assert_eq!(grid[6], (36, 40));
+        assert_eq!(
+            view.episode_segments().collect::<Vec<_>>(),
+            [(0, 1, 30), (30, 31, 40)]
+        );
         let labels: Vec<(usize, usize)> = rows
             .iter()
             .filter_map(|r| match r {
@@ -1956,7 +2052,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels, [(1, 30), (31, 40)]);
+        assert_eq!(labels, [(1, 30)]);
+        let mut next = rig.view(cur.as_ref());
+        next.show_episode_slot(39);
+        assert_eq!(next.episode_row(39), Some(36..40));
         assert!(!kinds(&rows).contains(&"sec-played"));
     }
 
@@ -1981,7 +2080,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels, [(1, 30), (31, 60), (61, 90), (91, 101)]);
+        assert_eq!(labels, [(61, 90)]);
+        assert_eq!(
+            view.episode_segments().collect::<Vec<_>>(),
+            [(0, 1, 30), (30, 31, 60), (59, 61, 90), (89, 91, 101)]
+        );
         // Episode 61 is source slot 59, immediately after a five-cell row.
         let row = view.flat_row_index_for_source(59, true, expanded).unwrap();
         assert_eq!(rows[row], PlaylistVirtualRow::Grid { start: 59, end: 65 });

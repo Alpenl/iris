@@ -2,10 +2,11 @@
   "id": "example.study",
   "name": "学习笔记",
   "version": "0.1.0",
-  "api_version": "0.1.7",
+  "api_version": "0.1.8",
   "protocol": 2,
   "abi": 2,
   "entry": "plugin.wasm",
+  "delivery_contracts": [{"id":"notes.append","version":1}],
   "permissions": [
     "ui_dock_panel",
     "read_state",
