@@ -1534,12 +1534,13 @@ def check_workbench_dial(session, package, movie):
          and s["shell"]["titlebar_visible"] and s["bounds"]["presets"],
          "exit controls reachable without a video viewport", interval=0.1)
     session.move_mouse(320, 200)
-    wait(session.query_ui_json, lambda s: not s["shell"]["titlebar_visible"],
-         "pointer left the header before the next drag")
+    # The visibility flag changes before prepaint removes the overlay's hit targets.
+    wait(session.query_ui_json, lambda s: not s["shell"]["titlebar_visible"]
+         and not s["bounds"]["presets"], "header unmounted before the next drag")
     for cancel in ("escape", "resize", "exit"):
         _, _, cx, cy, r, start, sweep = dial()
         mouse("drag-start", 0.5)
-        wait(dial, lambda d: d[1] >= 0, "second press")
+        wait(dial, lambda d: d[1] >= 0, f"press before {cancel}")
         mouse("drag-move", 0.25)
         wait(dial, lambda d: abs(d[1] - 0.25) < 0.01, "second preview")
         if cancel == "escape":
@@ -2285,8 +2286,10 @@ def check_playback_desk(binary, examples):
     """Use the native control path and a muted, disposable profile. No media text in reports."""
     profile = tempfile.TemporaryDirectory(prefix="iris-playback-")
     with profile as folder:
+        # This test measures decoded samples and the playback clock. A muted
+        # Windows endpoint can still stall that clock in a remote session.
         (Path(folder) / "settings.conf").write_text(
-            "muted=true\nvolume=0\nauto_update=off\n", encoding="utf-8")
+            "muted=true\nvolume=0\naudio_device=null\nauto_update=off\n", encoding="utf-8")
         with IrisHarnessSession(binary, profile=profile) as session:
             show_test_window(session)
             layout = "example.playback-desk"

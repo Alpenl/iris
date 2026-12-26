@@ -1358,7 +1358,7 @@ fn episode_button(
     ctx: &PlaylistRowCtx<'_>,
     cell: gpui::Stateful<Div>,
     label: SharedString,
-    selected: bool,
+    selected: Option<bool>,
     activate: impl Fn(&mut WindowShell, &mut Context<WindowShell>) + Clone + 'static,
 ) -> gpui::Stateful<Div> {
     let weak = ctx.model.downgrade();
@@ -1374,7 +1374,9 @@ fn episode_button(
     let click = run.clone();
     cell.role(Role::Button)
         .aria_label(label)
-        .aria_selected(selected)
+        .when_some(selected, |button, selected| {
+            button.aria_toggled(selected.into())
+        })
         .focusable()
         .tab_stop(true)
         .key_context("EpisodeButton")
@@ -1433,7 +1435,7 @@ fn render_episode_ranges(ctx: &PlaylistRowCtx<'_>, ix: usize, from: usize) -> An
             ctx,
             chip(id, label, i == current),
             name,
-            i == current,
+            step.is_none().then_some(i == current),
             move |this, cx| {
                 if this.select_playlist_row(key.clone(), cx) {
                     this.scroll_playlist_to_target(
@@ -1457,7 +1459,7 @@ fn render_episode_ranges(ctx: &PlaylistRowCtx<'_>, ix: usize, from: usize) -> An
         ctx,
         chip("pl-ranges".into(), format!("{lo}–{hi} ▾").into(), true).flex_1(),
         format!("{lo}–{hi}").into(),
-        true,
+        None,
         move |this, cx| {
             this.catalog_ui.playlist_segment_menu = (!open).then(|| key.clone());
             this.notify_ui(cx);
@@ -1583,7 +1585,7 @@ fn render_grid_cell(
         ctx,
         cell,
         name.into(),
-        current || ctx.m.catalog_ui.playlist_jump.as_ref() == Some(&key),
+        Some(current || ctx.m.catalog_ui.playlist_jump.as_ref() == Some(&key)),
         move |this, cx| {
             this.activate_playlist_row(&key, PlaylistEdit::Play, cx);
         },
