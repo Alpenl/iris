@@ -1079,7 +1079,11 @@ double playing_audio_pts(struct MPContext *mpctx);""")
             clip.write_text("int skip = (start - f->pts) * rate;\nint new = (end - f->pts) * rate;")
             original = "    in->seeking = true;\n    in->seek_flags = SEEK_HR;\n    in->seek_pts = start_ts;"
             seek.write_text(original)
-            reset.write_text("""    p->hw_paused = false;
+            reset.write_text("""    if (pos > 0)
+        p->end_time_ns = out_time_ns;
+
+    if (pos < samples && p->playing && !p->paused) {
+    p->hw_paused = false;
     p->end_time_ns = 0;
     int64_t end_time_ns;        // absolute output time of last played sample
     int64_t queued_time_ns;     // duration of samples that have been queued to
@@ -1105,6 +1109,10 @@ double playing_audio_pts(struct MPContext *mpctx);""")
                 build_media.prepare_mpv_track_switch(mpv)
                 self.assertEqual(seek.read_text().count("in->eof = false;"), 1)
                 self.assertEqual(reset.read_text().count("p->prepause_state = (struct mp_pcm_state){0};"), 1)
+                self.assertIn("if (pos > 0)\n            p->trailing_silence = 0;", reset.read_text())
+                self.assertEqual(reset.read_text().count("p->trailing_silence += samples - pos;"), 1)
+                self.assertIn("p->end_time_ns = out_time_ns - MP_TIME_S_TO_NS(padding);", reset.read_text())
+                self.assertIn("!p->paused && p->end_time_ns <= mp_time_ns()", reset.read_text())
                 self.assertNotIn("queued_time_ns", reset.read_text())
                 self.assertIn("p->hw_paused ? 0 : mp_time_ns()", reset.read_text())
                 self.assertIn("is_hw_paused ? p->end_time_ns - mp_time_ns() : 0", reset.read_text())
@@ -1144,6 +1152,34 @@ double playing_audio_pts(struct MPContext *mpctx);""")
             seek.write_text(original + "\n" + original)
             with self.assertRaisesRegex(RuntimeError, "demux.c"):
                 build_media.prepare_mpv_track_switch(mpv)
+
+
+class WindowsWasapiSourceTests(unittest.TestCase):
+    def test_shared_priming_keeps_media_until_render_event_and_accounts_for_clock(self):
+        source = """    INT64 diff = sample_count - sample_position;
+    *delay_ns = diff * 1e9 / state->format.Format.nSamplesPerSec;
+    if (sample_count > 0 && *delay_ns <= 0) {
+        MP_WARN(state, "Under-run");
+    }
+    thread_reset(ao);
+    thread_feed(ao);
+    thread_unpause(ao);"""
+        result = build_media.windows_wasapi_source(source)
+        self.assertEqual(build_media.windows_wasapi_source(result), result)
+        clock, start = result.split("thread_reset(ao);")
+        self.assertIn("if (state->share_mode == AUDCLNT_SHAREMODE_SHARED)\n"
+                      "        diff += state->bufferFrameCount;", clock)
+        self.assertIn("if (sample_count > 0 && *delay_ns <= 0)", clock)
+        shared, exclusive = start.split("} else {")
+        self.assertIn("if (state->share_mode == AUDCLNT_SHAREMODE_SHARED)", shared)
+        self.assertIn("AUDCLNT_BUFFERFLAGS_SILENT", shared)
+        self.assertNotIn("thread_feed", shared)
+        self.assertIn("thread_feed(ao);", exclusive)
+        self.assertEqual(start.count("thread_unpause(ao);"), 1)
+        for changed in (source * 2, source.replace("thread_feed(ao);", ""),
+                        source.replace("sample_count - sample_position", "0")):
+            with self.assertRaisesRegex(RuntimeError, "WASAPI"):
+                build_media.windows_wasapi_source(changed)
 
 
 class MacLibmpvSourceTests(unittest.TestCase):
