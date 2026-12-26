@@ -84,6 +84,18 @@ jobs:
           python -c "import pathlib; pathlib.Path('iris-document-player.patch.xz').write_bytes(b''.join(pathlib.Path(f'iris-document-player.patch.part-{i:02d}').read_bytes() for i in range(6)))"
           python -c "import lzma,pathlib,subprocess; subprocess.run(['patch','--batch','--forward','--fuzz=3','-p2'], input=lzma.decompress(pathlib.Path('iris-document-player.patch.xz').read_bytes()), check=True)"
 
+      - name: Keep platform cfgs behind portable Rust predicates
+        shell: pwsh
+        run: |
+          $path = 'crates/iris/src/ui/document_viewer.rs'
+          $file = Resolve-Path $path
+          $text = [IO.File]::ReadAllText($file)
+          $text = $text.Replace('#[cfg(target_os = "windows")]', '#[cfg(windows)]')
+          $text = $text.Replace('#[cfg(target_os = "macos")]', '#[cfg(unix)]')
+          $text = $text.Replace('cfg!(target_os = "windows")', 'cfg!(windows)')
+          if ($text.Contains('target_os')) { throw 'UI layer still contains target_os cfg.' }
+          [IO.File]::WriteAllText($file, $text, [Text.UTF8Encoding]::new($false))
+
       - name: Add PDF and PPTX to the Windows installer file associations
         shell: pwsh
         run: |
