@@ -1,6 +1,6 @@
 # Iris 插件开发指南（protocol: 2 / ABI: 2）
 
-[可选依赖、配套包审核及文本交付](PLUGIN_DEPENDENCIES.md) 使用本地候选接口。影音纪要通过 `iris.notes` 向[本体通用笔记](PLUGIN_STUDY.md)追加文本。SDK 的学习笔记示例保留独立存储。尚未切换线上目录。
+[可选依赖、配套包审核及文本交付](PLUGIN_DEPENDENCIES.md) 使用 Iris v0.0.62 的接口。影音纪要通过 `iris.notes` 向[本体通用笔记](PLUGIN_STUDY.md)追加文本。SDK 的学习笔记示例保留独立存储。
 
 ## 目录与分季工作台（接口 0.1.8）
 
@@ -66,7 +66,7 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.8.0`。清单�
 
 ## 2. 选择与宿主接口对应的 SDK
 
-Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。v0.0.44–v0.0.53 的宿主 API 是 `0.1.0`，v0.0.54–v0.0.59 是 `0.1.1`，v0.0.60 是 `0.1.2`，v0.0.61 是 `0.1.4`。当前主干宿主 API `0.1.5` 延续 `0.1.x` 冻结契约，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.5` 的插件。Rust 包版本为 `0.5.0`，详见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
+Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。v0.0.44–v0.0.53 的宿主 API 是 `0.1.0`，v0.0.54–v0.0.59 是 `0.1.1`，v0.0.60 是 `0.1.2`，v0.0.61 是 `0.1.4`。Iris v0.0.62 的宿主 API 为 `0.1.8`，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.8` 的插件。对应的 Rust 包版本为 `0.8.0`，详见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
 
 API 与 SDK 通过 `.github/workflows/plugin-sdk-publish.yml` 同步发布。变更发布包内容必须升版本。兼容变更递增补丁位，破坏既有插件的变更才切换系列。完整规则、协商示例与发布步骤见[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。
 
