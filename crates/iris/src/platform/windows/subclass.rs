@@ -159,17 +159,20 @@ pub(super) fn begin_fullscreen_exit(hwnd: HWND) {
     }
 }
 
-pub(super) fn update_fullscreen_state(hwnd: HWND, fullscreen: bool) -> bool {
+/// WM_WINDOWPOSCHANGING is a proposal, not confirmation of final placement.
+/// Keep the requested display through intermediate style and DPI messages, then
+/// hand it to the shell for the one full-monitor placement at fullscreen sync.
+pub(super) fn update_fullscreen_state(hwnd: HWND, fullscreen: bool) -> (bool, Option<HMONITOR>) {
     let key = hwnd.0 as isize;
     let mut guard = WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(st) = guard.get_mut(&key) {
         st.is_fullscreen = fullscreen;
-        st.pending_fullscreen_monitor = None;
+        let target = st.pending_fullscreen_monitor.take();
         if fullscreen {
             st.exiting_fullscreen_restore = None;
-            false
+            (false, target.map(|raw| HMONITOR(raw as *mut _)))
         } else {
             st.fullscreen_restore_rect = None;
             // Preserve `exiting_fullscreen_restore` here: GPUI's `observe_window_bounds` calls
@@ -177,10 +180,10 @@ pub(super) fn update_fullscreen_state(hwnd: HWND, fullscreen: bool) -> bool {
             // `WM_MOVE`/`WM_SIZE`, before Win32 delivers the trailing `WM_DPICHANGED`.
             // `handle_wm_dpichanged` verifies it against the live window rect and consumes it,
             // and `WM_ENTERSIZEMOVE`/`WM_SIZING` clear it on any subsequent user gesture.
-            std::mem::take(&mut st.restore_maximized)
+            (std::mem::take(&mut st.restore_maximized), None)
         }
     } else {
-        false
+        (false, None)
     }
 }
 
@@ -194,7 +197,7 @@ struct MonitorCandidate {
     dpi: Option<u32>,
 }
 
-fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {
+pub(super) fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {
     if monitor.is_invalid() {
         return None;
     }
@@ -491,10 +494,14 @@ unsafe fn handle_wm_dpichanged(
             if new_dpi > 0 {
                 state.scale_factor = f64::from(new_dpi) / 96.0;
             }
-            Some((state.is_fullscreen, state.exiting_fullscreen_restore.take()))
+            Some((
+                state.is_fullscreen,
+                state.pending_fullscreen_monitor,
+                state.exiting_fullscreen_restore.take(),
+            ))
         })
     };
-    let Some((is_fullscreen, exiting_restore)) = enter else {
+    let Some((is_fullscreen, pending_monitor, exiting_restore)) = enter else {
         // SAFETY: Re-entrant `WM_DPICHANGED` or unregistered HWND forwards directly to `prev`.
         return unsafe { CallWindowProcW(prev, hwnd, WM_DPICHANGED, wparam, lparam) };
     };
@@ -539,12 +546,16 @@ unsafe fn handle_wm_dpichanged(
                 (monitor_candidate(win_m), None, None)
             }
         };
-        select_dpi_changed_monitor_rect(
-            new_dpi,
-            window_mon,
-            suggested_rect_mon,
-            suggested_origin_mon,
-        )
+        pending_monitor
+            .and_then(|raw| monitor_rect(HMONITOR(raw as *mut _)))
+            .or_else(|| {
+                select_dpi_changed_monitor_rect(
+                    new_dpi,
+                    window_mon,
+                    suggested_rect_mon,
+                    suggested_origin_mon,
+                )
+            })
     } else {
         None
     };
@@ -1184,13 +1195,6 @@ unsafe fn handle_wm_windowposchanging(hwnd: HWND, key: isize, lparam: LPARAM) {
         if let Some(mon) =
             fullscreen_enter_windowpos_override(is_fullscreen, pos.flags, has_sysmenu, target_rect)
         {
-            if let Some(st) = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&key)
-            {
-                st.pending_fullscreen_monitor = None;
-            }
             pos.x = mon.left;
             pos.y = mon.top;
             pos.cx = (mon.right - mon.left).max(1);
@@ -2529,7 +2533,7 @@ mod tests {
         }
 
         // Simulate GPUI's async `toggle_fullscreen`: strips WS_SYSMENU and calls SetWindowPos with
-        // a different rect -> subclass redirects directly to `mon_rc` in place and consumes target.
+        // a different rect -> subclass redirects directly to `mon_rc` in place and preserves the request until shell synchronization.
         // SAFETY: `win.0` is a live test window created on this thread.
         unsafe {
             let style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(win.0, GWL_STYLE);
@@ -2551,7 +2555,10 @@ mod tests {
             GetWindowRect(win.0, &mut fs_rc).unwrap();
         }
         assert!(rects_equal(fs_rc, mon_rc));
-        assert!(!update_fullscreen_state(win.0, true));
+        // The shell must still know the requested monitor even after the
+        // borderless placement, independent of MonitorFromWindow's timing.
+        assert_eq!(update_fullscreen_state(win.0, true), (false, Some(mon)));
+        assert_eq!(update_fullscreen_state(win.0, true), (false, None));
         {
             let guard = super::WIN_WINDOW_STATES.lock().unwrap();
             let st = guard.get(&(win.0.0 as isize)).unwrap();
@@ -2566,7 +2573,7 @@ mod tests {
         // Exit fullscreen (`Esc` after `F12 -> F11` or `F12`): restores `restore_maximized`
         // and preserves `origin_rect` as the exiting DPI restore target.
         begin_fullscreen_exit(win.0);
-        assert!(update_fullscreen_state(win.0, false));
+        assert_eq!(update_fullscreen_state(win.0, false), (true, None));
         {
             let guard = super::WIN_WINDOW_STATES.lock().unwrap();
             let st = guard.get(&(win.0.0 as isize)).unwrap();

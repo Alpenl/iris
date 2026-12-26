@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Keep the requested display through the first Windows fullscreen transition, including DPI changes (#460).
+
 - Choose a 24-hour fullscreen clock with minutes or seconds in Appearance settings. It is off by default (#457).
 
 - Keep the playlist stable when switching files and show a draggable scrollbar in the presenter playlist (#461).
