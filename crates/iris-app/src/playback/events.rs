@@ -122,8 +122,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     changes.seeked = true;
                     clock_changed = true;
                 }
-                SessionEvent::Position(t) => {
-                    saw_position = Some(*t);
+                SessionEvent::Position(_) => {
+                    // Use the same presentation position as timed text and the player UI.
+                    let t = self.session.state().time_pos;
+                    saw_position = Some(t);
                     // A tick queued before scrub release can precede the seek reply.
                     // Check here, before a later overflow can clear the receipt.
                     position_settled = self.session.state().seek_status == SeekStatus::Settled;
@@ -131,7 +133,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     // unpause during a forward frame step is not continuous play.
                     advanced_while_playing |= position_settled
                         && t.is_finite()
-                        && *t != position_before
+                        && t != position_before
                         && (was_actively_playing
                             || (!stepping_frame && self.is_actively_playing()));
                     if seek_before == SeekStatus::AwaitingPosition {

@@ -469,6 +469,9 @@ impl SeekStatus {
 #[derive(Clone, Debug)]
 pub struct PlaybackState {
     pub seek_status: SeekStatus,
+    /// Exact presentation target for a paused seek. Only audio playback uses
+    /// this after the transport barrier. Video follows its decoded frame.
+    pub paused_seek_target: Option<f64>,
     /// A native chapter selection may precede its chapter property update.
     pub chapter_target: Option<usize>,
     /// Pause property values can be coalesced or repeat across several commands.
@@ -534,6 +537,7 @@ impl Default for PlaybackState {
     fn default() -> Self {
         Self {
             seek_status: SeekStatus::Settled,
+            paused_seek_target: None,
             chapter_target: None,
             pause_receipt: None,
             time_pos: 0.,
@@ -634,7 +638,13 @@ impl PlaybackState {
         })
     }
 
+    pub(super) fn percent_seconds(&self, percent: f64) -> Option<f64> {
+        (!self.is_live && self.duration.is_finite() && self.duration > 0.)
+            .then(|| percent.clamp(0., 100.) / 100. * self.duration)
+    }
+
     pub fn reset_transport(&mut self) {
+        self.paused_seek_target = None;
         self.pause_receipt = None;
         self.seek_status = SeekStatus::Settled;
         self.chapter_target = None;
@@ -651,6 +661,14 @@ impl PlaybackState {
                 }
             }
             TransportEffect::Seek => {
+                self.paused_seek_target = match *command {
+                    Command::SeekAbsolute(seconds) => Some(seconds),
+                    Command::SeekPercent(percent) => self.percent_seconds(percent),
+                    _ => None,
+                }
+                .filter(|&target| {
+                    self.paused && !self.is_live && (0.0..self.duration).contains(&target)
+                });
                 self.chapter_target = match command {
                     Command::SelectChapter(target)
                         if usize::try_from(self.current_chapter).ok() != Some(*target) =>
@@ -662,6 +680,7 @@ impl PlaybackState {
                 self.seek_status = SeekStatus::Submitted(receipt);
             }
             TransportEffect::Step => {
+                self.paused_seek_target = None;
                 self.chapter_target = None;
                 self.seek_status = if matches!(command, Command::FrameStep) {
                     SeekStatus::AdvancingFrame(receipt)
@@ -684,6 +703,7 @@ impl PlaybackState {
                     self.seek_status = SeekStatus::Settled;
                 } else if self.seek_status == SeekStatus::Submitted(id) {
                     self.seek_status = if error < 0 {
+                        self.paused_seek_target = None;
                         self.chapter_target = None;
                         SeekStatus::Settled
                     } else {
@@ -705,7 +725,9 @@ impl PlaybackState {
             SessionEvent::Paused(true) if self.seek_status == SeekStatus::AwaitingFramePause => {
                 self.seek_status = SeekStatus::Settled;
             }
+            SessionEvent::Paused(false) => self.paused_seek_target = None,
             SessionEvent::Ended(true) => {
+                self.paused_seek_target = None;
                 self.chapter_target = None;
                 if self.seek_status.is_step() {
                     self.seek_status = SeekStatus::Settled;
@@ -727,9 +749,22 @@ impl PlaybackState {
                     SeekStatus::Submitted(_) | SeekStatus::LandingStep(_)
                 ) =>
             {
+                if self.seek_status != SeekStatus::AwaitingSeek {
+                    // Native seeks have no corresponding submitted target.
+                    self.paused_seek_target = None;
+                }
                 self.seek_status = SeekStatus::AwaitingPosition;
             }
-            SessionEvent::Position(_) if self.seek_status == SeekStatus::AwaitingPosition => {
+            SessionEvent::Position(position)
+                if self.seek_status == SeekStatus::AwaitingPosition =>
+            {
+                // Reject a different landing before holding a paused target. mpv's
+                // default 200 ms output buffer is in wall time, so the initial
+                // estimate can differ by one buffer scaled by playback speed.
+                const AUDIO_BUFFER_SECS: f64 = 0.2;
+                self.paused_seek_target = self.paused_seek_target.filter(|target| {
+                    (position - target).abs() <= AUDIO_BUFFER_SECS * self.speed.max(1.)
+                });
                 self.seek_status = SeekStatus::Settled;
                 if self.chapter_target == usize::try_from(self.current_chapter).ok() {
                     self.chapter_target = None;
