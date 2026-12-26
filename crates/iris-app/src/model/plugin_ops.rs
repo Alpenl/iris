@@ -276,8 +276,13 @@ impl<S: SessionPort> AppModel<S> {
         out
     }
 
-    pub fn confirm_delivery(&mut self, id: Id, approved: bool) -> PluginBatchOutcome {
-        self.plugins.confirm_delivery(id, approved)
+    pub fn confirm_delivery(
+        &mut self,
+        id: Id,
+        approved: bool,
+        append: impl FnOnce(&str) -> iris_api::v2::DeliveryOutcome,
+    ) -> PluginBatchOutcome {
+        self.plugins.confirm_delivery(id, approved, append)
     }
 
     pub fn expire_delivery(&mut self, id: Id) {

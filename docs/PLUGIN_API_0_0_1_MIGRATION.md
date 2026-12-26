@@ -18,6 +18,8 @@
 
 ## 未发布的本地候选
 
+影音纪要只需声明宿主目标 `iris.notes` 和 `notes.append` v1，最低接口 `0.1.8`，省略 `github_spec`。社区目录与安装包同步这条声明，通用笔记由 Iris 提供。SDK 的两个交付示例继续演示插件间的安装与授权。
+
 [可选依赖与接收约定](PLUGIN_DEPENDENCIES.md) 使用测试接口 `0.1.8` 和 Rust 包 `0.8.0`。声明下限为 0.1.7，实际文本交付、状态查询、工作台目录扩展和换季均要求 0.1.8。协议与 ABI 仍为 2。升级 Rust 依赖时一并更新两个 crate，补齐新增枚举分支。手写 SourcePage 须初始化 siblings，未提供其他季时传空列表。校验工作台时将本插件声明的来源 ID 放进 WorkbenchValidationContext.source_ids。正式发布前须复核社区包和双平台兼容矩阵。
 
 ## Rust 包 `0.6.0` 与清单接口 `0.1.6`

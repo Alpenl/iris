@@ -430,8 +430,8 @@ fn render_package_review_body(
     if review.previous.is_none() && !review.manifest.dependencies.is_empty() {
         let mut optional = surface_card(6., t).child(consent_line(
             loc.pick(
-                "可选功能需另装配套插件并单独审核",
-                "Optional features require separate installation and review",
+                "可选功能与依赖（配套插件需单独审核）",
+                "Optional features and dependencies (review companion plugins separately)",
             )
             .to_owned(),
             t,
