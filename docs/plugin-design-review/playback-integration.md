@@ -228,4 +228,6 @@ python3 -B ../desktop.py
 
 - **修复内容**：为 `iris-plugin-host` `WindowSession` 新增 `update_snapshot`，并在 `HostEvent::Seeked` / `HostEvent::Tick`、`iris-app` `broadcast_seeked` 与 `AppModel::activate_plugin` 同步刷新窗口快照；`examples/plugins/shared/playback.rs` 处理 `HostEvent::Seeked`，`example.notebook` 与 `example.video-discussion` 在 `plugin.json` 订阅 `"seeked"`。补充 `paused_seek_updates_window_snapshot_for_newly_activated_plugin` 与 `seeked_event_updates_saved_note_timestamp_while_paused` 两项单测。
 - **Windows 实窗结果**：在隔离配置中复现原流程——① 暂停态定位至 `5.0s` 后首次激活 `example.notebook` 并保存笔记，记录并回跳至 `5.000000s`；② 笔记面板已打开时暂停态定位至 `12.0s` 并保存笔记，记录并回跳至 `12.000000s`；③ 移除 `control_playback` 的 `example.video-discussion` 点击时间点被拒且播放位置不变。同机另通过 `test-study-window.py` 与 `test-panel-windows.py`（覆盖 #351 拆窗/停靠）。
-- **仍未验证**：macOS 端对上述修复的实窗复跑、真实系统剪贴板内容、OS 输入法候选窗及双端读屏软件。
+### 2026-12-26 macOS Apple 芯片复测
+
+在隔离配置中用 `example.reading-layout` 播放 30 秒无声合成视频。暂停定位至 5 秒后才激活 `example.notebook`，保存第一条。保持面板打开，定位至 12 秒再保存第二条。从 20 秒依次点击两条笔记的时间链接，播放器分别回到 5.0 秒、12.0 秒，定位计数依次为 1、2。换成移除 `control_playback` 权限的 `example.video-discussion` 测试包，点击 5 秒链接后位置仍为 12.0 秒，计数仍为 2。未操作系统剪贴板、输入法候选窗或读屏软件。
