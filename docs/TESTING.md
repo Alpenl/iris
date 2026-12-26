@@ -7,6 +7,7 @@
 ```sh
 python3 -B scripts/build-example-plugins.py
 python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/catalog-acceptance --screenshots
+python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/catalog-advance --screenshots --advance --locale zh-hans --width 824
 ```
 
 Windows 将二进制路径改为对应的 iris.exe，并让配套的 mpv DLL 可用。每组独立启动。通过真实输入打开工作台，搜索 1，点海报进入详情，尝试缺失的 57，输入 398，首次回车仍在选集页，第二次回车播放。暂停后返回，选择第二季，检查媒体仍处于已加载状态，再跳到 1000 播放，后退两次回到搜索结果。结果保存在 results.json，截图供核对文字和选中状态。
@@ -14,13 +15,17 @@ Windows 将二进制路径改为对应的 iris.exe，并让配套的 mpv DLL 可
 | 系统 | 中文 1280 / 824 / 560 px | 英文 1280 / 824 / 560 px | 工作台原有 9 个场景 |
 |---|---|---|---|
 | macOS Apple 芯片 | 3 / 3 | 3 / 3 | 9 / 9 通过（首次表盘悬停超时，单独及整套复测均通过） |
-| Windows 10 x64 | 3 / 3 | 3 / 3 | 9 / 9 通过 |
+| Windows 10 x64 | 3 / 3 | 3 / 3 | 9 / 9 通过（一次表盘方向键计数不符，单项三次及整套复测通过） |
+
+另测了第 3–7 季的 1、30、31、100 和 101 集目录，均可选集播放。0 和 399 提示缺集，空输入和字母不触发播放。开启播完下一集时，两端原先均在第 100 集结束后暂停。为不可变的示例目录声明修订，并让号码格在有修订时使用已有的整组播放。两端用 --advance 在第 7 季从 100 自动切换至 101，脚本核对已提交的媒体代次增加，截图核对分段与当前集同时切换。
 
 两端另测了 812 px 中文窗口，海报实测宽 180 px，完成同一流程。分别从 cc8e6432、d9277421、d43b38eb 和 3162f91f 取出当时的 example.slate-minimal 清单打包，在全新配置中安装和切换主题。接口 0.0.3、0.1.0、0.1.1、0.1.2 均返回对应主题 ID 和 active_plugin_theme_loaded 为真。这项检查不覆盖历史 Wasm 的全部调用。
 
 另用仅供压力测试的虚拟音频变体把目录扩大到 500 项，每页 100 项。两端均滚至第 500 项，各取 150 组可见卡片矩形，裁剪后未见重叠。它不证明每一帧都无跳动。
 
 两端还使用本地 example.minutes 和 example.study 分包实测。取消勾选学习笔记后批准纪要，打开合成视频并记录一个时间点。点击记到笔记，取消宿主给出的补装提示，再从本地安装学习笔记。再次点击，核对首次确认的双方、notes.append v1 和 19 字节大小，允许后两端均显示「已追加到学习笔记」。Windows 11 运行本地模拟发布源测试，覆盖首包校验失败后继续、单独批准、取消及关窗重开。
+
+两端均核对了深海影院的观影统计依赖审核。Windows 10 还使用将目标改为 community.study 的示例发送端验证独立候选接收端，收到追加成功回执。
 
 Windows 10 实测卸载前列表和详情页已有影响说明，但原确认框遮住了说明。本次把同一提示放进确认框，复测显示影音纪要的「记到学习笔记」将不可用。确认删除示例学习笔记后，影音纪要仍启用。
 

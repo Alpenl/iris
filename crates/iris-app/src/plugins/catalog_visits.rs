@@ -306,6 +306,11 @@ impl CatalogVisit {
         }
     }
 
+    /// A revision pins both the order and identity of episodes across group page requests.
+    pub fn has_stable_revision(&self) -> bool {
+        self.revision.is_some()
+    }
+
     /// Never chase an unbounded stream of empty pages or bypass recovery prompts.
     pub fn episode_page_cursor(&self) -> Option<&str> {
         if !self.loading()

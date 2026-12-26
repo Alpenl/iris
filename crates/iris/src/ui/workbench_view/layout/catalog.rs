@@ -446,6 +446,13 @@ fn episodes(
         .active_stream_meta()
         .filter(|m| m.matches_source(Some(&v.plugin_id), Some(&v.source_id)))
         .and_then(|m| m.entry_id.as_deref());
+    // Only a pinned catalog can be collected again without mixing episodes from
+    // different snapshots. Other sources supply their playlist when resolving.
+    let play_action = if v.has_stable_revision() {
+        ViewAction::PlayGroup
+    } else {
+        ViewAction::PlayEntry
+    };
     let numbers = v
         .entries
         .iter()
@@ -547,7 +554,7 @@ fn episodes(
                         v.jump = None;
                         shell.execute_workbench_action(
                             &pages,
-                            ViewAction::PlayEntry,
+                            play_action,
                             target.as_deref(),
                             Some(&item),
                             w,
@@ -612,7 +619,7 @@ fn episodes(
                     }
                     shell.execute_workbench_action(
                         &pages,
-                        ViewAction::PlayEntry,
+                        play_action,
                         target.as_deref(),
                         Some(&item),
                         w,

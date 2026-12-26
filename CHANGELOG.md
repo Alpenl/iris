@@ -4,6 +4,7 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Keep the episode list when playing from a versioned season so automatic playback can continue across episode ranges.
 - Fix keyboard focus for workbench search and episode jumps in the workbench and playlist. Enter now stays in the active field.
 - Show which features will stop working in the final confirmation before removing a companion plugin.
 - Add catalog search, filters, poster metadata, season selection and episode jumps to workbenches. The sidebar groups episodes by their actual numbers.

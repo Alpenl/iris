@@ -11,11 +11,12 @@ ui = runpy.run_path(str(Path(__file__).with_name("test-window-interactions.py"))
 reply, wait, check = ui["reply"], ui["wait"], ui["check"]
 
 
-def exercise(binary, package, locale, width, output):
+def exercise(binary, package, locale, width, output, advance):
     profile = tempfile.TemporaryDirectory(prefix="iris-series-")
     with profile as folder:
         (Path(folder) / "settings.conf").write_text(
-            f"locale={locale}\nmuted=true\nvolume=0\nauto_update=off\n", encoding="utf-8")
+            f"locale={locale}\nmuted=true\nvolume=0\nauto_update=off\n"
+            f"on_eof={'next' if advance else 'pause'}\n", encoding="utf-8")
         with ui["IrisHarnessSession"](binary, profile=profile) as session:
             def state():
                 return json.loads(reply(session, "workbench-subtitle"))
@@ -59,15 +60,30 @@ def exercise(binary, package, locale, width, output):
             home = button("home", "poster")
             capture("home")
             # The search field is above the title of the fixed grid.
-            type_field(home["x"] + 42, home["y"] - 54, "1")
+            type_field(home["x"] + 42, home["y"] - 54, "7" if advance else "1")
             poster = button("catalog", "poster")
             capture("search")
             ui["click"](session, poster)
             back = button("series", "back")
-            # Wait for the multipage 398-episode directory before using its picker.
+            # Wait for the multipage directory before using its picker.
             time.sleep(1.2)
             capture("details")
             left, top = back["x"] + 32, back["y"]
+            if advance:
+                # Season 7 ends at 101. The next load must come from EOF alone.
+                type_field(left, top + 207, "100")
+                check(state()["page"] == "series" and not interaction()["media_ready"], "jump played")
+                ui["key"](session, "enter")
+                player_back = button("player", "back")
+                first = wait(interaction, lambda s: s["media_ready"], "episode 100")
+                ui["click"](session, player_back)
+                button("series", "back")
+                capture("before-eof")
+                wait(interaction, lambda s: s["media_ready"] and
+                     s["committed_generation"] > first["committed_generation"], "auto-advance to 101")
+                check(state()["page"] == "series", "auto-advance left the episode grid")
+                capture("after-eof")
+                return {"locale": locale, "window": size, "auto_advance": [100, 101]}
             type_field(left, top + 207, "57")
             check(state()["page"] == "series" and not interaction()["media_ready"], "missing episode")
             capture("missing")
@@ -79,7 +95,7 @@ def exercise(binary, package, locale, width, output):
             capture("jump")
             ui["key"](session, "enter")
             player_back = button("player", "back")
-            wait(interaction, lambda s: s["media_ready"], "episode playback")
+            first = wait(interaction, lambda s: s["media_ready"], "episode playback")
             session.pause_playback()
             capture("playing")
             ui["click"](session, player_back)
@@ -90,12 +106,17 @@ def exercise(binary, package, locale, width, output):
             point(left, back["y"] + 194)
             time.sleep(1.3)
             capture("season")
-            check(interaction()["media_ready"], "browsing interrupted playback")
+            current = interaction()
+            check(current["media_ready"] and current["committed_generation"] == first["committed_generation"],
+                  "browsing changed playback")
             type_field(left, back["y"] + 207, "1000")
             check(state()["page"] == "series", "season jump autoplayed")
             capture("thousand")
             ui["key"](session, "enter")
-            ui["click"](session, button("player", "back"))
+            player_back = button("player", "back")
+            wait(interaction, lambda s: s["media_ready"] and
+                 s["committed_generation"] > first["committed_generation"], "episode 1000 playback")
+            ui["click"](session, player_back)
             ui["click"](session, button("series", "back"))
             button("catalog", "poster")
             capture("returned")
@@ -109,6 +130,7 @@ def main():
     parser.add_argument("--package", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--screenshots", action="store_true")
+    parser.add_argument("--advance", action="store_true", help="Test automatic playback across 100–101")
     parser.add_argument("--width", type=int, action="append")
     parser.add_argument("--locale", choices=["zh-hans", "en"], action="append")
     args = parser.parse_args()
@@ -119,7 +141,7 @@ def main():
         for width in args.width or [1280, 824, 560]:
             print(f"Checking {locale} {width}", flush=True)
             cases.append(exercise(args.bin.resolve(), args.package.resolve(), locale, width,
-                                  out if args.screenshots else None))
+                                  out if args.screenshots else None, args.advance))
             (out / "results.json").write_text(json.dumps(cases, indent=2) + "\n", encoding="utf-8")
 
 
