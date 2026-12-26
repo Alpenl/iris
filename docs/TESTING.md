@@ -83,6 +83,17 @@ Windows 10 实测卸载前列表和详情页已有影响说明，但原确认框
 - 在 NAS 临时目录中放置含中文、空格和井号的测试文件，经只读 rclone WebDAV、Basic 认证与 SSH 隧道访问。两端在宿主中通过来源确认、目录浏览、解析和播放代理读取 MP4、MKV 和 JPEG，逐字节比对通过。macOS 还使用 FFmpeg 从代理地址解码首帧。未连接反馈者的手机，未验证 NAS 自带的 WebDAV 服务及凭据自然过期。
 - BiliSail v0.4.0 对应 API 0.1.3，最低 Iris v0.0.61。[公开目录修正](https://github.com/iris-plugins/.github/pull/7) 合入后，通过 GitHub Contents API 获取线上目录，使用 `scripts/release/community_plugins.py` 的 `check_entry` 校验 6 个正式包的摘要、宿主加载结果与接口声明，全部通过。
 
+### 2026-12-26 播放列表、面板与工作台复测
+
+使用 macOS Apple 芯片和 Windows 10 x64 的 devtools 构建、临时配置和合成媒体。Windows 11 x64 另跑了多选与批量移除单测。
+
+- #453 的 `--playlist-drop` 在五项手动队列中单击第三项、Shift 单击第五项，再用 Ctrl（Mac 用 ⌘）取消第三项。Delete 后磁盘队列按原顺序保留前三项，两个被移除文件仍存在，暂停状态不变。继续验证单击预览、双击播放和删除当前项。单测另查乱序的可见顺序、缩小选区和过期行失效。
+- #350 与 #353 的 `test-panel-windows.py` 先展开本地自动续播来源，再用独立窗的 End 和 Enter 切片。命令面板搜索 `example notes` 打开 SDK 示例，验证插入分隔线、独立窗输入、回停靠、重开和未保存保护。本体笔记单独用 `test-study-window.py` 在 Mac 验证媒体隔离与字幕定位。两端 `--workbench-suite` 的九组场景均通过，包括字幕授权、双窗、队列和音频分析。
+- `bench_content.py` 播放 H.264 时滚动内容列表，每端采集 180 个绘制间隔。Mac 的 P95 为 22.214 ms，进程 RSS 采样峰值 214,073,344 字节。Windows 的 P95 为 16.865 ms，峰值 201,777,152 字节。滚动期间两端播放器丢帧计数增量均为零。短时采样不覆盖持续弱网或长时间绘制。
+- #269 在两端运行时切换图标。A 窗保留琥珀唱盘，B 窗使用默认工作台，依次选择 `example.nordic-glass`、`example.pot-studio`、前一个主题和 `graphite`。每步切回 A 检查共享主题 ID 和本窗工作台，B 的控制栏截图按 1000×672 逻辑尺寸对照。左下 250×88 区域中播放和上下项图标随主题改变，两次北欧主题的区域像素相同。过期图标路径由 `old_theme_icon_version_returns_none_after_theme_change` 单测覆盖。
+- #372 的 `official_webdav_anonymous_http_streams_each_browsed_media_type` 使用内嵌 Wasm 包和匿名 HTTP 回环服务，模拟 HEAD 返回 405、GET 返回重复的同值长度与类型头。目录中的 MP4、MKV 和 JPEG 经实际播放代理逐项比对样本字节，另断言匿名请求未带认证头。本测试只检查传输，仍需原设备复测。
+- #259 在 Mac 通过动图、图库、详情、照片模式、预览、挑片、阅读和渲染管线脚本。动图首次运行错过截图时机，单独重跑通过。正式包的系统剪贴板、第三方应用和系统文件夹选择器仍需人工验证。
+
 ## 账号、私有插件与遥测
 
 桌面端的 `devtools` 测试使用 [Python 标准库夹具](../scripts/tests/account_fixture.py)，每个用例独占临时回环端口、内存会话和测试凭据库。固定测试身份用于验证浏览器回调、登录、绑定和会话恢复。遥测用例检查请求字段和匿名上报。运行测试无需线上 OAuth 密钥或私有仓库权限。Go 服务端的开发、数据库测试、统计与报告查询验证及部署说明均在独立私有仓库维护。

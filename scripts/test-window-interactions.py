@@ -232,6 +232,32 @@ def check_playlist_drop(session, movie):
         saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
         check(saved == expected, f"unexpected order after drag {saved}")
         check(session.get_prop("pause") == "yes", "reorder interrupted playback")
+    # Extend through two extra rows, then toggle the anchor off. Delete must
+    # remove exactly those two entries, preserving the original three and files.
+    extras = ["fourth clip.mp4", "fifth clip.mp4"]
+    for index, name in enumerate(extras, 4):
+        path = session.private_dir / name
+        shutil.copyfile(movie, path)
+        for phase in ("start", "move", "submit"):
+            suffix = f" {path}" if phase == "start" else ""
+            check(reply(session, f"drop-file {phase} {x} 400{suffix}") == "ok", phase)
+            time.sleep(0.1)
+        wait(session.query_ui_line, lambda line: f"queue={index} " in line, "append to playlist")
+    def saved_titles():
+        return [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
+
+    wait(saved_titles, lambda titles: titles == expected + extras, "extra queue entries")
+    for action, y in (("click", 288), ("shift-click", 352), ("toggle-click", 288)):
+        check(reply(session, f"{action} {x} {y}") != "failed", action)
+        time.sleep(0.15)
+    key(session, "delete")
+    wait(saved_titles, lambda titles: titles == expected, "remove selected playlist entries")
+    check(all((session.private_dir / name).exists() for name in extras), "bulk delete removed files")
+    check(session.get_prop("pause") == "yes", "multiselect interrupted playback")
+    # Wait for fresh row keys after the persisted queue changes.
+    before = session.query_ui_json()["renders"]
+    session.move_mouse(x, 224)
+    wait(session.query_ui_json, lambda row: row["renders"] > before, "painted after bulk removal")
     # Single-click selects a manual queue row and decodes its first frame without playing it.
     reply(session, f"click {x} 224")
     wait(lambda: interaction(session),
@@ -283,7 +309,7 @@ def check_playlist_drop(session, movie):
          lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
          "selection retreated to previous row after deleting last row")
     return {"queue": expected, "windows": 1, "manual_eof": True, "single_click_preview": True,
-            "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
+            "multiselect": True, "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
 
 
 def check_search_focus(session):

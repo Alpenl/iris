@@ -3646,6 +3646,32 @@ fn missing_source_suggests_install_without_interrupting_playback() {
 }
 
 #[test]
+fn queue_bulk_removal_rejects_invalid_sets_and_persists_only_survivors() {
+    let dir = TempAppDir::new("queue-bulk");
+    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let paths = ["a", "b", "c", "d"].map(|name| dir.join(&format!("{name}.mp4")));
+    let items = paths
+        .iter()
+        .map(|path| {
+            std::fs::write(path, b"stub").unwrap();
+            QueueItem::new(MediaUri::Local(path.clone()), "same title", Kind::Video)
+        })
+        .collect::<Vec<_>>();
+    app.insert_queue_items(items.clone(), None, false);
+    let saved = || iris_core::store::QueueStore::load_from(&store.join("queue.json"));
+    assert!(!app.remove_queue_indices(&Default::default()));
+    assert!(!app.remove_queue_indices(&[1, 4].into()));
+    assert_eq!(app.queue_items_snapshot(), items);
+    assert_eq!(saved().items(), items);
+    assert!(app.remove_queue_indices(&[0, 2].into()));
+    assert_eq!(saved().items(), &[items[1].clone(), items[3].clone()]);
+    assert_eq!(app.queue_items_snapshot(), saved().items());
+    assert!(app.remove_queue_indices(&[0, 1].into()));
+    assert!(saved().items().is_empty());
+    assert!(paths.iter().all(|path| path.is_file()));
+}
+
+#[test]
 fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
     let dir = TempAppDir::new("queue-drop");
     let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());

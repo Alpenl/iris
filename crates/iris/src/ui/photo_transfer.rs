@@ -562,7 +562,8 @@ impl WindowShell {
             || self.overlays.dir_popup.is_open()
             || self.text_inputs.is_any_focused(window)
             || self.sidebar_kb_nav_active()
-            || (self.catalog_ui.sidebar_kb_active && self.catalog_ui.playlist_focus.is_some())
+            || (self.catalog_ui.sidebar_kb_active
+                && self.catalog_ui.playlist_selection.focus().is_some())
             || self.gallery_open()
         {
             return;
@@ -581,7 +582,8 @@ impl WindowShell {
             || self.overlays.dir_popup.is_open()
             || self.gallery_open()
             || self.has_live_text_input_focus(window)
-            || (self.catalog_ui.sidebar_kb_active && self.catalog_ui.playlist_focus.is_some())
+            || (self.catalog_ui.sidebar_kb_active
+                && self.catalog_ui.playlist_selection.focus().is_some())
             || self.photo_transfer.trashing()
             || !self.photo_interactive()
         {

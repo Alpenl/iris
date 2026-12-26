@@ -562,6 +562,8 @@ fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32
             SyntheticMouse::Wheel(ticks)
         }
         "click" => SyntheticMouse::Click,
+        "toggle-click" => SyntheticMouse::ToggleClick,
+        "shift-click" => SyntheticMouse::ShiftClick,
         "double-click" => SyntheticMouse::DoubleClick,
         "right-click" => SyntheticMouse::RightClick,
         "drag-start" => SyntheticMouse::DragStart,
@@ -584,6 +586,8 @@ mod tests {
         for (name, action) in [
             ("move", SyntheticMouse::Move),
             ("click", SyntheticMouse::Click),
+            ("toggle-click", SyntheticMouse::ToggleClick),
+            ("shift-click", SyntheticMouse::ShiftClick),
             ("double-click", SyntheticMouse::DoubleClick),
             ("right-click", SyntheticMouse::RightClick),
             ("drag-start", SyntheticMouse::DragStart),

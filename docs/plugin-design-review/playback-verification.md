@@ -141,7 +141,7 @@ macOS arm64 的真实播放器使用 [#381](https://github.com/Alpenl/iris/pull/
 ## 交付前仍需验证
 
 - 内容面板已随 #356 合入。停靠、拆窗和转写按 #351 的记录单独验收。
-- 本轮 Windows 11 实窗与 4 项修复尚需在 macOS 复跑并通过远端受信任双平台 GitHub Actions CI。
+- 2026-12-26 已在 macOS 和 Windows 10 补跑工作台九组场景、独立面板与内容基准，见[复测记录](../TESTING.md#2026-12-26-播放列表面板与工作台复测)。分数 DPI、D3D11VA 等 Windows 特有路径见上方 Windows 11 实测。
 - 双端仍需人工核对读屏（VoiceOver / Windows 讲述人）、物理媒体键、实际声卡输出延迟与长时间可视化绘制内存/帧时曲线。
 - 正式发版时按仓库矩阵执行最低宿主、候选宿主及已安装包原地升级校验；保留 [#353](https://github.com/Alpenl/iris/issues/353) 的原关闭条件至剩余未验项关闭。
 

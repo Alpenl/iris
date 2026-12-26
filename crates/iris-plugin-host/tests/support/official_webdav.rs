@@ -94,9 +94,37 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>, gate: &mpsc::Receiver
         }
         request.extend_from_slice(&scratch[..n]);
     }
-    seen.lock()
-        .unwrap()
-        .push(header.lines().next().unwrap().into());
+    let request_line = header.lines().next().unwrap();
+    seen.lock().unwrap().push(request_line.into());
+    if request_line.contains(" /phone/") {
+        assert!(!lower.lines().any(|line| line.starts_with("authorization:")));
+        // #372: browsing can succeed even when a small HTTP server rejects
+        // HEAD and sends duplicate representation headers on every GET.
+        let (status, mime, body): (&str, &str, &[u8]) = if header.starts_with("PROPFIND ") {
+            ("207 Multi-Status", "application/xml", br#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/phone/clip.mp4</d:href><d:prop/></d:response><d:response><d:href>/phone/film.mkv</d:href><d:prop/></d:response><d:response><d:href>/phone/photo.jpg</d:href><d:prop/></d:response></d:multistatus>"#)
+        } else if header.starts_with("HEAD ") {
+            ("405 Method Not Allowed", "text/plain", b"")
+        } else if header.starts_with("GET /phone/photo.jpg ") {
+            (
+                "200 OK",
+                "image/jpeg",
+                b"\xff\xd8\xff\xe0fixture-photo\xff\xd9",
+            )
+        } else if header.starts_with("GET /phone/film.mkv ") {
+            ("200 OK", "video/x-matroska", b"fixture-mkv")
+        } else {
+            assert!(header.starts_with("GET /phone/clip.mp4 "));
+            ("200 OK", "video/mp4", b"fixture-mp4")
+        };
+        let duplicate = if status == "200 OK" {
+            format!("Content-Type: {mime}\r\nContent-Length: {}\r\n", body.len())
+        } else {
+            String::new()
+        };
+        write!(stream, "HTTP/1.1 {status}\r\n{duplicate}Content-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+        let _ = stream.write_all(body);
+        return;
+    }
     assert!(
         lower.contains(
             "authorization: basic dXNlcjpwYXNzd29yZA=="
@@ -490,19 +518,26 @@ fn open_configured_window(fixture: &Fixture) -> WindowSession {
 }
 
 fn configure_source(server: &Server, one: &mut WindowSession) {
+    configure_endpoint(server, one, "dav", "basic");
+}
+
+fn configure_endpoint(server: &Server, one: &mut WindowSession, path: &str, auth: &str) {
     let id = webdav_config::open_add_dialog(one);
+    let mut values = BTreeMap::from([
+        ("name".into(), "Fixture NAS".into()),
+        ("endpoint".into(), format!("{}/{path}/", server.origin)),
+        ("auth".into(), auth.into()),
+    ]);
+    if auth == "basic" {
+        values.insert("username".into(), "user".into());
+        values.insert("password".into(), "password".into());
+    }
     check_errors(
         &one.send_to(
             "iris.webdav",
             HostEvent::ModalSubmit {
                 id,
-                values: BTreeMap::from([
-                    ("name".into(), "Fixture NAS".into()),
-                    ("endpoint".into(), format!("{}/dav/", server.origin)),
-                    ("auth".into(), "basic".into()),
-                    ("username".into(), "user".into()),
-                    ("password".into(), "password".into()),
-                ]),
+                values,
                 action: None,
             },
         )
@@ -528,6 +563,35 @@ fn configure_source(server: &Server, one: &mut WindowSession) {
         check_errors(&one.poll().notices);
         one.media_sources().len() == 1
     });
+}
+
+#[test]
+#[ignore = "build official packages with scripts/test-plugin-v2-official.py"]
+fn official_webdav_anonymous_http_streams_each_browsed_media_type() {
+    let server = Server::new();
+    let fixture = Fixture::load("IRIS_V2_WEBDAV_PACKAGE");
+    let mut window = fixture.open_window();
+    configure_endpoint(&server, &mut window, "phone", "anonymous");
+    let (_, request) = window.browse("iris.webdav", target()).unwrap();
+    let page = await_page(&mut window, request);
+    assert_eq!(page.entries.len(), 3);
+    for (name, expected) in [
+        ("clip.mp4", b"fixture-mp4".as_slice()),
+        ("film.mkv", b"fixture-mkv"),
+        ("photo.jpg", b"\xff\xd8\xff\xe0fixture-photo\xff\xd9"),
+    ] {
+        let entry = page
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap();
+        let playback = resolve_entry(&mut window, "/", &entry.id);
+        assert_eq!(playback.photo.is_some(), name.ends_with(".jpg"));
+        assert_eq!(fetch_loopback_body(&playback.url, 4096), expected);
+        window.clear_active_stream();
+    }
+    drop(window);
+    fixture.shutdown();
 }
 
 #[test]

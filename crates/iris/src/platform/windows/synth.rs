@@ -145,6 +145,27 @@ pub(crate) fn synth_mouse(
                 modifiers: Default::default(),
                 click_count: 1,
             })),
+            SyntheticMouse::ToggleClick | SyntheticMouse::ShiftClick => {
+                // GPUI reads live modifier state on Win32. Keep synthetic keys
+                // local to this test window, as for the drag events above.
+                let modifiers = gpui::Modifiers {
+                    control: action == SyntheticMouse::ToggleClick,
+                    shift: action == SyntheticMouse::ShiftClick,
+                    ..Default::default()
+                };
+                dispatch(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                })) && dispatch(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }))
+            }
             SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
                 // GPUI counts consecutive down messages itself on Windows.
                 let count = if action == SyntheticMouse::DoubleClick {
