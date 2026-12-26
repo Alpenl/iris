@@ -722,8 +722,12 @@ pub(super) fn dev_reload_chip(
     )
 }
 
-/// Visible alongside both the list toggle and the disable / remove controls.
-fn dependency_warnings(m: &WindowShell, target: &PluginInfo, t: ThemeTokens) -> Vec<Div> {
+/// Shared by the list toggle, details and final removal confirmation.
+pub(in crate::ui) fn dependency_warnings(
+    m: &WindowShell,
+    target: &PluginInfo,
+    t: ThemeTokens,
+) -> Vec<Div> {
     let loc = m.ui_locale();
     let mut lines = Vec::new();
     for parent in m.plugins().list().iter().filter(|p| p.enabled) {

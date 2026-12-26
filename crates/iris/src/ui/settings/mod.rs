@@ -10,6 +10,7 @@ mod plugin_diagnostics;
 mod plugin_directory;
 mod plugin_github;
 mod plugins;
+pub(in crate::ui) use self::plugins::dependency_warnings;
 mod presets;
 mod shortcuts;
 #[cfg(test)]

@@ -918,6 +918,14 @@ impl DialogCx<'_> {
         keep_data: bool,
     ) -> DialogParts {
         let (loc, t) = (self.loc, self.t);
+        let m = self.model.read(self.cx);
+        let warnings = m
+            .plugins()
+            .list()
+            .iter()
+            .find(|info| info.id == plugin_id)
+            .map(|info| super::settings::dependency_warnings(m, info, t))
+            .unwrap_or_default();
         let pid_toggle = plugin_id.clone();
         let desc = if keep_data {
             loc.pick(
@@ -943,6 +951,7 @@ impl DialogCx<'_> {
             .child(
                 note(plugin_id, t.text_sm, t.text_muted).font_family(ThemeFonts::of(self.cx).mono),
             )
+            .children(warnings)
             .child(checkbox(
                 "uninstall-keep-data",
                 keep_data,
