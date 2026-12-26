@@ -578,6 +578,22 @@ fn render_layout_overlays_page(
             t,
         ))
         .child(setting_row(
+            s_str::fullscreen_clock_title(loc),
+            s_str::fullscreen_clock_hint(loc),
+            segmented(
+                "set-fullscreen-clock",
+                &s_str::fullscreen_clock_options(loc),
+                s.fullscreen_clock,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_fullscreen_clock(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
             s_str::osd_anchor_title(loc),
             s_str::osd_anchor_hint(loc),
             segmented(

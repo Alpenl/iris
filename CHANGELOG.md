@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Choose a 24-hour fullscreen clock with minutes or seconds in Appearance settings. It is off by default (#457).
+
 - Keep the playlist stable when switching files and show a draggable scrollbar in the presenter playlist (#461).
 
 - Open local PDFs and present static PPTX slides with manual or timed page turns. PPTX conversion requires a local LibreOffice installation (#458).

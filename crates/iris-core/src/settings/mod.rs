@@ -29,7 +29,7 @@ pub use types::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
     DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY,
     DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, DEFAULT_SUB_SHADOW_OFFSET,
-    DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle, FitWindowToVideoPreference,
+    DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle, FitWindowToVideoPreference, FullscreenClock,
     HoldSpeedBoostRate, Hwdec, MAX_AUDIO_DELAY, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB,
     MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SECONDARY_SUB_GAP, MAX_SPEED,
     MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_FONT_LEN, MAX_SUB_POS,
@@ -204,6 +204,7 @@ pub struct Settings {
     pub music_fit_window: bool,
     /// Viewport anchor position for transient OSD and toast banners.
     pub osd_anchor: OsdAnchor,
+    pub fullscreen_clock: FullscreenClock,
     /// Preferred audio output device name (`"auto"` by default).
     pub audio_device: String,
     /// Allow software volume gain up to 200% (`mpv volume-max`).
@@ -320,6 +321,7 @@ impl Default for Settings {
             open_window_size: OpenWindowSize::Default,
             music_fit_window: false,
             osd_anchor: OsdAnchor::TopCenter,
+            fullscreen_clock: FullscreenClock::Off,
             audio_device: DEFAULT_AUDIO_DEVICE.into(),
             volume_boost: false,
             audio_pitch_correction: true,
@@ -843,6 +845,7 @@ const FIELDS: &[Field] = &[
     field!(open_window_size: enum),
     field!(music_fit_window: bool),
     field!(osd_anchor: enum),
+    field!(fullscreen_clock: enum),
     field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
     field!(volume_boost: bool),
     field!(audio_pitch_correction: bool),
@@ -1057,6 +1060,7 @@ mod tests {
             open_window_size: OpenWindowSize::Scale100,
             music_fit_window: false,
             osd_anchor: OsdAnchor::BottomCenter,
+            fullscreen_clock: super::FullscreenClock::Seconds,
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
             volume_boost: true,
             audio_pitch_correction: false,
@@ -1274,7 +1278,7 @@ mod tests {
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nscreenshot_copy_clipboard = true\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
              photo_background = dark\nphoto_keep_view = false\nslideshow_interval = 5s\nslideshow_shuffle = false\n\
-             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ntimeline_curve = true\ndock_precision_controls = false\nfit_window_to_video = off\nopen_window_size = default\nmusic_fit_window = false\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ntimeline_curve = true\ndock_precision_controls = false\nfit_window_to_video = off\nopen_window_size = default\nmusic_fit_window = false\nosd_anchor = top_center\nfullscreen_clock = off\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n\
              telemetry_enabled = true\ntelemetry_errors = true\n\

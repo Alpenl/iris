@@ -16,7 +16,7 @@ use iris_core::geometry::ImageView;
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
 use iris_core::player::SubtitleSlot;
-use iris_core::settings::Side;
+use iris_core::settings::{FullscreenClock, Side};
 
 use super::chrome::FloatingDockGeometry;
 use super::context_menu::ContextTarget;
@@ -970,6 +970,25 @@ fn bounds_probe(
     .size_full()
 }
 
+impl WindowShell {
+    pub(super) fn fullscreen_clock(&self, window: &Window) -> Option<FullscreenClock> {
+        let mode = self.settings().fullscreen_clock;
+        (mode != FullscreenClock::Off
+            && self.is_fullscreen()
+            && window.is_visible()
+            && (self.playback_view().kind().is_some() || self.document_viewer.is_open()))
+        .then_some(mode)
+    }
+}
+
+fn clock_text(mode: FullscreenClock, (h, m, s): (u32, u32, u32)) -> String {
+    match mode {
+        FullscreenClock::Seconds => format!("{h:02}:{m:02}:{s:02}"),
+        FullscreenClock::Minutes => format!("{h:02}:{m:02}"),
+        FullscreenClock::Off => String::new(),
+    }
+}
+
 /// Fullscreen file-name chip, pinned to the side opposite the directory panel.
 fn fullscreen_name_chip(
     name: String,
@@ -1225,6 +1244,29 @@ pub(in crate::ui) fn render_viewport(
             Some((name, m.playback().media_info()))
         })
         .flatten();
+    let clock = m.fullscreen_clock(window).map(|mode| {
+        let right = stats_hud_open || info_open;
+        let below_chip = fs_chip_data.is_some() && right == (dir_side == Side::Left);
+        div()
+            .absolute()
+            .top(if below_chip {
+                t.control_h_md + px(2. * FLOAT_GAP)
+            } else {
+                px(FLOAT_GAP)
+            })
+            .when(right, |d| d.right(px(FLOAT_GAP)))
+            .when(!right, |d| d.left(px(FLOAT_GAP)))
+            .px(px(10.))
+            .h(t.control_h_md)
+            .flex()
+            .items_center()
+            .rounded(t.radius_lg)
+            .bg(t.overlay)
+            .text_color(t.text)
+            .font_family(ThemeFonts::of(cx).mono)
+            .text_size(t.text_md)
+            .child(clock_text(mode, crate::platform::local_time()))
+    });
     // Reserve the controls while they are hidden too, so the card keeps still.
     let mut card_bottom_clearance = if pres.dock == super::chrome::DockState::Overlay {
         dock_h + floating_geom.margin_bottom + 8.
@@ -1371,6 +1413,7 @@ pub(in crate::ui) fn render_viewport(
         .when(gallery, |d| {
             d.child(super::photo_gallery::render(model, window, t, cx))
         })
+        .children(clock)
         .when_some(fs_chip_data, |d, (name, info)| {
             d.child(fullscreen_name_chip(name, info, dir_side, t, cx))
         })
@@ -1526,6 +1569,13 @@ fn subtitle_drop_half(
 #[cfg(test)]
 mod tests {
     use super::{SurfaceProbeState, VideoRect};
+    #[test]
+    fn fullscreen_clock_formats_midnight_and_late_evening() {
+        use super::{FullscreenClock, clock_text};
+        assert_eq!(clock_text(FullscreenClock::Minutes, (0, 4, 9)), "00:04");
+        assert_eq!(clock_text(FullscreenClock::Seconds, (23, 9, 2)), "23:09:02");
+        assert!(clock_text(FullscreenClock::Off, (12, 0, 0)).is_empty());
+    }
 
     #[test]
     fn subtitle_drop_halves_split_content_at_vertical_midpoint() {

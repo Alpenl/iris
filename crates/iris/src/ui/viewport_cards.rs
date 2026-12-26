@@ -302,7 +302,7 @@ fn render_illustrated_home(
                                 .text_size(px((HOME_GREETING * t.ui_scale).round()))
                                 .font_weight(FontWeight::EXTRA_LIGHT)
                                 .text_color(t.text)
-                                .child(greeting(crate::platform::local_hour(), loc)),
+                                .child(greeting(crate::platform::local_time().0, loc)),
                         )
                         .child(
                             div()
@@ -1446,6 +1446,6 @@ mod tests {
                 "夜深了"
             ]
         );
-        assert!(crate::platform::local_hour() < 24);
+        assert!(crate::platform::local_time().0 < 24);
     }
 }

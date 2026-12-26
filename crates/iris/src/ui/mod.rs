@@ -2141,6 +2141,7 @@ pub(in crate::ui) fn observe_native_window_appearance<V: 'static>(
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
     presented_images: state::PresentedImages,
+    clock_wake: Option<(iris_core::settings::FullscreenClock, Task<()>)>,
     last_window_title: String,
     window_appearance: Option<platform::WindowAppearanceState>,
     light_hover: titlebar::LightHover,
@@ -2172,6 +2173,7 @@ impl IrisWindow {
         Self {
             model,
             presented_images: state::PresentedImages::default(),
+            clock_wake: None,
             last_window_title: "Iris".to_string(),
             window_appearance: None,
             light_hover: Default::default(),
@@ -2270,6 +2272,31 @@ impl Render for IrisWindow {
             shell.sync_always_on_top_for_playback(window, cx);
             shell.sync_timeline_curve_sprites(t, window.scale_factor());
         });
+        let shell = self.model.read(cx);
+        let clock = shell.fullscreen_clock(window);
+        if self.clock_wake.as_ref().map(|(mode, _)| *mode) != clock {
+            self.clock_wake = clock.map(|mode| {
+                let period = match mode {
+                    iris_core::settings::FullscreenClock::Minutes => 60_000,
+                    _ => 1_000,
+                };
+                let task = cx.spawn(async move |this, cx| {
+                    loop {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        let delay = period - now.as_millis() as u64 % period;
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(delay))
+                            .await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                });
+                (mode, task)
+            });
+        }
         let shell = self.model.read(cx);
         let retired = self.presented_images.take_retired(
             &shell.video_preview,

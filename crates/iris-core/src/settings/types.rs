@@ -175,6 +175,16 @@ pub enum DockStyle {
     Floating,
 }
 
+/// Local 24-hour time in the fullscreen viewport.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenClock {
+    #[default]
+    Off,
+    Minutes,
+    Seconds,
+}
+
 /// Controls whether the playback timeline is shown with the transport dock.
 /// `Auto` follows the pointer hover policy, while `Always` and `Never` pin the
 /// timeline visibility for users who need a persistent or distraction-free bar.
@@ -1075,6 +1085,14 @@ impl ConfEnum for DockStyle {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("standard", DockStyle::Standard),
         ("floating", DockStyle::Floating),
+    ];
+}
+
+impl ConfEnum for FullscreenClock {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("off", Self::Off),
+        ("minutes", Self::Minutes),
+        ("seconds", Self::Seconds),
     ];
 }
 

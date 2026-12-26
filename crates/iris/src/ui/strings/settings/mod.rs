@@ -11,8 +11,8 @@ pub(in crate::ui) use system::*;
 
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{
-    DockStyle, FitWindowToVideoPreference, OpenWindowSize, OsdAnchor, Side, SidebarRowDensity,
-    TimelineVisibility, WindowFrame,
+    DockStyle, FitWindowToVideoPreference, FullscreenClock, OpenWindowSize, OsdAnchor, Side,
+    SidebarRowDensity, TimelineVisibility, WindowFrame,
 };
 
 use crate::ui::state::{
@@ -201,6 +201,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
             "字号 缩放 字体 等宽 界面大小 大小 ",
             "放大 缩小 size font scale mono ui"
         ),
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "全屏时钟",
+        title_en: "Fullscreen Clock",
+        keywords: "全屏 时间 系统 时钟 秒 小时 分钟 clock time fullscreen seconds minutes",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -686,9 +693,21 @@ pub(in crate::ui) const fn open_window_size_options(
 
 l10n! {
     pub(in crate::ui), {
+        fullscreen_clock_title => ("全屏时钟", "Fullscreen Clock");
+        fullscreen_clock_hint => ("全屏时显示本机时间，暂停后继续更新", "Show local time in fullscreen, including while paused");
         osd_anchor_title => ("OSD 提示位置", "OSD Position");
         osd_anchor_hint => ("音量、倍速与提示消息在视口中的停靠锚点", "Viewport anchor for volume, speed, and status OSD notifications");
     }
+}
+
+pub(in crate::ui) const fn fullscreen_clock_options(
+    loc: UiLocale,
+) -> [(&'static str, FullscreenClock); 3] {
+    [
+        (loc.pick("关闭", "Off"), FullscreenClock::Off),
+        ("HH:mm", FullscreenClock::Minutes),
+        ("HH:mm:ss", FullscreenClock::Seconds),
+    ]
 }
 
 pub(in crate::ui) const fn osd_anchor_options(loc: UiLocale) -> [(&'static str, OsdAnchor); 4] {
