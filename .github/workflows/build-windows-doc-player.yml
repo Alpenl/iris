@@ -133,6 +133,18 @@ jobs:
           if ($text.Contains('target_os')) { throw 'UI layer still contains target_os cfg.' }
           [IO.File]::WriteAllText($file, $text, [Text.UTF8Encoding]::new($false))
 
+      - name: Reuse verified Linux plugin packages without rebuilding Wasm on Windows
+        shell: pwsh
+        run: |
+          $path = 'scripts/release/package.py'
+          $file = Resolve-Path $path
+          $text = [IO.File]::ReadAllText($file)
+          $old = 'verify_official_plugins(env, output)'
+          $new = 'verify_official_plugins(env, output, no_build=True)'
+          if (-not $text.Contains($old)) { throw 'Could not find official plugin verification call.' }
+          $text = $text.Replace($old, $new)
+          [IO.File]::WriteAllText($file, $text, [Text.UTF8Encoding]::new($false))
+
       - name: Add PDF and PPTX to the Windows installer file associations
         shell: pwsh
         run: |
