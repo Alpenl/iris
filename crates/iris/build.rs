@@ -54,6 +54,22 @@ fn main() {
         assert!(status.success(), "failed to compile WebKit window");
         println!("cargo:rerun-if-changed={source}");
         println!("cargo:rustc-link-arg={}", object.display());
+        // WebKit's @available check calls __isPlatformVersionAtLeast. Rust
+        // links with -nodefaultlibs, so supply the active Apple Clang runtime
+        // after web_window.o for both native and cross-compiled macOS builds.
+        let runtime = std::process::Command::new("xcrun")
+            .args(["clang", "-arch", arch, "-print-file-name=libclang_rt.osx.a"])
+            .output()
+            .expect("locate Apple Clang runtime");
+        let path = std::str::from_utf8(&runtime.stdout)
+            .expect("Clang runtime path")
+            .trim();
+        assert!(
+            runtime.status.success() && std::path::Path::new(path).is_file(),
+            "Apple Clang runtime not found for {arch}: {path}"
+        );
+        println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+        println!("cargo:rustc-link-arg={path}");
         // The native window uses AppKit directly, including in targets without GPUI.
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=WebKit");
