@@ -10,7 +10,7 @@ use objc::{class, msg_send, sel, sel_impl};
 #[link(name = "PDFKit", kind = "framework")]
 unsafe extern "C" {}
 
-pub(super) fn render_pdf_page(
+pub(in crate::platform) fn render_pdf_page(
     path: &Path,
     page_index: usize,
     max_edge: u32,
@@ -30,8 +30,8 @@ pub(super) fn render_pdf_page(
         }
         let document: id = msg_send![document, autorelease];
 
-        let locked: i8 = msg_send![document, isLocked];
-        if locked != 0 {
+        let locked: cocoa::base::BOOL = msg_send![document, isLocked];
+        if locked != cocoa::base::NO {
             bail!("Password-protected PDF documents are not supported yet");
         }
         let page_count: usize = msg_send![document, pageCount];
@@ -46,15 +46,25 @@ pub(super) fn render_pdf_page(
             bail!("PDFKit could not load the requested page");
         }
         let bounds: NSRect = msg_send![page, boundsForBox: 0usize];
-        let source_width = bounds.size.width.max(1.0);
-        let source_height = bounds.size.height.max(1.0);
+        let source_width = bounds.size.width;
+        let source_height = bounds.size.height;
+        if !source_width.is_finite()
+            || !source_height.is_finite()
+            || source_width <= 0.
+            || source_height <= 0.
+        {
+            bail!("PDF page has invalid dimensions");
+        }
         let scale = f64::from(max_edge) / source_width.max(source_height);
-        let width = (source_width * scale).round().clamp(1.0, f64::from(max_edge)) as u32;
-        let height = (source_height * scale).round().clamp(1.0, f64::from(max_edge)) as u32;
+        let width = (source_width * scale)
+            .round()
+            .clamp(1.0, f64::from(max_edge)) as u32;
+        let height = (source_height * scale)
+            .round()
+            .clamp(1.0, f64::from(max_edge)) as u32;
 
         let thumbnail_size = NSSize::new(f64::from(width), f64::from(height));
-        let thumbnail: id =
-            msg_send![page, thumbnailOfSize: thumbnail_size forBox: 0usize];
+        let thumbnail: id = msg_send![page, thumbnailOfSize: thumbnail_size forBox: 0usize];
         if thumbnail.is_null() {
             bail!("PDFKit could not rasterize the requested page");
         }
@@ -74,7 +84,7 @@ pub(super) fn render_pdf_page(
         let mut rgba = image::load_from_memory_with_format(encoded, image::ImageFormat::Tiff)
             .context("PDFKit returned an unsupported image")?
             .to_rgba8();
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         Ok((page_count, rgba.width(), rgba.height(), rgba.into_raw()))

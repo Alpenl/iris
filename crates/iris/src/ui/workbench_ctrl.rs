@@ -84,16 +84,16 @@ fn reconcile_sidebar_visibility_state(
     }
 }
 
-/// A theme can supply one static illustration. Decode only at theme sync, with
-/// strict PNG limits before allocation. Never pass package bytes to a URL loader.
-fn decode_theme_illustration(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+/// A theme can supply static art. Decode only at theme sync, with strict PNG
+/// limits before allocation. Never pass package bytes to a URL loader.
+fn decode_theme_art(bytes: &[u8], max_side: u32) -> Option<Arc<RenderImage>> {
     if bytes.len() > 1 << 20 {
         return None;
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(768);
-    limits.max_image_height = Some(768);
-    limits.max_alloc = Some(8 << 20);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits.max_alloc = Some(16 << 20);
     let decoder =
         image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), limits).ok()?;
     if decoder.is_apng().ok()? {
@@ -113,14 +113,17 @@ impl WindowShell {
         let (theme_id, active_plugin_theme, scale) = self.app.select_active_theme_with_identity();
         let plugin_theme = active_plugin_theme.as_ref().map(|active| &active.spec);
         self.refresh_cached_shell_config();
-        self.theme_illustration = active_plugin_theme.as_ref().and_then(|active| {
-            let bytes = self.app.load_plugin_asset(
-                &active.installation_id,
-                active.content_digest,
-                "assets/theme/illustration.png",
-            )?;
-            decode_theme_illustration(&bytes)
-        });
+        let art = |path, max_side| {
+            let active = active_plugin_theme.as_ref()?;
+            let bytes =
+                self.app
+                    .load_plugin_asset(&active.installation_id, active.content_digest, path)?;
+            decode_theme_art(&bytes, max_side)
+        };
+        let illustration = art("assets/theme/illustration.png", 768);
+        let home = art("assets/theme/home.png", 1536);
+        self.theme_illustration = illustration;
+        self.theme_home_art = home;
         // Never let a newly opening secondary window (before plugin replay) or a disconnected
         // 5th+ native-only window clobber sibling windows' active global plugin theme/icons
         // with a Graphite fallback.
@@ -656,7 +659,7 @@ impl WindowShell {
         self.video_preview.clear_caches();
         self.timeline_curve.clear();
         self.sync_timeline_curve(cx);
-        self.catalog_ui.playlist_focus = None;
+        self.catalog_ui.playlist_selection.reset(None);
         self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();
         self.ensure_filmstrip_thumbnails(cx);
@@ -1380,8 +1383,9 @@ mod tests {
     };
 
     #[test]
-    fn theme_illustration_requires_a_bounded_static_png() {
-        use super::decode_theme_illustration;
+    fn theme_art_requires_a_bounded_static_png() {
+        use super::decode_theme_art;
+        let decode = |bytes: &[u8]| decode_theme_art(bytes, 768);
         let png = |width, height| {
             let mut out = std::io::Cursor::new(Vec::new());
             image::RgbaImage::new(width, height)
@@ -1390,14 +1394,16 @@ mod tests {
             out.into_inner()
         };
         let valid = png(400, 400);
-        assert!(decode_theme_illustration(&valid).is_some());
-        assert!(decode_theme_illustration(&valid[..40]).is_none());
-        assert!(decode_theme_illustration(&png(769, 1)).is_none());
-        assert!(decode_theme_illustration(&png(1, 769)).is_none());
-        assert!(decode_theme_illustration(b"<svg></svg>").is_none());
+        assert!(decode(&valid).is_some());
+        assert!(decode(&valid[..40]).is_none());
+        assert!(decode(&png(769, 1)).is_none());
+        assert!(decode(&png(1, 769)).is_none());
+        assert!(decode_theme_art(&png(1536, 1536), 1536).is_some());
+        assert!(decode_theme_art(&png(1537, 1), 1536).is_none());
+        assert!(decode(b"<svg></svg>").is_none());
         let mut oversized = valid;
         oversized.resize((1 << 20) + 1, 0);
-        assert!(decode_theme_illustration(&oversized).is_none());
+        assert!(decode(&oversized).is_none());
     }
 
     #[test]

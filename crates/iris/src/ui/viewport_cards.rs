@@ -4,9 +4,10 @@
 use super::kit::{IconSize, icon_px};
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    StyledImage, Window, canvas, div, img, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, ScrollEvent, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img,
+    prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{self, Kind};
@@ -178,6 +179,233 @@ const EMPTY_LINK_GAP: f32 = 5.;
 const EMPTY_PILL_GAP: f32 = 6.;
 const EMPTY_PILL_PAD_X: f32 = 10.;
 const EMPTY_PILL_MT: f32 = 2.;
+
+const HOME_RECENTS: usize = 3;
+const HOME_GREETING: f32 = 46.;
+const HOME_TEXT_W: f32 = 340.;
+const HOME_LINK_GAP: f32 = 34.;
+const HOME_WASH_H: f32 = 7.;
+
+/// Side of the art square and inset of the text beside it. `None` when the
+/// media area is too small for both; the centered home is used instead.
+fn home_split(width: f32, height: f32, scale: f32) -> Option<(f32, f32)> {
+    if width < 720. * scale || height < 440. * scale {
+        return None;
+    }
+    let side = height.min(width * 0.56).floor();
+    Some((side, (width * 0.075).clamp(40., 96.).floor()))
+}
+
+fn greeting(hour: u32, loc: UiLocale) -> &'static str {
+    match hour {
+        5..=10 => loc.pick("早上好", "Good morning"),
+        11..=12 => loc.pick("中午好", "Good afternoon"),
+        13..=17 => loc.pick("午后好", "Good afternoon"),
+        18..=22 => loc.pick("晚上好", "Good evening"),
+        _ => loc.pick("夜深了", "Good evening"),
+    }
+}
+
+/// Plain text action on a strip of theme color.
+fn render_home_link(
+    id: &'static str,
+    label: &'static str,
+    key: Option<SharedString>,
+    mono_font: &SharedString,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .whitespace_nowrap()
+        .pb(px(5.))
+        .flex()
+        .items_baseline()
+        .gap(px(EMPTY_PILL_GAP))
+        .text_size(t.text_lg)
+        .text_color(t.text)
+        .cursor_pointer()
+        .hover(|s| s.text_color(t.accent))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(HOME_WASH_H))
+                .bg(t.timeline_buffer),
+        )
+        .child(label)
+        .when_some(key, |d, k| {
+            d.child(
+                div()
+                    .font_family(mono_font.clone())
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(k),
+            )
+        })
+}
+
+/// Home for themes that ship `assets/theme/home.png`: the art stands in the
+/// bottom right corner and the text runs down the left.
+fn render_illustrated_home(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    art: std::sync::Arc<gpui::RenderImage>,
+    (side, inset): (f32, f32),
+    recents: Vec<iris_app::BrowseRecentItem>,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let loc = m.ui_locale();
+    let split_open = !cx.can_select_mixed_files_and_dirs();
+    let mono = ThemeFonts::of(cx).mono;
+    let ([width, height], _) = m.image_geometry();
+    let (width, height) = (width as f32, height as f32);
+    let column = (HOME_TEXT_W * t.ui_scale).min(width - inset - side * 0.86);
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .bg(t.window_bg)
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(
+            img(art)
+                .absolute()
+                .right_0()
+                .bottom_0()
+                .size(px(side))
+                .object_fit(ObjectFit::Contain),
+        )
+        .child(
+            div()
+                .id("illustrated-home")
+                .absolute()
+                .left(px(inset))
+                .top_0()
+                .bottom_0()
+                .w(px(column))
+                .pt(px((height * 0.2).floor()))
+                .pb(px((height * 0.085).floor()))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px((HOME_GREETING * t.ui_scale).round()))
+                                .font_weight(FontWeight::EXTRA_LIGHT)
+                                .text_color(t.text)
+                                .child(greeting(crate::platform::local_hour(), loc)),
+                        )
+                        .child(
+                            div()
+                                .mt(px(SPACE_SM))
+                                .text_size(t.text_lg)
+                                .text_color(t.text_dim)
+                                .child(loc.pick(
+                                    "把想看的拖进来就好。",
+                                    "Drop in whatever you'd like to watch.",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .mt(px((HOME_LINK_GAP * t.ui_scale).round()))
+                                .flex()
+                                .flex_wrap()
+                                .gap_x(px((HOME_LINK_GAP * t.ui_scale).round()))
+                                .gap_y(px(SPACE_MD))
+                                .child(
+                                    render_home_link(
+                                        "open-file",
+                                        loc.pick("打开文件", "Open File"),
+                                        m.key_hint("open_file"),
+                                        &mono,
+                                        t,
+                                    )
+                                    .on_click(model_listener(model, |this, _, w, cx| {
+                                        this.open_file(&OpenFile, w, cx)
+                                    })),
+                                )
+                                .when(split_open, |d| {
+                                    d.child(
+                                        render_home_link(
+                                            "open-folder",
+                                            loc.pick("文件夹", "Folder"),
+                                            m.key_hint("open_folder"),
+                                            &mono,
+                                            t,
+                                        )
+                                        .on_click(
+                                            model_listener(model, |this, _, w, cx| {
+                                                this.open_folder(&OpenFolder, w, cx)
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    render_home_link(
+                                        "open-remote-stream",
+                                        loc.pick("网络流", "Stream"),
+                                        m.key_hint("open_url"),
+                                        &mono,
+                                        t,
+                                    )
+                                    .on_click(model_listener(
+                                        model,
+                                        |this, _, w, cx| {
+                                            this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .when(m.settings().privacy_mode, |d| {
+                            d.child(
+                                div()
+                                    .mt(px(SPACE_MD))
+                                    .flex()
+                                    .child(render_empty_privacy_pill(model, loc, t)),
+                            )
+                        }),
+                )
+                .when(!recents.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .mx(px(-SPACE_SM))
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                hstack(SPACE_SM)
+                                    .pl(px(SPACE_SM))
+                                    // The button pads its own label; line that label up with the times.
+                                    .pr(px(SPACE_SM - EMPTY_PILL_GAP))
+                                    .pb(px(SPACE_XS))
+                                    .justify_between()
+                                    .text_size(t.text_sm)
+                                    .text_color(t.text_dim)
+                                    .child(loc.pick("上次看到", "Where you left off"))
+                                    .child(render_clear_recents(
+                                        model,
+                                        loc,
+                                        m.is_confirming("clear-recent"),
+                                        t,
+                                    )),
+                            )
+                            .children(recents.into_iter().enumerate().map(|(i, item)| {
+                                render_empty_recent_row(model, m, i, item, true, t, cx)
+                            })),
+                    )
+                }),
+        )
+        .into_any_element()
+}
 
 /// Leave room for the native actions and history before sizing decorative art.
 fn empty_illustration(m: &WindowShell, t: ThemeTokens, recents: usize) -> Option<Div> {
@@ -463,6 +691,7 @@ fn render_empty_recent_row(
     m: &WindowShell,
     index: usize,
     item: iris_app::BrowseRecentItem,
+    plain: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> Stateful<Div> {
@@ -474,6 +703,9 @@ fn render_empty_recent_row(
         MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
         _ => None,
     };
+    let position = plain
+        .then(|| m.catalog().store().resume(&uri))
+        .filter(|position| *position > 0.);
     let uri_remove = uri.clone();
     let (glyph, badge, remote) = match &uri {
         MediaUri::Local(p) => {
@@ -517,7 +749,8 @@ fn render_empty_recent_row(
     div()
         .id(super::kit::list_row::media_row_id("recent-item", &uri))
         .h(px((f32::from(t.row_h) + 4.).max(32.)))
-        .px(px(crate::theme::SPACE_MD))
+        .px(px(if plain { SPACE_SM } else { SPACE_MD }))
+        .when(plain, |row| row.rounded(t.radius_sm))
         .flex()
         .items_center()
         .gap(px(EMPTY_PILL_PAD_X))
@@ -525,15 +758,27 @@ fn render_empty_recent_row(
         .text_size(t.text_md)
         .text_color(t.text_muted)
         .hover(|s| s.bg(t.hover).text_color(t.text))
-        .child(icon(
-            glyph,
-            IconSize::Sm,
-            if remote { t.accent } else { t.text_faint },
-            t,
-        ))
+        .when(!plain, |row| {
+            row.child(icon(
+                glyph,
+                IconSize::Sm,
+                if remote { t.accent } else { t.text_faint },
+                t,
+            ))
+        })
         .child(ellipsis_text(label).flex_1())
         .when_some(setup.map(SharedString::from).or(badge), |r, b| {
             r.child(badge_pill(b, false, t, cx))
+        })
+        .when_some(position, |row, position| {
+            row.child(
+                div()
+                    .flex_none()
+                    .font_family(ThemeFonts::of(cx).mono)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(iris_core::player::format_time(position)),
+            )
         })
         .when(setup.is_some(), |row| {
             row.tooltip(super::kit::tip(
@@ -560,6 +805,41 @@ fn render_empty_recent_row(
                 return;
             }
             this.open_media_uri(&uri, stored_title.clone(), cx);
+        }))
+}
+
+fn render_clear_recents(
+    model: &Entity<WindowShell>,
+    loc: UiLocale,
+    confirm_recent: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id("clear-recent")
+        .px(px(EMPTY_PILL_GAP))
+        .py(px(EMPTY_LINK_PAD_Y))
+        .rounded(t.radius_sm)
+        .text_size(t.text_xs)
+        .text_color(if confirm_recent {
+            t.danger
+        } else {
+            t.text_faint
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(t.hover)
+                .text_color(if confirm_recent { t.danger } else { t.text })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(if confirm_recent {
+            loc.pick("再次点击确认清空", "Click again to clear")
+        } else {
+            loc.pick("清空", "Clear")
+        })
+        .on_click(model_listener(model, |this, _, _, cx| {
+            if this.confirm_destructive("clear-recent", cx) {
+                this.clear_recent_and_os_history(cx);
+            }
         }))
 }
 
@@ -600,41 +880,13 @@ fn render_empty_recents_card(
                         .text_color(t.text_dim)
                         .child(loc.pick("继续观看", "Continue Watching")),
                 )
-                .child(
-                    div()
-                        .id("clear-recent")
-                        .px(px(EMPTY_PILL_GAP))
-                        .py(px(EMPTY_LINK_PAD_Y))
-                        .rounded(t.radius_sm)
-                        .text_size(t.text_xs)
-                        .text_color(if confirm_recent {
-                            t.danger
-                        } else {
-                            t.text_faint
-                        })
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(t.hover)
-                                .text_color(if confirm_recent { t.danger } else { t.text })
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(if confirm_recent {
-                            loc.pick("再次点击确认清空", "Click again to clear")
-                        } else {
-                            loc.pick("清空", "Clear")
-                        })
-                        .on_click(model_listener(model, |this, _, _, cx| {
-                            if this.confirm_destructive("clear-recent", cx) {
-                                this.clear_recent_and_os_history(cx);
-                            }
-                        })),
-                ),
+                .child(render_clear_recents(model, loc, confirm_recent, t)),
         )
         .children(
             recents
                 .into_iter()
                 .enumerate()
-                .map(|(i, item)| render_empty_recent_row(model, m, i, item, t, cx)),
+                .map(|(i, item)| render_empty_recent_row(model, m, i, item, false, t, cx)),
         )
 }
 
@@ -676,6 +928,22 @@ pub(super) fn render_empty_state(
         m.app.browse_home_recent_items(6)
     };
     let split_open = !cx.can_select_mixed_files_and_dirs();
+    if let Some(art) = m.theme_home_art.clone() {
+        let ([width, height], _) = m.image_geometry();
+        if width <= 0. || height <= 0. {
+            // The first frame has no measured size yet. Do not flash the other layout.
+            return div()
+                .absolute()
+                .inset_0()
+                .bg(t.window_bg)
+                .into_any_element();
+        }
+        if let Some(split) = home_split(width as f32, height as f32, t.ui_scale) {
+            let mut recents = recents;
+            recents.truncate(HOME_RECENTS);
+            return render_illustrated_home(model, m, art, split, recents, t, cx);
+        }
+    }
     let confirm_recent = m.is_confirming("clear-recent");
     let mono_font = ThemeFonts::of(cx).mono;
 
@@ -1138,5 +1406,46 @@ mod filmstrip_tests {
         let b = MediaUri::Local(PathBuf::from("/photos/b.jpg"));
         assert_eq!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&a));
         assert_ne!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&b));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn illustrated_home_needs_room_for_both_columns() {
+        assert_eq!(home_split(1120., 656., 1.), Some((627., 84.)));
+        assert_eq!(home_split(719., 656., 1.), None);
+        assert_eq!(home_split(1120., 439., 1.), None);
+        // Larger interface text needs a larger window.
+        assert_eq!(home_split(800., 656., 1.25), None);
+        for width in (720..=2560).step_by(40) {
+            for height in (440..=1440).step_by(40) {
+                let (side, inset) = home_split(width as f32, height as f32, 1.).unwrap();
+                assert!(side <= height as f32);
+                let text = HOME_TEXT_W.min(width as f32 - inset - side * 0.86);
+                assert!(text >= 300., "{width}x{height}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn greeting_covers_the_whole_day() {
+        let zh = |hour| greeting(hour, UiLocale::ZhHans);
+        assert_eq!(
+            [zh(0), zh(4), zh(5), zh(10), zh(11), zh(13), zh(18), zh(23)],
+            [
+                "夜深了",
+                "夜深了",
+                "早上好",
+                "早上好",
+                "中午好",
+                "午后好",
+                "晚上好",
+                "夜深了"
+            ]
+        );
+        assert!(crate::platform::local_hour() < 24);
     }
 }

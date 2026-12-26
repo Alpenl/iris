@@ -884,6 +884,7 @@ impl WindowShell {
                 "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
                 "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                 "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
+                "\"telemetry_controls\":[{},{}],\"account_actions\":[{},{}],",
                 "\"playlist_selected_slot\":{},\"playlist_preview_ready\":{},\"playlist_upcoming_expanded\":{},",
                 "\"painted_preview\":{},\"timeline\":{}}}"
             ),
@@ -939,6 +940,10 @@ impl WindowShell {
             covers,
             culling,
             json_bounds(self.chrome.probes.retry_settings.get()),
+            json_bounds(self.chrome.probes.account_controls[0].get()),
+            json_bounds(self.chrome.probes.account_controls[1].get()),
+            json_bounds(self.chrome.probes.account_controls[2].get()),
+            json_bounds(self.chrome.probes.account_controls[3].get()),
             playlist_selected_slot,
             playlist_preview_ready,
             playlist_upcoming_expanded,

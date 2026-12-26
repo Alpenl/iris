@@ -42,6 +42,7 @@ crates/
 - `crates/iris-core/src/player/`：
   - `machine.rs` + `machine/reduce.rs` + `model.rs` + `backend.rs` + `inspect.rs`：不依赖 `libmpv` 即可独立单测的纯状态机 `PlayerMachine`、穷尽生命周期变体 `MediaSourceState::{Idle, Opening, Loaded, Failed}`（收拢 `entry_id`、`OpeningTransport` / `LoadedTransport` / `FailedTransport`、`in_flight_adds`、`deferred_local_subs`、`dirty`、`reattach_on_load`、`FailedEnhancements` 与 `eof_paused`，令非法标志位组合不可表达）、双字幕（`secondary-sid` / `secondary-sub-visibility`）、`sub-pos`、可读文本字幕轨判定（`Track.{external_path, is_text_codec, is_readable_text_subtitle()}`，明确排除 PGS/VobSub/DVD/DVB/XSUB 位图字幕）与有界实时 `sub-text` 观测（`MAX_SUB_TEXT_BYTES = 4 KiB`、`SessionEvent::SubTextChanged`、`PlaybackState.current_sub_text`，副字幕对应 `secondary-sub-text` 与 `secondary_sub_text`）、容器标签 `PlaybackState.tags`（歌名、歌手、专辑、内嵌歌词）、`audio-delay`、软音量增益 `volume_boost`（`volume-max` 100/150）与 `audio_pitch_correction` 状态控制、声明式副作用 `MpvOp` 与批次属性合并纯函数 `coalesce_updates`。
   - `time_parse.rs`：无状态跳转时间解析器 `parse_jump_timestamp`（支持秒/`MM:SS`/`H:MM:SS`、`P%` 百分比与相对 `+`/`-` 偏移并严格拦截 NaN/溢出/越界）。
+  - `subtitle_repair.rs`：本地旧式 SSA/ASS 缺少 `[Script Info]` 段时的修复暂存 `SubtitleRepairStaging`；只在会话临时目录放置带段头的副本交给 mpv，源字幕文件不变。
   - `recovery.rs`：跨平台视频轨恢复状态机 `VideoRecoveryHandle`（由 `EventPump` 驱动异步 `vid` 查询，供渲染层在设备重建后恢复活跃视频轨）。
   - `relay.rs` + `scoped.rs` + `enhance.rs`：会话级 HTTP(S) 密封回环中继（按 `RelayWorkerBudget` 限流）、`ScopedStream` / `MonitorLutFilter` 窄接口挂载及插件增强生命周期。
 - `crates/iris-core/src/{safe_mode,ownership}.rs`：
@@ -87,6 +88,13 @@ crates/
 - `presets.json` 使用稳定的侧栏值 `files` 和 `queue`。插件接口使用 `browse` 和 `playlist`，由应用在边界转换。每种格式各有唯一拼写。预设列表里有无效条目时，独立有效的条目仍可读取，整份文件禁止覆盖。
 - 按键方案提供默认值。显式绑定只在上下文重叠时遮蔽同键的默认动作。重置自定义绑定后，默认值重新生效。派发、冲突检查和按键提示共用同一判定。
 - 原生照片切换至 mpv 属于同一次打开操作。只接受当前加载代次的结果，保留旋转、翻转和历史记录限制。远程媒体先按 URL 路径判定类型；路径没有明确媒体扩展名时（例如图床以 `/png` 结尾的无扩展名直链接口），后台用有界 Range 读取响应首部，按图片魔数识别并进入照片查看流程，不能把这类直链误判为视频。缺失的标题在展示时本地化，占位文字不写入历史。
+
+### 可选账号、私有插件与遥测
+
+- [WindowManager](../crates/iris/src/ui/window_manager/online.rs) 跨窗口持有一个 [Account](../crates/iris-app/src/account/mod.rs) 和一个 [Telemetry](../crates/iris-app/src/telemetry.rs)。凭据与网络工作由 GPUI 后台执行器调度，等候浏览器时让出执行器。私有包下载沿用已有的 `PluginUpdater` 线程。退出、撤销和策略变化由 `CancelToken` 中断。未新增系统线程。
+- 发行时固定 `IRIS_SERVICE_ORIGIN`，只接受规范 HTTPS 来源，禁止网络重定向。没有配置时不启用服务。打开账号页才读取系统凭据库。登录用[系统浏览器和临时回环端口](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)，绑定一次性状态、PKCE S256、身份提供商和发起时的会话。仅账号服务持有 OAuth 客户端密钥。Go 服务端在独立私有仓库维护。桌面端按服务来源保存 Iris 会话及短期 GitHub 用户令牌，插件不能访问该凭据作用域。
+- [私有插件发现](../crates/iris-plugin-host/src/github/private.rs) 限用户本人或所属组织的私有仓库，仓库需同时授权给 GitHub App 和当前用户。凭据仅发送到固定 GitHub API，资产跳转限制到下载域名并移除请求头。公开下载的持久化来源只适用于公开仓库，私有包不进入公共更新检查。GitHub 用户令牌按提供商给出的有效期限制列表、安装及凭据恢复，过期后保留 Iris 登录和绑定关系。
+- 遥测使用 `iris_core::logging` 已脱敏的结构化事件，再按白名单提取错误种类及受限的 libmpv 或 HTTP 错误码。关闭时只等待策略变化，已完成当日统计后等待下一个 UTC 日或首条新诊断。首次启动和诊断汇总保留一分钟等待，失败后遵守十五分钟重试间隔。单独的随机安装标识和上次成功日期保存在 `telemetry.json`。自动摘要和用户主动提交的有序报告使用独立接口。账号、插件身份、原始日志和媒体信息均不进入请求。配置读取受阻、保存待重试、隐私模式和安全模式会暂停遥测，关闭开关立即丢弃待发送内容。重新开启时按日志事件序号排除开启前的记录。新窗口在实际创建时继承当前策略，设置备份恢复保留本机遥测选择。
 
 ### 本地目录的片头片尾
 

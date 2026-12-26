@@ -17,7 +17,7 @@ use crate::settings::{
 
 use super::super::enhance::ExternalTrack;
 use super::super::model::{
-    ScreenshotCompletion, SessionEvent, SessionUpdate, SubtitleSlot, TrackKind,
+    ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, SubtitleSlot, TrackKind,
 };
 use super::super::mpv_path;
 use super::{
@@ -372,6 +372,32 @@ impl PlayerMachine {
         Some(self.reduce_event(event, enh))
     }
 
+    fn presentation_position(&mut self, observed: f64) -> f64 {
+        // mpv computes audio PTS as written PTS minus speed * output delay.
+        // Even with pause=yes, changing speed can move that estimate across a
+        // cue boundary. Once the seek lands, only a transport change can
+        // advance the paused clock. Video always follows its displayed frame.
+        if self.state.seek_status == SeekStatus::Settled
+            && let Some(target) = self.state.paused_seek_target
+        {
+            if self.state.paused
+                && self.kind() == Some(Kind::Audio)
+                && self.is_loaded()
+                && !self.state.is_live
+                && target < self.state.duration
+                && observed.is_finite()
+            {
+                return target;
+            }
+            self.state.paused_seek_target = None;
+        }
+        if observed.is_finite() {
+            observed.max(0.)
+        } else {
+            0.
+        }
+    }
+
     pub fn reduce_event(&mut self, event: &SessionEvent, enh: EnhancementView) -> ReduceOutcome {
         let mut ops = Vec::new();
         let mut reattach = Vec::new();
@@ -411,7 +437,7 @@ impl PlayerMachine {
                 }
             }
             SessionEvent::Position(v) => {
-                self.state.time_pos = if v.is_finite() { v.max(0.) } else { 0. };
+                self.state.time_pos = self.presentation_position(*v);
             }
             SessionEvent::Duration(v) => {
                 self.state.duration = if v.is_finite() { v.max(0.) } else { 0. };

@@ -7,13 +7,11 @@ use anyhow::{Context as _, Result, bail};
 use image::ImageFormat;
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Graphics::Imaging::BitmapEncoder;
-use windows::Foundation::{AsyncStatus, IAsyncAction, IAsyncOperation};
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
-use windows::Win32::System::WinRT::{
-    RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
-};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::{HSTRING, RuntimeType};
+use windows_future::{AsyncStatus, IAsyncAction, IAsyncOperation};
 
 const ASYNC_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_ENCODED_PAGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -39,12 +37,17 @@ impl Drop for WinRtApartment {
 fn wait_action(action: &IAsyncAction) -> Result<()> {
     let deadline = Instant::now() + ASYNC_TIMEOUT;
     loop {
-        match action.Status().context("could not inspect the PDF operation")? {
+        match action
+            .Status()
+            .context("could not inspect the PDF operation")?
+        {
             AsyncStatus::Completed => {
                 return action.GetResults().context("PDF operation failed");
             }
             AsyncStatus::Canceled | AsyncStatus::Error => {
-                return action.GetResults().context("PDF operation was canceled or failed");
+                return action
+                    .GetResults()
+                    .context("PDF operation was canceled or failed");
             }
             AsyncStatus::Started => {}
             _ => {}
@@ -63,12 +66,17 @@ where
 {
     let deadline = Instant::now() + ASYNC_TIMEOUT;
     loop {
-        match operation.Status().context("could not inspect the PDF operation")? {
+        match operation
+            .Status()
+            .context("could not inspect the PDF operation")?
+        {
             AsyncStatus::Completed => {
                 return operation.GetResults().context("PDF operation failed");
             }
             AsyncStatus::Canceled | AsyncStatus::Error => {
-                return operation.GetResults().context("PDF operation was canceled or failed");
+                return operation
+                    .GetResults()
+                    .context("PDF operation was canceled or failed");
             }
             AsyncStatus::Started => {}
             _ => {}
@@ -81,7 +89,7 @@ where
     }
 }
 
-pub(super) fn render_pdf_page(
+pub(in crate::platform) fn render_pdf_page(
     path: &Path,
     page_index: usize,
     max_edge: u32,
@@ -115,13 +123,17 @@ pub(super) fn render_pdf_page(
         bail!("PDF page has invalid dimensions");
     }
     let scale = f64::from(max_edge) / source_width.max(source_height);
-    let width = (source_width * scale).round().clamp(1.0, f64::from(max_edge)) as u32;
-    let height = (source_height * scale).round().clamp(1.0, f64::from(max_edge)) as u32;
+    let width = (source_width * scale)
+        .round()
+        .clamp(1.0, f64::from(max_edge)) as u32;
+    let height = (source_height * scale)
+        .round()
+        .clamp(1.0, f64::from(max_edge)) as u32;
 
     let options = PdfPageRenderOptions::new()?;
     options.SetDestinationWidth(width)?;
     options.SetDestinationHeight(height)?;
-    options.SetBitmapEncoderId(&BitmapEncoder::PngEncoderId()?)?;
+    options.SetBitmapEncoderId(BitmapEncoder::PngEncoderId()?)?;
     let stream = InMemoryRandomAccessStream::new()?;
     wait_action(&page.RenderWithOptionsToStreamAsync(&stream, &options)?)?;
 
@@ -137,7 +149,7 @@ pub(super) fn render_pdf_page(
     let mut rgba = image::load_from_memory_with_format(&encoded, ImageFormat::Png)
         .context("Windows PDF renderer returned an unsupported image")?
         .to_rgba8();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Ok((page_count, rgba.width(), rgba.height(), rgba.into_raw()))

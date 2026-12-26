@@ -8,10 +8,7 @@ use gpui::RenderImage;
 const MAX_RENDER_EDGE: u32 = 2048;
 const MAX_DOCUMENT_PAGES: usize = 10_000;
 
-pub(crate) fn render_pdf_page(
-    path: &Path,
-    page_index: usize,
-) -> Result<(usize, Arc<RenderImage>)> {
+pub(crate) fn render_pdf_page(path: &Path, page_index: usize) -> Result<(usize, Arc<RenderImage>)> {
     #[cfg(target_os = "windows")]
     let (page_count, width, height, bgra) =
         super::windows::render_pdf_page(path, page_index, MAX_RENDER_EDGE)?;

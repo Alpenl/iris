@@ -53,8 +53,8 @@ pub(crate) fn open_web_window(url: &url::Url) {
 
 pub(crate) use drop_target::install_external_drop_target;
 pub(crate) use imageio::{PhotoPixels, decode_photo, decode_photo_bytes, photo_from_bgra};
-pub(super) use pdf::render_pdf_page;
 pub(super) use imageio::{decode_thumbnail_imageio, decode_thumbnail_imageio_bytes};
+pub(super) use pdf::render_pdf_page;
 pub(crate) use save_dialog::prompt_for_save_path;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) use snapshot::{snapshot_backend, snapshot_window};
@@ -1282,8 +1282,13 @@ pub(crate) fn synth_mouse(
         let frame: NSRect = msg_send![content, frame];
         let loc = NSPoint::new(x, frame.size.height - y);
         let number: isize = msg_send![win, windowNumber];
+        let flags: u64 = match action {
+            SyntheticMouse::ToggleClick => 1 << 20, // NSEventModifierFlagCommand
+            SyntheticMouse::ShiftClick => 1 << 17,  // NSEventModifierFlagShift
+            _ => 0,
+        };
         let make = |ty: u64, clicks: isize| -> id {
-            msg_send![class!(NSEvent), mouseEventWithType: ty location: loc modifierFlags: 0u64
+            msg_send![class!(NSEvent), mouseEventWithType: ty location: loc modifierFlags: flags
                 timestamp: 0.0f64 windowNumber: number context: nil eventNumber: 0isize
                 clickCount: clicks pressure: 1.0f32]
         };
@@ -1325,7 +1330,10 @@ pub(crate) fn synth_mouse(
             SyntheticMouse::DragEnd => {
                 let _: () = msg_send![view, mouseUp: make(2, 1)];
             }
-            SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
+            SyntheticMouse::Click
+            | SyntheticMouse::DoubleClick
+            | SyntheticMouse::ToggleClick
+            | SyntheticMouse::ShiftClick => {
                 let count = if action == SyntheticMouse::DoubleClick {
                     2
                 } else {

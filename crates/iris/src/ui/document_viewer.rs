@@ -3,25 +3,26 @@
 //! Documents stay outside the Video / Photo / Audio playback model. The platform
 //! adapter rasterizes PDF pages to GPUI images; locally installed LibreOffice can
 //! convert PowerPoint / Impress files to PDF when needed.
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::fs::File;
-use zip::ZipArchive;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use zip::ZipArchive;
 
-use anyhow::{Context as _, Result, bail};
-use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, ObjectFit, ParentElement, ScrollEvent,
-    SharedString, Styled, Window, div, img, px, prelude::FluentBuilder,
-};
 use super::actions::ToggleFullscreen;
 use super::kit::{
     Button, ButtonSize, ButtonVariant,
     text_field::{FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field},
 };
 use super::views::model_listener;
+use anyhow::{Context as _, Result, bail};
+use gpui::{
+    AnyElement, App, Context, Entity, InteractiveElement, ObjectFit, ParentElement, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    prelude::FluentBuilder, px,
+};
 
 use crate::platform;
 
@@ -32,25 +33,25 @@ const MAX_PPTX_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PPTX_ENTRIES: usize = 20_000;
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_CONVERTED_PDF_BYTES: u64 = 1024 * 1024 * 1024;
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
 const DOCUMENT_PAGE_FIELD: &str = "document-page-jump";
 
 #[derive(Default)]
 pub(super) struct DocumentViewerState {
     source_path: Option<PathBuf>,
     pdf_path: Option<PathBuf>,
-    temp_dir: Option<TempDocumentDir>,
+    temp_dir: Option<Arc<TempDir>>,
     title: String,
     page_index: usize,
     page_count: usize,
-    image: Option<Arc<gpui::RenderImage>>,
+    pub(super) image: Option<Arc<gpui::RenderImage>>,
     loading: bool,
     error: Option<String>,
-    playing: bool,
+
     controls_hidden: bool,
     interval_secs: Option<u64>,
-    generation: u64,
-    revision: u64,
+    generation: Arc<()>,
+    autoplay: Option<gpui::Task<()>>,
 }
 
 impl DocumentViewerState {
@@ -59,31 +60,7 @@ impl DocumentViewerState {
     }
 
     fn reset(&mut self) {
-        self.playing = false;
-        self.controls_hidden = false;
-        self.interval_secs = None;
-        self.loading = false;
-        self.source_path = None;
-        self.pdf_path = None;
-        self.title.clear();
-        self.page_index = 0;
-        self.page_count = 0;
-        self.image = None;
-        self.error = None;
-        self.temp_dir = None;
-        self.revision = self.revision.wrapping_add(1);
-    }
-}
-
-impl super::state::LiveImageSet for DocumentViewerState {
-    fn live_image_revision(&self) -> u64 {
-        self.revision
-    }
-
-    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<gpui::RenderImage>)) {
-        if let Some(image) = &self.image {
-            f(image);
-        }
+        *self = Self::default();
     }
 }
 
@@ -97,47 +74,20 @@ pub(super) fn is_document_path(path: &Path) -> bool {
 
 struct LoadedDocument {
     pdf_path: PathBuf,
-    temp_dir: Option<TempDocumentDir>,
+    temp_dir: Option<Arc<TempDir>>,
     page_count: usize,
     image: Arc<gpui::RenderImage>,
-}
-
-struct TempDocumentDir(PathBuf);
-
-impl Drop for TempDocumentDir {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            log::debug!("Could not clean temporary document files: {error}");
-        }
-    }
-}
-
-fn create_temp_dir() -> Result<TempDocumentDir> {
-    let root = std::env::temp_dir();
-    for _ in 0..32 {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!("iris-document-{}-{id}", std::process::id()));
-        match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(TempDocumentDir(path)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("could not create temporary document directory"),
-        }
-    }
-    bail!("could not allocate a temporary document directory")
 }
 
 fn find_office_converter() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("IRIS_LIBREOFFICE_PATH") {
         let path = PathBuf::from(explicit);
-        if path.is_file() {
+        if path.is_absolute() && path.is_file() {
             return Some(path);
         }
     }
 
-    #[cfg(target_os = "windows")]
-    {
+    if platform::IS_WINDOWS {
         for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(root) = std::env::var_os(variable) {
                 for exe in ["soffice.com", "soffice.exe"] {
@@ -145,7 +95,7 @@ fn find_office_converter() -> Option<PathBuf> {
                         .join("LibreOffice")
                         .join("program")
                         .join(exe);
-                    if path.is_file() {
+                    if path.is_absolute() && path.is_file() {
                         return Some(path);
                     }
                 }
@@ -153,15 +103,14 @@ fn find_office_converter() -> Option<PathBuf> {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    {
+    if platform::IS_MACOS {
         let bundled = PathBuf::from("/Applications/LibreOffice.app/Contents/MacOS/soffice");
         if bundled.is_file() {
             return Some(bundled);
         }
     }
 
-    let executable_names: &[&str] = if cfg!(target_os = "windows") {
+    let executable_names: &[&str] = if platform::IS_WINDOWS {
         &["soffice.com", "soffice.exe", "soffice", "libreoffice.exe"]
     } else {
         &["soffice", "libreoffice"]
@@ -170,19 +119,22 @@ fn find_office_converter() -> Option<PathBuf> {
         .into_iter()
         .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
         .flat_map(|folder| executable_names.iter().map(move |name| folder.join(name)))
-        .find(|path| path.is_file())
+        .find(|path| path.is_absolute() && path.is_file())
 }
 
-fn wait_for_child(child: &mut Child) -> Result<()> {
+fn wait_for_child(child: &mut Child, generation: &std::sync::Weak<()>) -> Result<()> {
     let deadline = Instant::now() + CONVERSION_TIMEOUT;
     loop {
-        if let Some(status) = child.try_wait().context("could not check LibreOffice status")? {
+        if let Some(status) = child
+            .try_wait()
+            .context("could not check LibreOffice status")?
+        {
             if status.success() {
                 return Ok(());
             }
             bail!("LibreOffice could not convert the presentation");
         }
-        if Instant::now() >= deadline {
+        if generation.upgrade().is_none() || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             bail!("LibreOffice conversion timed out");
@@ -194,6 +146,11 @@ fn wait_for_child(child: &mut Child) -> Result<()> {
 fn validate_pptx_archive(source: &Path) -> Result<()> {
     let file = File::open(source).context("could not read the PPTX package")?;
     let mut archive = ZipArchive::new(file).context("PPTX is not a valid ZIP package")?;
+    if archive.index_for_name("ppt/presentation.xml").is_none()
+        || archive.index_for_name("[Content_Types].xml").is_none()
+    {
+        bail!("PPTX package does not contain a presentation");
+    }
     if archive.len() > MAX_PPTX_ENTRIES {
         bail!("PPTX package contains too many entries");
     }
@@ -210,17 +167,20 @@ fn validate_pptx_archive(source: &Path) -> Result<()> {
     Ok(())
 }
 
-fn prepare_pdf(source: &Path) -> Result<(PathBuf, Option<TempDocumentDir>)> {
+fn prepare_pdf(
+    source: &Path,
+    generation: &std::sync::Weak<()>,
+) -> Result<(PathBuf, Option<Arc<TempDir>>)> {
     let metadata = std::fs::metadata(source).context("document file does not exist")?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_SOURCE_DOCUMENT_BYTES {
         bail!("document file is empty or exceeds the 512 MiB limit");
     }
-    let ext = source.extension().and_then(|value| value.to_str()).unwrap_or("");
+    let ext = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
     if ext.eq_ignore_ascii_case("pdf") {
-        if !source.is_file() {
-            bail!("PDF file does not exist");
-        }
-        return Ok((source.to_path_buf(), None));
+        return Ok((std::path::absolute(source)?, None));
     }
 
     if !ext.eq_ignore_ascii_case("pptx") {
@@ -233,25 +193,32 @@ fn prepare_pdf(source: &Path) -> Result<(PathBuf, Option<TempDocumentDir>)> {
             "PPTX preview requires LibreOffice. Install LibreOffice or set IRIS_LIBREOFFICE_PATH to its soffice executable."
         )
     })?;
-    let temp_dir = create_temp_dir()?;
+    let temp_dir = Arc::new(
+        tempfile::Builder::new()
+            .prefix("iris-document-")
+            .tempdir()?,
+    );
     let file_stem = source
         .file_stem()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .unwrap_or("presentation");
-    let output = temp_dir.0.join(format!("{file_stem}.pdf"));
-    let profile = temp_dir.0.join("lo-profile");
+    let output = temp_dir.path().join(format!("{file_stem}.pdf"));
+    let profile = temp_dir.path().join("lo-profile");
     let profile_url = url::Url::from_directory_path(&profile)
         .map_err(|_| anyhow::anyhow!("could not create a LibreOffice profile URL"))?;
 
+    if generation.upgrade().is_none() {
+        bail!("Presentation closed");
+    }
     let mut child = match Command::new(converter)
         .arg("--headless")
         .arg(format!("-env:UserInstallation={profile_url}"))
         .arg("--convert-to")
         .arg("pdf")
         .arg("--outdir")
-        .arg(&temp_dir.0)
-        .arg(source)
+        .arg(temp_dir.path())
+        .arg(std::path::absolute(source)?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -261,9 +228,8 @@ fn prepare_pdf(source: &Path) -> Result<(PathBuf, Option<TempDocumentDir>)> {
         Err(error) => return Err(error).context("could not start LibreOffice"),
     };
 
-    wait_for_child(&mut child)?;
-    let metadata = std::fs::metadata(&output)
-        .context("LibreOffice did not produce a PDF")?;
+    wait_for_child(&mut child, generation)?;
+    let metadata = std::fs::metadata(&output).context("LibreOffice did not produce a PDF")?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_CONVERTED_PDF_BYTES {
         bail!("converted PDF is empty or too large");
     }
@@ -271,14 +237,46 @@ fn prepare_pdf(source: &Path) -> Result<(PathBuf, Option<TempDocumentDir>)> {
 }
 
 impl super::WindowShell {
+    pub(super) fn window_occupancy(&self) -> iris_app::WindowOccupancy {
+        use iris_app::WindowOccupancy;
+        let document = &self.document_viewer;
+        if !document.is_open() {
+            self.app.window_occupancy()
+        } else if document.loading {
+            WindowOccupancy::Loading
+        } else if document.pdf_path.is_none() {
+            WindowOccupancy::Failed
+        } else {
+            WindowOccupancy::Document
+        }
+    }
+
     pub(super) fn open_document(&mut self, source: PathBuf, cx: &mut Context<Self>) {
         if !is_document_path(&source) {
             return;
         }
-        let _ = self.app.playback_mut().stop_to_idle();
+        self.cancel_media_loads();
+        self.save_progress_sync();
+        if !self.advance_plugin_media(cx) {
+            return;
+        }
+        self.stop_slideshow();
+        self.end_photo_peek(None, cx);
+        self.close_plugin_browse();
+        if self.app.stop_to_idle().is_err() {
+            self.show_toast(
+                self.ui_locale()
+                    .pick("无法停止当前播放", "Could not stop playback"),
+                cx,
+            );
+            return;
+        }
+        if self.settings().privacy_mode {
+            platform::clear_os_recent_documents();
+        }
         self.document_viewer.reset();
-        self.document_viewer.generation = self.document_viewer.generation.wrapping_add(1);
-        let generation = self.document_viewer.generation;
+
+        let generation = Arc::downgrade(&self.document_viewer.generation);
         self.document_viewer.source_path = Some(source.clone());
         self.document_viewer.interval_secs = Some(DEFAULT_PAGE_INTERVAL_SECS);
         self.document_viewer.controls_hidden = false;
@@ -290,8 +288,10 @@ impl super::WindowShell {
             .to_owned();
         self.document_viewer.loading = true;
 
+        let conversion = generation.clone();
         let worker = cx.background_executor().spawn(async move {
-            let (pdf_path, temp_dir) = prepare_pdf(&source).map_err(|error| error.to_string())?;
+            let (pdf_path, temp_dir) =
+                prepare_pdf(&source, &conversion).map_err(|error| error.to_string())?;
             match platform::render_pdf_page(&pdf_path, 0) {
                 Ok((page_count, image)) => Ok(LoadedDocument {
                     pdf_path,
@@ -305,7 +305,7 @@ impl super::WindowShell {
         cx.spawn(async move |this, cx| {
             let result = worker.await;
             let _ = this.update(cx, |this, cx| {
-                if this.document_viewer.generation != generation {
+                if generation.upgrade().is_none() {
                     drop(result);
                     return;
                 }
@@ -317,10 +317,11 @@ impl super::WindowShell {
                         this.document_viewer.page_count = loaded.page_count;
                         this.document_viewer.page_index = 0;
                         this.document_viewer.image = Some(loaded.image);
-                        this.document_viewer.revision =
-                            this.document_viewer.revision.wrapping_add(1);
                     }
-                    Err(message) => this.document_viewer.error = Some(message),
+                    Err(message) => {
+                        this.document_viewer.autoplay = None;
+                        this.document_viewer.error = Some(message);
+                    }
                 }
                 this.notify_ui(cx);
             });
@@ -331,38 +332,36 @@ impl super::WindowShell {
 
     pub(super) fn close_document(&mut self, cx: &mut Context<Self>) {
         if self.document_viewer.is_open() {
-            self.document_viewer.generation = self.document_viewer.generation.wrapping_add(1);
             self.document_viewer.reset();
             self.notify_ui(cx);
         }
     }
 
     pub(super) fn next_document_page(&mut self, cx: &mut Context<Self>) {
-        self.document_viewer.playing = false;
+        self.document_viewer.autoplay = None;
         if self.document_viewer.page_index + 1 < self.document_viewer.page_count {
             self.load_document_page(self.document_viewer.page_index + 1, cx);
         } else {
-            self.document_viewer.playing = false;
             self.notify_ui(cx);
         }
     }
 
     pub(super) fn previous_document_page(&mut self, cx: &mut Context<Self>) {
-        self.document_viewer.playing = false;
+        self.document_viewer.autoplay = None;
         if self.document_viewer.page_index > 0 {
             self.load_document_page(self.document_viewer.page_index - 1, cx);
         }
     }
 
     pub(super) fn first_document_page(&mut self, cx: &mut Context<Self>) {
-        self.document_viewer.playing = false;
+        self.document_viewer.autoplay = None;
         if self.document_viewer.page_count > 0 && self.document_viewer.page_index != 0 {
             self.load_document_page(0, cx);
         }
     }
 
     pub(super) fn last_document_page(&mut self, cx: &mut Context<Self>) {
-        self.document_viewer.playing = false;
+        self.document_viewer.autoplay = None;
         if self.document_viewer.page_count > 0 {
             self.load_document_page(self.document_viewer.page_count - 1, cx);
         }
@@ -382,13 +381,19 @@ impl super::WindowShell {
             self.notify_ui(cx);
             return;
         }
-        self.document_viewer.playing = false;
+        self.document_viewer.autoplay = None;
         self.load_document_page(page - 1, cx);
     }
 
     pub(super) fn cycle_document_interval(&mut self, cx: &mut Context<Self>) {
-        let current = self.document_viewer.interval_secs.unwrap_or(DEFAULT_PAGE_INTERVAL_SECS);
-        let index = PAGE_INTERVAL_CHOICES.iter().position(|value| *value == current).unwrap_or(1);
+        let current = self
+            .document_viewer
+            .interval_secs
+            .unwrap_or(DEFAULT_PAGE_INTERVAL_SECS);
+        let index = PAGE_INTERVAL_CHOICES
+            .iter()
+            .position(|value| *value == current)
+            .unwrap_or(1);
         let next = PAGE_INTERVAL_CHOICES[(index + 1) % PAGE_INTERVAL_CHOICES.len()];
         self.document_viewer.interval_secs = Some(next);
         self.notify_ui(cx);
@@ -400,7 +405,6 @@ impl super::WindowShell {
     }
 
     pub(super) fn document_page_click(&mut self, cx: &mut Context<Self>) {
-        self.document_viewer.controls_hidden = false;
         self.next_document_page(cx);
     }
 
@@ -414,17 +418,18 @@ impl super::WindowShell {
         self.document_viewer.loading = true;
         self.document_viewer.error = None;
         self.document_viewer.image = None;
-        self.document_viewer.revision = self.document_viewer.revision.wrapping_add(1);
         self.document_viewer.page_index = page_index;
         self.set_form_value(DOCUMENT_PAGE_FIELD, (page_index + 1).to_string());
-        let generation = self.document_viewer.generation;
+        let generation = Arc::downgrade(&self.document_viewer.generation);
+        let temp_dir = self.document_viewer.temp_dir.clone();
         let worker = cx.background_executor().spawn(async move {
+            let _temp_dir = temp_dir;
             platform::render_pdf_page(&path, page_index).map_err(|error| error.to_string())
         });
         cx.spawn(async move |this, cx| {
             let result = worker.await;
             let _ = this.update(cx, |this, cx| {
-                if this.document_viewer.generation != generation {
+                if generation.upgrade().is_none() {
                     return;
                 }
                 this.document_viewer.loading = false;
@@ -432,10 +437,11 @@ impl super::WindowShell {
                     Ok((page_count, image)) => {
                         this.document_viewer.page_count = page_count;
                         this.document_viewer.image = Some(image);
-                        this.document_viewer.revision =
-                            this.document_viewer.revision.wrapping_add(1);
                     }
-                    Err(message) => this.document_viewer.error = Some(message),
+                    Err(message) => {
+                        this.document_viewer.autoplay = None;
+                        this.document_viewer.error = Some(message);
+                    }
                 }
                 this.notify_ui(cx);
             });
@@ -451,8 +457,8 @@ impl super::WindowShell {
         {
             return;
         }
-        if self.document_viewer.playing {
-            self.document_viewer.playing = false;
+        if self.document_viewer.autoplay.is_some() {
+            self.document_viewer.autoplay = None;
             self.notify_ui(cx);
             return;
         }
@@ -460,42 +466,44 @@ impl super::WindowShell {
             self.document_viewer.page_index = 0;
             self.load_document_page(0, cx);
         }
-        self.document_viewer.playing = true;
-        let generation = self.document_viewer.generation;
-        cx.spawn(async move |this, cx| {
+
+        let generation = Arc::downgrade(&self.document_viewer.generation);
+        self.document_viewer.autoplay = Some(cx.spawn(async move |this, cx| {
             loop {
                 let interval = this
                     .update(cx, |this, _| {
-                        this.document_viewer.interval_secs.unwrap_or(DEFAULT_PAGE_INTERVAL_SECS)
+                        this.document_viewer
+                            .interval_secs
+                            .unwrap_or(DEFAULT_PAGE_INTERVAL_SECS)
                     })
                     .unwrap_or(DEFAULT_PAGE_INTERVAL_SECS);
                 cx.background_executor()
                     .timer(Duration::from_secs(interval))
                     .await;
-                let keep_playing = this.update(cx, |this, cx| {
-                    if this.document_viewer.generation != generation
-                        || !this.document_viewer.playing
-                    {
-                        return false;
-                    }
-                    if this.document_viewer.loading {
-                        return true;
-                    }
-                    if this.document_viewer.page_index + 1 >= this.document_viewer.page_count {
-                        this.document_viewer.playing = false;
-                        this.notify_ui(cx);
-                        return false;
-                    }
-                    let next_page = this.document_viewer.page_index + 1;
-                    this.load_document_page(next_page, cx);
-                    true
-                }).unwrap_or(false);
+                let keep_playing = this
+                    .update(cx, |this, cx| {
+                        if generation.upgrade().is_none() || this.document_viewer.autoplay.is_none()
+                        {
+                            return false;
+                        }
+                        if this.document_viewer.loading {
+                            return true;
+                        }
+                        if this.document_viewer.page_index + 1 >= this.document_viewer.page_count {
+                            this.document_viewer.autoplay = None;
+                            this.notify_ui(cx);
+                            return false;
+                        }
+                        let next_page = this.document_viewer.page_index + 1;
+                        this.load_document_page(next_page, cx);
+                        true
+                    })
+                    .unwrap_or(false);
                 if !keep_playing {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
         self.notify_ui(cx);
     }
 }
@@ -532,7 +540,7 @@ pub(super) fn render_overlay(
     };
     let image = document.image.clone();
     let loading = document.loading;
-    let playing = document.playing;
+    let playing = document.autoplay.is_some();
     let error = document.error.clone();
     let controls_hidden = document.controls_hidden;
     let interval_secs = document.interval_secs.unwrap_or(DEFAULT_PAGE_INTERVAL_SECS);
@@ -562,13 +570,21 @@ pub(super) fn render_overlay(
     );
 
     let close_button = document_button(
-        model, "document-close", locale.pick("关闭", "Close"),
-        ButtonVariant::Secondary, false, theme,
+        model,
+        "document-close",
+        locale.pick("关闭", "Close"),
+        ButtonVariant::Secondary,
+        false,
+        theme,
         |this, _, cx| this.close_document(cx),
     );
     let hide_button = document_button(
-        model, "document-hide-controls", locale.pick("隐藏控制栏", "Hide controls"),
-        ButtonVariant::Secondary, false, theme,
+        model,
+        "document-hide-controls",
+        locale.pick("隐藏控制栏", "Hide controls"),
+        ButtonVariant::Secondary,
+        false,
+        theme,
         |this, _, cx| this.toggle_document_controls(cx),
     );
     let fullscreen_button = document_button(
@@ -590,54 +606,89 @@ pub(super) fn render_overlay(
         },
     );
     let first_button = document_button(
-        model, "document-first", locale.pick("首页", "First"),
-        ButtonVariant::Secondary, !has_pages || document.page_index == 0, theme,
+        model,
+        "document-first",
+        locale.pick("首页", "First"),
+        ButtonVariant::Secondary,
+        !has_pages || document.page_index == 0,
+        theme,
         |this, _, cx| this.first_document_page(cx),
     );
     let previous_button = document_button(
-        model, "document-previous", locale.pick("上一页", "Previous"),
-        ButtonVariant::Secondary, !has_pages || document.page_index == 0 || loading, theme,
+        model,
+        "document-previous",
+        locale.pick("上一页", "Previous"),
+        ButtonVariant::Secondary,
+        !has_pages || document.page_index == 0 || loading,
+        theme,
         |this, _, cx| this.previous_document_page(cx),
     );
     let play_button = document_button(
-        model, "document-play",
-        if playing { locale.pick("暂停", "Pause") } else { locale.pick("播放", "Play") },
-        ButtonVariant::Primary, !has_pages || loading, theme,
+        model,
+        "document-play",
+        if playing {
+            locale.pick("暂停", "Pause")
+        } else {
+            locale.pick("播放", "Play")
+        },
+        ButtonVariant::Primary,
+        !has_pages || loading,
+        theme,
         |this, _, cx| this.toggle_document_playback(cx),
     );
     let next_button = document_button(
-        model, "document-next", locale.pick("下一页", "Next"),
+        model,
+        "document-next",
+        locale.pick("下一页", "Next"),
         ButtonVariant::Secondary,
         !has_pages || document.page_index + 1 >= document.page_count || loading,
         theme,
         |this, _, cx| this.next_document_page(cx),
     );
     let last_button = document_button(
-        model, "document-last", locale.pick("末页", "Last"),
-        ButtonVariant::Secondary, !has_pages || document.page_index + 1 >= document.page_count, theme,
+        model,
+        "document-last",
+        locale.pick("末页", "Last"),
+        ButtonVariant::Secondary,
+        !has_pages || document.page_index + 1 >= document.page_count,
+        theme,
         |this, _, cx| this.last_document_page(cx),
     );
     let interval_button = document_button(
-        model, "document-interval", format!("{interval_secs}s"),
-        ButtonVariant::Chip, false, theme,
+        model,
+        "document-interval",
+        format!("{interval_secs}s"),
+        ButtonVariant::Chip,
+        false,
+        theme,
         |this, _, cx| this.cycle_document_interval(cx),
     );
     let jump_button = document_button(
-        model, "document-jump", locale.pick("跳转", "Go"),
-        ButtonVariant::Secondary, !has_pages, theme,
+        model,
+        "document-jump",
+        locale.pick("跳转", "Go"),
+        ButtonVariant::Secondary,
+        !has_pages,
+        theme,
         |this, _, cx| {
             let value = this.form_value(DOCUMENT_PAGE_FIELD).to_owned();
             this.jump_document_page(&value, cx);
         },
     );
     let show_controls_button = document_button(
-        model, "document-show-controls", locale.pick("显示控制栏", "Show controls"),
-        ButtonVariant::Secondary, false, theme,
+        model,
+        "document-show-controls",
+        locale.pick("显示控制栏", "Show controls"),
+        ButtonVariant::Secondary,
+        false,
+        theme,
         |this, _, cx| this.toggle_document_controls(cx),
     );
 
     div()
         .id("document-viewer-overlay")
+        .occlude()
+        .overflow_hidden()
         .absolute()
         .inset_0()
         .flex()
@@ -646,7 +697,8 @@ pub(super) fn render_overlay(
         .when(!controls_hidden, |d| {
             d.child(
                 div()
-                    .h(px(54.))
+                    .flex_wrap()
+                    .py(px(8.))
                     .px(px(18.))
                     .flex()
                     .items_center()
@@ -659,6 +711,7 @@ pub(super) fn render_overlay(
                             .flex_1()
                             .text_size(theme.text_md)
                             .text_color(theme.text)
+                            .truncate()
                             .child(title),
                     )
                     .child(
@@ -722,7 +775,8 @@ pub(super) fn render_overlay(
         .when(!controls_hidden, |d| {
             d.child(
                 div()
-                    .h(px(64.))
+                    .flex_wrap()
+                    .py(px(8.))
                     .px(px(12.))
                     .flex()
                     .items_center()
@@ -764,6 +818,31 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn a_closed_document_invalidates_work_and_releases_its_page() {
+        let mut state = super::DocumentViewerState {
+            source_path: Some("a.pdf".into()),
+            page_count: 5,
+            page_index: 3,
+            ..Default::default()
+        };
+        let worker = std::sync::Arc::downgrade(&state.generation);
+        state.reset();
+        assert!(worker.upgrade().is_none());
+        assert!(!state.is_open());
+        assert_eq!(state.page_index, 0);
+    }
+
+    #[test]
+    fn reject_non_presentation_zip_before_invoking_a_converter() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("empty.pptx");
+        zip::ZipWriter::new(std::fs::File::create(&file).unwrap())
+            .finish()
+            .unwrap();
+        assert!(super::validate_pptx_archive(&file).is_err());
+    }
+
+    #[test]
     fn page_interval_options_are_bounded() {
         assert_eq!(super::PAGE_INTERVAL_CHOICES, [3, 5, 10, 15, 30]);
         assert_eq!(super::DEFAULT_PAGE_INTERVAL_SECS, 5);
@@ -774,7 +853,14 @@ mod tests {
         for path in ["lesson.pdf", "deck.Pptx"] {
             assert!(is_document_path(Path::new(path)), "{path}");
         }
-        for path in ["movie.mp4", "photo.jpg", "song.mp3", "notes.txt", "legacy.ppt", "slides.odp"] {
+        for path in [
+            "movie.mp4",
+            "photo.jpg",
+            "song.mp3",
+            "notes.txt",
+            "legacy.ppt",
+            "slides.odp",
+        ] {
             assert!(!is_document_path(Path::new(path)), "{path}");
         }
     }

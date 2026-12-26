@@ -132,7 +132,7 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) dir_focus_index: Option<usize>,
     pub(in crate::ui) playlist_segment_menu: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) playlist_jump: Option<iris_app::sidebar_pages::PlaylistRowKey>,
-    pub(in crate::ui) playlist_focus: Option<iris_app::sidebar_pages::PlaylistRowKey>,
+    pub(in crate::ui) playlist_selection: sidebar::playlist::PlaylistSelection,
     pub(in crate::ui) sidebar_kb_active: bool,
     pub(in crate::ui) source_tab_dropdown_open: bool,
     pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
@@ -193,6 +193,7 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) app: AppModel,
     pub(in crate::ui) window_theme_fonts: ThemeFonts,
     theme_illustration: Option<Arc<RenderImage>>,
+    theme_home_art: Option<Arc<RenderImage>>,
     pub(in crate::ui) window_workbench_fonts: Option<ThemeFonts>,
     window_handle: AnyWindowHandle,
     settings_window: Option<AnyWindowHandle>,
@@ -917,6 +918,7 @@ impl WindowShell {
             app,
             window_theme_fonts: ThemeFonts::builtin(),
             theme_illustration: None,
+            theme_home_art: None,
             window_workbench_fonts: None,
             window_handle,
             settings_window: None,
@@ -1483,7 +1485,10 @@ impl WindowShell {
     ) {
         match action {
             WindowLaunchAction::Paths(paths) => self.open_launch_paths(*paths, window, cx),
-            WindowLaunchAction::Document { path, ignored_count } => {
+            WindowLaunchAction::Document {
+                path,
+                ignored_count,
+            } => {
                 self.open_document(path, cx);
                 if ignored_count > 0 {
                     let loc = self.ui_locale();
@@ -2272,8 +2277,11 @@ impl Render for IrisWindow {
             &shell.plugin_ui.inline_svgs,
             &shell.audio_cover,
             &shell.timeline_curve,
-            &shell.document_viewer,
-            shell.theme_illustration.as_ref(),
+            [
+                shell.theme_illustration.as_ref(),
+                shell.theme_home_art.as_ref(),
+                shell.document_viewer.image.as_ref(),
+            ],
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         if let Some(probe) = &shell.render_probe
@@ -2421,7 +2429,7 @@ impl Render for IrisWindow {
         let root_drop_label = drop_overlay_label(
             m.ui_locale(),
             root_has_active_drag && m.playlist_drop_visible(),
-            m.app.window_occupancy(),
+            m.window_occupancy(),
             m.settings().single_window,
         );
 

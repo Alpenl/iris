@@ -4,100 +4,55 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
-- Fix intermittent failures when scanning loudness or extracting study audio from short clips.
-- Keep the episode list when playing from a versioned season so automatic playback can continue across episode ranges. The playlist follows the playing episode until you select a different range.
-- Fix keyboard focus for workbench search and episode jumps in the workbench and playlist. Enter now stays in the active field.
-- Show which features will stop working in the final confirmation before removing a companion plugin.
-- Add catalog search, filters, poster metadata, season selection and episode jumps to workbenches. The sidebar groups episodes by their actual numbers.
-- Let users select optional companion plugins during installation and approve text sharing between two plugins. Add local Minutes and Study examples.
+- Open local PDFs and present static PPTX slides with manual or timed page turns. PPTX conversion requires a local LibreOffice installation (#458).
 
-- Keep the sidebar scroll position when a plugin refreshes its open directory after a row action. Explicit refresh still starts at the top.
-- Show the cover, title, artist and album of audio beside its lyrics. The current line stays centered; click a line to jump to it, or scroll away and return with Back to Current Line. Lyrics come from the selected subtitle track, including an LRC file with the same name, or from the file itself. A secondary subtitle track appears below each line as a translation. Formats that cannot be read in full, such as ASS, show it below the current line only. `V` hides the lyrics. Shaping the window like the cover is now off by default.
-- Show embedded covers for audio again after opening a file.
-- Keep permission and subtitle transfer dialogs visible and clickable when a workbench uses a custom font. Trusted dialogs continue to use the built-in font.
-- Preserve independent list and grid scroll positions in workbenches. Use the displayed poster and caption sizes when scrolling through virtualized poster grids.
-- Open WebDAV photos and videos with single-line UTF-8 titles up to 1,024 bytes, matching the catalog and playlist limit.
-- Show a smooth curve above the timeline for audio and video. Local files show the loudness of the selected audio track, and online media shows the heat supplied by its plugin. Turn it off with Timeline Curve in the appearance settings. Files over 4 GiB or 4 hours, external audio tracks and network volumes keep the plain timeline.
-- Wait for the current photo's first frame after a playback event overflow and publish video width and height together (#402, #403).
-- Preserve filenames when exporting M3U8 playlists and leave existing files untouched if the playlist exceeds import limits (#404, #405). Keep playback in order when moving the successor of a removed queue entry.
-- Preserve other windows' bookmark edits, refuse to overwrite invalid bookmarks, and recover interrupted portable imports before startup (#406, #407, #409).
-- Match ZIP subtitles consistently across Unicode letter case, discard invalid WebDAV modification dates, and reject screenshot paths that cannot be saved exactly (#408, #410, #411). Keep additional keyboard shortcuts when switching schemes and reloading.
-- Recover playback after dropped events without adding subtitles twice. Separate interleaved MOV audio tracks in loudness scans and allow failed scans to retry when reselecting a track.
-- Recheck the original bookmark before deletion and keep reclaimed keyboard shortcuts after a restart. Bound queue titles and encoded links when combining changes from multiple windows.
-- Omit session-only links from M3U8 exports, cancel pending exports when privacy mode changes, and avoid replacing an unconfirmed file when adding the extension.
-- Finish outstanding requests in all windows when a plugin is uninstalled. Display fractional EXIF exposure times more accurately and respect the test screenshot directory for video as well as photos.
-- Advance once when playback recovers at the end of a file. Keep incomplete loudness scans retriable after a seek or decode error.
-- Keep repaired settings safe after a failed portable import. Avoid overwriting a backup when adding the JSON extension, and check mixed path separators in M3U8 playlists.
-- Preserve queue title and media type changes across windows. Cancel stale shortcut confirmations after resets or edits in another window.
-- Match ZIP subtitles to the longest media name in their folder. Omit session-only stream titles from screenshot names and release failed plugin requests promptly.
-- Preserve manual seeks to the end across video reconfigurations. Refresh the loudness curve when a track list update recovers a missed audio selection.
-- Retire pending progress writes when importing playback records, and preserve them when importing only recent items or annotations.
-- Replace confirmed backups and playlists with full-length filenames, keeping owner-only file permissions on Unix.
-- Cancel shortcut edits when their preset or command disappears. Report rejected plugin pages promptly and avoid duplicate errors after disabling a plugin.
-- Assign WebDAV subtitles to the longest matching video name in the folder, even across pages (WebDAV 0.1.8).
-- Allow another queue title change after synchronizing two windows. Cancel pending screenshot copies when a plugin stops or switches media.
-- Hold the loudness decoder at each probe between scan batches. Base automatic outro skips on the current seek, ignoring progress from before a seek or event overflow.
-- Prevent other windows from writing old playback records back after a portable import. Keep progress saving responsive after lock contention.
-- Preserve the exact filename confirmed in the macOS save panel, including repeated extensions. Restore the owning player’s appearance from the Settings window with the button or shortcut.
-- Report rejected playlist selections without repeating cancellations. On WebDAV, keep the current episode and nearby entries in deep folders when the reply reaches its size limit (WebDAV 0.1.9).
-- Use the current seekability for folder skips after an event overflow. Sample the full timeline for MKV files with very large cue indexes.
-- Keep new windows on the profile chosen at startup. Ask again if the portable import file list changes or a previously empty target would now be overwritten.
-- Keep Settings shortcuts working after an appearance reset in the player. Report a failed plugin playback request once, including when the normal message queue is full.
-- Restore the native chapter position together with the chapter list when a plugin releases the timeline or player events overflow.
-- Prevent background plugin screenshots from replacing the clipboard while keeping file saves available.
-- Resume automatic outro skips and continuous playback when a player event overflow follows frame stepping.
-- Return a cancellation when a window reads a pending reply just after a plugin has been disabled.
-- Ignore an empty IRIS_SETTINGS value consistently at startup and keep disposable test commands disabled for incomplete test profiles.
-- Scan the whole timeline in fragmented MOV files and use the track’s PCM byte order when calculating loudness.
-- Keep Tab in Settings from taking focus away from a form in the player.
-- Respect progress clears from another window even while a save receipt is pending. Keep first-play progress when another window removes a favorite.
-- Skip unplayable symlink targets when exporting M3U8 playlists. Match WebDAV subtitle names correctly when a language suffix affects Unicode casing (WebDAV 0.1.10).
-- Release the annotation lock explicitly so launching another process on macOS cannot hide a newly saved rating from the next refresh.
-- Keep progress cleared across window changes and shutdown until playback resumes or moves. Prune missing items against current records, and report incomplete cleanup in Settings and the sidebar.
-- Preserve input focus across Settings clicks and plugin form refreshes. Keep cancellation notices distinct when two plugins use the same request number.
-- Exclude audio cut from the MOV playback timeline when calculating loudness.
-- Restore automatic outro skipping and continuous playback after an explicit Play command interrupts frame stepping, even if player events overflow.
-- Report an unreadable history file when pruning missing items. Keep cleared progress from reappearing if another window has to retry reading the change.
-- Avoid pausing a second window when an event overflow occurs during frame stepping. Keep explicit Play and manual seeking available.
-- Keep the initial error visible when a plugin replies after an origin approval has failed.
-- Use the playback timeline for loudness when a MOV audio track ends before the video.
-- Refresh imported ratings even when another process starts during the import. Keep the active field in the right window when submitting sidebar forms or dismissing menus.
-- Keep a paused position cleared across queue replay, profile imports and late background writes. Preserve readable history when the profile directory does not allow rewriting the file.
-- Include plugin source root bookmarks in settings backups and show imported ratings before releasing the import lock.
-- Stop the loudness curve at the end of a shorter audio track during linear decoding.
-- Keep keyboard navigation in the active panel window. Prevent plugin request failures from dismissing unrelated installation reviews.
-- Keep the cut-in queue position while a plugin resolves the next item. Save a fresh playback position when resume and pause arrive together after a reset.
-- Show saved favorites and recent titles even if the history lock cannot be opened. Block changes until a locked read succeeds.
-- Preserve bookmarks with an explicit empty folder ID and refuse to overwrite invalid plugin locations.
-- Share imported annotation revisions across windows even when a background read prevents an immediate refresh.
-- Keep keyboard focus on visible fields in narrow note previews and detached panels.
-- Distinguish source requests from independent plugin permission requests that reuse the same number.
-- Keep the last selected subtitle for each slot when loading several files, and distinguish literal backslashes in Unix paths.
-- Avoid duplicate subtitle loads and respect manual track selection while external tracks are still loading.
-- Save the final seek from the presenter console without writing each intermediate preview.
-- Keep consecutive plugin authorization prompts associated with the original browse request.
-- Respect progress cleared by another window after regaining write access. Reject invalid percent escapes in plugin bookmarks before saving.
-- Hide private photo markers in the command palette and clipboard exports.
-- Skip hidden image captions during keyboard navigation and prevent an old caption from being applied to a different picture.
-- Preserve the original playlist when stepping back through a long cut-in queue.
-- Keep subtitles hidden when adding an external track fails, and respect visibility changes while tracks load.
-- Prevent a cancelled browse request from reopening authorization in the same plugin response.
-- Keep known progress when a history refresh encounters a damaged file, so repairing it cannot revive an old paused position.
-- Revoke plugin access to photo annotations when privacy mode is enabled, including pending results.
-- Dismiss Markdown tools when a plugin switches a document to plain text, preserving the text and selection.
-- Reject damaged HTTP bookmarks before exporting a backup, while keeping valid private links local.
-- Preserve the interrupted playlist when pressing Previous again while a local file, archive entry or plugin stream is still loading.
-- Keep the directory scroll position steady across background plugin task state updates during pagination, and retain played items in place in the source playlist with progressive grayed titles and progress underlines reflecting watched progress across sessions.
-- Keep playlist episode ranges aligned with episode numbers when an episode is missing. Scrolling and keyboard navigation now follow the same rows.
-- Preserve user `On End` playback settings (such as Play Next) when using the built-in Cinema preset across restarts (#393). Open a collapsed sidebar as an auto-dismissing overlay drawer when Windowed Edge-Hover Sidebar or Fit Window to Video is active so browsing WebDAV/plugin sources hides on playback and keeps window fitting enabled (#392, #394). Render toast notifications inside the Settings window and fall back to the default directory with error feedback when the native save dialog rejects an initial directory (#376). Create the shared Windows D3D11 video device with `VIDEO_SUPPORT` and multithread protection and pin Windows `hwdec-threads` to `1` to prevent intermittent `d3d11va` frame corruption (#391).
-- Show a primary and a secondary subtitle track at once: pick tracks and load files for each slot from the subtitle popover or settings, and set the secondary subtitle position independently. Drop a subtitle file on the upper half of the video for the secondary slot or the lower half for the primary slot; both halves stay labeled while dragging and only the hovered half is highlighted. In fullscreen and frameless windows the secondary subtitle moves below an overlaid titlebar without changing its saved position. When Follow Primary is enabled, the secondary subtitle stacks directly above the primary subtitle and follows its position with an adjustable gap (#371).
-- Expand a notebook panel over the whole window. The video moves into a left column with its subtitle as text below, audio shows only its name and subtitle, and the sidebar button folds the column. Opening a notebook with nothing playing starts expanded.
-- Plugins can ask for a separate permission to read audio from the current local video, in segments of up to 15 seconds. Reading stops when the video or audio track changes and is unavailable in privacy mode. The host supports manifest API 0.1.5.
-- Plugins can ask to read specific files in your home folder, such as another tool's sign-in. The installation prompt lists every file, access is read-only, and a changed list needs approval again.
-- Resume long plugin streams without ending early. Retry the same episode after a failed open and resume each episode at its own position. Keep the latest pause and seek position across quality changes. Stop playback when the source of the current episode is removed.
-- Ignore stale directory clicks and queue actions after a refresh or reorder. Keep artwork and playback details consistent across directory, queue and history rows. Return to the right item after removing an interruption. Keep unplayed items in the queue when opening a stream or replaying a history item fails.
-- Save the confirmed position in notes and discussions after rapid seeks. Refresh same-second highlights and keep the reading position and translation choice when switching audio tracks.
-- Revoke audio analysis on rapid track changes, restore decoder details even when paused, and update the meter when the signal falls silent.
+- Load legacy local SSA/ASS subtitles that lack the `[Script Info]` section by handing mpv a repaired temporary copy. The original subtitle file is left untouched.
+- Report a subtitle file that the player cannot read as an unsupported or damaged subtitle instead of a generic unavailable action.
+- Fix a gap at the start of playback on Windows shared audio devices and let short sounds finish before pausing at the end (#353).
+- Let a theme supply `assets/theme/home.png` for an illustrated home: a greeting, the open actions and the last three items on the left, the art on the right. Small windows and other themes keep the current home.
+
+## [v0.0.62] — 2026-12-26
+
+### 账号、私有插件与诊断
+
+- **可选登录**。在「设置 → 常规 → 账号与诊断」中通过浏览器登录 Google 或 GitHub。不登录也能播放媒体、安装公开插件。
+- **双向绑定**。登录后可绑定另一个账号，之后任选一种方式登录。如果两个账号以前分别登录过，绑定会合并账号，并退出被合并账号原有的会话。
+- **私有插件**。在「设置 → 插件 → 发现 → 我的私有插件」中为 GitHub 授权指定的个人或组织仓库。Iris 校验最新正式发行版中的安装包，待你确认权限后安装。退出账号会保留已安装的插件，更新时请重新选择安装。
+- **遥测默认开启**。可在「账号与诊断」关闭全部遥测，或单独关闭错误上报。隐私模式和安全模式会暂停上报。Iris 用随机安装标识统计活跃安装数，记录应用版本、系统和处理器架构。统计与登录账号分开，保留 30 天。
+- **错误诊断**。自动摘要只包含预定义的错误类型、代码和次数。需要协助时，可手动提交本次运行最近 32 条脱敏错误记录，凭报告编号排查。报告保留 7 天。两种方式都不上传原始日志、媒体路径、播放地址或凭据。
+
+**社区目录切换提示**　新版「发现」页使用格式 2。切换完成前可通过 GitHub 仓库或本地安装包安装插件。切换后，旧版用户需升级到 v0.0.62 或更高版本才能继续浏览社区目录。
+
+### Accounts, private plugins and diagnostics
+
+- Sign in with Google or GitHub under **Settings → General → Account & diagnostics**. Playback and public plugins work without an account. Link the other provider to use either one next time. Linking a previously separate account merges it and ends its old sessions (#451).
+- Open **Settings → Plugins → Discover → My private plugins** and authorize selected private repositories in your GitHub account or organization. Iris checks the package digest from the latest stable release and asks you to review permissions. Installed plugins stay available after sign-out. Select the package again to update it.
+- Telemetry is on by default. Turn it off in **Account & diagnostics**, or disable error reporting separately. Privacy mode and Safe Mode pause reporting. A random ID counts active installations independently of sign-in. Statistics include the app version, OS and CPU architecture and are retained for 30 days.
+- Automatic summaries contain only known error types, codes and counts. You can send up to 32 recent sanitized errors from this session and share the report ID for support. Reports expire after seven days. Neither option sends raw logs, media paths, playback URLs or credentials.
+
+### Playback, subtitles and music
+
+- Watch with two subtitle tracks. Drop a subtitle on the upper half of the video for the secondary track or the lower half for the primary one. Position the secondary track independently or have it follow the primary one with an adjustable gap (#371).
+- See cover art, artist, album and scrolling lyrics together. Click a line to seek, add a secondary track for translations or press `V` to hide lyrics. Adjust surround output, stereo downmix and passthrough in audio settings.
+- Preview loudness along the timeline for supported local files or view activity supplied by a streaming plugin. Turn off **Timeline Curve** in appearance settings. Short clips and files with multiple audio tracks now scan more reliably.
+- Keep the correct transcript line highlighted after seeking while paused and changing speed (#353). Preserve playback position across quality changes, return to the right item after an interruption and resume automatic skips after frame stepping.
+- Fix intermittent hardware-decoding corruption on Windows (#391), improve thumbnail generation and keep the correct monitor when leaving fullscreen.
+
+### Playlists, photos and workbenches
+
+- Click a playlist item to preview it and double-click to play. Use Ctrl-click (⌘-click on Mac) or Shift-click to select multiple entries. Delete removes them from the queue and leaves the files on disk (#453).
+- Browse ZIP and CBZ archives without unpacking them. Search and filter plugin catalogs, switch seasons and jump to an episode. Playback continues across episode ranges, and background refreshes preserve the directory scroll position.
+- Move a photo to the trash with Delete or its context menu (#331). Fix missing first frames and inconsistent image dimensions after playback events are dropped (#402, #403).
+- Keep **Play Next** and other end-of-playback settings with the Cinema preset (#393). Browse from a temporary sidebar without turning off window fitting (#392, #394). Improve keyboard focus and text contrast across all six built-in themes (#444).
+- Expand notes alongside the video and subtitles. Review each request before a plugin appends text to your general notes or sends it to another plugin (#454).
+
+### Plugins and data protection
+
+- Review optional companion plugins during installation. Iris shows which features depend on a companion before you remove it. Access to local media audio and named files requires explicit permission. Privacy mode stops audio sharing.
+- Iris now supports plugin manifest API `0.1.8` and continues to load manifests declaring `0.0.3` or `0.1.0` through `0.1.8`. Discover uses directory format 2. Until the switch, install directly from GitHub or a local package. Once the directory switches, upgrade to v0.0.62 or later to keep using **Discover**.
+- Improve WebDAV playback for long filenames and large folders. Match subtitles more reliably in archives and on WebDAV, including names with Unicode case differences (#408, #410).
+- Preserve filenames in M3U8 exports and exclude session-only links. Protect existing playlists, backups and screenshots when a destination cannot be used safely (#376, #404, #405, #411).
+- Keep bookmark edits, ratings and cleared playback progress consistent across windows. Recover interrupted portable imports before startup and protect unreadable bookmarks from being overwritten (#406, #407, #409).
 
 ## [v0.0.61] — 2026-12-25
 

@@ -2,7 +2,7 @@
 //! predicates guarding unnecessary frame invalidation (e.g. hidden fullscreen chrome).
 
 use gpui::{App, Context, Entity, Window};
-use iris_app::{PlaybackDomainChanges, PluginDomainChanges};
+use iris_app::{PlaybackDomainChanges, PluginBatchOutcome, PluginDomainChanges};
 use iris_core::library::Kind;
 use iris_plugin_host::DirtySlots;
 
@@ -17,6 +17,15 @@ pub(in crate::ui) fn model_listener<E: 'static>(
     move |ev, window, cx| {
         let _ = weak.update(cx, |this, cx| f(this, ev, window, cx));
     }
+}
+
+#[inline]
+pub(super) fn plugin_outcome_non_empty(out: &PluginBatchOutcome) -> bool {
+    out.status_changed
+        || out.claimed_playback
+        || out.dirty_slots != Default::default()
+        || out.domain != Default::default()
+        || !out.effects.is_empty()
 }
 
 /// Pure predicate deciding whether a plugin batch outcome requires repainting the window.

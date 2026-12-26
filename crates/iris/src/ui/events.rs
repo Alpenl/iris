@@ -328,6 +328,7 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        self.close_document(cx);
         let current_uri = self.playback_view().current_media_uri();
         let can_open_gallery = self.can_open_gallery();
         let queue_active = self.app.photo_queue_active();
@@ -520,30 +521,11 @@ impl WindowShell {
 
     pub(crate) fn open_paths_in(
         &mut self,
-        mut paths: Vec<PathBuf>,
+        paths: Vec<PathBuf>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = paths
-            .iter()
-            .position(|path| super::document_viewer::is_document_path(path))
-        {
-            let document = paths.remove(index);
-            let ignored = paths.len();
-            self.open_document(document, cx);
-            if ignored > 0 {
-                let loc = self.ui_locale();
-                self.show_toast(
-                    loc.pick(
-                        "一次只能打开一个文档，已打开第一个文档",
-                        "Only one document can be opened at a time; opened the first document",
-                    ),
-                    cx,
-                );
-            }
-            return;
-        }
-        self.open_launch_paths(LaunchPaths::new(paths), window, cx);
+        self.dispatch_launch_action_now(super::WindowLaunchAction::paths(paths), window, cx);
     }
 
     pub(super) fn open_launch_paths(
@@ -552,7 +534,6 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.close_document(cx);
         let LaunchPaths { plan, opening } = paths;
         if self.settings().privacy_mode
             && (plan.package_to_review.is_some() || !plan.subtitles.is_empty())

@@ -23,12 +23,12 @@ python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package t
 
 ### #395
 
-在 macOS Apple 芯片与 Windows 10 19045 x64 两端，使用未经改写的独立候选包 community.minutes 0.1.1 和 community.study 0.1.0，以静音合成视频和预置的本地纪要运行，未调用转写或总结服务。
+在 macOS Apple 芯片和 Windows 10 19045 x64 上，用同一份[影音纪要候选包](https://github.com/iris-plugins/iris-plugin-minutes/pull/2) `community.minutes 0.1.1`（SHA-256 前缀 `a88c70d04b77`）、独立配置、静音合成视频和本地预置纪要验证。没有调用转写或总结服务。Windows 11 编译的 devtools 构建在 Windows 10 桌面运行。Mac 测试应用另链接了仅用于点击本应用确认框按钮的 AppKit 测试代码。
 
-1. 取消勾选学习笔记后安装影音纪要，打开纪要。点「记到笔记」能看到补装提示，取消后没有自动发送。
-2. 从本地补装学习笔记，再点「记到笔记」。首次确认展示发送方、接收方、notes.append v1、UTF-8 和 34 B。批准后直接核对接收端笔记存储，两端均恰好写入一份测试正文。
-3. 详情页和删除确认框均说明「记到学习笔记」将不可用。保留数据并删除隔离配置里的学习笔记，影音纪要仍在已安装列表。
-4. 本地模拟 GitHub 下载的测试 `dependency_chain_survives_bad_download_cancel_and_window_close` 增加了配套包依赖主包和另一个未安装插件的场景。审核不能默认选中两者，批准后不产生新下载。
+1. 只安装影音纪要，在通用笔记预置「原文」。点击「记到笔记」，拒绝后文件逐字节不变。
+2. 再点一次，允许后核对 `notes/notes.md` 及重新打开的通用笔记。两端均保留「原文」，仅追加一份含「概览」和「Iris offline native fixture」的正文。Mac 两次确认均显示发送方、本体通用笔记、`notes.append` v1、UTF-8 和 35 B。
+3. Windows 10 保持通用笔记打开，切回纪要并再次允许，收到未追加提示。文件仍只有一份正文。两平台的存储测试另覆盖过期保存、容量上限、无效 UTF-8 和含回车的 Markdown 输入。
+4. SDK 示例 `example.minutes` 与 `example.study` 继续覆盖插件间交付，实测见下文。本地模拟 GitHub 下载的测试 `dependency_chain_survives_bad_download_cancel_and_window_close` 增加了配套包依赖主包和另一个未安装插件的场景。审核不能默认选中两者，批准后不产生新下载。
 
 此次未发布插件、未更换线上目录。真实下载、正式包验收和旧客户端的线上行为仍须按发布顺序核对。
 
@@ -67,11 +67,11 @@ python3 -B scripts/check-project.py --python-unit-suite scripts/test_plugin_ui_h
 
 两端还使用本地 example.minutes 和 example.study 分包实测。取消勾选学习笔记后批准纪要，打开合成视频并记录一个时间点。点击记到笔记，取消宿主给出的补装提示，再从本地安装学习笔记。再次点击，核对首次确认的双方、notes.append v1 和 19 字节大小，允许后两端均显示「已追加到学习笔记」。Windows 11 运行本地模拟发布源测试，覆盖首包校验失败后继续、单独批准、取消及关窗重开。
 
-两端均核对了深海影院的观影统计依赖审核。Windows 10 还使用将目标改为 community.study 的示例发送端验证独立候选接收端，收到追加成功回执。
+两端均核对了深海影院的观影统计依赖审核。
 
 Windows 10 实测卸载前列表和详情页已有影响说明，但原确认框遮住了说明。本次把同一提示放进确认框，复测显示影音纪要的「记到学习笔记」将不可用。确认删除示例学习笔记后，影音纪要仍启用。
 
-两端候选宿主分别校验线上六个包以及本地 community.minutes 0.1.1 和 community.study 0.1.0。macOS 使用按 GitHub 发布摘要校验过的 v0.0.60 宿主检查 community.bilibili 0.4.1，明确以 incompatible_api_version 拒绝 API 0.1.3。
+两端候选宿主分别校验线上六个包。macOS 使用按 GitHub 发布摘要校验过的 v0.0.60 宿主检查 community.bilibili 0.4.1，明确以 incompatible_api_version 拒绝 API 0.1.3。
 
 未覆盖物理中文输入法选字、读屏软件、红果真实账号与长剧、逐帧滚动稳定性、全部自动连播边界、正式社区包从公开仓库补装到卸载的全流程。以上记录不能代替正式发版或目录切换。
 
@@ -82,6 +82,70 @@ Windows 10 实测卸载前列表和详情页已有影响说明，但原确认框
 - 使用内嵌官方 WebDAV 包复现 512 字节以上的目录标题在准备媒体时被拒绝，加入名为 `official_webdav_browsable_utf8_names_survive_stream_preparation` 的回归测试。对照测试用 180 个汉字的合成标题，不要求本地文件系统能够创建该长度的文件名。
 - 在 NAS 临时目录中放置含中文、空格和井号的测试文件，经只读 rclone WebDAV、Basic 认证与 SSH 隧道访问。两端在宿主中通过来源确认、目录浏览、解析和播放代理读取 MP4、MKV 和 JPEG，逐字节比对通过。macOS 还使用 FFmpeg 从代理地址解码首帧。未连接反馈者的手机，未验证 NAS 自带的 WebDAV 服务及凭据自然过期。
 - BiliSail v0.4.0 对应 API 0.1.3，最低 Iris v0.0.61。[公开目录修正](https://github.com/iris-plugins/.github/pull/7) 合入后，通过 GitHub Contents API 获取线上目录，使用 `scripts/release/community_plugins.py` 的 `check_entry` 校验 6 个正式包的摘要、宿主加载结果与接口声明，全部通过。
+
+### 2026-12-26 播放列表、面板与工作台复测
+
+使用 macOS Apple 芯片和 Windows 10 x64 的 devtools 构建、临时配置和合成媒体。Windows 11 x64 另跑了多选与批量移除单测。
+
+- #453 的 `--playlist-drop` 在五项手动队列中单击第三项、Shift 单击第五项，再用 Ctrl（Mac 用 ⌘）取消第三项。Delete 后磁盘队列按原顺序保留前三项，两个被移除文件仍存在，暂停状态不变。继续验证单击预览、双击播放和删除当前项。单测另查乱序的可见顺序、缩小选区和过期行失效。
+- #350 与 #353 的 `test-panel-windows.py` 先展开本地自动续播来源，再用独立窗的 End 和 Enter 切片。命令面板搜索 `example notes` 打开 SDK 示例，验证插入分隔线、独立窗输入、回停靠、重开和未保存保护。本体笔记单独用 `test-study-window.py` 在 Mac 验证媒体隔离与字幕定位。两端 `--workbench-suite` 的九组场景均通过，包括字幕授权、双窗、队列和音频分析。
+- `bench_content.py` 播放 H.264 时滚动内容列表，每端采集 180 个绘制间隔。Mac 的 P95 为 22.214 ms，进程 RSS 采样峰值 214,073,344 字节。Windows 的 P95 为 16.865 ms，峰值 201,777,152 字节。滚动期间两端播放器丢帧计数增量均为零。短时采样不覆盖持续弱网或长时间绘制。
+- #350 的 `example.content-reader` 在 1180×720 窗口播放合成片，选择 1,000 条样例，连续滚至第 1,000 条，反向回填至第 1 条，再切换排序滚至末尾的第 1 条。两端按实际画面核对边界，列表驻留最多 256 行。三段滚动期间 Mac 播放推进 45.76 秒，Windows 推进 36.00 秒，两端播放器及解码器丢帧增量均为零。
+- #353 补测了 [Mac 暂停定位与笔记时间戳](plugin-design-review/playback-integration.md)及[双端五分钟频谱采样](plugin-design-review/audio-analysis.md)。
+- #269 在两端运行时切换图标。A 窗保留琥珀唱盘，B 窗使用默认工作台，依次选择 `example.nordic-glass`、`example.pot-studio`、前一个主题和 `graphite`。每步切回 A 检查共享主题 ID 和本窗工作台，B 的控制栏截图按 1000×672 逻辑尺寸对照。左下 250×88 区域中播放和上下项图标随主题改变，两次北欧主题的区域像素相同。过期图标路径由 `old_theme_icon_version_returns_none_after_theme_change` 单测覆盖。
+- #372 的 `official_webdav_anonymous_http_streams_each_browsed_media_type` 使用内嵌 Wasm 包和匿名 HTTP 回环服务，模拟 HEAD 返回 405、GET 返回重复的同值长度与类型头。目录中的 MP4、MKV 和 JPEG 经实际播放代理逐项比对样本字节，另断言匿名请求未带认证头。本测试只检查传输，仍需原设备复测。
+- #259 在 Mac 通过动图、图库、详情、照片模式、预览、挑片、阅读和渲染管线脚本。动图首次运行错过截图时机，单独重跑通过。便携照片矩阵另通过 55 项、135 帧，原生显示 53 项，mpv 回退 2 项。正式包的系统剪贴板、第三方应用和系统文件夹选择器仍需人工验证。
+
+## 账号、私有插件与遥测
+
+桌面端的 `devtools` 测试使用 [Python 标准库夹具](../scripts/tests/account_fixture.py)，每个用例独占临时回环端口、内存会话和测试凭据库。固定测试身份用于验证浏览器回调、登录、绑定和会话恢复。遥测用例检查请求字段和匿名上报。运行测试无需线上 OAuth 密钥或私有仓库权限。Go 服务端的开发、数据库测试、统计与报告查询验证及部署说明均在独立私有仓库维护。
+
+```sh
+cargo test --locked -p iris-app --lib --features devtools -- account:: telemetry service::tests
+cargo test --locked -p iris-app -p iris-core --lib telemetry
+cargo test --locked -p iris-plugin-host --lib github::
+cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --account-settings
+```
+
+实窗 HTTPS 联调另需 OpenSSL 和可用的本机 38745 端口。下列命令的第一个构建仅用于本机测试，最后一个命令恢复普通开发构建。脚本在临时目录中创建证书、开发凭据和配置，测试 CA 仅用于测试进程及其子进程，不导入系统信任库。夹具在内存中记录请求，核对退出、手动报告脱敏、首次心跳与错误摘要。关闭遥测后重启，等待 65 秒检查无新增上报。
+
+```sh
+IRIS_SERVICE_ORIGIN=https://127.0.0.1:38745 cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/test-account-service.py --bin target/debug/iris
+cargo build --locked -p iris --features iris/devtools
+```
+
+以下为 2026-12-26 服务端拆分前在 macOS Apple 芯片上的验证记录。
+
+- 模拟 Google 和 GitHub 完成浏览器回环、拒绝与取消、两个独立账号的双向绑定、旧会话撤销、恢复和退出。验证 GitHub 仓库授权过期后仍能保留 Iris 登录。服务端用文件数据库验证重启后的账号、统计和报告查询。
+- 通过本地模拟 GitHub 下载真实 Wasm 插件包，确认用户审批前未安装，审批后可读取安装的插件，安装记录不含令牌和私有更新来源。
+- 普通开发版实窗从第二个窗口关闭错误摘要，从第一个窗口关闭总开关，再回到第二个窗口检查禁用状态和退出后的磁盘记录。
+- 本地 HTTPS 实窗恢复测试会话并退出，确认服务端已撤销会话。以访客身份打开损坏的视频，按报告编号查到播放错误，报告中没有测试文件名或安装标识。核对自动上报的日、周、月活跃安装数均为 1 和错误摘要。关闭遥测后清除临时安装标识并重启，等候 65 秒，验证没有生成标识或新增上报。
+
+上述自动化测试使用模拟提供商和隔离凭据。另于 2026-12-26 在 macOS Apple 芯片上使用独立客户端和配置目录，通过 `https://127.0.0.1:38746` 完成真实联调，未修改系统证书信任。
+
+- Google 浏览器登录后在账号页绑定 GitHub。退出后服务端有效会话从 1 变为 0，绑定保留。再用 GitHub 登录，数据库中仍只有一个关联两个身份的账号。彻底退出客户端再启动，使用系统钥匙串恢复会话，并重新发现私有插件。
+- GitHub App 仅读取一个授权的组织私有测试仓库。将最新正式版中的 618 字节纯声明式主题下载至审核页，核对内容摘要与唯一的 `ui_theme` 权限。批准后已安装列表显示主题已应用，磁盘归档与发布包逐字节相同，安装记录未保存仓库地址或凭据。复测同版本安装时，前台设置窗口自动让出播放器审核页，取消后首次安装的文件仍保留。
+- 以访客身份打开损坏的测试视频，服务端统计日、周、月活跃安装数均为 1。用手动报告编号查询到与自动摘要一致的 `media_error` 和错误码 `-17`，报告中无路径、账号或安装标识。切换登录方式并重启后未重复计数。
+
+同日在 macOS Apple 芯片上用独立配置连接生产环境 `https://iris.alpenl.com`，使用公网证书、独立 OAuth 客户端和全新 SQLite 数据库。
+
+- 从客户端和服务器分别检查公网 HTTPS 端点。初次检查发现反向代理重复添加了 `Referrer-Policy`，改为仅给静态页面添加该响应头，由账号服务负责 API 响应头。复测两端均通过。
+- 先用 GitHub 登录并绑定 Google，在组织授权的一个私有测试仓库中发现并安装相同的主题，落盘归档与原件逐字节相同。重启后恢复会话，重新发现该仓库。退出后生产库有效会话为 0，绑定仍保留。服务重启后改用 Google 单独登录，重新授权 GitHub 后再次看到私有插件。最终只有一个双身份账号和一个有效会话。
+- 游客模式打开 44 字节的合成故障样本，自动摘要和按编号查询的手动报告均包含一次 `media_error -17`。关闭遥测、重启并打开同一文件，超过首个上报周期后错误计数仍为 1。恢复默认开关后活跃安装数未重复累计。生产库在线备份在本机以只读方式通过完整性和外键检查。
+
+### 2026-12-26 生产服务迁至 Go 后的客户端复验
+
+在 Apple 芯片 Mac 上使用独立配置和系统钥匙串，将客户端编译时的 `IRIS_SERVICE_ORIGIN` 固定为 `https://iris.alpenl.com`。没有改写生产账号或清空统计。
+
+- 先用 Google 登录已绑定账号，验证 GitHub 仓库访问仍需单独授权。完成 GitHub 授权并退出后，用 GitHub 独立登录。重启后恢复会话和私有列表。再切换到 Google，仍显示同一对身份，未沿用上一会话的下载权限。最终退出后只保留原有双身份账号，验收会话已撤销。首次双向绑定、拒绝、取消及合并后旧会话失效由隔离测试覆盖。
+- 组织测试仓库未授权时列表为空。临时授予该仓库只读访问后，刷新可见正式发行包。在设置窗口处于前台时点击安装，保持设置打开，确认播放器的权限审核自动置前。若下载期间切换到其他应用，回到播放器查看审核。取消不会写入插件。批准仅含主题权限的包后，核对 618 字节归档的 SHA-256 与 GitHub 资产摘要一致，包内文件的规范化摘要与审批显示一致。撤回临时授权后刷新不再列出该仓库，退出账号并重启后，已安装列表仍显示主题已应用。
+- 访客打开合成故障视频，服务端新增一个活跃安装和一次 `media_error -17`。按回执查询的手动报告只含版本、平台、架构及错误条目，没有安装标识、路径或账号。关闭遥测、重启并打开同一样本，经过首个发送周期后未新增上报。另在第二个窗口单独关闭错误摘要，关闭该窗口并在原窗口重复故障，服务端错误计数保持不变。恢复默认开关后没有重复计入当日活跃安装。
+
+本轮真实联调未覆盖 Windows、个人私有仓库及真实提供商的账号冲突与自然过期。本次使用直接指定服务来源的本机验收构建，未执行正式安装包发布流程。
+
+发布前在两端用真实测试账号核对浏览器拒绝、取消、登录、绑定与冲突、恢复会话、令牌失效、离线退出。在授权的个人和组织私有仓库分别发布一个测试包，核对发现、权限审核、安装和退出时取消。再用独立配置对照服务端统计，分别验证未登录、跨窗口关闭遥测、只关闭错误、隐私模式、手动报告编号及备份导入。
 
 ## 学习笔记与语音端点
 
@@ -484,7 +548,7 @@ python3 scripts/icc-report.py out/
 
 ### Layer 1 · 无头对比度与契约单测（`cargo test --locked --workspace`）
 
-- **主题对比度与示例主题无损回归**（`crates/iris/src/theme/{mod,contrast}.rs`）：直接解析 5 套示例主题（`examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio,slate-minimal}/plugin.json`）喂入 `ThemeTokens::resolve_scaled()`，断言 `danger` 保持红相（`r > g && r > b`）、`accent` 保色相不被洗成灰白/纯黑、前景亮度单调保序、`cinema-ui` / `nordic-glass` / `slate-minimal` 保留半透明 `dock_bg`（`0.78..0.99`），以及 `slate-minimal` 的无边框透明线 `#00000000`、零圆角与 `UiShellSpec` 字段完整生效；并断言空 `UiThemeSpec::default()` 覆写默认 `"graphite"` 时 `accent` / `danger` / `text_dim` / `text_faint` 100% 无损。
+- **主题对比度与示例主题无损回归**（`crates/iris/src/theme/{mod,contrast}.rs`）：六套内置主题的 `text` / `text_muted` / `text_dim` / `text_faint` 在 `window_bg`、`panel`、`hover`、`selected` 与 `overlay` 合成背景上全部 ≥ 4.5:1，且四档亮度严格保序；直接解析 5 套示例主题（`examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio,slate-minimal}/plugin.json`）喂入 `ThemeTokens::resolve_scaled()`，断言 `danger` 保持红相（`r > g && r > b`）、`accent` 保色相不被洗成灰白/纯黑、前景亮度单调保序、`cinema-ui` / `nordic-glass` / `slate-minimal` 保留半透明 `dock_bg`（`0.78..0.99`），以及 `slate-minimal` 的无边框透明线 `#00000000`、零圆角与 `UiShellSpec` 字段完整生效；并断言空 `UiThemeSpec::default()` 覆写默认 `"graphite"` 时 `accent` / `danger` / `text_dim` / `text_faint` 100% 无损。
 - **插件宿主主题与槽位契约**（`crates/iris-plugin-host/src/ui/tests.rs`、`tests/plugin_v2_examples.rs`）：断言非选中插件 `SetTheme` 产生 `dirty.theme == false`；选中插件 `SetTheme { theme: None }` 进入 `Cleared` 返回 `None`（不回滚至 `manifest.theme`）；未授 `Capability::UiTheme` 调用 `select_theme` 返回 `Err(ErrorCode::Denied)`；多插件并发（2 主题 + 3 工具栏共 6 钮 + 2 状态 + 2 叠层）槽位与含 `plugin_id` 稳定元素 ID 一致。
 - **壳层布局、叠层与配置 Fail-Closed 契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`plugin_ui/mod.rs`、`assets.rs`、`crates/iris-app/src/plugins/tests/`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 2 种控制栏 `Standard`/`Floating`）、宽度响应式插件槽位上限（`UiStatus` `2..=6`、`UiToolbar` `2/4/8/12`）、`ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及 `settings.conf` 单一现行 schema 严格校验与损坏/非法文件 Fail-Closed 写回保护（保留磁盘原件不覆盖）。
 
@@ -825,13 +889,12 @@ Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，基�
 
 运行工作区测试，并用 scripts/build-example-plugins.py 生成示例。运行 scripts/test-plugin-v2-examples.py --no-build --debug 检查真实 Wasm 包，运行 scripts/test-window-interactions.py --bin target/debug/iris --workbench-suite target/plugin-v2/examples 回归桌面工作台。调试版宿主需启用 iris/devtools。
 
-虚拟音频第一季缺第 57 集，第 142 集有观看进度，第二季有 1000 集。检查缺集提示、跨段跳转、搜索和返回。再用影音纪要与学习笔记检查拒绝、补装、确认、追加和卸载提示。桌面自动化通过不代表这组人工检查或 Windows 实机已完成。
+虚拟音频第一季缺第 57 集，第 142 集有观看进度，第二季有 1000 集。检查缺集提示、跨段跳转、搜索和返回。用影音纪要检查拒绝、确认和通用笔记追加，再用 SDK 示例检查配套包补装、跨插件交付和卸载提示。桌面自动化通过不代表这组人工检查或 Windows 实机已完成。
 
+## 内置 PDF / PPTX 查看器回归场景
 
-## 内置 PDF / PPTX 查看器新增验证项
-
-候选构建需在 Windows 与 macOS 实机分别验证：打开多页 PDF、上一页/下一页、首页/末页、页码跳转、滚轮翻页、点击翻页、空格播放/暂停、播放间隔循环（3/5/10/15/30 秒）、末页停止、全屏、隐藏/显示控制栏、Esc 退出全屏/关闭查看器，以及关闭查看器后继续播放普通媒体。
+Windows 与 macOS 上检查打开多页 PDF、上一页/下一页、首页/末页、页码跳转、滚轮翻页、点击翻页、空格播放/暂停、播放间隔循环（3/5/10/15/30 秒）、末页停止、全屏、隐藏/显示控制栏、Esc 退出全屏/关闭查看器，以及关闭查看器后继续播放普通媒体。
 
 PPTX 需在安装 LibreOffice 的环境中测试，确认中文字体、图片、宽高比与多页输出；无 LibreOffice 时必须给出清晰提示，且 PDF 功能保持可用。另测损坏文件、密码保护 PDF、中文/空格路径、512 MiB 输入限制、异常大的 PPTX 包、超时和临时目录清理。
 
-本次开发容器没有安装 Rust 工具链，因此没有运行 `cargo fmt`、`cargo test` 或 `cargo clippy`。必须由 GitHub Actions 的 Windows/macOS 构建验证后，再进行实机验收。最近文档与上次页码持久化尚未完成。
+2026-12-26 在 Apple 芯片 Mac 上用独立程序调用本次的转换和 PDFKit 渲染代码。LibreOfficeDev 26.8 把中文及空格路径的双页 PPTX 转成 PDF，两页像素不同，首页 2047×1152，越界请求被拒绝，释放后临时 PDF 已清理。这项检查未覆盖窗口交互和 Windows 运行时。

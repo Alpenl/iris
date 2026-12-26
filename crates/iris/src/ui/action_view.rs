@@ -949,7 +949,8 @@ impl WindowShell {
             let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
             return;
         }
-        if self.document_viewer.is_open() && !window.is_fullscreen() {
+        if self.document_viewer.is_open() && !window.is_fullscreen() && !self.has_blocking_overlay()
+        {
             self.close_document(cx);
             return;
         }

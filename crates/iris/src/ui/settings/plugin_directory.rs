@@ -311,7 +311,6 @@ fn render_directory_entry_action(
             return;
         }
         let wid = this.window_id;
-        super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
         match this
             .app
             .install_registry_entry(&entry_id, env!("CARGO_PKG_VERSION"))

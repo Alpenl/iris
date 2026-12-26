@@ -74,10 +74,10 @@ impl OverlayClock {
     }
 
     pub(crate) fn position_ms(&self, now: Instant) -> u64 {
-        (self.position_secs(now) * 1000.) as u64
+        timeline_ms(self.position_secs(now))
     }
     fn duration_ms(&self) -> Option<u64> {
-        self.duration.map(|d| (d * 1000.) as u64)
+        self.duration.map(timeline_ms)
     }
     pub(crate) fn effectively_paused(&self, now: Instant) -> bool {
         self.paused
@@ -87,5 +87,16 @@ impl OverlayClock {
     }
     pub(crate) fn speed(&self) -> f64 {
         self.speed
+    }
+}
+
+// Preserve the [start, end) convention even when an integral millisecond
+// (e.g. 1001 / 1000 s) multiplies back to slightly less than its original value.
+fn timeline_ms(seconds: f64) -> u64 {
+    let nearest = (seconds * 1000.).round() as u64;
+    if nearest as f64 / 1000. > seconds {
+        nearest.saturating_sub(1)
+    } else {
+        nearest
     }
 }

@@ -176,6 +176,24 @@ def prepare_mpv_track_switch(mpv):
         ]),
         # A paused clock must not subtract the discarded output's saved latency.
         (mpv / "audio/out/buffer.c", [
+            # Both WASAPI and CoreAudio pull a full device buffer. Pausing on
+            # the last read clips even a whole short sound after silent priming.
+            ("""    if (pos > 0)
+        p->end_time_ns = out_time_ns;
+
+    if (pos < samples && p->playing && !p->paused) {""",
+             """    // A short read can leave media queued. At startup the device clock
+    // can stand still between callbacks, so use its latest presentation
+    // time and subtract all silence submitted since the last media frame.
+    if (p->playing && !p->paused && (pos > 0 || p->end_time_ns)) {
+        if (pos > 0)
+            p->trailing_silence = 0;
+        p->trailing_silence += samples - pos;
+        double padding = p->trailing_silence / (double)ao->samplerate;
+        p->end_time_ns = out_time_ns - MP_TIME_S_TO_NS(padding);
+    }
+
+    if (pos < samples && p->playing && !p->paused && p->end_time_ns <= mp_time_ns()) {"""),
             ("    p->hw_paused = false;\n    p->end_time_ns = 0;",
              "    p->hw_paused = false;\n    p->prepause_state = (struct mp_pcm_state){0};\n    p->end_time_ns = 0;"),
             # Pull outputs either keep their samples (WASAPI) or reset
@@ -186,7 +204,8 @@ def prepare_mpv_track_switch(mpv):
                                 // This field is only set in ao_set_paused(),
                                 // and is considered as a temporary solution;
                                 // DO NOT USE IT IN OTHER PLACES.""",
-             "    int64_t end_time_ns; // absolute output time, or remaining duration while hw_paused"),
+             "    int64_t end_time_ns; // absolute output time, or remaining duration while hw_paused\n"
+             "    int64_t trailing_silence; // number of padded samples after the last media frame"),
             ("        int64_t now = mp_time_ns();",
              "        int64_t now = p->hw_paused ? 0 : mp_time_ns();"),
             ("""                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
@@ -365,6 +384,39 @@ void audio_update_pause(struct MPContext *mpctx)
             path.write_text(updated, encoding="utf-8", newline="\n")
 
 
+def windows_wasapi_source(text):
+    # mpv d11ffba. A shared endpoint can consume the entire initial buffer
+    # inside Start, before the client can service its first render event.
+    # Prime with silence so that a startup gap cannot split the first PCM block.
+    text = adapt_mpv(text, """    thread_reset(ao);
+    thread_feed(ao);
+    thread_unpause(ao);""", """    thread_reset(ao);
+    if (state->share_mode == AUDCLNT_SHAREMODE_SHARED) {
+        UINT32 frames = state->bufferFrameCount;
+        BYTE *data;
+        HRESULT hr = IAudioRenderClient_GetBuffer(state->pRenderClient, frames, &data);
+        if (SUCCEEDED(hr))
+            hr = IAudioRenderClient_ReleaseBuffer(state->pRenderClient, frames,
+                                                   AUDCLNT_BUFFERFLAGS_SILENT);
+        if (FAILED(hr)) {
+            MP_ERR(ao, "Error priming shared audio: %s\\n", mp_HRESULT_to_str(hr));
+            ao_request_reload(ao);
+            return;
+        }
+    } else {
+        thread_feed(ao);
+    }
+    thread_unpause(ao);""", "WASAPI shared startup")
+    # The device clock includes the silent buffer. sample_count starts at
+    # the first media write, so the existing under-run check still reports
+    # every starvation after media delivery begins.
+    return adapt_mpv(text, """    INT64 diff = sample_count - sample_position;
+    *delay_ns = diff * 1e9 / state->format.Format.nSamplesPerSec;""", """    INT64 diff = sample_count - sample_position;
+    if (state->share_mode == AUDCLNT_SHAREMODE_SHARED)
+        diff += state->bufferFrameCount; // silent pre-roll, once per Reset
+    *delay_ns = diff * 1e9 / state->format.Format.nSamplesPerSec;""", "WASAPI clock")
+
+
 def macos_libmpv_sources(meson, stream):
     # mpv d11ffba couples its Swift clipboard and standalone app to Cocoa.
     # Iris supplies its own CGL context. Keep the CoreAudio string helpers and
@@ -521,6 +573,12 @@ def main():
         if not (src / name).exists():
             extract(archive, src / name)
     prepare_mpv_track_switch(src / "mpv")
+    if windows:
+        wasapi = src / "mpv/audio/out/ao_wasapi.c"
+        original = wasapi.read_text(encoding="utf-8")
+        updated = windows_wasapi_source(original)
+        if updated != original:
+            wasapi.write_text(updated, encoding="utf-8", newline="\n")
     # Prevent mpv's macOS meson.build from injecting /usr/local/lib ahead of our pinned SDK prefix.
     mpv_meson = src / "mpv/meson.build"
     mpv_meson_text = mpv_meson.read_text(encoding="utf-8")

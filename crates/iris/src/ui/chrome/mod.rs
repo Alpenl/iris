@@ -721,6 +721,8 @@ pub(super) struct LayoutProbes {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) retry_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) account_controls: [Rc<Cell<Option<Bounds<Pixels>>>>; 4],
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) add_source: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) photo_sort: Rc<Cell<Option<Bounds<Pixels>>>>,

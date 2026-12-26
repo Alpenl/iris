@@ -68,12 +68,36 @@ pub(super) fn supports_dependency_contract(
     })
 }
 
+/// Host services use the plugin API version as their minimum version.
+/// This reserved target never resolves to a package, even from a local installation.
+pub(super) const NOTES: &str = "iris.notes";
+
 pub fn dependency_status(
     dep: &iris_api::v2::PluginDependency,
     info: Option<&PluginInfo>,
 ) -> DependencyStatus {
     use DependencyStatus as Status;
     use iris_plugin_host::{PluginStatus, RuntimeState};
+    if dep.id == NOTES {
+        if dep.github_spec.is_some() {
+            return Status::DifferentSource;
+        }
+        let Some(min) = iris_api::ApiVersion::parse(&dep.min_version) else {
+            return Status::InvalidPackage;
+        };
+        if iris_api::ApiVersion::parse(iris_api::PLUGIN_API_VERSION) < Some(min) {
+            return Status::Outdated { pinned: false };
+        }
+        return if dep
+            .contract
+            .as_ref()
+            .is_some_and(|c| c.id == "notes.append" && c.version == 1)
+        {
+            Status::Available
+        } else {
+            Status::UnsupportedContract
+        };
+    }
     let Some(info) = info.filter(|i| i.id.eq_ignore_ascii_case(&dep.id)) else {
         return Status::Missing;
     };

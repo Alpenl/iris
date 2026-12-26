@@ -176,7 +176,12 @@ impl WorkbenchController {
             return Err(BackupError::WriteBlocked(blocked));
         }
 
-        let next_settings = parsed.settings;
+        // Restoring a profile must never opt this installation into data sharing.
+        let next_settings = parsed.settings.map(|mut incoming| {
+            incoming.telemetry_enabled = self.settings.telemetry_enabled;
+            incoming.telemetry_errors = self.settings.telemetry_errors;
+            incoming
+        });
         let staged_keymap = parsed.keymap.map(|validated| {
             let mut candidate = self.keymap.clone();
             candidate.scheme = validated.scheme;

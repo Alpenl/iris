@@ -16,6 +16,7 @@
 
 mod draft_close;
 mod lifecycle;
+mod online;
 mod placement;
 mod sync;
 
@@ -88,6 +89,9 @@ pub(crate) struct WindowManager {
     plugin_updater: Option<Arc<PluginUpdaterHandle>>,
     plugin_updater_target: Option<u64>,
     updater: UpdaterController,
+    account: Option<iris_app::account::Account>,
+    github_expiry: Option<Task<()>>,
+    telemetry: Option<(Arc<iris_app::telemetry::Telemetry>, Task<()>)>,
     media_keys: Option<platform::MediaKeyBridge>,
     now_playing_owner: Option<u64>,
     // Pending and open auxiliary windows share one generation-fenced registry so
@@ -175,6 +179,11 @@ impl WindowManager {
             plugin_updater,
             plugin_updater_target: None,
             updater,
+            account: (!launch_mode.is_safe_mode())
+                .then(iris_app::account::Account::configured)
+                .flatten(),
+            github_expiry: None,
+            telemetry: None,
             media_keys,
             now_playing_owner: None,
             auxiliary_windows: AuxiliaryWindowRegistry::default(),
@@ -193,7 +202,7 @@ impl WindowManager {
             app_mk_rx,
         };
         let open_first =
-            Self::open_window_inner(first_session, startup, first_action, None, false, cx);
+            Self::open_window_inner(first_session, Some(startup), first_action, None, cx);
         cx.spawn(async move |cx| {
             open_first.await?;
             cx.update(|cx| Self::start_background_coordinators(streams, cx));
@@ -211,6 +220,7 @@ impl WindowManager {
         }
         // 2. Single startup + 12h periodic check schedule for client (+ GitHub plugin updates in normal mode).
         Self::spawn_periodic_auto_check_loop(cx);
+        Self::start_telemetry(cx);
         // 3. Single GitHub plugin updater wakeup stream (disabled completely in Safe Mode).
         if let Some(gh_wake_rx) = streams.gh_wake_rx {
             Self::spawn_github_updater_stream(gh_wake_rx, cx);
@@ -306,7 +316,7 @@ impl WindowManager {
             let mut entries = Vec::with_capacity(windows.len());
             for (ix, w) in windows.iter().enumerate() {
                 if let Some(shell) = w.shell.upgrade() {
-                    let occ = shell.read(cx).app.window_occupancy();
+                    let occ = shell.read(cx).window_occupancy();
                     entries.push(format!(
                         "{{\"index\":{ix},\"id\":{},\"occupancy\":\"{occ:?}\"}}",
                         w.id
@@ -552,6 +562,8 @@ fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32
             SyntheticMouse::Wheel(ticks)
         }
         "click" => SyntheticMouse::Click,
+        "toggle-click" => SyntheticMouse::ToggleClick,
+        "shift-click" => SyntheticMouse::ShiftClick,
         "double-click" => SyntheticMouse::DoubleClick,
         "right-click" => SyntheticMouse::RightClick,
         "drag-start" => SyntheticMouse::DragStart,
@@ -574,6 +586,8 @@ mod tests {
         for (name, action) in [
             ("move", SyntheticMouse::Move),
             ("click", SyntheticMouse::Click),
+            ("toggle-click", SyntheticMouse::ToggleClick),
+            ("shift-click", SyntheticMouse::ShiftClick),
             ("double-click", SyntheticMouse::DoubleClick),
             ("right-click", SyntheticMouse::RightClick),
             ("drag-start", SyntheticMouse::DragStart),

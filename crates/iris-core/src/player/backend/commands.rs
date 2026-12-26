@@ -106,8 +106,10 @@ impl Session {
                 {
                     return Err(PlayerActionError::SubtitleFileNotFound.into());
                 }
+                let repaired = self.subtitle_repair.prepare(&resolved);
+                let resolved = repaired.as_deref().unwrap_or(resolved.as_path());
                 let ops = self.machine.queue_or_emit_local_subtitle(
-                    &resolved,
+                    resolved,
                     slot,
                     self.enhancements.tracks.has_pending_adds(),
                     self.enhancements.tracks.has_any_tracks(),

@@ -314,7 +314,7 @@ impl WindowShell {
                     return;
                 }
                 let resolver = self.form_value(dialog_keys::URL_RESOLVER).to_owned();
-                if self.app.window_occupancy().is_protected() {
+                if self.window_occupancy().is_protected() {
                     let trimmed = url.trim();
                     if trimmed.is_empty() {
                         self.overlays.dialog_error = Some(
@@ -453,7 +453,6 @@ impl WindowShell {
                     .trim()
                     .to_string();
                 let wid = self.window_id;
-                WindowManager::set_plugin_updater_target(wid, cx);
                 match self.app.install_plugin_from_github(&spec) {
                     Ok(out) => {
                         self.close_builtin_dialog(w, cx);

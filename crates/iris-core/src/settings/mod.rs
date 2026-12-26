@@ -223,6 +223,10 @@ pub struct Settings {
     /// Privacy mode: stops recording recent/progress history, hides history UI,
     /// and clears OS taskbar/recent-documents entries.
     pub privacy_mode: bool,
+    /// Send a daily installation heartbeat when privacy and protection gates permit it.
+    pub telemetry_enabled: bool,
+    /// Include bounded, allowlisted error counters in telemetry.
+    pub telemetry_errors: bool,
     /// Hold Right Arrow (300ms) while playing to engage temporary speed boost; short taps still seek forward.
     pub hold_right_speed_boost: bool,
     /// Temporary playback speed multiplier shared by hold-Right and the `hold_speed_boost` action.
@@ -325,6 +329,8 @@ impl Default for Settings {
             auto_update: AutoUpdateMode::AutoDownload,
             locale: AppLocale::System,
             privacy_mode: false,
+            telemetry_enabled: true,
+            telemetry_errors: true,
             hold_right_speed_boost: false,
             hold_speed_boost_rate: HoldSpeedBoostRate::Three,
         }
@@ -490,14 +496,16 @@ impl Settings {
         Ok(parsed)
     }
 
-    /// Validates raw `settings.conf` bytes (size, UTF-8, syntax) without mutating disk.
+    /// Portable imports must reject the same write-blocking values as a normal save.
     pub(crate) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > MAX_SETTINGS_FILE_BYTES {
             return Err("settings.conf exceeds size limit".into());
         }
         let text = std::str::from_utf8(bytes)
             .map_err(|_| "settings.conf is not valid UTF-8".to_owned())?;
-        validate_conf_text(text)
+        validate_conf_text(text)?;
+        preserved_unknown_entries(text)?;
+        Ok(())
     }
 
     /// Validates and parses raw `settings.conf` text into a [`Settings`] value.
@@ -844,6 +852,8 @@ const FIELDS: &[Field] = &[
     field!(auto_update: enum),
     field!(locale: enum),
     field!(privacy_mode: bool),
+    field!(telemetry_enabled: bool),
+    field!(telemetry_errors: bool),
     field!(hold_right_speed_boost: bool),
     field!(hold_speed_boost_rate: enum),
 ];
@@ -1056,6 +1066,8 @@ mod tests {
             auto_update: AutoUpdateMode::NotifyOnly,
             locale: AppLocale::En,
             privacy_mode: true,
+            telemetry_enabled: false,
+            telemetry_errors: false,
             hold_right_speed_boost: true,
             hold_speed_boost_rate: HoldSpeedBoostRate::TwoPointFive,
         };
@@ -1226,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_file_matches_previous_format() {
+    fn saved_file_uses_canonical_format() {
         let dir = crate::test_util::TestDir::new("settings-format");
         let file = dir.join("settings.conf");
         Settings {
@@ -1265,8 +1277,24 @@ mod tests {
              disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ntimeline_curve = true\ndock_precision_controls = false\nfit_window_to_video = off\nopen_window_size = default\nmusic_fit_window = false\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n\
+             telemetry_enabled = true\ntelemetry_errors = true\n\
              hold_right_speed_boost = false\nhold_speed_boost_rate = 3x\n"
         );
+    }
+
+    #[test]
+    fn malformed_telemetry_preferences_block_late_overwrites() {
+        let dir = crate::test_util::TestDir::new("telemetry-preferences");
+        let path = dir.join("settings.conf");
+        let before_edit = Settings::load_from(&path);
+        for key in ["telemetry_enabled", "telemetry_errors"] {
+            let invalid = format!("privacy_mode = true\n{key} = malformed\n");
+            std::fs::write(&path, &invalid).unwrap();
+            let read = Settings::load_from_checked(&path);
+            assert!(read.is_write_blocked() && read.settings.privacy_mode);
+            assert!(before_edit.save_to(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
     }
 
     #[test]
@@ -1755,13 +1783,18 @@ mod tests {
         assert!(!checked.is_write_blocked());
         assert!(checked.settings.privacy_mode);
 
-        // Invalid boolean token falls back cleanly to default `false` without blocking writes.
+        // A damaged privacy preference must not allow uploads or be overwritten.
         std::fs::write(&file, "privacy_mode = maybe\n").unwrap();
         let invalid = Settings::load_from_checked(&file);
-        assert!(!invalid.is_write_blocked());
-        assert!(!invalid.settings.privacy_mode);
+        assert!(invalid.is_write_blocked());
+        assert!(invalid.settings.save_to(&file).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "privacy_mode = maybe\n"
+        );
 
         // Explicit `false` roundtrip.
+        std::fs::remove_file(&file).unwrap();
         let disabled = Settings {
             privacy_mode: false,
             ..Settings::default()

@@ -2285,7 +2285,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iris"
-version = "0.0.61"
+version = "0.0.62"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2314,10 +2314,12 @@ dependencies = [
  "pulldown-cmark",
  "raw-window-handle",
  "ring",
+ "tempfile",
  "unicode-segmentation",
  "url",
  "windows 0.61.3",
  "windows-core 0.61.2",
+ "windows-future 0.2.1",
  "windows-sys 0.61.2",
  "zip",
  "zune-jpeg",
@@ -2333,10 +2335,12 @@ dependencies = [
 
 [[package]]
 name = "iris-app"
-version = "0.0.61"
+version = "0.0.62"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures",
+ "httparse",
  "iris-api",
  "iris-base",
  "iris-core",
@@ -2353,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "iris-base"
-version = "0.0.61"
+version = "0.0.62"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2373,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "iris-core"
-version = "0.0.61"
+version = "0.0.62"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2478,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "iris-mpv"
-version = "0.0.61"
+version = "0.0.62"
 
 [[package]]
 name = "iris-plugin-guides"
@@ -2489,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-host"
-version = "0.0.61"
+version = "0.0.62"
 dependencies = [
  "aes",
  "anyhow",
@@ -2550,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "iris-updater"
-version = "0.0.61"
+version = "0.0.62"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -96,6 +96,10 @@ pub fn player_action_error_label(locale: UiLocale, err: &anyhow::Error) -> &'sta
                 "字幕文件不存在或不可读取",
                 "Subtitle file not found or unreadable",
             ),
+            PlayerActionError::SubtitleLoadFailed => locale.pick(
+                "播放器无法读取该字幕文件：格式不受支持或文件已损坏",
+                "The player could not read this subtitle file: unsupported format or damaged file",
+            ),
             PlayerActionError::NonUnicodePath => locale.pick(
                 "文件路径含有无法识别的字符，无法交给播放器",
                 "File path contains invalid characters and cannot be opened",
@@ -389,6 +393,7 @@ mod tests {
             PlayerActionError::NoVisualMedia,
             PlayerActionError::InvalidSubtitlePath,
             PlayerActionError::SubtitleFileNotFound,
+            PlayerActionError::SubtitleLoadFailed,
             PlayerActionError::NonUnicodePath,
         ];
         for err in player_errors {
@@ -401,6 +406,16 @@ mod tests {
         assert_ne!(
             player_action_error_label(UiLocale::ZhHans, &fallback),
             player_action_error_label(UiLocale::En, &fallback)
+        );
+        let context = anyhow::anyhow!("mpv error -12 (error running command): command sub-add");
+        let wrapped = anyhow::Error::new(PlayerActionError::SubtitleLoadFailed).context(context);
+        assert_eq!(
+            player_action_error_label(UiLocale::ZhHans, &wrapped),
+            "播放器无法读取该字幕文件：格式不受支持或文件已损坏"
+        );
+        assert_eq!(
+            player_action_error_label(UiLocale::En, &wrapped),
+            "The player could not read this subtitle file: unsupported format or damaged file"
         );
     }
 

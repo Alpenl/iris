@@ -232,6 +232,32 @@ def check_playlist_drop(session, movie):
         saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
         check(saved == expected, f"unexpected order after drag {saved}")
         check(session.get_prop("pause") == "yes", "reorder interrupted playback")
+    # Extend through two extra rows, then toggle the anchor off. Delete must
+    # remove exactly those two entries, preserving the original three and files.
+    extras = ["fourth clip.mp4", "fifth clip.mp4"]
+    for index, name in enumerate(extras, 4):
+        path = session.private_dir / name
+        shutil.copyfile(movie, path)
+        for phase in ("start", "move", "submit"):
+            suffix = f" {path}" if phase == "start" else ""
+            check(reply(session, f"drop-file {phase} {x} 400{suffix}") == "ok", phase)
+            time.sleep(0.1)
+        wait(session.query_ui_line, lambda line: f"queue={index} " in line, "append to playlist")
+    def saved_titles():
+        return [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
+
+    wait(saved_titles, lambda titles: titles == expected + extras, "extra queue entries")
+    for action, y in (("click", 288), ("shift-click", 352), ("toggle-click", 288)):
+        check(reply(session, f"{action} {x} {y}") != "failed", action)
+        time.sleep(0.15)
+    key(session, "delete")
+    wait(saved_titles, lambda titles: titles == expected, "remove selected playlist entries")
+    check(all((session.private_dir / name).exists() for name in extras), "bulk delete removed files")
+    check(session.get_prop("pause") == "yes", "multiselect interrupted playback")
+    # Wait for fresh row keys after the persisted queue changes.
+    before = session.query_ui_json()["renders"]
+    session.move_mouse(x, 224)
+    wait(session.query_ui_json, lambda row: row["renders"] > before, "painted after bulk removal")
     # Single-click selects a manual queue row and decodes its first frame without playing it.
     reply(session, f"click {x} 224")
     wait(lambda: interaction(session),
@@ -283,7 +309,7 @@ def check_playlist_drop(session, movie):
          lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
          "selection retreated to previous row after deleting last row")
     return {"queue": expected, "windows": 1, "manual_eof": True, "single_click_preview": True,
-            "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
+            "multiselect": True, "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
 
 
 def check_search_focus(session):
@@ -408,6 +434,61 @@ def check_rapid_window_turnover(session):
     return remaining[0]["id"]
 
 
+def open_account_settings(session):
+    key(session, f"{MOD}-,")
+    settings_window(session)
+    check(reply(session, f"settings-window key {MOD}-1") == "key true", "General tab")
+
+    def open_page():
+        switches = interaction(session)["telemetry_controls"]
+        if not all(switches):
+            # Center of the middle sub-tab in the standard-size Settings window.
+            check(reply(session, "settings-window click 450 33") == "pointer true", "Account tab")
+        return switches
+
+    return wait(open_page, all, "account settings", interval=0.2)
+
+
+def check_account_settings(binary, log):
+    """Exercise both telemetry switches across two windows in a disposable profile."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-account-")
+    with profile as folder:
+        settings = Path(folder) / "settings.conf"
+        settings.write_text("locale=zh-CN\nui_size=standard\nauto_update=off\n", encoding="utf-8")
+
+        def preferences():
+            return dict(re.findall(r"(?m)^(telemetry_(?:enabled|errors))\s*=\s*(true|false)",
+                                   settings.read_text(encoding="utf-8")))
+
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            focus_test_window(session)
+            primary = interaction(session)["window_id"]
+            check(reply(session, "new-window") == "ok", "new window failed")
+            secondary = wait(lambda: interaction(session)["window_id"], lambda w: w != primary,
+                             "second account window")
+            _, errors = open_account_settings(session)
+            click(session, errors, target="settings-window ")
+            wait(preferences, lambda p: p == {"telemetry_enabled": "true", "telemetry_errors": "false"},
+                 "error opt-out without disabling active counts")
+            close_settings(session)
+            focus_window(session, primary)
+            activity, _ = open_account_settings(session)
+            click(session, activity, target="settings-window ")
+            off = {"telemetry_enabled": "false", "telemetry_errors": "false"}
+            wait(preferences, lambda p: p == off, "telemetry opt-out")
+            close_settings(session)
+            focus_window(session, secondary)
+            _, errors = open_account_settings(session)
+            click(session, errors, target="settings-window ")
+            close_settings(session)
+            check(reply(session, "close-window") == "ok", "close secondary window")
+            wait(lambda: json.loads(reply(session, "windows")),
+                 lambda r: len(r) == 1 and r[0]["id"] == primary, "one surviving window")
+            close_last_window(session, "account", shortcut="cmd-w" if sys.platform == "darwin" else None)
+        check(preferences() == off, "disabled control or shutdown changed the saved opt-out")
+        return preferences()
+
+
 def check_inline_focus(session):
     """Exercise a real inline plugin form without submitting it or inspecting any field text."""
     session.resize(1100, 720)
@@ -510,7 +591,8 @@ def click(session, bounds, *, target=""):
     check(bounds and min(bounds["w"], bounds["h"]) > 0, f"missing hit target {bounds}")
     x = bounds["x"] + bounds["w"] / 2
     y = bounds["y"] + bounds["h"] / 2
-    check(reply(session, f"{target}click {x:.1f} {y:.1f}") != "failed", f"click rejected at {x}, {y}")
+    result = reply(session, f"{target}click {x:.1f} {y:.1f}")
+    check(result == "pointer true" if target else result != "failed", f"click rejected at {x}, {y}")
 
 
 def wait_frameless_rect(session):
@@ -2289,7 +2371,7 @@ def check_playback_desk(binary, examples):
         # This test measures decoded samples and the playback clock. A muted
         # Windows endpoint can still stall that clock in a remote session.
         (Path(folder) / "settings.conf").write_text(
-            "muted=true\nvolume=0\naudio_device=null\nauto_update=off\n", encoding="utf-8")
+            "muted=true\nvolume=0\nspeed_step=0.25\naudio_device=null\nauto_update=off\n", encoding="utf-8")
         with IrisHarnessSession(binary, profile=profile) as session:
             show_test_window(session)
             layout = "example.playback-desk"
@@ -2428,6 +2510,20 @@ def check_playback_desk(binary, examples):
             landed = wait(metrics, lambda v: v["active"] == 1, "re-anchor to confirmed native position")
             check(landed["seeks"] == initial["seeks"] + 1, "segment activated more than once")
             check(abs(number(session, "time-pos") - 1.5) < 0.25, "timed text seek")
+            # A provisional seek sample can be exact before mpv recomputes the
+            # output delay. Observe the paused cue across a real rate change.
+            for stroke, speed in (("]", 1.25), ("]", 1.5), ("backspace", 1.0)):
+                key(session, stroke)
+                wait(lambda: number(session, "speed"), lambda v: v and abs(v - speed) < 1e-5,
+                     "paused speed change")
+                until = time.monotonic() + 0.6
+                while time.monotonic() < until:
+                    frame = metrics()
+                    check(frame["active"] == 1 and frame["seeks"] == landed["seeks"],
+                          f"paused cue changed at {speed}x: {frame}")
+                    time.sleep(0.05)
+                check(session.get_prop("pause") == "yes", "speed change resumed playback")
+
             press("version")
             wait(lambda: reply(session, "state"), lambda s: "popover=Some(Variants)" in s,
                  "native version menu")
@@ -2543,6 +2639,7 @@ def parse_args(argv=None):
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--playlist-drop", action="store_true", help="Drop local files into the playlist after keyboard input")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
+    mode.add_argument("--account-settings", action="store_true", help="Only test telemetry opt-out in Settings")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
     args = parser.parse_args(argv)
@@ -2556,6 +2653,8 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.account_settings:
+        return write_report(check_account_settings(args.bin.resolve(), log), args.output_report)
     if args.workbench_suite:
         report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie,
                                        args.output_report)

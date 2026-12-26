@@ -50,6 +50,10 @@ impl WindowManager {
         if mgr.shutting_down_app {
             return;
         }
+        // Apply opt-out immediately, before queued cross-window updates or a timer tick.
+        if let Some((telemetry, _)) = &mgr.telemetry {
+            telemetry.configure(source.app.telemetry_policy());
+        }
         if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
             win.pending_workbench_edits += 1;
         }
@@ -247,8 +251,8 @@ impl WindowManager {
         }
     }
 
-    /// Records the window that initiated a GitHub plugin fetch/review/directory request so
-    /// the resulting `HostConsent` / `ReviewSummary` modal lands deterministically on it.
+    /// Only shared update checks and directory notifications use this target.
+    /// Install and review receipts stay with the window that requested them.
     pub(in crate::ui) fn set_plugin_updater_target(window_id: u64, cx: &mut App) {
         if cx.has_global::<Self>() {
             cx.global_mut::<Self>().plugin_updater_target = Some(window_id);
@@ -275,9 +279,11 @@ impl WindowManager {
             }
             if let Some(shell) = win.shell.upgrade() {
                 shell.update(cx, |shell, cx| {
-                    if shell.app.apply_plugin_github_mirror(&mirror) && shell.overlays.settings_open
-                    {
-                        shell.notify_ui(cx);
+                    if shell.app.apply_plugin_github_mirror(&mirror) {
+                        shell.schedule_next_dependency(cx);
+                        if shell.overlays.settings_open {
+                            shell.notify_ui(cx);
+                        }
                     }
                 });
             }
@@ -285,6 +291,16 @@ impl WindowManager {
     }
 
     pub(super) fn drain_shared_github_updater(cx: &mut App) {
+        Self::poll_github_windows(true, cx);
+    }
+
+    pub(in crate::ui) fn maybe_flush_deferred_github_updates(cx: &mut App) {
+        Self::poll_github_windows(false, cx);
+    }
+
+    /// Each window consumes its own downloads. Only one window drains shared
+    /// check/registry events. All updates wait for playback in every window.
+    fn poll_github_windows(drain_shared: bool, cx: &mut App) {
         if !cx.has_global::<Self>()
             || cx.global::<Self>().shutting_down_app
             || cx.global::<Self>().plugin_updater.is_none()
@@ -292,48 +308,22 @@ impl WindowManager {
             return;
         }
         let windows = Self::live_windows(cx);
-        if windows.is_empty() {
-            return;
-        }
-        let target_id = cx
+        let shared_target = cx
             .global::<Self>()
             .plugin_updater_target
             .filter(|id| windows.iter().any(|w| w.id == *id))
-            .unwrap_or(windows[0].id);
-
-        let mut active_elsewhere = BTreeSet::new();
-        for w in &windows {
-            if w.id != target_id
-                && let Some(shell) = w.shell.upgrade()
-            {
-                active_elsewhere.extend(shell.read(cx).app.active_playing_plugin_ids());
-            }
-        }
-
-        if let Some(target) = windows.iter().find(|w| w.id == target_id) {
-            let _ = target.handle.update(cx, |iris, window, cx| {
-                iris.shell_entity().update(cx, |shell, cx| {
-                    let out = shell
-                        .app
-                        .drain_shared_github_updater_events(&active_elsewhere);
-                    shell.apply_plugin_outcome(out, Some(window), cx);
-                });
-            });
-            Self::broadcast_github_mirror(target_id, cx);
-        }
-    }
-
-    /// Checks whether any window holds deferred playback-idle GitHub updates and flushes
-    /// those whose plugin is no longer playing in *any* open window.
-    pub(in crate::ui) fn maybe_flush_deferred_github_updates(cx: &mut App) {
-        if !cx.has_global::<Self>()
-            || cx.global::<Self>().shutting_down_app
-            || cx.global::<Self>().plugin_updater.is_none()
-        {
-            return;
-        }
-        let windows = Self::live_windows(cx);
+            .or_else(|| windows.first().map(|w| w.id));
         for target in &windows {
+            let shared = drain_shared && shared_target == Some(target.id);
+            if drain_shared
+                && !shared
+                && !target
+                    .shell
+                    .upgrade()
+                    .is_some_and(|shell| shell.read(cx).app.plugins().has_github_downloads())
+            {
+                continue;
+            }
             let mut active_elsewhere = BTreeSet::new();
             for other in &windows {
                 if other.id != target.id
@@ -342,28 +332,23 @@ impl WindowManager {
                     active_elsewhere.extend(shell.read(cx).app.active_playing_plugin_ids());
                 }
             }
-            let flushed = target
-                .handle
-                .update(cx, |iris, window, cx| {
-                    iris.shell_entity().update(cx, |shell, cx| {
-                        let out = shell
+            let _ = target.handle.update(cx, |iris, window, cx| {
+                iris.shell_entity().update(cx, |shell, cx| {
+                    let out = if shared {
+                        shell
                             .app
-                            .flush_shared_idle_github_updates(&active_elsewhere);
-                        let non_empty = out.status_changed
-                            || out.claimed_playback
-                            || out.dirty_slots != Default::default()
-                            || out.domain != Default::default()
-                            || !out.effects.is_empty();
-                        if non_empty {
-                            shell.apply_plugin_outcome(out, Some(window), cx);
-                        }
-                        non_empty
-                    })
-                })
-                .unwrap_or(false);
-            if flushed {
-                Self::broadcast_github_mirror(target.id, cx);
-            }
+                            .drain_shared_github_updater_events(&active_elsewhere)
+                    } else {
+                        shell.app.poll_window_github_updates(&active_elsewhere)
+                    };
+                    if super::super::views::plugin_outcome_non_empty(&out) {
+                        shell.apply_plugin_outcome(out, Some(window), cx);
+                    }
+                });
+            });
+        }
+        if drain_shared && let Some(target) = shared_target {
+            Self::broadcast_github_mirror(target, cx);
         }
     }
 

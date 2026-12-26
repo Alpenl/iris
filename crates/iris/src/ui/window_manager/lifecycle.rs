@@ -506,10 +506,9 @@ pub(crate) enum WindowLaunchAction {
 
 impl WindowLaunchAction {
     pub(crate) fn paths(mut paths: Vec<PathBuf>) -> Self {
-        if let Some(index) = paths
-            .iter()
-            .position(|path| super::super::document_viewer::is_document_path(path))
-        {
+        if let Some(index) = paths.iter().position(|path| {
+            super::super::document_viewer::is_document_path(path) && !path.is_dir()
+        }) {
             let path = paths.remove(index);
             return Self::Document {
                 path,
@@ -1148,10 +1147,9 @@ impl WindowManager {
 
     pub(super) fn open_window_inner(
         session: Task<anyhow::Result<Session>>,
-        startup: StartupWorkbench,
+        first_startup: Option<StartupWorkbench>,
         launch_action: WindowLaunchAction,
         anchor_id: Option<u64>,
-        is_secondary: bool,
         cx: &mut App,
     ) -> Task<anyhow::Result<u64>> {
         // Reserve the id and keep the app alive across *both* async operations.
@@ -1160,6 +1158,7 @@ impl WindowManager {
         mgr.pending_opens += 1;
         let window_id = mgr.next_id;
         mgr.next_id = mgr.next_id.wrapping_add(1).max(1);
+        let is_secondary = first_startup.is_none();
         cx.spawn(async move |cx| {
             let opened = match session.await {
                 Ok(session) => {
@@ -1167,10 +1166,9 @@ impl WindowManager {
                         Self::create_window(
                             window_id,
                             session,
-                            startup,
+                            first_startup,
                             launch_action,
                             anchor_id,
-                            is_secondary,
                             cx,
                         )
                     })
@@ -1204,7 +1202,7 @@ impl WindowManager {
     }
 
     fn resolve_new_window_placement(
-        startup: &StartupWorkbench,
+        initial: iris_app::InitialWindowState,
         anchor_id: Option<u64>,
         is_secondary: bool,
         cx: &mut App,
@@ -1216,7 +1214,7 @@ impl WindowManager {
             .collect();
         let primary = cx.primary_display().map(|d| (d.id(), d.visible_bounds()));
         if !is_secondary {
-            return resolve_window_placement(startup.initial_window_state(), &displays, primary);
+            return resolve_window_placement(initial, &displays, primary);
         }
         let anchor_info = Self::resolve_anchor_geometry(anchor_id, cx);
         let target_display = anchor_info
@@ -1225,7 +1223,7 @@ impl WindowManager {
             })
             .or(primary)
             .or_else(|| displays.first().copied());
-        let sz = startup.initial_window_size();
+        let sz = initial.size;
         let default_sz = size(px(sz.0), px(sz.1));
         let bounds = match target_display {
             Some((_, d_bounds)) => cascade_window_bounds(
@@ -1245,10 +1243,9 @@ impl WindowManager {
     fn create_window(
         window_id: u64,
         session: Session,
-        startup: StartupWorkbench,
+        first_startup: Option<StartupWorkbench>,
         launch_action: WindowLaunchAction,
         anchor_id: Option<u64>,
-        is_secondary: bool,
         cx: &mut App,
     ) -> Task<anyhow::Result<WindowHandle<IrisWindow>>> {
         let mgr = cx.global::<Self>();
@@ -1269,18 +1266,48 @@ impl WindowManager {
             .flatten();
         let gh_mirror = initial_gh_mirror.map(|e| e.read(cx).app.export_plugin_github_mirror());
 
-        let (window_bounds, display_id) =
-            Self::resolve_new_window_placement(&startup, anchor_id, is_secondary, cx);
-        let options = Self::build_window_options(window_bounds, display_id, cx);
-        let init = WindowInitSpec {
-            window_id,
-            session,
-            plugin_host,
-            plugin_updater,
-            startup,
-            launch_mode,
+        // Session creation and GPUI's window creation both yield. Snapshot
+        // geometry here, but inherit preferences only when registering the
+        // shell, so a concurrent privacy edit cannot be lost.
+        enum Startup {
+            Loaded(Box<StartupWorkbench>),
+            Inherit(gpui::Entity<WindowShell>),
+        }
+        let is_secondary = first_startup.is_none();
+        let startup = if let Some(first) = first_startup {
+            Startup::Loaded(Box::new(first))
+        } else if let Some(source) = Self::secondary_source(anchor_id, cx) {
+            Startup::Inherit(source)
+        } else {
+            match StartupWorkbench::load() {
+                Ok(startup) => Startup::Loaded(Box::new(startup)),
+                Err(err) => return Task::ready(Err(err.into())),
+            }
         };
+        let initial = match &startup {
+            Startup::Loaded(s) => s.initial_window_state(),
+            Startup::Inherit(source) => iris_app::initial_window_state(source.read(cx).settings()),
+        };
+        let (window_bounds, display_id) =
+            Self::resolve_new_window_placement(initial, anchor_id, is_secondary, cx);
+        let options = Self::build_window_options(window_bounds, display_id, cx);
         cx.open_window(options, move |window, cx| {
+            let startup = match startup {
+                Startup::Loaded(s) => *s,
+                Startup::Inherit(source) => Self::secondary_source(anchor_id, cx)
+                    .unwrap_or(source)
+                    .read(cx)
+                    .app
+                    .clone_workbench_for_secondary_window(),
+            };
+            let init = WindowInitSpec {
+                window_id,
+                session,
+                plugin_host,
+                plugin_updater,
+                startup,
+                launch_mode,
+            };
             let view = cx.new(|cx| IrisWindow::new_with_mode(init, window, cx));
             let shell = view.read(cx).shell_entity();
             if cx.global::<Self>().shutting_down_app
@@ -1353,19 +1380,12 @@ impl WindowManager {
             .ok()
     }
 
-    fn secondary_startup_for(
-        anchor_id: Option<u64>,
-        cx: &mut App,
-    ) -> std::io::Result<StartupWorkbench> {
+    fn secondary_source(anchor_id: Option<u64>, cx: &App) -> Option<gpui::Entity<WindowShell>> {
         let windows = Self::live_windows(cx);
-        let source = anchor_id
+        anchor_id
             .and_then(|id| windows.iter().find(|w| w.id == id))
             .or_else(|| windows.first())
-            .and_then(|w| w.shell.upgrade());
-        match source {
-            Some(entity) => Ok(entity.read(cx).app.clone_workbench_for_secondary_window()),
-            None => StartupWorkbench::load(),
-        }
+            .and_then(|w| w.shell.upgrade())
     }
 
     /// Spawns an empty cascaded window (`Cmd/Ctrl+N`, File → New Window, App Menu, Palette).
@@ -1394,15 +1414,8 @@ impl WindowManager {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return Task::ready(false);
         }
-        let startup = match Self::secondary_startup_for(anchor_id, cx) {
-            Ok(startup) => startup,
-            Err(err) => {
-                Self::report_spawn_window_failure(&anyhow::Error::from(err), cx);
-                return Task::ready(false);
-            }
-        };
         let (session, action) = action.start(cx.background_executor());
-        let open_task = Self::open_window_inner(session, startup, action, anchor_id, true, cx);
+        let open_task = Self::open_window_inner(session, None, action, anchor_id, cx);
         cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {
                 cx.update(|cx| Self::report_spawn_window_failure(&err, cx));
@@ -1440,7 +1453,7 @@ impl WindowManager {
             .map(|w| {
                 w.shell
                     .upgrade()
-                    .map_or(WindowOccupancy::Idle, |e| e.read(cx).app.window_occupancy())
+                    .map_or(WindowOccupancy::Idle, |e| e.read(cx).window_occupancy())
             })
             .collect()
     }
@@ -1746,6 +1759,9 @@ impl WindowManager {
             {
                 let _ = presenter_handle.update(cx, |_, window, _| window.remove_window());
             }
+            // Closing a player bypasses PlaybackStopped. Recheck the surviving
+            // windows after removal, just as we do after an explicit stop.
+            cx.defer(Self::maybe_flush_deferred_github_updates);
         }
         Self::quit_if_idle(cx);
         Self::refresh_macos_now_playing(cx);
@@ -1778,6 +1794,12 @@ impl WindowManager {
                 return;
             }
             mgr.shutting_down_app = true;
+            if let Some(account) = &mgr.account {
+                account.shutdown();
+            }
+            if let Some((telemetry, _worker)) = mgr.telemetry.take() {
+                telemetry.stop();
+            }
             (
                 std::mem::take(&mut mgr.windows),
                 mgr.auxiliary_windows.take_all(),

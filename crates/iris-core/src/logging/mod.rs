@@ -15,7 +15,7 @@ use std::sync::{Arc, Once, OnceLock};
 
 use serde_json::{Value, json};
 
-pub use event::{EVENT_SCHEMA_VERSION, EventLevel, TelemetryEvent, TelemetrySink};
+pub use event::{EVENT_SCHEMA_VERSION, EventLevel, TelemetryEvent, TelemetrySink, event_sequence};
 pub(crate) use redact::record_secret_value;
 pub use redact::{redact_json, redact_text, register_sensitive_keys, url_host};
 pub use writer::LogWriteStatus;
@@ -262,6 +262,7 @@ fn format_panic_payload(info: &PanicHookInfo<'_>) -> (String, String, String) {
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
+        let seq = global_bus().reserve_sequence();
         let (thread, location, message) = format_panic_payload(info);
         let raw_bt = Backtrace::force_capture().to_string();
         let mut backtrace = redact_text(&raw_bt);
@@ -275,6 +276,7 @@ fn install_panic_hook() {
         }
         // Fields are already redacted once above; skip redundant re-redaction passes.
         let emitted = global_bus().emit_sanitized(
+            seq,
             EventLevel::Error,
             "app",
             "panic",
