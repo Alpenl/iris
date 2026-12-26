@@ -182,14 +182,17 @@ def prepare_mpv_track_switch(mpv):
         p->end_time_ns = out_time_ns;
 
     if (pos < samples && p->playing && !p->paused) {""",
-             """    if (pos > 0) {
-        // out_time_ns includes any silence that filled the callback buffer.
-        double padding = (samples - pos) / (double)ao->samplerate;
+             """    // A short read can leave media queued. At startup the device clock
+    // can stand still between callbacks, so use its latest presentation
+    // time and subtract all silence submitted since the last media frame.
+    if (p->playing && !p->paused && (pos > 0 || p->end_time_ns)) {
+        if (pos > 0)
+            p->trailing_silence = 0;
+        p->trailing_silence += samples - pos;
+        double padding = p->trailing_silence / (double)ao->samplerate;
         p->end_time_ns = out_time_ns - MP_TIME_S_TO_NS(padding);
     }
 
-    // A short read ends the input, not the device's queued media. Subsequent
-    // empty callbacks keep the same deadline until the last sample plays.
     if (pos < samples && p->playing && !p->paused && p->end_time_ns <= mp_time_ns()) {"""),
             ("    p->hw_paused = false;\n    p->end_time_ns = 0;",
              "    p->hw_paused = false;\n    p->prepause_state = (struct mp_pcm_state){0};\n    p->end_time_ns = 0;"),
@@ -201,7 +204,8 @@ def prepare_mpv_track_switch(mpv):
                                 // This field is only set in ao_set_paused(),
                                 // and is considered as a temporary solution;
                                 // DO NOT USE IT IN OTHER PLACES.""",
-             "    int64_t end_time_ns; // absolute output time, or remaining duration while hw_paused"),
+             "    int64_t end_time_ns; // absolute output time, or remaining duration while hw_paused\n"
+             "    int64_t trailing_silence; // number of padded samples after the last media frame"),
             ("        int64_t now = mp_time_ns();",
              "        int64_t now = p->hw_paused ? 0 : mp_time_ns();"),
             ("""                is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
