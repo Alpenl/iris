@@ -194,8 +194,20 @@ mod integration {
             .lines()
             .find_map(|line| line.strip_prefix("Location: "))
             .unwrap();
-        let _browser_socket = get(&Url::parse(location).unwrap());
-        futures::executor::block_on(browser.wait(|_| async { panic!("expected a valid callback") }))
+        let redirect = Url::parse(location).unwrap();
+        // Exercise the listener's pending path on every run. A completed
+        // client write need not make a nonblocking accept immediately ready.
+        let socket = std::cell::OnceCell::new();
+        let start = std::time::Instant::now();
+        futures::executor::block_on(browser.wait(|delay| {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "callback timed out"
+            );
+            socket.get_or_init(|| get(&redirect));
+            std::thread::sleep(delay);
+            std::future::ready(())
+        }))
     }
 
     fn authorize(account: &mut Account, action: Action, provider: &str) {
