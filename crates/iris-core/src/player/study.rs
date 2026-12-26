@@ -105,15 +105,6 @@ pub fn audio_segment(
         ("sid", "no"),
         ("vid", "no"),
         ("vo", "null"),
-        ("ao", "pcm"),
-        ("ao-pcm-waveheader", "no"),
-        (
-            "ao-pcm-file",
-            output.path().to_str().context("invalid temp path")?,
-        ),
-        ("audio-format", "s16"),
-        ("audio-channels", "mono"),
-        ("audio-samplerate", "16000"),
         ("demuxer-lavf-o", "protocol_whitelist=file"),
         ("idle", "yes"),
     ] {
@@ -128,7 +119,7 @@ pub fn audio_segment(
         &format!("lavfi=[aresample=16000:async=1:min_hard_comp=0.01,aresample=async=1:min_hard_comp=0.01:first_pts={first}]"),
     )?;
     super::backend::disable_optional_mpv_scripts(&mut player)?;
-    player.initialize()?;
+    super::backend::initialize_pcm_output(&mut player, output.path(), 16_000)?;
     let entry = player.loadfile_with_options(
         source,
         "replace",
@@ -151,7 +142,7 @@ pub fn audio_segment(
             output.as_file().metadata()?.len() <= (cap + 8192) as u64,
             "unexpected audio length"
         );
-        match player.wait_event(0.035) {
+        match super::backend::poll_pcm(&player, 0.035)? {
             Some(Event::FileLoaded) => {
                 ensure!(
                     player.get_property_string("aid")? == track.to_string(),
@@ -212,6 +203,7 @@ fn study_audio_selects_and_limits_pcm() -> Result<()> {
     let pcm = audio_segment(&path, 1, 1., 0.5, &token)?;
     assert_eq!(pcm.len(), 16000);
     assert!(pcm.contains(&176));
+    assert!(audio_segment(&path, 2, 1., 0.5, &token).is_err());
     token.cancel();
     assert!(audio_segment(&path, 1, 0., 1., &token).is_err());
     Ok(())
