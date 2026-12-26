@@ -1119,7 +1119,7 @@ pub(crate) fn local_hour() -> u32 {
 #[cfg(target_os = "windows")]
 pub(crate) fn local_hour() -> u32 {
     // SAFETY: no arguments; returns the time by value.
-    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let now = unsafe { ::windows::Win32::System::SystemInformation::GetLocalTime() };
     u32::from(now.wHour)
 }
 
