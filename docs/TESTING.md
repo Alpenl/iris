@@ -1,5 +1,48 @@
 # 测试与实测记录
 
+## 2026-12-26 工作台选集和可选依赖候选验收
+
+在 `d05b35af` 上加入本次焦点修复。macOS 27.3 Apple 芯片和 Windows 10 19045 x64 使用 devtools 构建、独立配置和静音测试媒体，没有替换已安装客户端。Windows 可执行文件在 Windows 11 26300 x64 编译。
+
+```sh
+python3 -B scripts/build-example-plugins.py
+python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/catalog-acceptance --screenshots
+python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/catalog-advance --screenshots --advance workbench --locale zh-hans --width 824
+python3 -B scripts/test-workbench-catalog.py --bin target/debug/iris --package target/plugin-v2/examples/example.virtual-audio.irisplugin --output target/sidebar-advance --screenshots --advance sidebar --locale zh-hans --width 824
+```
+
+Windows 将二进制路径改为对应的 iris.exe，并让配套的 mpv DLL 可用。每组独立启动。通过真实输入打开工作台，搜索 1，点海报进入详情，尝试缺失的 57，输入 398，首次回车仍在选集页，第二次回车播放。暂停后返回，选择第二季，检查媒体仍处于已加载状态，再跳到 1000 播放，后退两次回到搜索结果。结果保存在 results.json，截图供核对文字和选中状态。
+
+| 系统 | 中文 1280 / 824 / 560 px | 英文 1280 / 824 / 560 px | 工作台原有 9 个场景 |
+|---|---|---|---|
+| macOS Apple 芯片 | 3 / 3 | 3 / 3 | 9 / 9 通过（首次表盘悬停超时，单独及整套复测均通过） |
+| Windows 10 x64 | 3 / 3 | 3 / 3 | 9 / 9 通过（一次表盘方向键计数不符，单项三次及整套复测通过） |
+
+用同一段 100 秒纯红视频复核 `--workbench-suite` 时，macOS 曾在表盘、组件和字幕等场景间歇失败。实窗脚本现在检查暂停后的计时器修订、曲目切换后的宿主时间线与绘制、字幕槽的可用状态，并在副窗关闭后激活主窗。测试不重发点击、按键或拖动。macOS 本地应用包与 Windows 10 实窗均重新通过 9 个场景。模拟 IPC 的安装和主题故障每次只注入一个主题，另行断言其他主题完成矩阵检查。可用以下命令复验，省略 `--movie` 时脚本自行生成红色视频。
+
+```sh
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workbench-suite target/plugin-v2/examples --output-report target/workbench.json
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_plugin_ui_harness.py
+```
+
+另测了第 3–7 季的 1、30、31、100 和 101 集目录，均可选集播放。0 和 399 提示缺集，空输入和字母不触发播放。开启播完下一集时，两端原先均在第 100 集结束后暂停。为不可变的示例目录声明修订，并让号码格在有修订时使用已有的整组播放。两端用 --advance workbench 在第 7 季从 100 自动切换至 101，脚本核对已提交的媒体代次增加，截图核对分段与当前集同时切换。
+
+使用 --advance sidebar 播放第 30 集后退出工作台，展开播放列表。两端初次测试均出现标题为第 31 集而号码格仍停在 1–30 段的问题。用播放位置计算默认焦点后，两端均自动切换至 31–60 段并高亮 31。另测在连播前手动切到 61–90 段，播放第 31 集时浏览位置仍保留在 61–90 段。
+
+两端另测了 812 px 中文窗口，海报实测宽 180 px，完成同一流程。分别从 cc8e6432、d9277421、d43b38eb 和 3162f91f 取出当时的 example.slate-minimal 清单打包，在全新配置中安装和切换主题。接口 0.0.3、0.1.0、0.1.1、0.1.2 均返回对应主题 ID 和 active_plugin_theme_loaded 为真。这项检查不覆盖历史 Wasm 的全部调用。
+
+另用仅供压力测试的虚拟音频变体把目录扩大到 500 项，每页 100 项。两端均滚至第 500 项，各取 150 组可见卡片矩形，裁剪后未见重叠。它不证明每一帧都无跳动。
+
+两端还使用本地 example.minutes 和 example.study 分包实测。取消勾选学习笔记后批准纪要，打开合成视频并记录一个时间点。点击记到笔记，取消宿主给出的补装提示，再从本地安装学习笔记。再次点击，核对首次确认的双方、notes.append v1 和 19 字节大小，允许后两端均显示「已追加到学习笔记」。Windows 11 运行本地模拟发布源测试，覆盖首包校验失败后继续、单独批准、取消及关窗重开。
+
+两端均核对了深海影院的观影统计依赖审核。Windows 10 还使用将目标改为 community.study 的示例发送端验证独立候选接收端，收到追加成功回执。
+
+Windows 10 实测卸载前列表和详情页已有影响说明，但原确认框遮住了说明。本次把同一提示放进确认框，复测显示影音纪要的「记到学习笔记」将不可用。确认删除示例学习笔记后，影音纪要仍启用。
+
+两端候选宿主分别校验线上六个包以及本地 community.minutes 0.1.1 和 community.study 0.1.0。macOS 使用按 GitHub 发布摘要校验过的 v0.0.60 宿主检查 community.bilibili 0.4.1，明确以 incompatible_api_version 拒绝 API 0.1.3。
+
+未覆盖物理中文输入法选字、读屏软件、红果真实账号与长剧、逐帧滚动稳定性、全部自动连播边界、正式社区包从公开仓库补装到卸载的全流程。以上记录不能代替正式发版或目录切换。
+
 ## 2026-12-26 工作台和 WebDAV 候选构建
 
 - macOS Apple 芯片与 Windows x64 在独立配置中运行 `scripts/test-window-interactions.py --workbench-suite`。macOS 初测发现字幕授权弹窗没有可点击区域，修正受信任弹窗的根节点后复跑 `--workbench-subtitle`，取消、切换媒体、退出工作台与本地字幕提交均通过。Windows 在修正后运行整套 9 项通过。

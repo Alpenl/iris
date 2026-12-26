@@ -724,6 +724,34 @@ fn render_input(
             el = el.flex_1().min_h(px(54.)).h_full();
         }
     }
+    if WindowShell::is_catalog_field(&spec.kind) {
+        el = el
+            .role(gpui::Role::TextInput)
+            .aria_label(spec.placeholder.clone())
+            .aria_value(snap.shown.clone())
+            .tab_stop(true);
+        if !snap.focused {
+            let kind = spec.kind.clone();
+            let activate = kind.clone();
+            let weak = model.downgrade();
+            el = el
+                .focusable()
+                .focus_visible(|d| d.border_color(t.accent))
+                .on_key_down(model_listener(
+                    model,
+                    move |shell, ev: &gpui::KeyDownEvent, w, cx| {
+                        if ev.keystroke.key == "enter" {
+                            shell.focus_catalog_field(&kind, w, cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+                .on_a11y_action(gpui::AccessibleAction::Focus, move |_, w, cx| {
+                    let _ =
+                        weak.update(cx, |shell, cx| shell.focus_catalog_field(&activate, w, cx));
+                });
+        }
+    }
     let drag_target_click = (snap.slot_id, snap.form_key_for_layout);
     let submit_keys = area.as_ref().map(|a| a.submit_keys);
     let kind_click = spec.kind.clone();
