@@ -1105,7 +1105,7 @@ pub(in crate::ui) fn render_viewport(
     let drop_label = super::drop_overlay_label(
         m.ui_locale(),
         generic_active_drag && m.playlist_drop_visible(),
-        m.app.window_occupancy(),
+        m.window_occupancy(),
         m.settings().single_window,
     );
     let subtitle_drop_secondary_label = m
@@ -1203,6 +1203,17 @@ pub(in crate::ui) fn render_viewport(
     let bottom_drawer_open = m.bottom_drawer_open();
     let focus = m.focus.clone();
 
+    let document = m.document_viewer.is_open().then(|| {
+        super::document_viewer::render_overlay(
+            model,
+            &m.document_viewer,
+            t,
+            m.ui_locale(),
+            window,
+            cx,
+        )
+        .into_any_element()
+    });
     let fs_chip_data = m
         .fullscreen_name_chip_visible()
         .then(|| {
@@ -1348,6 +1359,7 @@ pub(in crate::ui) fn render_viewport(
                     })),
             )
         })
+        .children(document)
         // Layer 1: viewport overlays & floating chrome (media-normalized coords)
         .children(super::plugin_ui::overlay::render_plugin_overlay(model, cx))
         .children(super::plugin_runtime::overlay::render_timed_overlay(

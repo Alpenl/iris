@@ -588,7 +588,7 @@ mod tests {
                 cache,
                 &audio_cover,
                 &audio_cover,
-                [None; 2],
+                [None; 3],
             )
         };
         // Evicted images must leave only this window, once, on its next frame.

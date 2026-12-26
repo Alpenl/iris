@@ -949,6 +949,11 @@ impl WindowShell {
             let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
             return;
         }
+        if self.document_viewer.is_open() && !window.is_fullscreen() && !self.has_blocking_overlay()
+        {
+            self.close_document(cx);
+            return;
+        }
         let plugin_form = if self.has_floating_plugin_modal() {
             PluginFormLayer::Floating
         } else if self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some() {

@@ -16,6 +16,8 @@ pub enum WindowOccupancy {
     Failed,
     /// Still photo currently displayed.
     Photo,
+    /// A document is open in the native viewer.
+    Document,
     /// Audio track loaded and currently paused or ended.
     AudioPaused,
     /// Audio track loaded and actively playing.
@@ -61,13 +63,13 @@ impl WindowOccupancy {
     /// window instead of overwriting this window's active media session.
     ///
     /// Protected states: active video (playing or paused), actively playing audio,
-    /// a displayed still photo (photo opens cascade into a new window), or an
+    /// a displayed still photo or document, or an
     /// in-flight media load. Idle, failed error cards, and paused audio windows
     /// remain reusable on external/explicit opens.
     pub const fn is_protected(self) -> bool {
         matches!(
             self,
-            Self::Video | Self::AudioPlaying | Self::Photo | Self::Loading
+            Self::Video | Self::AudioPlaying | Self::Photo | Self::Document | Self::Loading
         )
     }
 
@@ -346,6 +348,9 @@ mod tests {
             WindowOccupancy::Photo
         );
         assert!(WindowOccupancy::Photo.is_protected());
+        assert!(WindowOccupancy::Document.is_protected());
+        assert!(!WindowOccupancy::Document.is_background_reusable());
+        assert!(!WindowOccupancy::Document.prefers_subtitles());
         assert_eq!(
             WindowOccupancy::from_state(Some(Kind::Audio), true, true, false, false, false),
             WindowOccupancy::AudioPaused
@@ -607,6 +612,7 @@ mod tests {
             WindowOccupancy::Idle,
             WindowOccupancy::Failed,
             WindowOccupancy::Photo,
+            WindowOccupancy::Document,
             WindowOccupancy::AudioPaused,
             WindowOccupancy::AudioPlaying,
             WindowOccupancy::Video,
@@ -830,6 +836,7 @@ mod tests {
             WindowOccupancy::Video,
             WindowOccupancy::AudioPlaying,
             WindowOccupancy::Photo,
+            WindowOccupancy::Document,
             WindowOccupancy::Loading,
         ] {
             assert_eq!(

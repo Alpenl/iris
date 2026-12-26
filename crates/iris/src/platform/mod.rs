@@ -1,6 +1,8 @@
 //! Small native window, power, media-key and thumbnail helpers,
 //! isolated by operating system.
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod document_pdf;
 mod file_associations;
 mod photo;
 pub(crate) mod photo_transfer;
@@ -43,6 +45,18 @@ pub(crate) enum SyntheticMouse {
     DragStart,
     DragMove,
     DragEnd,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) use document_pdf::render_pdf_page;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(crate) fn render_pdf_page(
+    path: &std::path::Path,
+    page_index: usize,
+) -> anyhow::Result<(usize, std::sync::Arc<gpui::RenderImage>)> {
+    let _ = (path, page_index);
+    anyhow::bail!("Native PDF rendering is not available on this platform")
 }
 
 pub(crate) use file_associations::{

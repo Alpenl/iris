@@ -328,6 +328,7 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
+        self.close_document(cx);
         let current_uri = self.playback_view().current_media_uri();
         let can_open_gallery = self.can_open_gallery();
         let queue_active = self.app.photo_queue_active();
@@ -524,7 +525,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.open_launch_paths(LaunchPaths::new(paths), window, cx);
+        self.dispatch_launch_action_now(super::WindowLaunchAction::paths(paths), window, cx);
     }
 
     pub(super) fn open_launch_paths(

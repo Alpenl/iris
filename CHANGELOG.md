@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Open local PDFs and present static PPTX slides with manual or timed page turns. PPTX conversion requires a local LibreOffice installation (#458).
+
 - Load legacy local SSA/ASS subtitles that lack the `[Script Info]` section by handing mpv a repaired temporary copy. The original subtitle file is left untouched.
 - Report a subtitle file that the player cannot read as an unsupported or damaged subtitle instead of a generic unavailable action.
 - Fix a gap at the start of playback on Windows shared audio devices and let short sounds finish before pausing at the end (#353).
