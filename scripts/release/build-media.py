@@ -176,6 +176,21 @@ def prepare_mpv_track_switch(mpv):
         ]),
         # A paused clock must not subtract the discarded output's saved latency.
         (mpv / "audio/out/buffer.c", [
+            # Both WASAPI and CoreAudio pull a full device buffer. Pausing on
+            # the last read clips even a whole short sound after silent priming.
+            ("""    if (pos > 0)
+        p->end_time_ns = out_time_ns;
+
+    if (pos < samples && p->playing && !p->paused) {""",
+             """    if (pos > 0) {
+        // out_time_ns includes any silence that filled the callback buffer.
+        double padding = (samples - pos) / (double)ao->samplerate;
+        p->end_time_ns = out_time_ns - MP_TIME_S_TO_NS(padding);
+    }
+
+    // A short read ends the input, not the device's queued media. Subsequent
+    // empty callbacks keep the same deadline until the last sample plays.
+    if (pos < samples && p->playing && !p->paused && p->end_time_ns <= mp_time_ns()) {"""),
             ("    p->hw_paused = false;\n    p->end_time_ns = 0;",
              "    p->hw_paused = false;\n    p->prepause_state = (struct mp_pcm_state){0};\n    p->end_time_ns = 0;"),
             # Pull outputs either keep their samples (WASAPI) or reset
