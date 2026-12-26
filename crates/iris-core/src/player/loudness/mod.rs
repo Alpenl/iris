@@ -444,26 +444,18 @@ fn decode_linear_pcm(
     );
     let source = path.to_str().context("invalid path")?;
     let output = tempfile::NamedTempFile::new()?;
-    let output_path = output.path().to_str().context("invalid temp path")?;
-    let sr_str = sample_rate.to_string();
     let swr_opts = format!("filter_size={RESAMPLE_FILTER_SIZE},linear_interp=1");
 
     let mut player = Mpv::create()?;
     configure_headless_decoder(&mut player)?;
     for (key, value) in [
-        ("ao", "pcm"),
-        ("ao-pcm-waveheader", "no"),
-        ("ao-pcm-file", output_path),
-        ("audio-format", "s16"),
-        ("audio-channels", "mono"),
-        ("audio-samplerate", sr_str.as_str()),
         ("audio-swresample-o", swr_opts.as_str()),
         ("demuxer-max-bytes", "512KiB"),
         ("demuxer-readahead-secs", "1"),
     ] {
         player.set_option(key, value)?;
     }
-    player.initialize()?;
+    super::backend::initialize_pcm_output(&mut player, output.path(), sample_rate)?;
 
     let track_str = track.to_string();
     let entry = player.loadfile_with_options(source, "replace", &[("aid", track_str.as_str())])?;
@@ -481,7 +473,7 @@ fn decode_linear_pcm(
             output.as_file().metadata()?.len() <= max_bytes as u64,
             "unexpected loudness pcm size"
         );
-        match player.wait_event(EVENT_POLL_SECS) {
+        match super::backend::poll_pcm(&player, EVENT_POLL_SECS)? {
             Some(Event::FileLoaded) => {
                 ensure!(
                     player.get_property_string("aid")? == track_str,
@@ -776,6 +768,43 @@ mod tests {
         cancel.cancel();
         let mut stopped = LoudnessScan::new(key, 400.).unwrap();
         assert!(stopped.step(&cancel).is_err());
+    }
+
+    #[test]
+    fn pcm_track_survives_until_the_reader_handles_unload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("short.wav");
+        wav(&path, 1, |i| tone(i, 12_000));
+        let mut player = Mpv::create()?;
+        configure_headless_decoder(&mut player)?;
+        super::super::backend::initialize_pcm_output(
+            &mut player,
+            &dir.path().join("out.pcm"),
+            8_000,
+        )?;
+        player.loadfile_with_options(path.to_str().unwrap(), "replace", &[("aid", "1")])?;
+
+        // Model a reader delayed until decoding has finished, without a timing race.
+        let started = Instant::now();
+        let mut loaded = false;
+        while started.elapsed() < OPEN_TIMEOUT {
+            match player.wait_event(EVENT_POLL_SECS) {
+                Some(Event::FileLoaded) => loaded = true,
+                Some(Event::Hook { id, .. }) => {
+                    let track = player.get_property_string("aid");
+                    let duration = player.get_property_f64("duration");
+                    // SAFETY: This event came from this decoder and is continued once.
+                    unsafe { player.continue_hook(id)? };
+                    assert!(loaded);
+                    assert_eq!(track?, "1");
+                    assert!((duration? - 1.).abs() < 0.01);
+                    return Ok(());
+                }
+                Some(Event::EndFile { .. }) => bail!("PCM file unloaded before metadata was read"),
+                _ => {}
+            }
+        }
+        bail!("missing PCM unload hook")
     }
 
     #[test]
