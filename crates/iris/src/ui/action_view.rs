@@ -179,60 +179,58 @@ impl WindowShell {
             );
             return;
         };
-        let window_handle = self.window_handle;
-        let task = cx.spawn(async move |this, cx| {
-            // Execute `SetWindowPos` outside GPUI's `App`/`Window` borrow so synchronous
-            // `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks can run `Window::bounds_changed`.
-            let moved = apply_move();
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.chrome.display_move_task = None;
-                    if !moved {
-                        let loc = this.ui_locale();
-                        this.show_toast(
-                            loc.pick(
-                                "无法移动到目标显示器",
-                                "Could not move to the requested display",
-                            ),
-                            cx,
-                        );
-                        return;
+        // Execute `SetWindowPos` outside GPUI's `App`/`Window` borrow so synchronous
+        // `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks can run `Window::bounds_changed`.
+        let task = self.spawn_after_on_player_window(
+            cx,
+            async move { apply_move() },
+            move |this, moved, window, cx| {
+                this.chrome.display_move_task = None;
+                if !moved {
+                    let loc = this.ui_locale();
+                    this.show_toast(
+                        loc.pick(
+                            "无法移动到目标显示器",
+                            "Could not move to the requested display",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                match presenter_plan {
+                    super::presenter_control::PresenterThrowPlan::OpenControl {
+                        control_display,
+                        return_display,
+                    } => {
+                        this.chrome.presenter_origin_display = return_display;
+                        this.chrome.presenter_target_display_num = Some(target_num);
+                        // Moving a fullscreen window across displays leaves the pointer on
+                        // the previous monitor; reconcile hover chrome and open/refocus
+                        // the Presenter Control Window on the operator monitor.
+                        this.reconcile_pointer_inside_window(window, cx);
+                        this.sync_window_and_viewport(window, cx);
+                        cx.defer(move |cx| {
+                            WindowManager::open_presenter_control(
+                                wid,
+                                control_display,
+                                target_num,
+                                cx,
+                            );
+                        });
                     }
-                    match presenter_plan {
-                        super::presenter_control::PresenterThrowPlan::OpenControl {
-                            control_display,
-                            return_display,
-                        } => {
-                            this.chrome.presenter_origin_display = return_display;
-                            this.chrome.presenter_target_display_num = Some(target_num);
-                            // Moving a fullscreen window across displays leaves the pointer on
-                            // the previous monitor; reconcile hover chrome and open/refocus
-                            // the Presenter Control Window on the operator monitor.
-                            this.reconcile_pointer_inside_window(window, cx);
-                            this.sync_window_and_viewport(window, cx);
-                            cx.defer(move |cx| {
-                                WindowManager::open_presenter_control(
-                                    wid,
-                                    control_display,
-                                    target_num,
-                                    cx,
-                                );
-                            });
-                        }
-                        super::presenter_control::PresenterThrowPlan::CloseControl => {
-                            this.chrome.presenter_origin_display = None;
-                            this.chrome.presenter_target_display_num = None;
-                            cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
-                            // The console that sent this may be closing; keep the keyboard here.
-                            window.activate_window();
-                            this.reconcile_pointer_inside_window(window, cx);
-                            this.sync_window_and_viewport(window, cx);
-                        }
+                    super::presenter_control::PresenterThrowPlan::CloseControl => {
+                        this.chrome.presenter_origin_display = None;
+                        this.chrome.presenter_target_display_num = None;
+                        cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+                        // The console that sent this may be closing; keep the keyboard here.
+                        window.activate_window();
+                        this.reconcile_pointer_inside_window(window, cx);
+                        this.sync_window_and_viewport(window, cx);
                     }
-                    this.notify_ui(cx);
-                });
-            });
-        });
+                }
+                this.notify_ui(cx);
+            },
+        );
         self.chrome.display_move_task = Some(task);
     }
 
@@ -287,23 +285,20 @@ impl WindowShell {
             return false;
         };
         cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
-        let task = cx.spawn(async move |this, cx| {
-            let moved = apply_move();
-            let _ = window_handle.update(cx, |_, window, app| {
+        let task = self.spawn_after_on_player_window(
+            cx,
+            async move { apply_move() },
+            move |this, moved, window, cx| {
+                this.chrome.display_move_task = None;
                 if moved {
                     window.activate_window();
-                    app.activate(true);
+                    cx.activate(true);
+                    this.record_windowed_display(window, cx);
+                    this.sync_window_and_viewport(window, cx);
+                    this.notify_ui(cx);
                 }
-                let _ = this.update(app, |this, cx| {
-                    this.chrome.display_move_task = None;
-                    if moved {
-                        this.record_windowed_display(window, cx);
-                        this.sync_window_and_viewport(window, cx);
-                        this.notify_ui(cx);
-                    }
-                });
-            });
-        });
+            },
+        );
         self.chrome.display_move_task = Some(task);
         true
     }

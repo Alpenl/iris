@@ -623,16 +623,16 @@ impl WindowShell {
                 flags.dirty = true;
             }
             PluginSideEffect::TakeScreenshot { allow_clipboard } => {
-                if let Some(w) = window.as_deref_mut() {
-                    self.capture_screenshot(allow_clipboard, w, cx);
-                    flags.dirty = true;
-                }
+                self.on_player_window(window.as_deref_mut(), cx, move |this, w, cx| {
+                    this.capture_screenshot(allow_clipboard, w, cx);
+                });
+                flags.dirty = true;
             }
             PluginSideEffect::ToggleFullscreen => {
-                if let Some(w) = window.as_deref_mut() {
-                    self.toggle_fullscreen(&ToggleFullscreen, w, cx);
-                    flags.dirty = true;
-                }
+                self.on_player_window(window.as_deref_mut(), cx, |this, w, cx| {
+                    this.toggle_fullscreen(&ToggleFullscreen, w, cx);
+                });
+                flags.dirty = true;
             }
             PluginSideEffect::OpenExternalUrl(url) => {
                 cx.open_url(&url);
@@ -1474,7 +1474,7 @@ impl WindowShell {
     /// surfacing at most one fault notice without blocking the window.
     pub(in crate::ui) fn reconcile_custom_workbench_ui(
         &mut self,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         let exit = self.app.reconcile_custom_workbench();
@@ -1505,12 +1505,13 @@ impl WindowShell {
             .and_then(|e| e.fault_notice)
             .or_else(|| self.app.last_workbench_fault_notice().map(str::to_owned));
 
-        self.teardown_custom_workbench_ui(false, restore_size, window.as_deref_mut(), cx);
+        let mut player_window = window.filter(|w| self.is_player_window(w));
+        self.teardown_custom_workbench_ui(false, restore_size, player_window.as_deref_mut(), cx);
         if let Some(notice) = fault_notice {
             self.app.clear_workbench_fault_notice();
             self.show_error_toast(notice, cx);
         }
-        if let Some(w) = window {
+        if let Some(w) = player_window {
             self.reconcile_input_focus(w, cx);
         } else {
             self.chrome.pending_focus_reconcile = true;

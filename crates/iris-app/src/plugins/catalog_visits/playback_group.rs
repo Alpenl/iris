@@ -1,5 +1,6 @@
 //! Finite source playback is a private browse view. Its request IDs fence late
 //! replies independently of tab changes and its summaries outlive raw pages.
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use iris_api::v2::{
@@ -12,7 +13,7 @@ use super::{
     CatalogEntryKey, PluginBatchOutcome, PluginController, PluginSideEffect, SOURCE_TIMEOUT,
 };
 use crate::plugins::PlaybackOrigin;
-use crate::plugins::ports::{PluginContext, SessionPort};
+use crate::plugins::ports::{PluginContext, PluginPlaybackMutation, SessionPort};
 
 const GROUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PAGES: usize = 256;
@@ -44,12 +45,15 @@ pub(crate) struct PendingPlaybackGroup {
     context: Id,
     view: Id,
     pub(in crate::plugins) request: Id,
+    pub(in crate::plugins) requested_cursor: Option<String>,
+    seen_cursors: BTreeSet<String>,
+    seen_ids: HashSet<String>,
     deadline: Instant,
     page_deadline: Instant,
     pages: usize,
     stagnant: usize,
-    index: Option<usize>,
-    entries: Vec<PlaylistEntry>,
+    pub(in crate::plugins) index: Option<usize>,
+    pub(in crate::plugins) entries: Vec<PlaylistEntry>,
     budget: Option<PlaylistBudget>,
 }
 
@@ -69,7 +73,7 @@ impl PendingPlaybackGroup {
         out
     }
 
-    fn append(
+    pub(in crate::plugins) fn append(
         &mut self,
         binding: &Binding,
         accepted: &AcceptedPage,
@@ -96,6 +100,17 @@ impl PendingPlaybackGroup {
         if page.next_page.is_some() && self.revision.is_none() {
             return Err(ErrorCode::Unsupported);
         }
+        if let Some(req_cursor) = self.requested_cursor.as_deref() {
+            if page.next_page.as_deref() == Some(req_cursor) {
+                return Err(ErrorCode::BadState);
+            }
+            self.seen_cursors.insert(req_cursor.to_owned());
+        }
+        if let Some(next) = page.next_page.as_deref()
+            && self.seen_cursors.contains(next)
+        {
+            return Err(ErrorCode::BadState);
+        }
         self.pages += 1;
         if self.pages >= MAX_PAGES && page.next_page.is_some() {
             return Err(ErrorCode::QuotaExceeded);
@@ -103,11 +118,16 @@ impl PendingPlaybackGroup {
 
         let mut batch = Vec::new();
         for row in &page.entries {
-            if row.id == self.selected.entry_id {
-                if self.index.is_some()
-                    || !row.is_playable()
-                    || row.playback_id() != self.playback_id
+            if !self.seen_ids.insert(row.id.clone()) {
+                if row.id == self.selected.entry_id
+                    && (!row.is_playable() || row.playback_id() != self.playback_id)
                 {
+                    return Err(ErrorCode::StaleHandle);
+                }
+                continue;
+            }
+            if row.id == self.selected.entry_id {
+                if !row.is_playable() || row.playback_id() != self.playback_id {
                     return Err(ErrorCode::StaleHandle);
                 }
                 self.index = Some(self.entries.len() + batch.len());
@@ -179,24 +199,60 @@ impl PluginController {
             .or_else(|| self.resolving_group().map(|group| group.entries.len()))
     }
 
-    pub fn cancel_playback_group(&mut self) -> bool {
+    /// Cancels only pre-open group pagination (`pending_group`) or pre-open group stream
+    /// resolution (`browse.pending_resolve`), leaving an already-admitted opening stream
+    /// untouched for callers without `SessionPort` access.
+    pub(crate) fn cancel_pre_open_playback_group(&mut self) -> bool {
         if let Some(group) = self.pending_group.take() {
             let _ = self.window.close_view(&group.plugin_id, group.view);
             return true;
         }
-        if self.resolving_group().is_none() {
-            return false;
-        }
-        if let Some(request) = self.browse.cancel_resolve() {
+        if self
+            .browse
+            .pending_resolve
+            .as_ref()
+            .is_some_and(|req| matches!(req.intent.origin, PlaybackOrigin::Group(_)))
+            && let Some(request) = self.browse.cancel_resolve()
+        {
             let _ = self
                 .window
                 .cancel_request(&request.plugin_id, request.req_id);
-        } else {
-            self.stream.opening = None;
-            self.window.clear_active_stream();
-            self.stream.stream_plugin = None;
+            return true;
         }
-        true
+        false
+    }
+
+    /// Cancels any pending, resolving, or unconfirmed opening `PlaybackGroup`, releasing
+    /// the scoped stream and stopping `player` whenever an already-admitted opening stream
+    /// is aborted so mpv never plays an orphaned ghost stream.
+    ///
+    /// Returns `(cancelled, stopped_opening_stream)`.
+    pub(crate) fn cancel_playback_group_with_player<P: SessionPort>(
+        &mut self,
+        player: &mut P,
+    ) -> (bool, bool) {
+        if self.cancel_pre_open_playback_group() {
+            return (true, false);
+        }
+        if !self
+            .stream
+            .opening
+            .as_ref()
+            .is_some_and(|o| matches!(o.request.intent.origin, PlaybackOrigin::Group(_)))
+        {
+            return (false, false);
+        }
+        self.stream.opening = None;
+        self.release_scoped_player(player);
+        let _ = player.stop();
+        self.window.clear_active_stream();
+        self.stream.scoped_released = false;
+        self.stream.stream_plugin = None;
+        (true, true)
+    }
+
+    pub fn cancel_playback_group<P: SessionPort>(&mut self, player: &mut P) -> bool {
+        self.cancel_playback_group_with_player(player).0
     }
 
     pub(super) fn playback_group_error(&self, message: &str) -> PluginBatchOutcome {
@@ -233,15 +289,24 @@ impl PluginController {
                 .any(|(pid, _, source)| *pid == plugin && source.id == key.source_id)
     }
 
-    pub(in crate::plugins) fn reconcile_playback_group(
+    pub(in crate::plugins) fn reconcile_playback_group<P: SessionPort>(
         &mut self,
+        player: &mut P,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
         if let Some(group) = self.resolving_group()
             && !self.group_provider_live(&group.plugin_id, &group.selected, group.provider_digest)
         {
-            self.cancel_playback_group();
-            return Some(self.group_failure(ErrorCode::StaleHandle));
+            let (_, stopped_opening) = self.cancel_playback_group_with_player(player);
+            let mut out = self.group_failure(ErrorCode::StaleHandle);
+            if stopped_opening {
+                out.domain.playback_changed = true;
+                out.playback_mutation = Some(PluginPlaybackMutation::Stopped);
+                out.effects.push(PluginSideEffect::PlaybackStopped);
+            } else {
+                out.effects.push(PluginSideEffect::MediaLoadCancelled);
+            }
+            return Some(out);
         }
         let group = self.pending_group.as_ref()?;
         let code = if now >= group.page_deadline {
@@ -253,18 +318,19 @@ impl PluginController {
         } else {
             return None;
         };
-        self.cancel_playback_group();
+        self.cancel_pre_open_playback_group();
         Some(self.group_failure(code))
     }
 
-    pub fn begin_playback_group(
+    pub fn begin_playback_group<P: SessionPort>(
         &mut self,
+        player: &mut P,
         visit_id: u64,
         key: &CatalogEntryKey,
         start: Option<PlaybackStart>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.cancel_playback_group();
+        let _ = self.cancel_playback_group_with_player(player);
         match self.open_playback_group(visit_id, key, start, now) {
             Ok(group) => {
                 self.stream.retry = None;
@@ -300,9 +366,8 @@ impl PluginController {
             return Err(ErrorCode::Unsupported);
         }
         let playback_id = visit
-            .entries
-            .iter()
-            .find(|row| &row.key == key && row.entry.is_playable())
+            .find_entry(key)
+            .filter(|row| row.entry.is_playable())
             .ok_or(ErrorCode::StaleHandle)?
             .entry
             .playback_id()
@@ -323,6 +388,9 @@ impl PluginController {
             context: self.window.generation().context,
             view,
             request,
+            requested_cursor: None,
+            seen_cursors: BTreeSet::new(),
+            seen_ids: HashSet::new(),
             deadline: now + GROUP_TIMEOUT,
             page_deadline: now + SOURCE_TIMEOUT.min(GROUP_TIMEOUT),
             pages: 0,
@@ -355,6 +423,7 @@ impl PluginController {
         });
         if let Ok(Some(next)) = result {
             group.request = next;
+            group.requested_cursor = page.page.next_page.clone();
             group.page_deadline = group.deadline.min(now + SOURCE_TIMEOUT);
             let out = group.schedule(now);
             self.pending_group = Some(group);

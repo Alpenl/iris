@@ -91,8 +91,8 @@ impl Entry {
         }
         Ok(OfficialPin {
             version: self.version.clone(),
-            archive: hex(&self.sha256)?,
-            content: hex(&self.content_sha256)?,
+            archive: crate::decode_sha256_hex(&self.sha256)?,
+            content: crate::decode_sha256_hex(&self.content_sha256)?,
         })
     }
 }
@@ -353,21 +353,5 @@ impl Bootstrap {
         Ok(Ensured::Ready(Box::new(installed), meta))
     }
 }
-fn hex(value: &str) -> Result<[u8; 32], ErrorCode> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    let mut out = [0; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16)
-            .map_err(|_| ErrorCode::InvalidArgument)?;
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests;

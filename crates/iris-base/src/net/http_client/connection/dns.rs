@@ -3,11 +3,10 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::rt::{ThreadRole, budget, spawn_thread};
 
@@ -72,14 +71,6 @@ impl Lookup {
     }
 }
 
-struct DnsThreadGuard;
-static ACTIVE_DNS_THREADS: AtomicUsize = AtomicUsize::new(0);
-impl Drop for DnsThreadGuard {
-    fn drop(&mut self) {
-        ACTIVE_DNS_THREADS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 struct LookupWaiter(Arc<Lookup>);
 impl Drop for LookupWaiter {
     fn drop(&mut self) {
@@ -102,7 +93,6 @@ pub(super) fn resolve_system(
     // Share one active lookup per host, and prune abandoned stalled lookups so
     // hung OS getaddrinfo calls cannot wedge the 16-slot active cap.
     const MAX_ACTIVE_LOOKUPS: usize = budget::SYSTEM_DNS_ACTIVE_LOOKUPS;
-    const MAX_DNS_THREADS: usize = budget::SYSTEM_DNS_WORKERS_GLOBAL;
     static LOOKUPS: Mutex<BTreeMap<String, Arc<Lookup>>> = Mutex::new(BTreeMap::new());
 
     let end = Instant::now() + remaining_timeout(cancel, deadline, CONNECT_TIMEOUT)?;
@@ -119,26 +109,10 @@ pub(super) fn resolve_system(
             existing
         } else {
             pending.remove(&key);
-            spawn_dns_lookup(
-                &mut pending,
-                key,
-                end,
-                scope,
-                MAX_ACTIVE_LOOKUPS,
-                MAX_DNS_THREADS,
-                &LOOKUPS,
-            )?
+            spawn_dns_lookup(&mut pending, key, end, scope, MAX_ACTIVE_LOOKUPS, &LOOKUPS)?
         }
     } else {
-        spawn_dns_lookup(
-            &mut pending,
-            key,
-            end,
-            scope,
-            MAX_ACTIVE_LOOKUPS,
-            MAX_DNS_THREADS,
-            &LOOKUPS,
-        )?
+        spawn_dns_lookup(&mut pending, key, end, scope, MAX_ACTIVE_LOOKUPS, &LOOKUPS)?
     };
     drop(pending);
 
@@ -172,18 +146,11 @@ fn spawn_dns_lookup(
     end: Instant,
     scope: &NetworkScope,
     max_active: usize,
-    max_threads: usize,
     lookups: &'static Mutex<BTreeMap<String, Arc<Lookup>>>,
 ) -> Result<Arc<Lookup>> {
     if pending.len() >= max_active {
         bail!("system DNS lookup limit reached");
     }
-    ACTIVE_DNS_THREADS
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < max_threads).then_some(n + 1)
-        })
-        .map_err(|_| anyhow!("system DNS worker thread limit reached"))?;
-    let thread_guard = DnsThreadGuard;
     let dns_reservation = scope.policy.as_ref().map(|p| p.reserve_dns()).transpose()?;
     let lookup = Arc::new(Lookup {
         state: Mutex::new(LookupState {
@@ -197,7 +164,6 @@ fn spawn_dns_lookup(
     let worker = lookup.clone();
     let pending_key = hostname.clone();
     spawn_thread(ThreadRole::SystemDnsWorker, move || {
-        let _thread_guard = thread_guard;
         let _dns_reservation = dns_reservation;
         let result = LookupResult::new((hostname.as_str(), 0).to_socket_addrs());
         {

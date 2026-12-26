@@ -96,6 +96,32 @@ impl WindowShell {
         if self.overlays.dialog.is_some() || !self.can_open_host_modal() {
             return;
         }
+        if self.is_settings_window(window) {
+            self.open_builtin_dialog_on_window(dialog, true, window, cx);
+            return;
+        }
+        let from_companion = !self.is_player_window(window);
+        if from_companion && self.text_inputs.form_belongs_here(window) {
+            self.text_inputs.clear_active_form();
+        }
+        self.on_player_window(Some(window), cx, move |this, player_win, cx| {
+            if this.overlays.dialog.is_some() || !this.can_open_host_modal() {
+                return;
+            }
+            if from_companion {
+                player_win.activate_window();
+            }
+            this.open_builtin_dialog_on_window(dialog, false, player_win, cx);
+        });
+    }
+
+    fn open_builtin_dialog_on_window(
+        &mut self,
+        dialog: BuiltinDialog,
+        in_settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_inline_plugin_form(Some(window), cx);
         self.begin_overlay_focus(window, cx);
         let initial_field = match &dialog {
@@ -152,7 +178,7 @@ impl WindowShell {
                 Some(dialog_keys::PRESET_NAME)
             }
         };
-        if self.is_settings_window(window) {
+        if in_settings {
             self.overlays
                 .open_dialog_over_settings_with_inputs(dialog, &mut self.text_inputs);
         } else {
@@ -501,12 +527,7 @@ impl WindowShell {
                         );
                     }
                     Err(_) => {
-                        let msg = if self.app.workbench().is_presets_write_blocked() {
-                            p_str::write_blocked_error(loc)
-                        } else {
-                            p_str::save_preset_failed_error(loc)
-                        };
-                        self.overlays.dialog_error = Some(msg.into());
+                        self.overlays.dialog_error = Some(self.preset_save_error_message().into());
                         self.notify_ui(cx);
                     }
                 }
@@ -611,12 +632,7 @@ impl WindowShell {
                         self.notify_ui(cx);
                     }
                     Err(_) => {
-                        let msg = if self.app.workbench().is_presets_write_blocked() {
-                            p_str::write_blocked_error(loc)
-                        } else {
-                            p_str::save_preset_failed_error(loc)
-                        };
-                        self.overlays.dialog_error = Some(msg.into());
+                        self.overlays.dialog_error = Some(self.preset_save_error_message().into());
                         self.notify_ui(cx);
                     }
                 }
@@ -1247,7 +1263,12 @@ pub(super) fn render_builtin_dialog(
     let dialog_error = m.overlays.dialog_error.clone();
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
-    let scrim_top = f32::from(m.modal_scrim_top(t));
+    let scrim_top_px = if m.overlays.dialog_in_settings {
+        px(0.)
+    } else {
+        m.modal_scrim_top(t)
+    };
+    let scrim_top = f32::from(scrim_top_px);
     let scale = t.ui_scale.max(1.0);
     let modal_w = (f32::from(vp.width) - 32.).clamp(0., (460. * scale).round());
     let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., (520. * scale).round());
@@ -1352,6 +1373,7 @@ pub(super) fn render_builtin_dialog(
         ModalShellSpec::dialog(
             "builtin-dialog",
             title,
+            scrim_top_px,
             modal_w,
             max_h,
             cancel_label,

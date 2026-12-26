@@ -1451,6 +1451,7 @@ impl Worker {
                     status: None,
                     response_body: None,
                     error_code: Some(ErrorCode::Internal),
+                    _memory: None,
                 });
                 let mut gate = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
                 gate.completed.push_back(super::jobs::Completed {
@@ -1472,6 +1473,9 @@ impl Worker {
             self.send_transfer_error(window, plugin, request_id, transfer_id, code);
             return Ok(());
         }
+        self.shared
+            .subtitle_transfers
+            .clear_dispatched_source_text(request_id, transfer_id);
         self.jobs += 1;
         if let Some(state) = self.plugins.get_mut(plugin) {
             state.windows.in_flight_transfers = state.windows.in_flight_transfers.saturating_add(1);

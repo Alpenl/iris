@@ -6,11 +6,12 @@ use std::io::{self, IoSlice, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mio::{Interest, Registry, Token};
 
 use crate::net::http_client::HttpCancel;
+use crate::rt::Deadline;
 
 struct WritableSignal {
     epoch: AtomicU64,
@@ -372,14 +373,13 @@ pub fn read_request(
     max_bytes: usize,
 ) -> io::Result<Vec<u8>> {
     socket.set_nonblocking(false)?;
-    let deadline = Instant::now() + timeout;
+    let deadline = Deadline::after(timeout);
     let mut raw = Vec::with_capacity(2048);
     let mut buf = [0u8; 2048];
     loop {
         let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "relay request timeout"))?;
+            .remaining_capped(Duration::from_secs(60))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay request timeout"))?;
         socket.set_read_timeout(Some(left))?;
         let n = match socket.read(&mut buf) {
             Ok(n) => n,
@@ -431,53 +431,32 @@ const MAX_NONBLOCKING_WRITE: usize = 256 * 1024;
 /// and aborting promptly if `cancel` fires.
 pub fn write_all_cancellable(
     socket: &mut TcpStream,
-    mut bytes: &[u8],
+    bytes: &[u8],
     watch: &mut ClientWatch,
     cancel: &HttpCancel,
 ) -> io::Result<()> {
-    while !bytes.is_empty() {
-        if cancel.is_cancelled() {
-            watch.disarm_writable();
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "relay cancelled",
-            ));
-        }
-        let epoch = watch.writable_gen();
-        let step = &bytes[..bytes.len().min(MAX_NONBLOCKING_WRITE)];
-        match socket.write(step) {
-            Ok(0) => {
-                watch.disarm_writable();
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "relay write zero"));
-            }
-            Ok(n) => bytes = &bytes[n..],
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if let Err(wait_err) = watch.wait_writable(epoch, cancel) {
-                    watch.disarm_writable();
-                    return Err(wait_err);
-                }
-            }
-            Err(err) => {
-                watch.disarm_writable();
-                return Err(err);
-            }
-        }
-    }
-    watch.disarm_writable();
-    Ok(())
+    write_all_inner(socket, bytes, watch, cancel, None)
 }
 
 /// Writes pre-body bytes (`headers` / status responses) to a nonblocking loopback
 /// socket within `timeout`, failing closed with `TimedOut` if the client stalls.
 pub fn write_all_bounded(
     socket: &mut TcpStream,
-    mut bytes: &[u8],
+    bytes: &[u8],
     watch: &mut ClientWatch,
     cancel: &HttpCancel,
     timeout: Duration,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + timeout;
+    write_all_inner(socket, bytes, watch, cancel, Some(Deadline::after(timeout)))
+}
+
+fn write_all_inner(
+    socket: &mut TcpStream,
+    mut bytes: &[u8],
+    watch: &mut ClientWatch,
+    cancel: &HttpCancel,
+    deadline: Option<Deadline>,
+) -> io::Result<()> {
     while !bytes.is_empty() {
         if cancel.is_cancelled() {
             watch.disarm_writable();
@@ -486,7 +465,7 @@ pub fn write_all_bounded(
                 "relay cancelled",
             ));
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(Deadline::is_expired) {
             watch.disarm_writable();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -503,16 +482,20 @@ pub fn write_all_bounded(
             Ok(n) => bytes = &bytes[n..],
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                    watch.disarm_writable();
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "relay pre-body write timeout",
-                    ));
+                let wait_dur = match deadline {
+                    Some(d) => match d.remaining_capped(Duration::from_millis(100)) {
+                        Ok(left) => left,
+                        Err(_) => {
+                            watch.disarm_writable();
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "relay pre-body write timeout",
+                            ));
+                        }
+                    },
+                    None => Duration::from_millis(100),
                 };
-                if let Err(wait_err) =
-                    watch.wait_writable_for(epoch, cancel, left.min(Duration::from_millis(100)))
-                {
+                if let Err(wait_err) = watch.wait_writable_for(epoch, cancel, wait_dur) {
                     watch.disarm_writable();
                     return Err(wait_err);
                 }
@@ -624,15 +607,12 @@ pub fn write_chunk_cancellable(
 }
 
 /// Returns `true` when `bytes` begins like an HLS (`#EXTM3U`) or XML/DASH (`<...`) manifest.
-pub fn is_adaptive_manifest(mut bytes: &[u8]) -> bool {
-    while let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-        bytes = rest;
+pub fn is_adaptive_manifest(bytes: &[u8]) -> bool {
+    if super::hls::has_hls_magic(bytes) {
+        return true;
     }
-    let trimmed = bytes.trim_ascii_start();
-    trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"#EXTM3U"))
-        || trimmed == b"<"
+    let trimmed = super::hls::strip_utf8_boms(bytes).trim_ascii_start();
+    trimmed == b"<"
         || (trimmed.len() >= 2
             && trimmed[0] == b'<'
             && matches!(trimmed[1], b'?' | b'!' | b'a'..=b'z' | b'A'..=b'Z' | b'/'))
@@ -640,17 +620,9 @@ pub fn is_adaptive_manifest(mut bytes: &[u8]) -> bool {
 
 /// Returns `true` while `bytes` is still too short to decide whether it begins with
 /// an adaptive manifest header.
-pub fn is_adaptive_prefix_undecided(mut bytes: &[u8]) -> bool {
-    while let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-        bytes = rest;
-    }
-    if bytes.is_empty() || bytes == b"\xef" || bytes == b"\xef\xbb" {
-        return true;
-    }
-    let trimmed = bytes.trim_ascii_start();
-    trimmed.is_empty()
-        || (trimmed.len() < 7 && b"#EXTM3U"[..trimmed.len()].eq_ignore_ascii_case(trimmed))
-        || (trimmed.len() < 2 && trimmed[0] == b'<')
+pub fn is_adaptive_prefix_undecided(bytes: &[u8]) -> bool {
+    super::hls::is_hls_prefix_undecided(bytes)
+        || super::hls::strip_utf8_boms(bytes).trim_ascii_start() == b"<"
 }
 
 #[cfg(test)]
@@ -845,17 +817,44 @@ mod tests {
 
     #[test]
     fn read_request_zero_timeout_returns_timed_out_not_invalid_input() {
-        use super::read_request;
-        use std::io::ErrorKind;
+        use super::{ClientHub, enter_nonblocking_body, read_request, write_all_bounded};
+        use crate::net::http_client::HttpCancel;
+        use std::io::{ErrorKind, Read, Write};
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        use std::sync::Arc;
         use std::time::Duration;
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let _client = TcpStream::connect(addr).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
         let (mut server, _) = listener.accept().unwrap();
 
         let err = read_request(&mut server, Duration::ZERO, 4096).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
+
+        // `Duration::MAX` must saturate cleanly without panicking in both `read_request`
+        // and `write_all_bounded`.
+        client
+            .write_all(b"GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let req = read_request(&mut server, Duration::MAX, 4096).unwrap();
+        assert!(req.starts_with(b"GET /ok HTTP/1.1\r\n"));
+
+        enter_nonblocking_body(&mut server).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let hub = Arc::new(ClientHub::new(poll.registry().try_clone().unwrap(), 2));
+        let cancel = HttpCancel::default();
+        let mut watch = hub.watch(&server, cancel.clone()).unwrap();
+        write_all_bounded(
+            &mut server,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            &mut watch,
+            &cancel,
+            Duration::MAX,
+        )
+        .unwrap();
+        let mut reply = [0u8; 64];
+        let n = client.read(&mut reply).unwrap();
+        assert!(reply[..n].starts_with(b"HTTP/1.1 200 OK\r\n"));
     }
 }

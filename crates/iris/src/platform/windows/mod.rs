@@ -19,7 +19,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::ClientToScreen,
-    System::Com::CoUninitialize,
+    System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
     UI::WindowsAndMessaging::GetClientRect,
 };
 
@@ -74,6 +74,18 @@ pub(super) fn hwnd(window: &gpui::Window) -> Option<HWND> {
 
 pub(super) struct ComScope(pub(super) bool);
 
+impl ComScope {
+    pub(super) fn enter() -> Option<Self> {
+        // SAFETY: Balanced by `ComScope::drop` strictly when `CoInitializeEx` returns `S_OK`/`S_FALSE`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        match crate::platform::classify_com_init_hr(hr.0) {
+            crate::platform::ComInitAction::ProceedAndUninit => Some(Self(true)),
+            crate::platform::ComInitAction::ProceedWithoutUninit => Some(Self(false)),
+            crate::platform::ComInitAction::Abort => None,
+        }
+    }
+}
+
 impl Drop for ComScope {
     fn drop(&mut self) {
         if self.0 {
@@ -81,6 +93,16 @@ impl Drop for ComScope {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+pub(super) fn encode_wide_path(path: &std::path::Path) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    Some(wide)
 }
 
 /// GPUI's viewport uses the client area. `GetWindowRect` also includes invisible

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use iris_mpv::Mpv;
 
+use super::model::{MAX_EXTERNAL_TRACK_URL_BYTES, has_forbidden_external_track_url_char};
 use super::{Chapter, CommandReceipts, Session};
 
 /// Externally managed subtitle/audio attachment bound to a host playback session.
@@ -75,10 +76,8 @@ fn parse_native_tracks(mpv: &Mpv) -> Vec<(String, bool, i64)> {
         .filter_map(|v| {
             let url = v["external-filename"].as_str()?.to_owned();
             if url.is_empty()
-                || url.len() > 4 * 1024
-                || url
-                    .chars()
-                    .any(|ch| ch == '\0' || crate::text::is_bidi_format(ch))
+                || url.len() > MAX_EXTERNAL_TRACK_URL_BYTES
+                || has_forbidden_external_track_url_char(&url)
             {
                 return None;
             }
@@ -135,8 +134,8 @@ fn validate_external_track(track: &dyn ExternalTrack) -> Result<()> {
     }
     ensure!(
         !track.url().is_empty()
-            && track.url().len() <= 16 * 1024
-            && !track.url().chars().any(is_forbidden_track_char),
+            && track.url().len() <= MAX_EXTERNAL_TRACK_URL_BYTES
+            && !has_forbidden_external_track_url_char(track.url()),
         "invalid attachment URL"
     );
     Ok(())
@@ -814,6 +813,54 @@ mod tests {
         }
 
         assert!(super::validate_external_track(&UnsafeTrack).is_err());
+
+        // Multiline `memory://` subtitle URLs with newlines/tabs and 4–16 KiB signed HTTP URLs
+        // are accepted, while NUL / terminal ESC in `memory://` and >16 KiB URLs are rejected.
+        let ok_memory = StubTrack {
+            owner: "plug",
+            id: "mem",
+            url: "memory://WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nLine\t1\r\n",
+        };
+        assert!(super::validate_external_track(&ok_memory).is_ok());
+
+        let bad_esc_memory = StubTrack {
+            owner: "plug",
+            id: "mem-esc",
+            url: "memory://WEBVTT\n\x1b[31mbad",
+        };
+        assert!(super::validate_external_track(&bad_esc_memory).is_err());
+
+        let long_signed = format!("http://127.0.0.1:9000/sub.vtt?sig={}", "a".repeat(8 * 1024));
+        struct OwnedTrack(String);
+        impl super::ExternalTrack for OwnedTrack {
+            fn owner(&self) -> &str {
+                "plug"
+            }
+            fn id(&self) -> &str {
+                "long"
+            }
+            fn label(&self) -> &str {
+                "Signed"
+            }
+            fn lang(&self) -> Option<&str> {
+                Some("en")
+            }
+            fn is_audio(&self) -> bool {
+                false
+            }
+            fn url(&self) -> &str {
+                &self.0
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+        assert!(super::validate_external_track(&OwnedTrack(long_signed)).is_ok());
+        let too_long = format!(
+            "http://127.0.0.1:9000/sub.vtt?sig={}",
+            "a".repeat(16 * 1024)
+        );
+        assert!(super::validate_external_track(&OwnedTrack(too_long)).is_err());
     }
 
     impl super::ExternalTrack for StubTrack {

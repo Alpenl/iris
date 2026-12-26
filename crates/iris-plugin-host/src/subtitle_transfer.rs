@@ -17,11 +17,12 @@
 use crate::{
     diagnostics::{DiagnosticSource, DiagnosticsStore},
     instance::{Blob, next_id},
-    ledger::{Ledger, Resource},
+    ledger::{Ledger, Reservation, Resource},
     url_resolver::{
-        canonicalize_subtitle_transfer_spec, has_forbidden_encoded_path_chars,
+        canonicalize_subtitle_transfer_spec, has_forbidden_encoded_path_chars, http_wire_bytes,
         is_non_public_transfer_host, normalize_subtitle_transfer_url, validate_headers,
     },
+    validation::is_valid_lang_tag,
 };
 use iris_api::v2::{
     Capability, ErrorCode, Generation, HostEvent, Id, SubtitleTransferMode, SubtitleTransferSpec,
@@ -195,24 +196,30 @@ pub(crate) struct PreparedSubtitleTransfer {
     pub cancel: HttpCancel,
     pub ledger: Ledger,
     pub owner: String,
+    pub _memory: Reservation,
     #[cfg(test)]
     pub test_loopback_port: Option<u16>,
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct ExecutedSubtitleTransfer {
     pub request_id: Id,
     pub transfer_id: Id,
     pub status: Option<u16>,
     pub response_body: Option<Vec<u8>>,
     pub error_code: Option<ErrorCode>,
+    pub _memory: Option<Reservation>,
+}
+
+struct HostedSourceText {
+    text: Arc<str>,
+    _memory: Reservation,
 }
 
 struct GrantEntry {
     grant: SubtitleTransferGrant,
     media_id: Id,
     max_payload_bytes: usize,
-    source_text: Option<Arc<str>>,
+    source_text: Option<HostedSourceText>,
     cancel: HttpCancel,
     ledger: Ledger,
 }
@@ -340,7 +347,7 @@ impl SubtitleTransferRegistry {
 
         let grant_id = Id(next_id()?);
         let request_id = Id(next_id()?);
-        let (source_blob_id, transfer_ref, attachment) = match spec.mode {
+        let (source_blob_id, transfer_ref, attachment, hosted_source) = match spec.mode {
             SubtitleTransferMode::LocalOnly => {
                 let blob_id = Id(next_id()?);
                 let blob = Arc::new(Blob::new(
@@ -348,12 +355,23 @@ impl SubtitleTransferRegistry {
                     &installation_id,
                     params.source_text.as_bytes().to_vec(),
                 )?);
-                (blob_id, None, Some((blob_id, blob)))
+                (blob_id, None, Some((blob_id, blob)), None)
             }
             SubtitleTransferMode::HostMediated => {
-                // Plaintext NEVER enters Wasm memory; pass an opaque transfer reference.
+                // Plaintext NEVER enters Wasm memory; pass an opaque transfer reference
+                // and account the retained host buffer against the plugin's Ledger quota.
                 let opaque_ref = Id(next_id()?);
-                (opaque_ref, Some(opaque_ref), None)
+                let mem = ledger
+                    .reserve(
+                        &installation_id,
+                        &[(Resource::HostBytes, (params.source_text.len() + 256) as u64)],
+                    )
+                    .map_err(|code| reject(code, "subtitle_transfer_host_bytes_quota"))?;
+                let hosted = HostedSourceText {
+                    text: Arc::from(params.source_text),
+                    _memory: mem,
+                };
+                (opaque_ref, Some(opaque_ref), None, Some(hosted))
             }
         };
 
@@ -389,17 +407,13 @@ impl SubtitleTransferRegistry {
                     "subtitle_transfer_active_grant_limit",
                 ));
             }
-            let source_text = match spec.mode {
-                SubtitleTransferMode::HostMediated => Some(Arc::from(params.source_text)),
-                SubtitleTransferMode::LocalOnly => None,
-            };
             inner.grants.insert(
                 request_id,
                 GrantEntry {
                     grant: grant.clone(),
                     media_id: params.media_id,
                     max_payload_bytes,
-                    source_text,
+                    source_text: hosted_source,
                     cancel: HttpCancel::default(),
                     ledger: ledger.clone(),
                 },
@@ -499,7 +513,7 @@ impl SubtitleTransferRegistry {
         let effective_content_type = resolve_content_type(content_type, headers)
             .map_err(|code| reject(code, "subtitle_transfer_invalid_content_type"))?;
 
-        let Some(source_text) = entry.source_text.as_deref() else {
+        let Some(source_text) = entry.source_text.as_ref().map(|s| s.text.as_ref()) else {
             return Err(reject(ErrorCode::Denied, "subtitle_transfer_replay_denied"));
         };
         let body = render_transfer_body(
@@ -521,6 +535,19 @@ impl SubtitleTransferRegistry {
         validate_headers(&merged_headers)
             .map_err(|code| reject(code, "subtitle_transfer_invalid_headers"))?;
 
+        let header_bytes: usize = merged_headers
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(16))
+            .sum();
+        let plan_bytes = body.len().saturating_add(header_bytes).saturating_add(512) as u64;
+        let plan_memory = entry
+            .ledger
+            .reserve(
+                &entry.grant.installation_id,
+                &[(Resource::HostBytes, plan_bytes)],
+            )
+            .map_err(|code| reject(code, "subtitle_transfer_host_bytes_quota"))?;
+
         // Single-use lock-in before releasing mutex and starting network I/O.
         let cancel = entry.cancel.child().map_err(|_| ErrorCode::Cancelled)?;
         entry.grant.state = SubtitleTransferGrantState::TransferExecuted;
@@ -540,9 +567,22 @@ impl SubtitleTransferRegistry {
             cancel,
             ledger: entry.ledger.clone(),
             owner: entry.grant.installation_id.clone(),
+            _memory: plan_memory,
             #[cfg(test)]
             test_loopback_port,
         })
+    }
+
+    /// Releases the retained plaintext buffer once a single-use `HostMediated`
+    /// transfer has been irreversibly queued on `IoPool`.
+    pub(crate) fn clear_dispatched_source_text(&self, request_id: Id, transfer_id: Id) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.grants.get_mut(&request_id)
+            && entry.grant.transfer_ref == Some(transfer_id)
+            && entry.grant.state == SubtitleTransferGrantState::TransferExecuted
+        {
+            entry.source_text = None;
+        }
     }
 
     /// Rolls back `TransferExecuted` to `Issued` when background submission fails
@@ -729,21 +769,31 @@ impl SubtitleTransferRegistry {
 pub(crate) fn execute_scoped_transfer_http(
     plan: PreparedSubtitleTransfer,
 ) -> ExecutedSubtitleTransfer {
+    let request_id = plan.request_id;
+    let transfer_id = plan.transfer_id;
     match run_pinned_post(&plan) {
-        Ok((status, body)) => ExecutedSubtitleTransfer {
-            request_id: plan.request_id,
-            transfer_id: plan.transfer_id,
-            status: Some(status),
-            response_body: Some(body),
-            error_code: None,
-        },
-        Err(code) => ExecutedSubtitleTransfer {
-            request_id: plan.request_id,
-            transfer_id: plan.transfer_id,
-            status: None,
-            response_body: None,
-            error_code: Some(code),
-        },
+        Ok((status, body, resp_memory)) => {
+            drop(plan);
+            ExecutedSubtitleTransfer {
+                request_id,
+                transfer_id,
+                status: Some(status),
+                response_body: Some(body),
+                error_code: None,
+                _memory: Some(resp_memory),
+            }
+        }
+        Err(code) => {
+            drop(plan);
+            ExecutedSubtitleTransfer {
+                request_id,
+                transfer_id,
+                status: None,
+                response_body: None,
+                error_code: Some(code),
+                _memory: None,
+            }
+        }
     }
 }
 
@@ -847,10 +897,22 @@ fn map_transport_error(err: &anyhow::Error, cancel: &HttpCancel) -> ErrorCode {
     }
 }
 
-fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), ErrorCode> {
+fn run_pinned_post(
+    plan: &PreparedSubtitleTransfer,
+) -> Result<(u16, Vec<u8>, Reservation), ErrorCode> {
     if plan.cancel.is_cancelled() {
         return Err(ErrorCode::Cancelled);
     }
+    let _http_lease = plan.ledger.reserve(
+        &plan.owner,
+        &[
+            (Resource::Http, 1),
+            (
+                Resource::HostBytes,
+                (SUBTITLE_RESPONSE_HEADER_LIMIT + 16_384) as u64,
+            ),
+        ],
+    )?;
     let deadline = Instant::now() + SUBTITLE_HTTP_TIMEOUT;
     #[cfg(test)]
     let (connect_url, scope) = if let Some(port) = plan.test_loopback_port {
@@ -930,8 +992,9 @@ fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), Er
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         plan.body.len()
     );
+    let wire_bytes = http_wire_bytes(&wire);
     transport
-        .write_all(wire.as_bytes())
+        .write_all(&wire_bytes)
         .and_then(|()| transport.write_all(&plan.body))
         .and_then(|()| transport.flush())
         .map_err(|_| {
@@ -942,14 +1005,16 @@ fn run_pinned_post(plan: &PreparedSubtitleTransfer) -> Result<(u16, Vec<u8>), Er
             }
         })?;
 
-    read_pinned_http_response(transport, &plan.cancel, deadline)
+    read_pinned_http_response(transport, &plan.cancel, deadline, &plan.ledger, &plan.owner)
 }
 
 fn read_pinned_http_response<R: Read>(
     mut transport: R,
     cancel: &HttpCancel,
     deadline: Instant,
-) -> Result<(u16, Vec<u8>), ErrorCode> {
+    ledger: &Ledger,
+    owner: &str,
+) -> Result<(u16, Vec<u8>, Reservation), ErrorCode> {
     // Read response head + bounded body (NO redirect following — 3xx is returned raw).
     let mut raw = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
@@ -1016,8 +1081,9 @@ fn read_pinned_http_response<R: Read>(
         None => None,
     };
 
+    let mut resp_memory = ledger.reserve(owner, &[])?;
     if matches!(status, 204 | 304) {
-        return Ok((status, Vec::new()));
+        return Ok((status, Vec::new(), resp_memory));
     }
 
     let prefix = raw.split_off(header_end);
@@ -1042,6 +1108,7 @@ fn read_pinned_http_response<R: Read>(
         if len > SUBTITLE_TRANSFER_MAX_BYTES as u64 {
             return Err(ErrorCode::QuotaExceeded);
         }
+        resp_memory.replace(&[(Resource::HostBytes, len)])?;
         TransferBody::Fixed(reader.take(len))
     } else {
         TransferBody::CloseDelimited(reader)
@@ -1070,6 +1137,9 @@ fn read_pinned_http_response<R: Read>(
         if body.len().saturating_add(n) > SUBTITLE_TRANSFER_MAX_BYTES {
             return Err(ErrorCode::QuotaExceeded);
         }
+        if content_length.is_none() {
+            resp_memory.extend(&[(Resource::HostBytes, n as u64)])?;
+        }
         body.extend_from_slice(&chunk[..n]);
     }
     if !is_chunked
@@ -1078,7 +1148,9 @@ fn read_pinned_http_response<R: Read>(
     {
         return Err(ErrorCode::IoError);
     }
-    Ok((status, body))
+    body.shrink_to_fit();
+    resp_memory.replace(&[(Resource::HostBytes, body.len() as u64)])?;
+    Ok((status, body, resp_memory))
 }
 
 fn verify_live_binding(
@@ -1163,12 +1235,6 @@ fn has_raw_network_capability(grants: &BTreeSet<Capability>) -> bool {
     grants.contains(&Capability::NetHttp)
         || grants.contains(&Capability::NetWs)
         || grants.contains(&Capability::NetTcp)
-}
-
-fn is_valid_lang_tag(lang: &str) -> bool {
-    !lang.is_empty()
-        && lang.len() <= 48
-        && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn resolve_content_type(
@@ -1261,6 +1327,9 @@ fn resolve_pinned_endpoint(
             .strip_prefix(approved_path.trim_end_matches('/'))
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
     if !path_allowed {
+        return Err(ErrorCode::Denied);
+    }
+    if approved.query().is_some() && query.as_deref() != approved.query() {
         return Err(ErrorCode::Denied);
     }
 
@@ -1588,8 +1657,16 @@ mod tests {
     fn read_pinned_http_response_handles_100_204_304_strict_framing_and_many_headers() {
         let cancel = HttpCancel::default();
         let deadline = Instant::now() + Duration::from_secs(5);
+        let ledger = Ledger::default();
         let read_raw = |wire: &[u8]| {
-            read_pinned_http_response(std::io::Cursor::new(wire.to_vec()), &cancel, deadline)
+            read_pinned_http_response(
+                std::io::Cursor::new(wire.to_vec()),
+                &cancel,
+                deadline,
+                &ledger,
+                "inst-resp-test",
+            )
+            .map(|(status, body, _mem)| (status, body))
         };
 
         // 100 Continue followed by 200 OK succeeds and yields final body.
@@ -1912,5 +1989,167 @@ mod tests {
         assert_eq!(events[1]["endpoint_index"], 1);
         assert_eq!(events[1], events[2]);
         assert!(!events.iter().any(|e| e.to_string().contains("https://")));
+    }
+
+    #[test]
+    fn pinned_query_integrity_ledger_accounting_and_latin1_obs_text_wire_encoding() {
+        // 1. Pinned query integrity: approved endpoint with query parameters rejects
+        //    any guest endpoint override that strips or mutates the pinned query.
+        let approved_q =
+            "https://translate.example.com/v1/translate?api-version=2024-10&tenant=prod";
+        for rejected in [
+            "https://translate.example.com/v1/translate",
+            "/v1/translate",
+            "/v1/translate/batch",
+            "https://translate.example.com/v1/translate?api-version=2024-10",
+            "https://translate.example.com/v1/translate?api-version=2024-10&tenant=evil",
+            "/v1/translate?tenant=prod&api-version=2024-10",
+        ] {
+            assert_eq!(
+                resolve_pinned_endpoint(approved_q, rejected),
+                Err(ErrorCode::Denied),
+                "must reject query strip/mutation `{rejected}` against `{approved_q}`"
+            );
+        }
+        assert_eq!(
+            resolve_pinned_endpoint(approved_q, approved_q)
+                .unwrap()
+                .as_str(),
+            approved_q
+        );
+        assert_eq!(
+            resolve_pinned_endpoint(
+                approved_q,
+                "/v1/translate/batch?api-version=2024-10&tenant=prod"
+            )
+            .unwrap()
+            .as_str(),
+            "https://translate.example.com/v1/translate/batch?api-version=2024-10&tenant=prod"
+        );
+
+        // 2. Ledger HostBytes accounting across begin -> prepare_scoped_transfer -> drop.
+        let reg = SubtitleTransferRegistry::default();
+        let ledger = Ledger::default();
+        let owner = "0123456789abcdef0123456789abcdef";
+        let spec = SubtitleTransferSpec {
+            mode: SubtitleTransferMode::HostMediated,
+            endpoints: vec![approved_q.into()],
+            max_payload_bytes: None,
+            disclosure: None,
+        };
+        let grants = BTreeSet::from([Capability::SubtitleTranslate]);
+        let make_params = || BeginSubtitleTranslationParams {
+            plugin_id: "vendor.tr".into(),
+            session_id: Id(1),
+            media_id: Id(1),
+            generation: Generation {
+                media: Id(1),
+                seek: Id(0),
+                context: Id(0),
+            },
+            track_id: 1,
+            track_revision: 1,
+            source_lang: Some("en".into()),
+            target_lang: "zh-Hans".into(),
+            format: SubtitleFormat::WebVtt,
+            source_text: "WEBVTT\n\n00:00.000 --> 00:02.000\nHello world\n".repeat(64),
+            approved_destination: Some(approved_q.into()),
+            workbench_instance_id: None,
+        };
+
+        // Exhausted owner HostBytes blocks `begin` before retaining unbounded source_text.
+        let drain = ledger
+            .reserve(owner, &[(Resource::HostBytes, 128 << 20)])
+            .unwrap();
+        assert_eq!(
+            reg.begin(
+                make_params(),
+                SubtitlePluginIdentity {
+                    installation_id: owner.into(),
+                    content_digest: [9u8; 32],
+                    grants: &grants,
+                    transfer_spec: Some(&spec),
+                },
+                &ledger,
+                None,
+            )
+            .err(),
+            Some(ErrorCode::QuotaExceeded)
+        );
+        drop(drain);
+
+        let issued = reg
+            .begin(
+                make_params(),
+                SubtitlePluginIdentity {
+                    installation_id: owner.into(),
+                    content_digest: [9u8; 32],
+                    grants: &grants,
+                    transfer_spec: Some(&spec),
+                },
+                &ledger,
+                None,
+            )
+            .unwrap();
+        assert!(
+            ledger.used(Some(owner), Resource::HostBytes) >= 2048,
+            "retained GrantEntry.source_text + source_blob must be accounted under owner"
+        );
+        // Drop event's source_blob lease; GrantEntry.source_text lease must still remain accounted.
+        let req_id = issued.grant.request_id;
+        let xfer_id = issued.grant.transfer_ref.unwrap();
+        drop(issued);
+        assert!(
+            ledger.used(Some(owner), Resource::HostBytes) >= 2048,
+            "GrantEntry.source_text must stay accounted in Ledger until consumed or revoked"
+        );
+
+        let ctx = SubtitleBindingContext {
+            session_id: Id(1),
+            media_id: Id(1),
+            media_generation: Id(1),
+            track_id: 1,
+            track_revision: 1,
+            installation_id: owner.into(),
+            content_digest: [9u8; 32],
+            workbench_alive: true,
+        };
+        let prepared = reg
+            .prepare_scoped_transfer(
+                ScopedTransferRequest {
+                    plugin_id: "vendor.tr",
+                    request_id: req_id,
+                    transfer_id: xfer_id,
+                    endpoint: approved_q,
+                    content_type: Some("application/json"),
+                    headers: &[],
+                    payload_template: br#"{"subtitle":"{{subtitle}}"}"#,
+                },
+                &ctx,
+                None,
+            )
+            .unwrap();
+        assert!(
+            ledger.used(Some(owner), Resource::HostBytes) >= prepared.body.len() as u64,
+            "PreparedSubtitleTransfer must hold HostBytes lease while in flight"
+        );
+        reg.clear_dispatched_source_text(req_id, xfer_id);
+        drop(prepared);
+        assert_eq!(
+            ledger.used(None, Resource::HostBytes),
+            0,
+            "dropping PreparedSubtitleTransfer after source_text consumption must release all HostBytes"
+        );
+
+        // 3. HTTP/1.1 header wire serialization encodes ASCII zero-copy and obs-text (U+0080..=U+00FF) as single Latin-1 bytes.
+        let ascii_wire = crate::url_resolver::http_wire_bytes("X-Test: plain-ascii\r\n");
+        assert!(matches!(ascii_wire, std::borrow::Cow::Borrowed(_)));
+        let obs_wire =
+            crate::url_resolver::http_wire_bytes("X-Meta: caf\u{00E9}\u{00A0}\u{00FF}\r\n");
+        assert_eq!(
+            obs_wire.as_ref(),
+            b"X-Meta: caf\xE9\xA0\xFF\r\n",
+            "obs-text characters must serialize as single Latin-1 octets rather than multi-byte UTF-8"
+        );
     }
 }

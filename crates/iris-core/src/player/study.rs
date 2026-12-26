@@ -11,6 +11,37 @@ use std::{
 
 /// `MPV_ERROR_NOTHING_TO_PLAY`: not a single frame was decoded.
 const NOTHING_TO_PLAY: i32 = -16;
+const STUDY_AUDIO_RATE: u32 = 16_000;
+const MAX_STUDY_START_SECS: f64 = 359_999.999;
+
+fn bgra_to_rgba_owned(
+    mut bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<Vec<u8>> {
+    let row = (width as usize).checked_mul(4).context("invalid frame")?;
+    let total = row.checked_mul(height as usize).context("invalid frame")?;
+    ensure!(row > 0 && stride >= row && height > 0, "invalid frame");
+    if stride == row {
+        ensure!(bgra.len() >= total, "short frame");
+        bgra.truncate(total);
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
+        return Ok(bgra);
+    }
+    let mut rgba = Vec::with_capacity(total);
+    for line in bgra.chunks(stride).take(height as usize) {
+        let bytes = line.get(..row).context("short pixel row")?;
+        for pixel in bytes.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+    }
+    ensure!(rgba.len() == total, "short frame");
+    Ok(rgba)
+}
 
 pub struct FrameCapture(Arc<Mpv>);
 pub struct VideoFrame {
@@ -43,19 +74,7 @@ impl FrameCapture {
                 && mpv.get_property_string("seeking")? == "no",
             "frame changed"
         );
-        let row = frame.width as usize * 4;
-        ensure!(
-            row > 0 && frame.stride >= row && frame.height > 0,
-            "invalid frame"
-        );
-        let mut rgba = Vec::with_capacity(row * frame.height as usize);
-        for line in frame.bgra.chunks(frame.stride).take(frame.height as usize) {
-            let bytes = line.get(..row).context("short pixel row")?;
-            for pixel in bytes.as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-            }
-        }
-        ensure!(rgba.len() == row * frame.height as usize, "short frame");
+        let rgba = bgra_to_rgba_owned(frame.bgra, frame.width, frame.height, frame.stride)?;
         Ok(VideoFrame {
             pts,
             width: frame.width,
@@ -84,7 +103,7 @@ pub fn audio_segment(
             && path.is_file()
             && track > 0
             && start.is_finite()
-            && start >= 0.
+            && (0.0..=MAX_STUDY_START_SECS).contains(&start)
             && duration.is_finite()
             && duration > 0.
             && duration <= 15.
@@ -113,13 +132,13 @@ pub fn audio_segment(
     // mpv writes frames back to back and drops their timestamps; put gaps back first.
     // The first pass fills gaps, the second trims or pads the front to `start`: one pass
     // doing both loses a gap that directly follows the trimmed frame.
-    let first = (start * 16000.).round() as u64;
+    let first = (start * f64::from(STUDY_AUDIO_RATE)).round() as u64;
     player.set_option(
         "af",
-        &format!("lavfi=[aresample=16000:async=1:min_hard_comp=0.01,aresample=async=1:min_hard_comp=0.01:first_pts={first}]"),
+        &format!("lavfi=[aresample={STUDY_AUDIO_RATE}:async=1:min_hard_comp=0.01,aresample=async=1:min_hard_comp=0.01:first_pts={first}]"),
     )?;
     super::backend::disable_optional_mpv_scripts(&mut player)?;
-    super::backend::initialize_pcm_output(&mut player, output.path(), 16_000)?;
+    super::backend::initialize_pcm_output(&mut player, output.path(), STUDY_AUDIO_RATE)?;
     let entry = player.loadfile_with_options(
         source,
         "replace",
@@ -268,5 +287,17 @@ fn audio_with_gaps_stays_on_the_timeline() -> Result<()> {
     // Only the end of the file makes a result shorter.
     let last = audio_segment(&path, 1, 7., 5., &CancelToken::default())?;
     assert_eq!(last.len(), 32000);
+
+    // Out-of-range huge `start` timestamps are rejected upfront before spawning mpv.
+    for bad_start in [360_000.0, 1e20, f64::INFINITY, -0.1, f64::NAN] {
+        assert!(audio_segment(&path, 1, bad_start, 1.0, &CancelToken::default()).is_err());
+    }
+
+    // In-place tight-stride BGRA->RGBA swizzle reuses the input Vec allocation cleanly.
+    let tight = vec![10, 20, 30, 0, 40, 50, 60, 128];
+    let ptr = tight.as_ptr();
+    let swizzled = bgra_to_rgba_owned(tight, 2, 1, 8)?;
+    assert_eq!(swizzled.as_ptr(), ptr);
+    assert_eq!(swizzled, vec![30, 20, 10, 255, 60, 50, 40, 255]);
     Ok(())
 }

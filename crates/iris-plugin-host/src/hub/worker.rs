@@ -123,7 +123,7 @@ pub(super) struct Worker {
 }
 impl Worker {
     pub(crate) fn new(shared: Arc<Shared>, config: Config) -> Result<Self, ErrorCode> {
-        let fault_store = FaultStore::new(config.installer.root());
+        let fault_store = config.installer.fault_store().clone();
         let summary_store = SourceSummaryStore::new(config.runtime.state_directory.clone());
         let last_published = shared
             .catalog

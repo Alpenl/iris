@@ -68,7 +68,7 @@ impl ValidatedWorkbenchBundle {
 /// theme-only packages with no `workbench` section).
 pub(super) fn validate_theme_font_assets(
     manifest: &Manifest,
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &BTreeMap<String, Arc<[u8]>>,
 ) -> Result<(), Vec<WorkbenchDiagnostic>> {
     let Some(theme) = &manifest.theme else {
         return Ok(());
@@ -91,7 +91,7 @@ pub(super) fn validate_theme_font_assets(
 
 pub(super) fn validate_and_build_bundle(
     manifest: &Manifest,
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &BTreeMap<String, Arc<[u8]>>,
 ) -> Result<Option<Arc<ValidatedWorkbenchBundle>>, Vec<WorkbenchDiagnostic>> {
     if manifest.workbench.is_none()
         && manifest.locales.is_none()
@@ -279,7 +279,7 @@ pub(super) fn validate_and_build_bundle(
 
 fn decode_and_validate_view(
     file_path: &str,
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &BTreeMap<String, Arc<[u8]>>,
     ctx: &WorkbenchValidationContext,
     api_version: Option<&str>,
     diagnostics: &mut Vec<WorkbenchDiagnostic>,
@@ -317,7 +317,7 @@ fn decode_and_validate_view(
 fn load_validated_font(
     asset_path: &str,
     field_path: &str,
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &BTreeMap<String, Arc<[u8]>>,
     diagnostics: &mut Vec<WorkbenchDiagnostic>,
 ) -> Option<Arc<[u8]>> {
     let Some(bytes) = files.get(asset_path) else {
@@ -338,13 +338,13 @@ fn load_validated_font(
         });
         return None;
     }
-    Some(Arc::<[u8]>::from(bytes.as_slice()))
+    Some(Arc::clone(bytes))
 }
 
 fn load_validated_svg(
     asset_path: &str,
     field_path: &str,
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &BTreeMap<String, Arc<[u8]>>,
     diagnostics: &mut Vec<WorkbenchDiagnostic>,
 ) -> Option<Arc<str>> {
     let Some(bytes) = files.get(asset_path) else {
@@ -461,12 +461,12 @@ mod tests {
             "component_slots":[{"id":"tools","slot_kind":"media.tools","view":"assets/slot.json","title":"Tools"}]
         }"#).unwrap();
         manifest.validate_extended().unwrap();
-        let files = BTreeMap::from([
-            ("assets/main.json".into(), br#"{"kind":"button","id":"next","action":"open_next"}"#.to_vec()),
+        let files: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
+            ("assets/main.json".into(), br#"{"kind":"button","id":"next","action":"open_next"}"#.as_slice().into()),
             ("assets/playlist.json".into(), br#"{"kind":"list","id":"rows","bind":"source.entries",
-                "item":{"kind":"button","id":"play","action":"toggle_playback","label":{"bind":"playback.paused"}}}"#.to_vec()),
+                "item":{"kind":"button","id":"play","action":"toggle_playback","label":{"bind":"playback.paused"}}}"#.as_slice().into()),
             ("assets/slot.json".into(), br#"{"kind":"range","id":"v","bind":"playback.volume",
-                "action":"set_volume","step":1,"shape":{"kind":"bar","width":128,"height":8}}"#.to_vec()),
+                "action":"set_volume","step":1,"shape":{"kind":"bar","width":128,"height":8}}"#.as_slice().into()),
         ]);
         let errors = validate_and_build_bundle(&manifest, &files).unwrap_err();
         assert!(

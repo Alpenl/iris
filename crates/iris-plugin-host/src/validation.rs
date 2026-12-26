@@ -18,40 +18,55 @@ pub(crate) fn media_title(value: &str) -> Result<(), ErrorCode> {
     single_line(value, MEDIA_TITLE_BYTES)
 }
 
-pub(crate) fn text(value: &str, limit: usize) -> Result<(), ErrorCode> {
+fn check_text_chars(
+    value: &str,
+    limit: usize,
+    allow_lf_tab: bool,
+    allow_cr: bool,
+) -> Result<(), ErrorCode> {
     if value.len() > limit {
         return Err(ErrorCode::QuotaExceeded);
     }
     if value.is_ascii() {
-        if value
-            .bytes()
-            .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f)
-        {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        return Ok(());
+        let bad = value.bytes().any(|b| {
+            b == 0x7f
+                || (b < 0x20
+                    && !((allow_lf_tab && matches!(b, b'\n' | b'\t')) || (allow_cr && b == b'\r')))
+        });
+        return if bad {
+            Err(ErrorCode::InvalidArgument)
+        } else {
+            Ok(())
+        };
     }
-    if value
-        .chars()
-        .any(|c| (c.is_control() && c != '\n' && c != '\t') || iris_api::is_bidi_control(c))
-    {
+    let bad = value.chars().any(|c| {
+        (c.is_control() && !((allow_lf_tab && matches!(c, '\n' | '\t')) || (allow_cr && c == '\r')))
+            || iris_base::text::is_bidi_format(c)
+    });
+    if bad {
         return Err(ErrorCode::InvalidArgument);
     }
     Ok(())
 }
+
+pub(crate) fn text(value: &str, limit: usize) -> Result<(), ErrorCode> {
+    check_text_chars(value, limit, true, false)
+}
+
 pub(crate) fn single_line(value: &str, limit: usize) -> Result<(), ErrorCode> {
-    if value.len() > limit {
-        return Err(ErrorCode::QuotaExceeded);
-    }
-    if value.is_ascii() {
-        if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        return Ok(());
-    }
-    if value
-        .chars()
-        .any(|c| c.is_control() || iris_api::is_bidi_control(c))
+    check_text_chars(value, limit, false, false)
+}
+
+pub(crate) fn is_valid_lang_tag(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang.len() <= 48
+        && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn validate_optional_lang(lang: Option<&str>) -> Result<(), ErrorCode> {
+    if let Some(lang) = lang
+        && !lang.is_empty()
+        && !is_valid_lang_tag(lang)
     {
         return Err(ErrorCode::InvalidArgument);
     }
@@ -810,12 +825,7 @@ fn validate_resolved_media(media: &iris_api::v2::source::ResolvedMedia) -> Resul
             if !ids.insert(&attachment.id) {
                 return Err(ErrorCode::InvalidArgument);
             }
-            if let Some(lang) = &attachment.lang
-                && (lang.len() > 48
-                    || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            {
-                return Err(ErrorCode::InvalidArgument);
-            }
+            validate_optional_lang(attachment.lang.as_deref())?;
             remote(&attachment.resource)?;
         }
     }
@@ -829,24 +839,7 @@ fn validate_resolved_media(media: &iris_api::v2::source::ResolvedMedia) -> Resul
 }
 
 fn validate_clipboard_text(value: &str) -> Result<(), ErrorCode> {
-    if value.len() > 65_536 {
-        return Err(ErrorCode::QuotaExceeded);
-    }
-    if value.is_ascii() {
-        if value
-            .bytes()
-            .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
-        {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        return Ok(());
-    }
-    if value.chars().any(|c| {
-        (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || iris_api::is_bidi_control(c)
-    }) {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    Ok(())
+    check_text_chars(value, 65_536, true, true)
 }
 
 fn validate_modal_command(modal: &iris_api::PluginModal) -> Result<(), ErrorCode> {
@@ -1103,11 +1096,7 @@ fn validate_enhancement_command(command: &HostCommand) -> Result<(), ErrorCode> 
                 return Err(ErrorCode::InvalidArgument);
             }
             single_line(label, 256)?;
-            if label.trim().is_empty()
-                || lang.is_empty()
-                || lang.len() > 48
-                || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if label.trim().is_empty() || !is_valid_lang_tag(lang) {
                 return Err(ErrorCode::InvalidArgument);
             }
             Ok(())
@@ -1163,11 +1152,7 @@ fn validate_attachment_meta(
 ) -> Result<(), ErrorCode> {
     identifier(id)?;
     single_line(label, 256)?;
-    if let Some(lang) = lang
-        && (lang.len() > 48 || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-    {
-        return Err(ErrorCode::InvalidArgument);
-    }
+    validate_optional_lang(lang)?;
     match resource {
         iris_api::v2::enhance::EnhancementResource::Remote { request } => remote(request)?,
         iris_api::v2::enhance::EnhancementResource::Blob { .. } if !allow_inline_blob => {

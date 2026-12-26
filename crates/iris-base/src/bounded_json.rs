@@ -855,20 +855,31 @@ pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
     limit: usize,
 ) -> Result<T, BoundedJsonError> {
-    let value: T = decode(bytes, limit)?;
+    if bytes.len() > limit {
+        return Err(BoundedJsonError::QuotaExceeded);
+    }
     if !bytes.contains(&b'{') && !bytes.contains(&b'[') {
+        let value: T = decode(bytes, limit)?;
         value
-            .serialize(exact_check::SinkSerializer)
+            .serialize(exact_check::ShapeCheckSerializer::sink())
             .map_err(|_| BoundedJsonError::Invalid)?;
         return Ok(value);
     }
-    let (arena, root) =
-        exact_check::ShapeArena::parse(bytes).map_err(|_| BoundedJsonError::Invalid)?;
+    let mut arena = exact_check::ShapeArena::with_capacity_for(bytes.len());
+    let mut root = exact_check::SCALAR;
+    let mut d = serde_json::Deserializer::from_slice(bytes);
+    let value = T::deserialize(ValidatingDeserializer {
+        inner: exact_check::ShapeRecordingDeserializer {
+            inner: &mut d,
+            arena: &mut arena,
+            out_node: &mut root,
+        },
+        depth: 0,
+    })
+    .map_err(|_| BoundedJsonError::Invalid)?;
+    d.end().map_err(|_| BoundedJsonError::Invalid)?;
     value
-        .serialize(exact_check::ShapeCheckSerializer {
-            arena: &arena,
-            node: root,
-        })
+        .serialize(exact_check::ShapeCheckSerializer::new(&arena, root))
         .map_err(|_| BoundedJsonError::Invalid)?;
     Ok(value)
 }
@@ -1086,5 +1097,35 @@ mod tests {
             decode_exact::<ExternalEnum>(br#"{"Tuple":[1,2]}"#, 4096).unwrap(),
             ExternalEnum::Tuple(1, 2)
         );
+
+        // Single-pass shape recorder preserves duplicate-key rejection inside ignored fields,
+        // nested externally-tagged enums, options, escaped keys, and large out-of-order maps (> 64 keys).
+        assert_eq!(
+            decode_exact::<PermissiveStruct>(br#"{"keep":1,"ignored":{"dup":1,"dup":2}}"#, 4096),
+            Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode_exact::<Option<ExternalEnum>>(br#"{"Newtype":{"Struct":{"x":42}}}"#, 4096)
+                .unwrap(),
+            Some(ExternalEnum::Newtype(Box::new(ExternalEnum::Struct {
+                x: 42
+            })))
+        );
+        assert_eq!(
+            decode_exact::<StrictManifestLike>(br#"{"\u0069\u0064":"escaped"}"#, 4096).unwrap(),
+            StrictManifestLike {
+                id: "escaped".into(),
+                sensitive_keys: Vec::new(),
+            }
+        );
+        let mut reverse_entries = Vec::with_capacity(120);
+        for i in (0..120).rev() {
+            reverse_entries.push(format!("\"key_{i:03}\":{i}"));
+        }
+        let reverse_json = format!("{{{}}}", reverse_entries.join(","));
+        let catalog: BTreeMap<String, i32> = decode_exact(reverse_json.as_bytes(), 65536).unwrap();
+        assert_eq!(catalog.len(), 120);
+        assert_eq!(catalog["key_000"], 0);
+        assert_eq!(catalog["key_119"], 119);
     }
 }

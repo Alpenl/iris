@@ -251,7 +251,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
         rig.ctrl.review_summary().is_some()
     });
     let expired_out = rig.ctrl.reconcile_lifetimes(
-        PluginContext {
+        &mut PluginContext {
             player: &mut rig.player,
             store: &mut rig.store,
             settings: &rig.settings,

@@ -788,10 +788,12 @@ fn run(
                 {
                     continue;
                 }
-                let memory = shared.ledger.reserve(
-                    &shared.owner,
-                    &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
-                )?;
+                let update_bytes = (crate::json_len(&ok, MESSAGE_LIMIT).unwrap_or(MESSAGE_LIMIT)
+                    * 8
+                    + 1024) as u64;
+                let memory = shared
+                    .ledger
+                    .reserve(&shared.owner, &[(Resource::HostBytes, update_bytes)])?;
                 let update = Update {
                     queue_revision,
                     commands: ok,

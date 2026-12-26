@@ -1006,7 +1006,8 @@ pub(in crate::ui) fn render_plugin_modal(
 
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
-    let scrim_top = f32::from(m.modal_scrim_top(t));
+    let scrim_top_px = m.modal_scrim_top(t);
+    let scrim_top = f32::from(scrim_top_px);
     let (modal_w, max_h) = resolve_modal_dimensions(
         f32::from(vp.width),
         f32::from(vp.height),
@@ -1093,6 +1094,7 @@ pub(in crate::ui) fn render_plugin_modal(
     let mut spec = ModalShellSpec::dialog(
         "plugin-modal",
         modal.title,
+        scrim_top_px,
         modal_w,
         max_h,
         cancel_label,

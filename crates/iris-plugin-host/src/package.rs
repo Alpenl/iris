@@ -63,7 +63,7 @@ pub(crate) struct Package {
     pub digest: [u8; 32],
     pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
     assets: PackageAssetMap,
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Arc<[u8]>>,
     _reservation: Option<super::ledger::Reservation>,
 }
 
@@ -100,12 +100,12 @@ impl Package {
         let bytes = self
             .files
             .iter()
-            .map(|(name, bytes)| name.capacity() + bytes.capacity() + 512)
+            .map(|(name, bytes)| name.capacity() + bytes.len() + 512)
             .sum::<usize>()
             + self
                 .assets
-                .iter()
-                .map(|(name, bytes)| name.capacity() + bytes.len())
+                .keys()
+                .map(|name| name.capacity() + 64)
                 .sum::<usize>()
             + MESSAGE_LIMIT * 32;
         self._reservation =
@@ -113,7 +113,14 @@ impl Package {
         Ok(self)
     }
 
-    fn extract_zip_files(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ErrorCode> {
+    fn extract_zip_files(bytes: &[u8]) -> Result<BTreeMap<String, Arc<[u8]>>, ErrorCode> {
+        Self::extract_zip_files_inner(bytes, None)
+    }
+
+    fn extract_zip_files_inner(
+        bytes: &[u8],
+        mut budget: Option<(&mut super::ledger::Reservation, usize)>,
+    ) -> Result<BTreeMap<String, Arc<[u8]>>, ErrorCode> {
         if bytes.len() > PACKAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
@@ -160,8 +167,16 @@ impl Package {
             if file.size() > limit as u64 {
                 return Err(ErrorCode::QuotaExceeded);
             }
+            let entry_len = file.size() as usize;
+            if let Some((ref mut reservation, archive_bytes)) = budget {
+                let needed = archive_bytes
+                    .saturating_add(total)
+                    .saturating_add(entry_len)
+                    .saturating_add(65_536);
+                reservation.replace(&[(super::ledger::Resource::HostBytes, needed as u64)])?;
+            }
             // Probe EOF/CRC without growing an already full output buffer.
-            let mut data = vec![0; file.size() as usize];
+            let mut data = vec![0; entry_len];
             file.read_exact(&mut data)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             let mut extra = [0];
@@ -173,12 +188,12 @@ impl Package {
                 return Err(ErrorCode::InvalidArgument);
             }
             total += data.len();
-            files.insert(name, data);
+            files.insert(name, Arc::<[u8]>::from(data));
         }
         Ok(files)
     }
 
-    fn content_digest(files: &BTreeMap<String, Vec<u8>>) -> Result<[u8; 32], ErrorCode> {
+    fn content_digest(files: &BTreeMap<String, Arc<[u8]>>) -> Result<[u8; 32], ErrorCode> {
         let mut hash = Context::new(&SHA256);
         for (path, bytes) in files {
             hash.update(&(path.len() as u64).to_le_bytes());
@@ -192,47 +207,7 @@ impl Package {
             .map_err(|_| ErrorCode::Internal)
     }
 
-    pub(crate) fn from_zip(bytes: &[u8], provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
-        Self::from_zip_detailed(bytes, provenance).map_err(|err| err.code)
-    }
-
-    pub(crate) fn from_zip_detailed(
-        bytes: &[u8],
-        provenance: Provenance<'_>,
-    ) -> Result<Self, PackageError> {
-        // Pin the raw archive before extraction. The same entry must also
-        // match the decoded identity, version and canonical content digest.
-        let archive = if let Provenance::Bundled(pins) = provenance {
-            let hash = ring::digest::digest(&SHA256, bytes);
-            if !pins.values().any(|pin| pin.archive == hash.as_ref()) {
-                return Err(PackageError::code_only(ErrorCode::Denied));
-            }
-            Some(hash)
-        } else {
-            None
-        };
-        let files = Self::extract_zip_files(bytes).map_err(PackageError::code_only)?;
-        Self::from_files_detailed(files, provenance, archive)
-    }
-
-    pub(crate) fn read_zip(path: &Path, provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
-        let file = open_regular_nofollow(path)?;
-        let bytes = read_bounded(file, PACKAGE_LIMIT)?;
-        Self::from_zip(&bytes, provenance)
-    }
-
-    pub(crate) fn from_files(
-        files: BTreeMap<String, Vec<u8>>,
-        provenance: Provenance<'_>,
-    ) -> Result<Self, ErrorCode> {
-        Self::from_files_detailed(files, provenance, None).map_err(|err| err.code)
-    }
-
-    fn from_files_detailed(
-        files: BTreeMap<String, Vec<u8>>,
-        provenance: Provenance<'_>,
-        archive: Option<ring::digest::Digest>,
-    ) -> Result<Self, PackageError> {
+    fn validate_file_paths(files: &BTreeMap<String, Arc<[u8]>>) -> Result<(), PackageError> {
         // Reject file/directory prefix collisions even on case-insensitive hosts.
         let folded: BTreeSet<_> = files.keys().map(|s| s.to_ascii_lowercase()).collect();
         for name in files.keys() {
@@ -265,6 +240,80 @@ impl Package {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Reads an already-installed content-addressed `.irisplugin` archive, verifies its
+    /// single-pass canonical `content_digest == expected_digest`, and returns its immutable
+    /// `assets/*` table without double-hashing or re-validating SFNT/SVG/JSON payloads.
+    /// Charges right-sized transient decode memory directly against `owner`.
+    pub(crate) fn extract_verified_assets(
+        path: &Path,
+        expected_digest: [u8; 32],
+        owner: &str,
+        ledger: &super::ledger::Ledger,
+    ) -> Result<PackageAssetMap, ErrorCode> {
+        let file = open_regular_nofollow(path)?;
+        let file_len = file.metadata().map_err(|_| ErrorCode::IoError)?.len();
+        if file_len > PACKAGE_LIMIT as u64 {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let initial_reserve = (file_len as usize)
+            .saturating_add(65_536)
+            .min(PACKAGE_LIMIT + 65_536);
+        let mut scratch = ledger.reserve(
+            owner,
+            &[(super::ledger::Resource::HostBytes, initial_reserve as u64)],
+        )?;
+        let bytes = read_bounded(file, PACKAGE_LIMIT)?;
+        let files = Self::extract_zip_files_inner(&bytes, Some((&mut scratch, bytes.len())))?;
+        Self::validate_file_paths(&files).map_err(|err| err.code)?;
+        let computed = Self::content_digest(&files)?;
+        if computed != expected_digest {
+            return Err(ErrorCode::Denied);
+        }
+        let assets: BTreeMap<String, Arc<[u8]>> = files
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("assets/"))
+            .collect();
+        Ok(Arc::new(assets))
+    }
+
+    pub(crate) fn from_zip(bytes: &[u8], provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
+        Self::from_zip_detailed(bytes, provenance).map_err(|err| err.code)
+    }
+
+    pub(crate) fn from_zip_detailed(
+        bytes: &[u8],
+        provenance: Provenance<'_>,
+    ) -> Result<Self, PackageError> {
+        // Pin the raw archive before extraction. The same entry must also
+        // match the decoded identity, version and canonical content digest.
+        let archive = if let Provenance::Bundled(pins) = provenance {
+            let hash = ring::digest::digest(&SHA256, bytes);
+            if !pins.values().any(|pin| pin.archive == hash.as_ref()) {
+                return Err(PackageError::code_only(ErrorCode::Denied));
+            }
+            Some(hash)
+        } else {
+            None
+        };
+        let files = Self::extract_zip_files(bytes).map_err(PackageError::code_only)?;
+        Self::from_files_detailed(files, provenance, archive)
+    }
+
+    pub(crate) fn read_zip(path: &Path, provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
+        let file = open_regular_nofollow(path)?;
+        let bytes = read_bounded(file, PACKAGE_LIMIT)?;
+        Self::from_zip(&bytes, provenance)
+    }
+
+    fn from_files_detailed(
+        files: BTreeMap<String, Arc<[u8]>>,
+        provenance: Provenance<'_>,
+        archive: Option<ring::digest::Digest>,
+    ) -> Result<Self, PackageError> {
+        Self::validate_file_paths(&files)?;
         let manifest_bytes = files.get("plugin.json").ok_or_else(|| PackageError {
             code: ErrorCode::InvalidArgument,
             diagnostics: vec![WorkbenchDiagnostic {
@@ -354,7 +403,7 @@ impl Package {
         let assets: BTreeMap<String, Arc<[u8]>> = files
             .iter()
             .filter(|(name, _)| name.starts_with("assets/"))
-            .map(|(name, data)| (name.clone(), Arc::<[u8]>::from(data.as_slice())))
+            .map(|(name, data)| (name.clone(), Arc::clone(data)))
             .collect();
         Ok(Self {
             manifest,
@@ -372,7 +421,7 @@ impl Package {
 
     pub(crate) fn wasm(&self) -> Option<&[u8]> {
         (self.manifest.entry.as_deref() == Some("plugin.wasm"))
-            .then(|| self.files.get("plugin.wasm").map(Vec::as_slice))
+            .then(|| self.files.get("plugin.wasm").map(Arc::as_ref))
             .flatten()
     }
 
@@ -490,7 +539,7 @@ fn collect_dev_dir(
     entries: &mut usize,
     total: &mut usize,
     names: &mut BTreeSet<String>,
-    files: &mut BTreeMap<String, Vec<u8>>,
+    files: &mut BTreeMap<String, Arc<[u8]>>,
 ) -> Result<(), ErrorCode> {
     if depth > MAX_DEV_DIR_DEPTH {
         return Err(ErrorCode::InvalidArgument);
@@ -538,7 +587,7 @@ fn collect_dev_dir(
             let file = open_regular_nofollow(&path)?;
             let data = read_bounded(file, limit)?;
             *total += data.len();
-            files.insert(rel, data);
+            files.insert(rel, Arc::<[u8]>::from(data));
         } else {
             return Err(ErrorCode::Unsupported);
         }

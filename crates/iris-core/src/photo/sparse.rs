@@ -25,7 +25,8 @@ type Reply = anyhow::Result<(Vec<u8>, Option<u64>)>;
 
 struct Sparse<'a, F> {
     fetch: F,
-    cancel: &'a HttpCancel,
+    cancel: &'a CancelToken,
+    prefix: &'a [u8],
     windows: Vec<(u64, Vec<u8>)>,
     pos: u64,
     end: u64,
@@ -34,7 +35,7 @@ struct Sparse<'a, F> {
 }
 
 impl<'a, F: FnMut(u64, usize) -> Reply> Sparse<'a, F> {
-    fn open(mut fetch: F, cancel: &'a HttpCancel) -> Option<Self> {
+    fn open(mut fetch: F, cancel: &'a CancelToken) -> Option<Self> {
         if cancel.is_cancelled() {
             return None;
         }
@@ -46,6 +47,7 @@ impl<'a, F: FnMut(u64, usize) -> Reply> Sparse<'a, F> {
         Some(Self {
             fetch,
             cancel,
+            prefix: &[],
             pos: 0,
             end,
             remaining_bytes: MAX_BYTES - prefix.len(),
@@ -56,6 +58,9 @@ impl<'a, F: FnMut(u64, usize) -> Reply> Sparse<'a, F> {
     }
 
     fn window(&mut self, wanted: usize) -> io::Result<&[u8]> {
+        if self.pos < self.prefix.len() as u64 {
+            return Ok(&self.prefix[self.pos as usize..]);
+        }
         let mut next = self.end;
         let mut hit = None;
         for (i, (start, bytes)) in self.windows.iter().enumerate() {
@@ -124,88 +129,6 @@ impl<F> Seek for Sparse<'_, F> {
     }
 }
 
-/// Bounded local reader that borrows the caller's reusable prefix buffer for the first 32 KiB
-/// and falls back to bounded seek+read windows (same 16-range / 5 MiB caps as `Sparse`) for
-/// tail EXIF blocks (e.g. WebP/HEIF/TIFF with late IFDs).
-struct LocalSparse<'a> {
-    file: File,
-    prefix: &'a [u8],
-    extra_windows: Vec<(u64, Vec<u8>)>,
-    cancel: &'a CancelToken,
-    pos: u64,
-    end: u64,
-    remaining_bytes: usize,
-    remaining_requests: usize,
-}
-
-impl LocalSparse<'_> {
-    fn window(&mut self, wanted: usize) -> io::Result<&[u8]> {
-        if self.pos < self.prefix.len() as u64 {
-            return Ok(&self.prefix[self.pos as usize..]);
-        }
-        let mut next = self.end;
-        let mut hit = None;
-        for (i, (start, bytes)) in self.extra_windows.iter().enumerate() {
-            if let Some(off) = self.pos.checked_sub(*start) {
-                if off < bytes.len() as u64 {
-                    hit = Some((i, off as usize));
-                    break;
-                }
-            } else {
-                next = next.min(*start);
-            }
-        }
-        if let Some((i, off)) = hit {
-            return Ok(&self.extra_windows[i].1[off..]);
-        }
-        let len = wanted
-            .clamp(READ_AHEAD, MAX_RANGE)
-            .min(self.remaining_bytes) as u64;
-        let len = len.min(next - self.pos) as usize;
-        if self.remaining_requests == 0 || len == 0 {
-            return Err(io::Error::other("photo metadata budget exhausted"));
-        }
-        self.remaining_requests -= 1;
-        self.file.seek(SeekFrom::Start(self.pos))?;
-        let mut bytes = vec![0; len];
-        if self.file.read_exact(&mut bytes).is_err() {
-            self.remaining_requests = 0;
-            return Err(io::Error::other("photo metadata range unavailable"));
-        }
-        self.remaining_bytes -= bytes.len();
-        self.extra_windows.push((self.pos, bytes));
-        Ok(&self.extra_windows.last().unwrap().1)
-    }
-}
-
-impl Read for LocalSparse<'_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.cancel.is_cancelled() {
-            return Err(io::Error::other("photo probe cancelled"));
-        }
-        if out.is_empty() || self.pos >= self.end {
-            return Ok(0);
-        }
-        let bytes = self.window(out.len())?;
-        let n = bytes.len().min(out.len());
-        out[..n].copy_from_slice(&bytes[..n]);
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for LocalSparse<'_> {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        self.pos = match from {
-            SeekFrom::Start(p) => Some(p),
-            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
-            SeekFrom::End(delta) => self.end.checked_add_signed(delta),
-        }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid metadata offset"))?;
-        Ok(self.pos)
-    }
-}
-
 /// Background directory sort only. Use the same bounded parser as remote
 /// headers (16 ranges, 5 MiB total), but start with just 32 KiB. The version
 /// identifies the open file, so a later path replacement can be rejected.
@@ -245,11 +168,16 @@ pub fn probe_capture_time_with_buf(
     if matches!(fmt, PhotoFormat::Gif | PhotoFormat::Bmp) {
         return None;
     }
-    let mut input = LocalSparse {
-        file,
-        prefix: scratch.as_slice(),
-        extra_windows: Vec::new(),
+    let mut input = Sparse {
+        fetch: |start, len| {
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = vec![0; len];
+            file.read_exact(&mut bytes)?;
+            Ok((bytes, Some(end)))
+        },
         cancel,
+        prefix: scratch.as_slice(),
+        windows: Vec::new(),
         pos: 0,
         end,
         remaining_bytes: MAX_BYTES.saturating_sub(prefix_len),

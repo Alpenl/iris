@@ -148,11 +148,13 @@ pub(crate) enum IndexedStep {
     End,
 }
 
-/// Lazily generated shuffle-round permutation with wrap-boundary repeat avoidance.
+/// Lazily generated shuffle-round permutation with wrap-boundary repeat avoidance
+/// and $O(1)$ inverse `index -> slot` lookup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShufflePlan {
     seed: u64,
     plan: Vec<usize>,
+    slot_for_index: Vec<u32>,
     /// Contiguous played slots ending at the next requested occurrence. Direct
     /// selections and round changes never imply that earlier slots were played.
     walked: Option<(bool, std::ops::Range<usize>)>,
@@ -166,20 +168,40 @@ impl ShufflePlan {
 
     pub(crate) fn clear(&mut self) {
         self.plan.clear();
+        self.slot_for_index.clear();
         self.walked = None;
         self.round = self.round.wrapping_add(1);
+    }
+
+    fn set_plan(&mut self, plan: Vec<usize>) {
+        self.slot_for_index.clear();
+        self.slot_for_index.resize(plan.len(), u32::MAX);
+        for (slot, &ix) in plan.iter().enumerate() {
+            if let Some(cell) = self.slot_for_index.get_mut(ix) {
+                *cell = slot as u32;
+            }
+        }
+        self.plan = plan;
     }
 
     /// Only navigation and source installation may create an initial permutation.
     pub(crate) fn prepare(&mut self, len: usize) {
         if self.plan.len() != len {
-            self.plan = iris_core::catalog::build_shuffle_plan(len, self.seed);
+            let plan = iris_core::catalog::build_shuffle_plan(len, self.seed);
+            self.set_plan(plan);
             self.round = self.round.wrapping_add(1);
         }
     }
 
     pub(crate) fn order(&self) -> &[usize] {
         &self.plan
+    }
+
+    /// $O(1)$ lookup of the display slot for `index` in the active shuffle permutation.
+    #[inline]
+    pub(crate) fn slot_of(&self, index: usize) -> Option<usize> {
+        let slot = *self.slot_for_index.get(index)?;
+        (slot != u32::MAX).then_some(slot as usize)
     }
 
     pub(crate) fn round(&self) -> u64 {
@@ -243,7 +265,7 @@ impl ShufflePlan {
         }
         let next_ix = if shuffle {
             self.prepare(len);
-            let cur_slot = cur_ix.and_then(|ix| self.plan.iter().position(|&p| p == ix));
+            let cur_slot = cur_ix.and_then(|ix| self.slot_of(ix));
             self.record_step(cur_slot, delta, len, true);
             match cur_slot {
                 Some(slot) => {
@@ -253,7 +275,7 @@ impl ShufflePlan {
                     } else if wrap {
                         self.seed = self.seed.wrapping_add(1);
                         self.round = self.round.wrapping_add(1);
-                        self.plan = if delta < 0 {
+                        let plan = if delta < 0 {
                             iris_core::catalog::build_shuffle_plan_avoiding_last(
                                 len, self.seed, cur_ix,
                             )
@@ -262,6 +284,7 @@ impl ShufflePlan {
                                 len, self.seed, cur_ix,
                             )
                         };
+                        self.set_plan(plan);
                         if delta < 0 {
                             self.plan.last().copied()
                         } else {
@@ -411,6 +434,131 @@ impl<T> NavigationHistory<T> {
         self.forward_stack.retain(|entry| pred(entry));
         if self.current.as_ref().is_some_and(|entry| !pred(entry)) {
             self.current = None;
+        }
+    }
+}
+
+/// Above this many entries a sequence-style playlist renders as a number grid.
+pub const NUMBER_GRID_MIN_ENTRIES: usize = 30;
+/// Number grid columns.
+pub const NUMBER_GRID_COLUMNS: usize = 6;
+/// Number grid segment size in episode numbers, including missing episodes.
+pub const NUMBER_GRID_SEGMENT: usize = 30;
+
+/// Episode number of a sequence-style title: pure digits, 第 N 集 / 第 N 话 / 第 N 話, or PN.
+pub(crate) fn episode_number(title: &str) -> Option<u32> {
+    let t = title.trim();
+    let digits = |s: &str| -> Option<u32> {
+        let s = s.trim();
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    if let Some(n) = digits(t) {
+        return Some(n);
+    }
+    if let Some(rest) = t.strip_prefix('P').or_else(|| t.strip_prefix('p')) {
+        return digits(rest);
+    }
+    let rest = t.strip_prefix('第')?;
+    let rest = rest
+        .strip_suffix('集')
+        .or_else(|| rest.strip_suffix('话'))
+        .or_else(|| rest.strip_suffix('話'))?;
+    digits(rest)
+}
+
+/// Immutable virtual row entry in a cached [`EpisodeGridLayout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EpisodeGridRow {
+    Label { from: usize, to: usize },
+    Cells { start: usize, end: usize },
+}
+
+/// Cached immutable episode-grid layout shared across `PlaylistView` frames.
+///
+/// Computed at most once per `PlaySource` / plugin playlist revision so repeated
+/// `PlaylistView::with_mode` calls per render frame borrow `&EpisodeGridLayout` in $O(1)$
+/// with zero allocations and zero title parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EpisodeGridLayout {
+    pub(crate) rows: Vec<EpisodeGridRow>,
+    pub(crate) row_for_slot: Vec<usize>,
+    default_visible: std::ops::Range<usize>,
+}
+
+impl EpisodeGridLayout {
+    pub(crate) fn new<'a>(titles: impl ExactSizeIterator<Item = &'a str>) -> Option<Self> {
+        if titles.len() <= NUMBER_GRID_MIN_ENTRIES {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let mut row_for_slot = Vec::with_capacity(titles.len());
+        let mut segment = None;
+        let mut max_number = 0;
+        for (slot, title) in titles.enumerate() {
+            let number = episode_number(title)? as usize;
+            let group = number.checked_sub(1)? / NUMBER_GRID_SEGMENT;
+            max_number = max_number.max(number);
+            if segment != Some(group) {
+                let from = group * NUMBER_GRID_SEGMENT + 1;
+                rows.push(EpisodeGridRow::Label {
+                    from,
+                    to: from.saturating_add(NUMBER_GRID_SEGMENT - 1),
+                });
+                segment = Some(group);
+            }
+            match rows.last_mut() {
+                Some(EpisodeGridRow::Cells { start, end })
+                    if *end - *start < NUMBER_GRID_COLUMNS =>
+                {
+                    *end += 1;
+                }
+                _ => rows.push(EpisodeGridRow::Cells {
+                    start: slot,
+                    end: slot + 1,
+                }),
+            }
+            row_for_slot.push(rows.len() - 1);
+        }
+        for row in &mut rows {
+            if let EpisodeGridRow::Label { to, .. } = row {
+                *to = (*to).min(max_number);
+            }
+        }
+        let mut layout = Self {
+            rows,
+            row_for_slot,
+            default_visible: 0..0,
+        };
+        layout.default_visible = layout.compute_visible_range(0).unwrap_or(0..0);
+        Some(layout)
+    }
+
+    pub(crate) fn slot_len(&self) -> usize {
+        self.row_for_slot.len()
+    }
+
+    pub(crate) fn default_visible(&self) -> std::ops::Range<usize> {
+        self.default_visible.clone()
+    }
+
+    pub(crate) fn compute_visible_range(&self, slot: usize) -> Option<std::ops::Range<usize>> {
+        let &index = self.row_for_slot.get(slot)?;
+        let is_label = |r: &EpisodeGridRow| matches!(r, EpisodeGridRow::Label { .. });
+        let start = self.rows[..index].iter().rposition(is_label).unwrap_or(0);
+        let end = self.rows[index..]
+            .iter()
+            .position(is_label)
+            .map_or(self.rows.len(), |offset| index + offset);
+        Some(start..end)
+    }
+
+    pub(crate) fn cell_range(&self, slot: usize) -> Option<std::ops::Range<usize>> {
+        let index = *self.row_for_slot.get(slot)?;
+        match self.rows[index] {
+            EpisodeGridRow::Cells { start, end } => Some(start..end),
+            EpisodeGridRow::Label { .. } => None,
         }
     }
 }

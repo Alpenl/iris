@@ -13,7 +13,8 @@ use iris_core::media_uri::MediaUri;
 use iris_core::settings::Settings;
 use iris_core::store::{AnnotationEdit as StoreAnnotationEdit, AnnotationSnapshot, Store};
 use iris_plugin_host::{
-    BeginSubtitleTranslationParams, PluginInfo, PluginStatus, SourceError, SubtitleTransferGrant,
+    BeginSubtitleTranslationParams, PluginInfo, PluginStatus, PollReport, SourceError,
+    SubtitleTransferGrant,
 };
 
 use super::PluginController;
@@ -179,13 +180,24 @@ impl PluginController {
         )
         .is_err()
         {
-            self.modal
-                .fail_submission_for(&pid, Some("表单内容超过限制，请缩短后再提交。"));
+            self.modal.fail_submission_for(
+                &pid,
+                Some(self.locale.pick(
+                    "表单内容超过限制，请缩短后再提交。",
+                    "Form input exceeds the size limit. Shorten it and try again.",
+                )),
+            );
             return out;
         }
         let report = self.window.submit_modal(&pid, &modal.id, values, action);
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out.merge(self.apply_poll_report(&mut ctx, report, now));
         out
+    }
+
+    fn close_modal(&mut self, pid: &str, modal_id: String) -> PollReport {
+        self.window.dismiss_modal(pid);
+        self.window
+            .send_to(pid, HostEvent::ModalCancel { id: modal_id })
     }
 
     pub fn cancel_active_modal<P: SessionPort>(
@@ -197,12 +209,9 @@ impl PluginController {
             .window
             .active_modal()
             .map(|(p, m)| (p.to_owned(), m.id.clone()))?;
-        self.window.dismiss_modal(&pid);
-        let report = self
-            .window
-            .send_to(&pid, HostEvent::ModalCancel { id: modal_id });
+        let report = self.close_modal(&pid, modal_id);
         self.modal.on_cancel();
-        let mut out = self.apply_poll_report_ref(&mut ctx, report, now);
+        let mut out = self.apply_poll_report(&mut ctx, report, now);
         out.domain.modal_changed = true;
         Some(out)
     }
@@ -231,16 +240,7 @@ impl PluginController {
         self.bind_current_file(player, settings);
     }
 
-    pub fn grant_current_annotations<P: SessionPort>(
-        &mut self,
-        mut ctx: PluginContext<'_, P>,
-        plugin_id: &str,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        self.grant_current_annotations_ref(&mut ctx, plugin_id, now)
-    }
-
-    pub(super) fn grant_current_annotations_ref<P: SessionPort>(
+    fn grant_current_annotations<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         plugin_id: &str,
@@ -252,7 +252,7 @@ impl PluginController {
         let Some(report) = self.window.grant_annotations(plugin_id, vec![uri]) else {
             return PluginBatchOutcome::default();
         };
-        self.apply_poll_report_ref(ctx, report, now)
+        self.apply_poll_report(ctx, report, now)
     }
 
     pub fn begin_host_annotation<P: SessionPort>(
@@ -324,16 +324,16 @@ impl PluginController {
             }
             return out;
         }
-        let mut out = self.grant_current_annotations_ref(ctx, plugin_id, now);
-        let snap = self.playback_snapshot(ctx.player, ctx.store);
+        let mut out = self.grant_current_annotations(ctx, plugin_id, now);
+        let snap = self.snapshot_for_plugin(plugin_id, ctx.player, ctx.store);
         let report = self.window.send_user_event(
             plugin_id,
             HostEvent::Command {
                 id: command_id.to_owned(),
-                snapshot: Some(snap),
+                snapshot: snap,
             },
         );
-        out.merge(self.apply_poll_report_ref(ctx, report, now));
+        out.merge(self.apply_poll_report(ctx, report, now));
         out
     }
 
@@ -345,17 +345,17 @@ impl PluginController {
         value: Option<String>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let mut out = self.grant_current_annotations_ref(&mut ctx, plugin_id, now);
-        let snap = self.playback_snapshot(ctx.player, ctx.store);
+        let mut out = self.grant_current_annotations(&mut ctx, plugin_id, now);
+        let snap = self.snapshot_for_plugin(plugin_id, ctx.player, ctx.store);
         let report = self.window.send_user_event(
             plugin_id,
             HostEvent::Action {
                 id: action_id.to_owned(),
                 value,
-                snapshot: Some(snap),
+                snapshot: snap,
             },
         );
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out.merge(self.apply_poll_report(&mut ctx, report, now));
         out
     }
 
@@ -383,7 +383,7 @@ impl PluginController {
             );
             return PluginBatchOutcome::default();
         }
-        let mut out = self.grant_current_annotations_ref(&mut ctx, plugin_id, now);
+        let mut out = self.grant_current_annotations(&mut ctx, plugin_id, now);
         let report = self.window.send_user_event(
             plugin_id,
             HostEvent::SourceEntryAction {
@@ -393,7 +393,7 @@ impl PluginController {
                 action_id: action_id.to_owned(),
             },
         );
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out.merge(self.apply_poll_report(&mut ctx, report, now));
         out
     }
 
@@ -404,16 +404,16 @@ impl PluginController {
         action_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let snap = self.playback_snapshot(ctx.player, ctx.store);
+        let snap = self.snapshot_for_plugin(plugin_id, ctx.player, ctx.store);
         let report = self.window.send_to(
             plugin_id,
             HostEvent::Action {
                 id: action_id.to_owned(),
                 value: None,
-                snapshot: Some(snap),
+                snapshot: snap,
             },
         );
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     /// Returns the currently queued [`ScopedPendingIntent`] entries awaiting plugin activation.
@@ -740,7 +740,7 @@ impl PluginController {
         if self.window.is_ready(plugin_id) {
             self.deferred_preset_activation = None;
             let report = self.window.send_preset_activated(plugin_id);
-            self.apply_poll_report_ref(&mut ctx, report, now)
+            self.apply_poll_report(&mut ctx, report, now)
         } else {
             let _ = self.activate_plugin(plugin_id, ctx.player, ctx.store);
             self.deferred_preset_activation = Some(plugin_id.to_owned());
@@ -769,7 +769,7 @@ impl PluginController {
             return PluginBatchOutcome::default();
         }
         let report = self.window.send_preset_deactivated(plugin_id);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     /// Cleans up loading/resolve UI state and surfaces timeout/failure errors when a queued
@@ -941,7 +941,7 @@ impl PluginController {
         };
         if self.window.is_ready(&plugin) {
             let report = self.window.send_preset_activated(&plugin);
-            out.merge(self.apply_poll_report_ref(ctx, report, now));
+            out.merge(self.apply_poll_report(ctx, report, now));
         } else if self
             .window
             .list()
@@ -1198,13 +1198,13 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if !enabled {
-            out.merge(self.cleanup_playback_ref(&mut ctx, Some(id), None, now));
+            out.merge(self.cleanup_playback(&mut ctx, Some(id), None, now));
             self.cancel_pending_intents(Some(id));
             push_reset_thumbnails(&mut out);
         }
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.set_enabled_with_snapshot(id, enabled, snap);
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out.merge(self.apply_poll_report(&mut ctx, report, now));
         self.refresh_window_slot_cache();
         out.merge(self.reconcile_active_source(ctx.active_source));
         out
@@ -1229,7 +1229,7 @@ impl PluginController {
             return (true, out);
         }
         let report = self.window.uninstall(id, keep_data);
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out.merge(self.apply_poll_report(&mut ctx, report, now));
         (false, out)
     }
 
@@ -1239,12 +1239,12 @@ impl PluginController {
         disabled_plugins: &[String],
         now: Instant,
     ) -> (Vec<String>, PluginBatchOutcome) {
-        let mut out = self.cleanup_playback_ref(&mut ctx, None, None, now);
+        let mut out = self.cleanup_playback(&mut ctx, None, None, now);
         self.cancel_pending_intents(None);
         push_reset_thumbnails(&mut out);
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let report = self.window.reload_with_snapshot(disabled_plugins, snap);
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out.merge(self.apply_poll_report(&mut ctx, report, now));
         self.refresh_window_slot_cache();
         let enabled_ids: Vec<String> = self
             .window
@@ -1272,7 +1272,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if action == SourceManageAction::Remove {
-            out.merge(self.cleanup_playback_ref(&mut ctx, Some(plugin_id), Some(source_id), now));
+            out.merge(self.cleanup_playback(&mut ctx, Some(plugin_id), Some(source_id), now));
             if matches!(
                 &*ctx.active_source,
                 ActiveSource::Plugin(ps) if ps.plugin_id == plugin_id && ps.source_id == source_id
@@ -1288,7 +1288,7 @@ impl PluginController {
                 action,
             },
         );
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out.merge(self.apply_poll_report(&mut ctx, report, now));
         out
     }
 
@@ -1338,19 +1338,28 @@ impl PluginController {
                     active_source,
                     ownership: None,
                 };
-                out.merge(self.cleanup_playback_ref(&mut ctx, Some(pid), None, now));
+                out.merge(self.cleanup_playback(&mut ctx, Some(pid), None, now));
                 self.cancel_pending_intents(Some(pid));
                 let snap = self.playback_snapshot(ctx.player, ctx.store);
                 let report = self.window.set_enabled_with_snapshot(pid, false, snap);
-                out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+                out.merge(self.apply_poll_report(&mut ctx, report, now));
             }
         }
         if !disable_plugin_ids.is_empty() {
             push_reset_thumbnails(&mut out);
         }
-        while let Some((plugin, _)) = self.window.active_modal() {
+        while let Some((plugin, modal)) = self.window.active_modal() {
             let plugin = plugin.to_owned();
-            self.window.dismiss_modal(&plugin);
+            let modal_id = modal.id.clone();
+            let report = self.close_modal(&plugin, modal_id);
+            let mut ctx = PluginContext {
+                player,
+                store,
+                settings,
+                active_source,
+                ownership: None,
+            };
+            out.merge(self.apply_poll_report(&mut ctx, report, now));
         }
         let _ = self.window.select_theme(None);
         self.selected_theme_plugin = None;

@@ -1,11 +1,15 @@
-use super::{Build, RESOURCE_LIMIT, ROOT, append, attribute, logical};
+use super::{Build, InitKeyMap, RESOURCE_LIMIT, ROOT, append, attribute, logical};
 use iris_api::v2::{
     ErrorCode,
-    stream::{HlsTrack, ResourceKind, TrackKind, VirtualHls},
+    stream::{HlsKey, HlsTrack, ResourceKind, ResourceSpan, TrackKind, VirtualHls},
 };
 use std::collections::BTreeMap;
 
-pub(super) fn render(input: VirtualHls, build: &mut Build<'_>) -> Result<(), ErrorCode> {
+pub(super) fn render(
+    input: VirtualHls,
+    init_keys: Option<&InitKeyMap>,
+    build: &mut Build<'_>,
+) -> Result<(), ErrorCode> {
     if input.tracks.is_empty() || input.tracks.len() > 32 || input.variants.len() > 64 {
         return Err(ErrorCode::QuotaExceeded);
     }
@@ -46,7 +50,7 @@ pub(super) fn render(input: VirtualHls, build: &mut Build<'_>) -> Result<(), Err
             .ok_or(ErrorCode::RangeInvalid)?;
     }
     if input.tracks.len() == 1 && input.variants.is_empty() {
-        return render_track(ROOT, &input.tracks[0], input.live, build);
+        return render_track(ROOT, &input.tracks[0], input.live, init_keys, build);
     }
     if input.variants.is_empty() {
         return Err(ErrorCode::InvalidArgument);
@@ -55,7 +59,7 @@ pub(super) fn render(input: VirtualHls, build: &mut Build<'_>) -> Result<(), Err
     let mut urls = BTreeMap::new();
     for track in &input.tracks {
         let id = format!("__iris_hls_{}", track.id);
-        render_track(&id, track, input.live, build)?;
+        render_track(&id, track, input.live, init_keys, build)?;
         let url = build.document_url(&id)?;
         urls.insert(track.id.as_str(), url.clone());
         if track.kind != TrackKind::Video {
@@ -139,10 +143,36 @@ pub(super) fn render(input: VirtualHls, build: &mut Build<'_>) -> Result<(), Err
     build.add(ROOT, master)
 }
 
+fn emit_key<'a>(
+    text: &mut String,
+    current: &mut Option<&'a HlsKey>,
+    desired: Option<&'a HlsKey>,
+    build: &mut Build<'_>,
+) -> Result<(), ErrorCode> {
+    if *current == desired {
+        return Ok(());
+    }
+    if let Some(new) = desired {
+        if new.iv.len() != 32 || !new.iv.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let url = build.resource(&new.resource_id, &[ResourceKind::Key])?;
+        append(
+            text,
+            &format!("#EXT-X-KEY:METHOD=AES-128,URI=\"{url}\",IV=0x{}\n", new.iv),
+        )?;
+    } else {
+        append(text, "#EXT-X-KEY:METHOD=NONE\n")?;
+    }
+    *current = desired;
+    Ok(())
+}
+
 fn render_track(
     id: &str,
     track: &HlsTrack,
     live: bool,
+    init_keys: Option<&InitKeyMap>,
     build: &mut Build<'_>,
 ) -> Result<(), ErrorCode> {
     let max = track
@@ -160,34 +190,25 @@ fn render_track(
         track.sequence.0,
         track.discontinuity_sequence.0
     );
-    let mut init = None;
-    let mut key = None;
-    for segment in &track.segments {
+    let mut init: Option<(&ResourceSpan, Option<&HlsKey>)> = None;
+    let mut key: Option<&HlsKey> = None;
+    for (seg_idx, segment) in track.segments.iter().enumerate() {
         if segment.duration_ms.0 == 0 {
             return Err(ErrorCode::InvalidArgument);
         }
         if segment.discontinuity {
             append(&mut text, "#EXT-X-DISCONTINUITY\n")?;
         }
-        if key != segment.key.as_ref() {
-            if let Some(new) = &segment.key {
-                if new.iv.len() != 32 || !new.iv.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                let url = build.resource(&new.resource_id, &[ResourceKind::Key])?;
-                append(
-                    &mut text,
-                    &format!("#EXT-X-KEY:METHOD=AES-128,URI=\"{url}\",IV=0x{}\n", new.iv),
-                )?;
-            } else {
-                append(&mut text, "#EXT-X-KEY:METHOD=NONE\n")?;
-            }
-            key = segment.key.as_ref();
-        }
-        if init != segment.init.as_ref() {
-            let Some(new) = &segment.init else {
+        let seg_init_key = segment
+            .init
+            .as_ref()
+            .and_then(|_| init_keys.and_then(|m| m.get(&(track.id.clone(), seg_idx))));
+        let desired_init = segment.init.as_ref().map(|span| (span, seg_init_key));
+        if init != desired_init {
+            let Some((new, req_init_key)) = desired_init else {
                 return Err(ErrorCode::Unsupported);
             };
+            emit_key(&mut text, &mut key, req_init_key, build)?;
             let url = build.span(new, &[ResourceKind::Init])?;
             append(&mut text, &format!("#EXT-X-MAP:URI=\"{url}\""))?;
             if let Some(range) = &new.range {
@@ -197,8 +218,9 @@ fn render_track(
                 )?;
             }
             append(&mut text, "\n")?;
-            init = Some(new);
+            init = Some((new, req_init_key));
         }
+        emit_key(&mut text, &mut key, segment.key.as_ref(), build)?;
         let kinds: &[ResourceKind] = if track.kind == TrackKind::Subtitle {
             &[ResourceKind::Subtitle]
         } else {

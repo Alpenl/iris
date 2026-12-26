@@ -1231,7 +1231,16 @@ impl WindowShell {
             "workbench-dial" => {
                 let wb = self.app.active_custom_workbench();
                 let preview = wb
-                    .and_then(|wb| wb.range.dragging().filter(|d| d.is_arc()))
+                    .and_then(|wb| {
+                        wb.range.dragging().filter(|d| {
+                            d.is_arc()
+                                || self
+                                    .workbench_ui
+                                    .volume_arc
+                                    .as_ref()
+                                    .is_some_and(|v| v.target_id == d.target_id)
+                        })
+                    })
                     .map_or(-1.0, |d| d.preview_ratio);
                 let [x, y, r, start, sweep] = wb
                     .and_then(|_| self.workbench_ui.arc_geometry.get())

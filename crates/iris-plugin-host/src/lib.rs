@@ -60,7 +60,7 @@ pub use installation::{
 };
 pub use network::consent::SavedOrigin;
 pub use official::smoke::check as check_embedded_runtime;
-pub use overlay::{OverlayFrame, OverlayGlyphLease, PaintCue};
+pub use overlay::{OverlayFrame, OverlayGlyphLease, PaintCue, SharedStr};
 pub use package::{
     ArchiveCheckReport, ValidatedWorkbenchBundle, check_archive_bytes,
     check_archive_bytes_with_options, check_archive_path, check_archive_path_with_options,
@@ -166,7 +166,7 @@ pub(crate) const fn json_error(
 
 /// Checks whether serializing `value` to compact JSON fits within `limit` bytes
 /// without allocating an output buffer.
-pub(crate) fn json_fits<T: serde::Serialize>(
+pub(crate) fn json_fits<T: serde::Serialize + ?Sized>(
     value: &T,
     limit: usize,
 ) -> Result<(), iris_api::v2::ErrorCode> {
@@ -174,7 +174,7 @@ pub(crate) fn json_fits<T: serde::Serialize>(
 }
 
 /// Counts serialized bytes without allocating or writing an output buffer.
-fn json_len<T: serde::Serialize>(
+pub(crate) fn json_len<T: serde::Serialize + ?Sized>(
     value: &T,
     limit: usize,
 ) -> Result<usize, iris_api::v2::ErrorCode> {
@@ -209,6 +209,44 @@ fn json_len<T: serde::Serialize>(
         });
     }
     Ok(writer.len)
+}
+
+/// Encodes `bytes` as lowercase hexadecimal in a single allocation.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decodes a strict 64-character lowercase hexadecimal SHA-256 digest.
+pub(crate) fn decode_sha256_hex(value: &str) -> Result<[u8; 32], iris_api::v2::ErrorCode> {
+    const fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
+    }
+    let raw = value.as_bytes();
+    if raw.len() != 64 {
+        return Err(iris_api::v2::ErrorCode::InvalidArgument);
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = nibble(raw[i * 2]).ok_or(iris_api::v2::ErrorCode::InvalidArgument)?;
+        let lo = nibble(raw[i * 2 + 1]).ok_or(iris_api::v2::ErrorCode::InvalidArgument)?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Returns `true` when `value` is a strict 64-character lowercase hexadecimal SHA-256 digest.
+pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {
+    decode_sha256_hex(value).is_ok()
 }
 
 /// Converts a protocol-2 plugin `SourceEntry` into a core [`iris_core::catalog::CatalogItem`].

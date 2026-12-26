@@ -404,7 +404,12 @@ impl<S: SessionPort> AppModel<S> {
         let mut closed_auxiliary = Vec::new();
         let preserved_normal_size = if let Some(prev) = self.custom_workbench.take() {
             self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
-            self.plugins.close_catalog_visits();
+            if self
+                .plugins
+                .close_catalog_visits(self.playback.session_mut())
+            {
+                self.finish_cancelled_opening_group();
+            }
             closed_auxiliary = prev.open_auxiliary_targets();
             self.plugins
                 .close_workbench_instance(prev.workbench_instance_id);
@@ -467,7 +472,12 @@ impl<S: SessionPort> AppModel<S> {
         self.pending_workbench_exit = None;
         let mut wb = self.custom_workbench.take()?;
         self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
-        self.plugins.close_catalog_visits();
+        if self
+            .plugins
+            .close_catalog_visits(self.playback.session_mut())
+        {
+            self.finish_cancelled_opening_group();
+        }
         wb.cancel_interactions(DialCancelReason::TargetReplaced);
         let closed_auxiliary = wb.open_auxiliary_targets();
         wb.auxiliary_open.clear();
@@ -1202,32 +1212,6 @@ impl<S: SessionPort> AppModel<S> {
             now,
         );
 
-        // On an idle startup window, also apply remembered startup playback baselines
-        // (audio output device, volume, mute, speed, subtitle visibility, photo canvas).
-        if settings_changed
-            && !self.playback.session().is_loaded()
-            && !self.has_media_load_pending()
-        {
-            let active = self.workbench.settings.clone();
-            let session = self.playback.session_mut();
-            session.set_initial_photo_background(active.photo_background);
-            if active.audio_device != "auto" && !active.audio_device.is_empty() {
-                let _ = session.execute(Command::SetAudioDevice(active.audio_device.clone()));
-            }
-            if let Some(vol) = active.volume {
-                let _ = session.execute(Command::SetVolume(vol));
-            }
-            if active.muted {
-                let _ = session.execute(Command::SetMute(true));
-            }
-            if let Some(speed) = active.speed {
-                let _ = session.execute(Command::SetSpeed(speed));
-            }
-            if !active.sub_visible {
-                let _ = session.execute(Command::SetSubVisibility(false));
-            }
-        }
-
         Ok((
             PortableImportOutcome {
                 report,
@@ -1241,6 +1225,54 @@ impl<S: SessionPort> AppModel<S> {
             },
             plugin_outcome,
         ))
+    }
+
+    /// Applies imported `Settings` playback/photo baselines uniformly onto live and idle
+    /// [`SessionPort`] instances (`apply_settings`, `photo_background`, `audio_device`,
+    /// `volume`, `muted`, `sub_visible`, and `speed`), recording user speed ownership so
+    /// stale `speed_before_automation` from a prior rule never clobbers the imported baseline.
+    fn apply_imported_session_baseline(&mut self) {
+        let idle = !self.playback.session().is_loaded() && !self.has_media_load_pending();
+        let active = self.workbench.settings.clone();
+        let session_settings = self.session_settings();
+        {
+            let session = self.playback.session_mut();
+            session.apply_settings(&session_settings);
+            session.set_initial_photo_background(active.photo_background);
+            let _ = session.set_photo_background(active.photo_background);
+            let audio_dev = if active.audio_device.is_empty() {
+                "auto".to_owned()
+            } else {
+                active.audio_device.clone()
+            };
+            let _ = session.execute(Command::SetAudioDevice(audio_dev));
+            if let Some(vol) = active.volume {
+                let _ = session.execute(Command::SetVolume(vol));
+            } else if idle {
+                let _ = session.execute(Command::SetVolume(100.0));
+            }
+            // Apply `SetMute` AFTER `SetVolume` because `SetVolume(> 0)` clears mute.
+            let _ = session.execute(Command::SetMute(active.muted));
+            let _ = session.execute(Command::SetSubVisibility(active.sub_visible));
+        }
+        if let Some(speed) = active.speed {
+            let _ = self
+                .playback
+                .session_mut()
+                .execute(Command::SetSpeed(speed));
+            self.playback
+                .record_user_ownership(iris_core::ownership::ControlledStateKey::PlaybackSpeed);
+        } else if idle
+            || self
+                .playback
+                .ownership()
+                .active_owner(iris_core::ownership::ControlledStateKey::PlaybackSpeed)
+                .is_none()
+        {
+            let _ = self.playback.session_mut().execute(Command::SetSpeed(1.0));
+            self.playback
+                .record_user_ownership(iris_core::ownership::ControlledStateKey::PlaybackSpeed);
+        }
     }
 
     fn reconcile_reloaded_workbench(
@@ -1268,10 +1300,7 @@ impl<S: SessionPort> AppModel<S> {
                 let _ = self.set_system_locale_tag(tag);
             }
             let active_settings = self.workbench.settings.clone();
-            let session_settings = self.session_settings();
-            self.playback
-                .session_mut()
-                .apply_settings(&session_settings);
+            self.apply_imported_session_baseline();
             if (self.catalog.sort_by(), self.catalog.sort_order())
                 != (active_settings.sort_by, active_settings.sort_order)
             {

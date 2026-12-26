@@ -122,6 +122,18 @@ pub(in crate::ui) const fn on_eof_label(loc: UiLocale, mode: OnEof) -> &'static 
     }
 }
 
+pub(in crate::ui) const fn effective_on_eof_label(
+    loc: UiLocale,
+    mode: OnEof,
+    in_queue: bool,
+) -> &'static str {
+    if in_queue && matches!(mode, OnEof::Pause) {
+        loc.pick("本曲播完暂停", "Pause After Current")
+    } else {
+        on_eof_label(loc, mode)
+    }
+}
+
 pub(in crate::ui) const fn on_eof_options(loc: UiLocale) -> [(&'static str, OnEof); 5] {
     [
         (on_eof_label(loc, OnEof::Pause), OnEof::Pause),

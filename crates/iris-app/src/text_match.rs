@@ -10,12 +10,18 @@ pub struct CaseInsensitiveNeedle {
     lower: String,
     is_ascii: bool,
     may_fold_non_ascii: bool,
+    has_foldable_non_ascii: bool,
 }
 
 impl CaseInsensitiveNeedle {
     /// Builds a matcher from an un-lowercased search query or token.
     pub fn new(raw: &str) -> Self {
-        Self::from_lowercased(raw.to_lowercase())
+        let lower = if raw.is_ascii() {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.to_lowercase()
+        };
+        Self::from_lowercased(lower)
     }
 
     /// Builds a matcher from an already-lowercased search needle.
@@ -23,15 +29,31 @@ impl CaseInsensitiveNeedle {
         let is_ascii = lower.is_ascii();
         let may_fold_non_ascii =
             is_ascii && lower.as_bytes().iter().any(|&b| b == b'i' || b == b'k');
+        let has_foldable_non_ascii =
+            !is_ascii && lower.chars().any(|c| c.is_lowercase() || c == '\u{0307}');
         Self {
             lower,
             is_ascii,
             may_fold_non_ascii,
+            has_foldable_non_ascii,
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.lower.is_empty()
+    }
+
+    /// Matches against `haystack` without a caller-provided scratch buffer.
+    #[inline]
+    pub fn matches(&self, haystack: &str) -> bool {
+        contains_lowercased_impl(
+            haystack,
+            &self.lower,
+            self.is_ascii,
+            self.may_fold_non_ascii,
+            self.has_foldable_non_ascii,
+            None,
+        )
     }
 
     /// Matches against `haystack` using a caller-owned reusable `scratch` buffer.
@@ -42,6 +64,7 @@ impl CaseInsensitiveNeedle {
             &self.lower,
             self.is_ascii,
             self.may_fold_non_ascii,
+            self.has_foldable_non_ascii,
             Some(scratch),
         )
     }
@@ -58,7 +81,18 @@ pub fn contains_lowercased_needle(haystack: &str, needle_lower: &str) -> bool {
             .as_bytes()
             .iter()
             .any(|&b| b == b'i' || b == b'k');
-    contains_lowercased_impl(haystack, needle_lower, is_ascii, may_fold_non_ascii, None)
+    let has_foldable_non_ascii = !is_ascii
+        && needle_lower
+            .chars()
+            .any(|c| c.is_lowercase() || c == '\u{0307}');
+    contains_lowercased_impl(
+        haystack,
+        needle_lower,
+        is_ascii,
+        may_fold_non_ascii,
+        has_foldable_non_ascii,
+        None,
+    )
 }
 
 fn contains_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -90,6 +124,7 @@ fn contains_lowercased_impl(
     needle_lower: &str,
     is_ascii: bool,
     may_fold_non_ascii: bool,
+    has_foldable_non_ascii: bool,
     scratch: Option<&mut String>,
 ) -> bool {
     if needle_lower.is_empty() {
@@ -110,10 +145,7 @@ fn contains_lowercased_impl(
         return false;
     } else if haystack.contains(needle_lower) {
         return true;
-    } else if !needle_lower
-        .chars()
-        .any(|c| c.is_lowercase() || c == '\u{0307}')
-    {
+    } else if !has_foldable_non_ascii {
         // Pure CJK / symbol needles contain no lowercase scalars (and no U+0307 combining dot
         // emitted by `'İ'.to_lowercase()`), so lowercasing `haystack` cannot create a new match.
         return false;
@@ -174,6 +206,11 @@ mod tests {
                 let expected = lowered_hay.contains(&lower_q);
                 let needle = CaseInsensitiveNeedle::new(q);
                 assert_eq!(
+                    needle.matches(hay),
+                    expected,
+                    "needle.matches mismatch for hay={hay:?} q={q:?}"
+                );
+                assert_eq!(
                     needle.matches_with_scratch(hay, &mut scratch),
                     expected,
                     "needle mismatch for hay={hay:?} q={q:?}"
@@ -185,5 +222,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn exhaustive_unicode_folding_invariants_and_ligature_parity() {
+        // Verify the two Unicode folding assumptions relied on by `contains_lowercased_impl`
+        // across all 1,114,112 Unicode code points:
+        // 1. Only U+0130 ('İ') and U+212A ('K') fold from non-ASCII (`>= U+0080`) to any ASCII scalar.
+        // 2. Every character `ch` whose lowercase differs from `ch` yields scalars satisfying
+        //    `lc.is_lowercase() || lc == '\u{0307}'`.
+        for code in 0x80u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            let mut changed = false;
+            let mut has_ascii = false;
+            for (idx, lc) in ch.to_lowercase().enumerate() {
+                if idx > 0 || lc != ch {
+                    changed = true;
+                }
+                if lc.is_ascii() {
+                    has_ascii = true;
+                }
+                if changed {
+                    assert!(
+                        lc.is_lowercase() || lc == '\u{0307}',
+                        "U+{code:04X} ({ch:?}) lowercases to unexpected scalar U+{:04X}",
+                        lc as u32
+                    );
+                }
+            }
+            if has_ascii {
+                assert!(
+                    matches!(ch, '\u{0130}' | '\u{212A}'),
+                    "unexpected non-ASCII scalar lowercasing to ASCII: U+{code:04X} ({ch:?})"
+                );
+            }
+        }
+
+        // Verify ligatures (`ﬁ` U+FB01, `ﬂ` U+FB02) and ASCII fast-path zero-scratch usage.
+        let mut scratch = String::with_capacity(0);
+        for (hay, q) in [
+            ("ﬁle_01.mkv", "FI"),
+            ("ﬁle_01.mkv", "ﬁ"),
+            ("FILE_01.MKV", "ﬁ"),
+            ("ﬂow_ﬁeld", "ﬂow"),
+            ("pure_ascii_take_42.mp4", "TAKE_42"),
+        ] {
+            let expected = hay.to_lowercase().contains(&q.to_lowercase());
+            let needle = CaseInsensitiveNeedle::new(q);
+            assert_eq!(needle.matches_with_scratch(hay, &mut scratch), expected);
+            assert_eq!(contains_lowercased_needle(hay, &q.to_lowercase()), expected);
+        }
+        // Pure ASCII fast path must never allocate `scratch`.
+        let mut zero_buf = String::new();
+        let ascii_needle = CaseInsensitiveNeedle::new("TAKE-42-");
+        assert!(ascii_needle.matches_with_scratch("take-42-999.mp4", &mut zero_buf));
+        assert!(!ascii_needle.matches_with_scratch("take-00-0.mp4", &mut zero_buf));
+        assert_eq!(zero_buf.capacity(), 0);
     }
 }

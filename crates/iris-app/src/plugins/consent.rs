@@ -195,6 +195,14 @@ impl HostConsentState {
         out
     }
 
+    fn restore_modal_focus(&self, has_active_modal: bool, modal: &mut PluginModalState) -> bool {
+        if !self.has_active() && has_active_modal {
+            modal.mark_focus_pending();
+            return true;
+        }
+        false
+    }
+
     pub fn close_origin(
         &mut self,
         id: Id,
@@ -206,10 +214,7 @@ impl HostConsentState {
         if self.origin.as_ref().is_some_and(|o| o.summary.id == id) {
             self.origin = None;
             out.domain.consent_changed = true;
-            if !self.has_active() && has_active_modal {
-                modal.mark_focus_pending();
-                out.domain.modal_changed = true;
-            }
+            out.domain.modal_changed |= self.restore_modal_focus(has_active_modal, modal);
         }
         out
     }
@@ -233,10 +238,7 @@ impl HostConsentState {
                 self.consent_busy.remove(&old.summary.id);
             }
             out.domain.consent_changed = true;
-            if !self.has_active() && has_active_modal {
-                modal.mark_focus_pending();
-                out.domain.modal_changed = true;
-            }
+            out.domain.modal_changed |= self.restore_modal_focus(has_active_modal, modal);
         }
         let msg = match locale {
             iris_core::locale::UiLocale::ZhHans => format!("已安装 {display_name}"),
@@ -262,10 +264,7 @@ impl HostConsentState {
         {
             self.review = None;
             consent_changed = true;
-            if !self.has_active() && has_active_modal {
-                modal.mark_focus_pending();
-                modal_changed = true;
-            }
+            modal_changed = self.restore_modal_focus(has_active_modal, modal);
         }
         (consent_changed, modal_changed)
     }
@@ -286,10 +285,7 @@ impl HostConsentState {
             self.consent_busy.remove(&review.summary.id);
             out.domain.consent_changed = true;
         }
-        if !self.has_active() && has_active_modal {
-            modal.mark_focus_pending();
-            out.domain.modal_changed = true;
-        }
+        out.domain.modal_changed |= self.restore_modal_focus(has_active_modal, modal);
         out
     }
 
@@ -366,10 +362,7 @@ impl HostConsentState {
             let _ = window.dismiss_review(review_id);
             self.review = None;
             out.domain.consent_changed = true;
-            if !self.has_active() && has_active_modal {
-                modal.mark_focus_pending();
-                out.domain.modal_changed = true;
-            }
+            out.domain.modal_changed |= self.restore_modal_focus(has_active_modal, modal);
         }
         if self.origin.as_ref().is_some_and(|o| {
             !o.summary.binding.is_live() || o.summary.generation.context != current_gen.context
@@ -378,10 +371,7 @@ impl HostConsentState {
                 self.consent_busy.remove(&origin.summary.id);
             }
             out.domain.consent_changed = true;
-            if !self.has_active() && has_active_modal {
-                modal.mark_focus_pending();
-                out.domain.modal_changed = true;
-            }
+            out.domain.modal_changed |= self.restore_modal_focus(has_active_modal, modal);
         }
         out
     }

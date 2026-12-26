@@ -41,14 +41,17 @@ impl fmt::Display for HlsError {
 
 impl std::error::Error for HlsError {}
 
-/// Returns `true` when `prefix` starts with `#EXTM3U` (case-insensitive) after
-/// optional UTF-8 BOM(s) and leading ASCII whitespace.
-pub fn has_hls_magic(prefix: &[u8]) -> bool {
-    let mut bytes = prefix;
+pub(super) fn strip_utf8_boms(mut bytes: &[u8]) -> &[u8] {
     while let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
         bytes = rest;
     }
     bytes
+}
+
+/// Returns `true` when `prefix` starts with `#EXTM3U` (case-insensitive) after
+/// optional UTF-8 BOM(s) and leading ASCII whitespace.
+pub fn has_hls_magic(prefix: &[u8]) -> bool {
+    strip_utf8_boms(prefix)
         .trim_ascii_start()
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"#EXTM3U"))
@@ -57,10 +60,7 @@ pub fn has_hls_magic(prefix: &[u8]) -> bool {
 /// Returns `true` while `bytes` is still too short to decide whether it begins with
 /// an HLS `#EXTM3U` header (after optional UTF-8 BOM(s) and ASCII whitespace).
 pub fn is_hls_prefix_undecided(bytes: &[u8]) -> bool {
-    let mut cur = bytes;
-    while let Some(rest) = cur.strip_prefix(b"\xef\xbb\xbf") {
-        cur = rest;
-    }
+    let cur = strip_utf8_boms(bytes);
     if cur.is_empty() || cur == b"\xef" || cur == b"\xef\xbb" {
         return true;
     }

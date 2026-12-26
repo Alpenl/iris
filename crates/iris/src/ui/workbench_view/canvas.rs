@@ -440,22 +440,13 @@ pub(super) fn render_canvas(
                         return;
                     }
                     let _ = weak_move.update(cx, |shell, cx| {
-                        let dragging_this = shell
-                            .app
-                            .active_custom_workbench()
-                            .filter(|_| shell.accepts_range_input(&id_move))
-                            .and_then(|wb| wb.range.dragging())
-                            .is_some_and(|d| d.is_arc() && d.target_id == id_move.key);
-                        if !dragging_this {
+                        if !shell.is_dragging_workbench_arc(&id_move) {
                             return;
                         }
                         if ev.pressed_button == Some(MouseButton::Left) {
-                            if let Some(logical_pt) = tx.to_logical(ev.position)
-                                && let Some(wb) = shell.app.active_custom_workbench_mut()
-                            {
+                            if let Some(logical_pt) = tx.to_logical(ev.position) {
                                 // Preview ONLY — ZERO seeks emitted during move!
-                                let _ = wb.range.move_arc_pointer(logical_pt);
-                                shell.notify_ui(cx);
+                                shell.move_workbench_arc(&id_move, logical_pt, cx);
                             }
                         } else {
                             shell.cancel_workbench_interactions(
@@ -658,8 +649,8 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                         color: track_color,
                         round_cap: true,
                     });
-                    if ctx.playback.display_ratio > 0.001 {
-                        let active_sweep = arc.sweep_deg * (ctx.playback.display_ratio as f32);
+                    if ratio > 0.001 {
+                        let active_sweep = arc.sweep_deg * (ratio as f32);
                         ctx.paint_ops.push(CanvasPaintOp::Arc {
                             center: arc.center,
                             radius: arc.radius,
@@ -671,7 +662,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                         });
                     }
                     if scale.is_some() {
-                        let tip_deg = arc.ratio_to_deg(ctx.playback.display_ratio).to_radians();
+                        let tip_deg = arc.ratio_to_deg(ratio).to_radians();
                         let tip = [
                             arc.center[0] + arc.radius * tip_deg.cos(),
                             arc.center[1] + arc.radius * tip_deg.sin(),
@@ -969,37 +960,13 @@ fn render_canvas_arc_range_overlay(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
-                if !shell.accepts_range_input(&id_down) {
-                    return;
-                }
                 let Some(tx) = shared_tx.get() else {
                     return;
                 };
                 let Some(logical_pt) = tx.to_logical(ev.position) else {
                     return;
                 };
-                let state = shell.playback_view().state();
-                let (pos, duration) = (state.time_pos, state.duration);
-                let seekable = shell.workbench_seekable();
-                let started = shell
-                    .app
-                    .active_custom_workbench_mut()
-                    .filter(|wb| wb.workbench_instance_id == id_down.pages.instance)
-                    .is_some_and(|wb| {
-                        wb.range.press_arc(
-                            &id_down.key,
-                            arc,
-                            hit_width,
-                            logical_pt,
-                            pos,
-                            duration,
-                            seekable,
-                            id_down.media,
-                        )
-                    });
-                if started {
-                    shell.notify_ui(cx);
-                }
+                shell.press_workbench_arc(&id_down, arc, hit_width, logical_pt, cx);
             }),
         )
         .into_any_element()
@@ -1074,11 +1041,12 @@ fn render_canvas_bar_range_overlay(
                         }
                         let _ = weak_move.update(cx, |shell, cx| {
                             let matches_this =
-                                shell.app.active_custom_workbench().is_some_and(|wb| {
-                                    wb.range.is_dragging_bar()
-                                        && shell.accepts_range_input(&id_cap_move)
-                                        && wb.range.is_dragging_target(&id_cap_move.key)
-                                });
+                                !shell.workbench_ui.is_dragging_volume_arc(&id_cap_move.key)
+                                    && shell.app.active_custom_workbench().is_some_and(|wb| {
+                                        wb.range.is_dragging_bar()
+                                            && shell.accepts_range_input(&id_cap_move)
+                                            && wb.range.is_dragging_target(&id_cap_move.key)
+                                    });
                             if !matches_this {
                                 return;
                             }
@@ -1111,10 +1079,11 @@ fn render_canvas_bar_range_overlay(
                         }
                         let _ = weak_up.update(cx, |shell, cx| {
                             let matches_this =
-                                shell.app.active_custom_workbench().is_some_and(|wb| {
-                                    wb.range.is_dragging_bar()
-                                        && wb.range.is_dragging_target(&id_cap_up.key)
-                                });
+                                !shell.workbench_ui.is_dragging_volume_arc(&id_cap_up.key)
+                                    && shell.app.active_custom_workbench().is_some_and(|wb| {
+                                        wb.range.is_dragging_bar()
+                                            && wb.range.is_dragging_target(&id_cap_up.key)
+                                    });
                             if matches_this {
                                 commit_bar_drag_release(
                                     shell,
@@ -1157,6 +1126,7 @@ fn render_canvas_bar_range_overlay(
                         .range
                         .press_bar(&id_down.key, ratio, scale, id_down.media)
                 {
+                    shell.workbench_ui.volume_arc = None;
                     shell.notify_ui(cx);
                 }
             }),

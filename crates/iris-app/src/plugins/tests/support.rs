@@ -368,7 +368,7 @@ impl AppRig {
         report.changes.loaded = true;
         report.changes.loaded_or_reconfigured = true;
         self.ctrl
-            .confirm_new_stream_item(&self.player, &mut report)
+            .confirm_new_stream_item(&mut self.player, &mut report)
             .is_some()
     }
 

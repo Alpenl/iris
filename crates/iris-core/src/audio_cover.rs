@@ -102,12 +102,12 @@ pub fn extract_embedded_cover_from_reader<R: Read + Seek>(r: &mut R) -> Option<E
 
     // 5. WAV (`RIFF....WAVE`) with embedded `id3 ` chunk.
     if &magic[..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
-        return parse_wav_id3(r, file_len);
+        return parse_riff_or_iff_id3(r, file_len, false);
     }
 
     // 6. AIFF / AIFC (`FORM....AIFF` or `FORM....AIFC`) with embedded `ID3 ` chunk.
     if &magic[..4] == b"FORM" && (&magic[8..12] == b"AIFF" || &magic[8..12] == b"AIFC") {
-        return parse_aiff_id3(r, file_len);
+        return parse_riff_or_iff_id3(r, file_len, true);
     }
 
     // 7. WMA / ASF (ASF Header Object GUID).
@@ -177,6 +177,13 @@ pub fn is_supported_cover_image_magic(bytes: &[u8]) -> bool {
 
 fn validate_cover(bytes: Vec<u8>) -> Option<EmbeddedCover> {
     is_supported_cover_image_magic(&bytes).then_some(EmbeddedCover { bytes })
+}
+
+#[inline]
+fn validate_cover_slice(bytes: &[u8]) -> Option<EmbeddedCover> {
+    is_supported_cover_image_magic(bytes).then(|| EmbeddedCover {
+        bytes: bytes.to_vec(),
+    })
 }
 
 fn decode_synchsafe_u32(b: [u8; 4]) -> Option<u32> {
@@ -478,7 +485,7 @@ fn parse_id3_picture_payload(payload: &[u8], is_v22: bool) -> Option<(u32, Embed
     let pic_type = u32::from(*payload.get(pic_type_pos)?);
     let data_start = skip_id3_text(payload, pic_type_pos + 1, encoding)?;
     let image_slice = payload.get(data_start..)?;
-    let cover = validate_cover(image_slice.to_vec())?;
+    let cover = validate_cover_slice(image_slice)?;
     Some((pic_type, cover))
 }
 
@@ -558,7 +565,7 @@ fn parse_flac_picture_block(block: &[u8]) -> Option<(u32, EmbeddedCover)> {
     }
     let data_end = off.checked_add(data_len)?;
     let img = block.get(off..data_end)?;
-    let cover = validate_cover(img.to_vec())?;
+    let cover = validate_cover_slice(img)?;
     Some((pic_type, cover))
 }
 
@@ -847,8 +854,13 @@ fn parse_vorbis_comments_for_cover(comments: &[u8]) -> Option<EmbeddedCover> {
     fallback
 }
 
-/// Parses WAV (`RIFF....WAVE`) chunks for an embedded `id3 ` / `ID3 ` chunk.
-fn parse_wav_id3<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<EmbeddedCover> {
+/// Parses WAV (`RIFF....WAVE`, little-endian) or AIFF/AIFC (`FORM....AIFF`, big-endian)
+/// chunks for an embedded `id3 ` / `ID3 ` chunk.
+fn parse_riff_or_iff_id3<R: Read + Seek>(
+    r: &mut R,
+    file_len: u64,
+    big_endian: bool,
+) -> Option<EmbeddedCover> {
     let mut pos = 12u64;
     for _ in 0..MAX_CONTAINER_ITEMS {
         if pos + 8 > file_len {
@@ -856,34 +868,12 @@ fn parse_wav_id3<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<EmbeddedCov
         }
         r.seek(SeekFrom::Start(pos)).ok()?;
         let head = read_exact_array::<8, _>(r)?;
-        let chunk_len = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
-        let data_start = pos + 8;
-        let chunk_end = data_start.checked_add(chunk_len)?;
-        if chunk_end > file_len {
-            break;
-        }
-        if head[..4].eq_ignore_ascii_case(b"id3 ") {
-            let (cover, _) = parse_id3v2_at(r, data_start, chunk_end);
-            if cover.is_some() {
-                return cover;
-            }
-        }
-        let padded = chunk_len.checked_add(chunk_len & 1)?;
-        pos = data_start.checked_add(padded)?;
-    }
-    None
-}
-
-/// Parses AIFF / AIFC (`FORM....AIFF`) chunks for an embedded `ID3 ` chunk.
-fn parse_aiff_id3<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<EmbeddedCover> {
-    let mut pos = 12u64;
-    for _ in 0..MAX_CONTAINER_ITEMS {
-        if pos + 8 > file_len {
-            break;
-        }
-        r.seek(SeekFrom::Start(pos)).ok()?;
-        let head = read_exact_array::<8, _>(r)?;
-        let chunk_len = u64::from(u32::from_be_bytes([head[4], head[5], head[6], head[7]]));
+        let size_bytes = [head[4], head[5], head[6], head[7]];
+        let chunk_len = u64::from(if big_endian {
+            u32::from_be_bytes(size_bytes)
+        } else {
+            u32::from_le_bytes(size_bytes)
+        });
         let data_start = pos + 8;
         let chunk_end = data_start.checked_add(chunk_len)?;
         if chunk_end > file_len {
@@ -1116,7 +1106,7 @@ fn parse_wm_picture_payload(payload: &[u8]) -> Option<(u32, EmbeddedCover)> {
     let data_start = skip_id3_text(payload, after_mime, 1)?;
     let data_end = data_start.checked_add(data_len)?;
     let img = payload.get(data_start..data_end)?;
-    let cover = validate_cover(img.to_vec())?;
+    let cover = validate_cover_slice(img)?;
     Some((pic_type, cover))
 }
 

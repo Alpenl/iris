@@ -25,8 +25,9 @@ use super::{
     PendingSubtitle, PendingSubtitles, PlaybackClaimState, PlaybackDomainChanges,
     PlaybackOrchestrator, STATS_REFRESH_INTERVAL, SessionPort, SubtitleFlushOutcome,
     VOLUME_ANNOUNCE_WINDOW, WindowShutdownCoordinator, is_actively_playing,
-    should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
+    should_prevent_display_sleep, should_recover_after_gpu_reset,
 };
+use crate::{OpenBatchPlan, OpenMediaBatchAction, plan_open_paths};
 
 struct FakeSession {
     state: PlaybackState,
@@ -556,6 +557,12 @@ impl SessionPort for FakeSession {
 
     fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
         std::mem::take(&mut self.completed_screenshots)
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.loaded = false;
+        self.commands.push("Stop".into());
+        Ok(())
     }
 
     fn shutdown(&self) {
@@ -1444,14 +1451,23 @@ fn load_generation_fencing_pending_subtitles_and_gpu_reset_predicates_reject_sta
     let sub_b = base.join("bad_sub.ass");
     let second_mp4 = base.join("second.mp4");
 
-    let (media, subs) = split_open_paths(vec![
+    let plan = plan_open_paths(vec![
         sub_a.clone(),
         first_mkv.clone(),
         sub_b.clone(),
         second_mp4.clone(),
     ]);
-    assert_eq!(media, vec![first_mkv.clone(), second_mp4.clone()]);
-    assert_eq!(subs, vec![sub_a.clone(), sub_b.clone()]);
+    assert_eq!(
+        plan,
+        OpenBatchPlan {
+            package_to_review: None,
+            media_action: OpenMediaBatchAction::MultiQueue(vec![
+                first_mkv.clone(),
+                second_mp4.clone(),
+            ]),
+            subtitles: vec![sub_a.clone(), sub_b.clone()],
+        }
+    );
 
     let mut pending = PendingSubtitles::default();
     let sub_a_primary = PendingSubtitle {
@@ -5099,4 +5115,64 @@ fn cache_end_report_uses_absolute_demuxer_endpoint_without_position_jitter() {
     );
     assert!(live.cache_duration_changed);
     assert_eq!(live.cache_end, None);
+}
+
+#[test]
+fn stop_to_idle_restores_active_speed_boost_before_stop_and_clears_transient_state() {
+    use super::{HeldBoostKey, SpeedBoostInputOutcome};
+    use iris_core::settings::HoldSpeedBoostRate;
+
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    ctrl.session_mut().state.speed = 1.25;
+    let bumped = ctrl.bump_subtitle_track_revision(1);
+    assert!(bumped > 1);
+
+    let key_d = HeldBoostKey::from_parts("d", false, false, false, false);
+    let (engaged, err) = ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Two);
+    assert!(err.is_none());
+    assert_eq!(
+        engaged,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::Two,
+        }
+    );
+    assert!(ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 2.0);
+    ctrl.session_mut().commands.clear();
+
+    ctrl.stop_to_idle().expect("stop_to_idle must succeed");
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
+    assert_eq!(
+        ctrl.session().commands,
+        vec!["SetSpeed(1.25)".to_owned(), "Stop".to_owned()],
+        "pre-boost speed must be restored on the session before Stop"
+    );
+    assert_eq!(
+        ctrl.subtitle_track_revision(1),
+        1,
+        "stop_to_idle must clear subtitle_track_revisions like on_media_stopped"
+    );
+
+    // Because `stop_to_idle` cancelled the boost with `SuppressUntilRelease`, OS key-repeats
+    // while `d` remains physically held must be suppressed even if new media becomes loaded.
+    ctrl.session_mut().loaded = true;
+    let (repeat, err) = ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Two);
+    assert!(err.is_none());
+    assert_eq!(repeat, SpeedBoostInputOutcome::Ignored);
+    assert!(!ctrl.is_temporary_speed_boost_active());
+
+    // Releasing `d` clears suppression so the next fresh press engages normally.
+    let (released, err) = ctrl.on_speed_boost_key_up("d");
+    assert!(err.is_none());
+    assert_eq!(released, SpeedBoostInputOutcome::Ignored);
+    let (fresh, err) = ctrl.on_hold_speed_boost_key_down(key_d, HoldSpeedBoostRate::Two);
+    assert!(err.is_none());
+    assert_eq!(
+        fresh,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::Two,
+        }
+    );
 }

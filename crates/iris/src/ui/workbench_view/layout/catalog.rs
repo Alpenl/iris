@@ -451,11 +451,26 @@ fn episodes(
     } else {
         ViewAction::PlayEntry
     };
-    let numbers = v
-        .entries
-        .iter()
-        .map(|e| episode_number(&e.entry.name).filter(|n| *n > 0))
-        .collect::<Option<Vec<_>>>();
+    const EPISODE_SEGMENT: usize = 100;
+    let total_entries = v.entries.len().min(2000);
+    let numbers = {
+        let stamp = (v.visit_id, v.page_generation(), v.entries.len());
+        let mut cache = shell.workbench_ui.episode_numbers.borrow_mut();
+        if let Some((cid, cgen, clen, cached)) = cache.as_ref()
+            && (*cid, *cgen, *clen) == stamp
+        {
+            cached.clone()
+        } else {
+            let parsed = v
+                .entries
+                .iter()
+                .map(|e| episode_number(&e.entry.name).filter(|n| *n > 0))
+                .collect::<Option<Vec<_>>>()
+                .map(Rc::<[u32]>::from);
+            *cache = Some((stamp.0, stamp.1, stamp.2, parsed.clone()));
+            parsed
+        }
+    };
     let mut result = div()
         .w_full()
         .min_h_0()
@@ -464,7 +479,8 @@ fn episodes(
         .flex_col()
         .gap(px(6.));
     let mut segment = None;
-    if let Some(nums) = &numbers {
+    let mut pos_range = 0..total_entries;
+    if let Some(nums) = numbers.as_deref() {
         let groups = nums.iter().map(|n| (n - 1) / 100).collect::<BTreeSet<_>>();
         let playing = v
             .entries
@@ -474,7 +490,7 @@ fn episodes(
         let watched = v
             .entries
             .iter()
-            .zip(nums)
+            .zip(nums.iter())
             .filter(|(e, _)| e.entry.watched_ratio.is_some_and(|r| r > 0.))
             .map(|(_, n)| *n)
             .max();
@@ -575,6 +591,50 @@ fn episodes(
                 cx,
             ));
         }
+    } else if total_entries > EPISODE_SEGMENT {
+        let seg_count = total_entries.div_ceil(EPISODE_SEGMENT) as u32;
+        let playing_seg = v.entries[..total_entries]
+            .iter()
+            .position(|e| Some(e.entry.playback_id()) == current)
+            .map(|i| (i / EPISODE_SEGMENT) as u32);
+        let watched_seg = v.entries[..total_entries]
+            .iter()
+            .rposition(|e| e.entry.watched_ratio.is_some_and(|r| r > 0.))
+            .map(|i| (i / EPISODE_SEGMENT) as u32);
+        let active_seg = v
+            .episode_segment
+            .filter(|&s| s < seg_count)
+            .or(playing_seg)
+            .or(watched_seg)
+            .unwrap_or(0);
+        let labels = (0..seg_count)
+            .map(|g| {
+                let first = g as usize * EPISODE_SEGMENT + 1;
+                let last = ((g as usize + 1) * EPISODE_SEGMENT).min(total_entries);
+                format!("{first}–{last}")
+            })
+            .collect();
+        let target_page = pages.clone();
+        let bar = picker(
+            ctx,
+            ctx.rctx.element_id("episode-groups", &id.to_string()),
+            labels,
+            active_seg as usize,
+            true,
+            cx,
+            move |index, shell, _, cx| {
+                if target_page.visit(shell).is_some_and(|v| v.visit_id == id)
+                    && let Some(v) = shell.app.catalog_visits_mut().visit_mut(id)
+                {
+                    v.episode_segment = Some(index as u32);
+                    v.jump = None;
+                    shell.notify_ui(cx);
+                }
+            },
+        );
+        result = result.child(bar);
+        let start = active_seg as usize * EPISODE_SEGMENT;
+        pos_range = start..(start + EPISODE_SEGMENT).min(total_entries);
     }
     let mut cells = div()
         .id(("episodes", id as usize))
@@ -586,8 +646,9 @@ fn episodes(
         .flex_wrap()
         .content_start()
         .gap(px(5.));
-    for (i, entry) in v.entries.iter().enumerate().take(2000) {
-        let n = numbers.as_ref().map(|nums| nums[i]);
+    for i in pos_range {
+        let entry = &v.entries[i];
+        let n = numbers.as_deref().map(|nums| nums[i]);
         if n.is_some_and(|n| Some((n - 1) / 100) != segment) {
             continue;
         }

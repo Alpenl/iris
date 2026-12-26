@@ -1,5 +1,6 @@
 //! Lyrics text: LRC, SubRip and WebVTT with times, or plain text without any.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -35,16 +36,15 @@ impl Lyrics {
         if text.len() > MAX_LYRICS_BYTES {
             return None;
         }
-        let text: String = text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .chars()
-            .filter(|ch| *ch == '\n' || (!ch.is_control() && !is_bidi_format(*ch)))
-            .collect();
+        let text = normalize_lyrics_text(text);
         let timed = if text.contains("-->") {
             parse_cues(&text)
         } else {
-            parse_lrc(&text)?
+            None
+        };
+        let timed = match timed {
+            Some(cues) => cues,
+            None => parse_lrc(&text)?,
         };
         if !timed.is_empty() {
             let lines = settle(timed);
@@ -70,7 +70,7 @@ impl Lyrics {
     pub fn read(path: &Path) -> io::Result<Option<Self>> {
         Ok(read_regular_file_bounded(path, MAX_LYRICS_BYTES)?
             .as_deref()
-            .and_then(decode)
+            .and_then(decode_text_bytes)
             .and_then(|text| Self::parse(&text)))
     }
 
@@ -100,7 +100,7 @@ impl Lyrics {
         )?;
         anyhow::ensure!(response.status == 200, "HTTP status {}", response.status);
         let bytes = read_bounded(&mut response, MAX_LYRICS_BYTES, false, &cancel, deadline)?;
-        Ok(decode(&bytes).and_then(|text| Self::parse(&text)))
+        Ok(decode_text_bytes(&bytes).and_then(|text| Self::parse(&text)))
     }
 
     /// Adds each timed line of `other` below the sung line closest to it in time.
@@ -144,7 +144,27 @@ impl Lyrics {
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<String> {
+fn normalize_lyrics_text(raw: &str) -> Cow<'_, str> {
+    if !raw
+        .chars()
+        .any(|ch| ch == '\r' || (ch != '\n' && (ch.is_control() || is_bidi_format(ch))))
+    {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            chars.next_if_eq(&'\n');
+            out.push('\n');
+        } else if ch == '\n' || (!ch.is_control() && !is_bidi_format(ch)) {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+pub(crate) fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
     if let Some((encoding, bom)) = Encoding::for_bom(bytes) {
         return Some(encoding.decode_without_bom_handling(&bytes[bom..]).0.into());
     }
@@ -159,37 +179,56 @@ fn decode(bytes: &[u8]) -> Option<String> {
         .map(Into::into)
 }
 
+const POW10: [f64; 7] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0, 1_000_000.0];
+
+#[inline]
+fn parse_ascii_digits(part: &str, max_len: usize) -> Option<u32> {
+    if part.is_empty() || part.len() > max_len {
+        return None;
+    }
+    let mut val = 0u32;
+    for b in part.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + u32::from(b - b'0');
+    }
+    Some(val)
+}
+
 /// `mm:ss`, `mm:ss.xx`, `mm:ss:xx`, and `hh:mm:ss.xxx` as used by subtitles.
 fn parse_time(raw: &str, hours: bool) -> Option<f64> {
     let raw = raw.trim();
-    let (clock, fraction) = match raw.split_once(['.', ',']) {
+    let (clock, mut fraction) = match raw.split_once(['.', ',']) {
         Some((clock, fraction)) => (clock, Some(fraction)),
         None => (raw, None),
     };
-    let mut parts: Vec<&str> = clock.split(':').collect();
-    let mut fraction = fraction;
-    if parts.len() == 3 && !hours {
+    let mut parts = [""; 3];
+    let mut count = 0usize;
+    for seg in clock.split(':') {
+        if count >= 3 {
+            return None;
+        }
+        parts[count] = seg;
+        count += 1;
+    }
+    if count == 3 && !hours {
         if fraction.is_some() {
             return None;
         }
-        fraction = parts.pop();
+        fraction = Some(parts[2]);
+        count = 2;
     }
-    if !(2..=3).contains(&parts.len()) {
+    if !(2..=3).contains(&count) {
         return None;
     }
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let mut seconds = 0.;
-    for part in parts {
-        if !digits(part) || part.len() > 4 {
-            return None;
-        }
-        seconds = seconds * 60. + part.parse::<f64>().ok()?;
+    for &part in &parts[..count] {
+        seconds = seconds * 60. + f64::from(parse_ascii_digits(part, 4)?);
     }
     if let Some(fraction) = fraction {
-        if !digits(fraction) || fraction.len() > 6 {
-            return None;
-        }
-        seconds += format!("0.{fraction}").parse::<f64>().ok()?;
+        let frac_val = parse_ascii_digits(fraction, 6)?;
+        seconds += f64::from(frac_val) / POW10[fraction.len()];
     }
     Some(seconds)
 }
@@ -271,8 +310,14 @@ fn strip_word_times(text: &str) -> String {
     out.trim().to_owned()
 }
 
-fn parse_cues(text: &str) -> Vec<LyricLine> {
-    let mut lines = Vec::new();
+struct RawCue {
+    start: f64,
+    end: f64,
+    text: String,
+}
+
+fn parse_cues(text: &str) -> Option<Vec<LyricLine>> {
+    let mut cues = Vec::new();
     let mut raw = text.lines();
     while let Some(line) = raw.next() {
         let Some((start, end)) = line.split_once("-->") else {
@@ -283,22 +328,53 @@ fn parse_cues(text: &str) -> Vec<LyricLine> {
         let (Some(start), Some(end)) = (parse_time(start, true), parse_time(end, true)) else {
             continue;
         };
-        let body: Vec<String> = raw
-            .by_ref()
-            .take_while(|line| !line.trim().is_empty())
-            .map(strip_markup)
-            .filter(|line| !line.is_empty())
-            .collect();
-        lines.push(LyricLine {
+        let mut joined = String::new();
+        for cue_line in raw.by_ref().take_while(|line| !line.trim().is_empty()) {
+            let stripped = strip_markup(cue_line);
+            if !stripped.is_empty() {
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(&stripped);
+            }
+        }
+        cues.push(RawCue {
             start,
-            text: body.join("\n"),
+            end: end.max(start),
+            text: joined,
         });
+    }
+    if cues.is_empty() {
+        return None;
+    }
+    cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut lines = Vec::with_capacity(cues.len() * 2);
+    let mut active_end: Option<f64> = None;
+    for cue in cues {
+        if let Some(end) = active_end
+            && cue.start >= end
+        {
+            lines.push(LyricLine {
+                start: end,
+                text: String::new(),
+            });
+            active_end = None;
+        }
+        if !cue.text.is_empty() {
+            active_end = Some(active_end.map_or(cue.end, |prev| prev.max(cue.end)));
+        }
         lines.push(LyricLine {
-            start: end.max(start),
+            start: cue.start,
+            text: cue.text,
+        });
+    }
+    if let Some(end) = active_end {
+        lines.push(LyricLine {
+            start: end,
             text: String::new(),
         });
     }
-    lines
+    Some(lines)
 }
 
 fn strip_markup(text: &str) -> String {
@@ -532,5 +608,42 @@ mod tests {
             assert_eq!(Lyrics::read(&path).unwrap(), Lyrics::parse(text));
         }
         assert_eq!(Lyrics::read(&dir.path().join("absent.lrc")).unwrap(), None);
+    }
+
+    #[test]
+    fn lrc_containing_arrow_and_overlapping_subtitle_cues_parse_without_blanking() {
+        // 1. LRC with `-->` in metadata/lyrics must still parse as timed LRC, not plain text.
+        let lrc_with_arrow = "[ti:Arrow Song]\r\n[by:JP --> CN]\r\n[00:01.00]Past --> Future\r\n[00:08.50]Next line\r\n";
+        assert_eq!(
+            timed(lrc_with_arrow),
+            owned(&[(1.0, "Past --> Future"), (8.5, "Next line")])
+        );
+
+        // 2. Overlapping and nested SRT/WebVTT cues must not insert a spurious empty interlude
+        //    at cue1.end (10.0s) or nested.end (8.0s) while another cue remains active.
+        let overlapping_srt = "\
+1\n00:00:01,000 --> 00:00:10,000\nSpeaker A\n\n\
+2\n00:00:03,000 --> 00:00:20,000\nSpeaker B\n\n\
+3\n00:00:04,000 --> 00:00:08,000\nNested Ad-lib\n\n\
+4\n00:00:30,000 --> 00:00:33,000\nAfter Interlude\n";
+        let parsed = Lyrics::parse(overlapping_srt).unwrap();
+        assert_eq!(
+            timed(overlapping_srt),
+            owned(&[
+                (1.0, "Speaker A"),
+                (3.0, "Speaker B"),
+                (4.0, "Nested Ad-lib"),
+                (20.0, ""),
+                (30.0, "After Interlude"),
+            ])
+        );
+        // At t=12s (after cue 1 ended at 10s, while cue 2 is still active until 20s),
+        // the active lyric is non-empty rather than an empty interlude sentinel.
+        let Lyrics::Timed(lines) = &parsed else {
+            panic!("expected timed");
+        };
+        assert!(!lines[parsed.line_at(12.0).unwrap()].text.is_empty());
+        assert_eq!(lines[parsed.line_at(22.0).unwrap()].text, "");
+        assert_eq!(lines[parsed.line_at(31.0).unwrap()].text, "After Interlude");
     }
 }

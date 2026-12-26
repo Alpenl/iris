@@ -4,8 +4,10 @@
 //! caps. If an existing `queue.json` cannot be read or fails validation, `write_blocked` is
 //! set so subsequent queue mutations never overwrite the corrupt file on disk.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 
 use iris_base::net::http_client::validate_stream_url;
@@ -15,7 +17,7 @@ use crate::bounded_json::{self, BoundedJsonError};
 use crate::catalog::{PlayQueue, QueueItem, QueueOrder};
 use crate::fs_util;
 use crate::library::Kind;
-use crate::media_uri::MediaUri;
+use crate::media_uri::{MediaUri, has_malformed_percent_escape};
 use crate::photo::FileVersion;
 use crate::playlist::{is_forbidden_export_char, sanitize_single_line_title};
 use crate::write_guard::WriteGuard;
@@ -227,6 +229,16 @@ impl QueueStore {
     /// Returns `Ok(true)` if `queue.json` was written, `Ok(false)` if unchanged or in-memory,
     /// and `Err(QueueStoreError::WriteBlocked)` if writes are blocked due to prior load failure.
     pub fn sync_from_queue(&mut self, queue: &PlayQueue) -> Result<bool, QueueStoreError> {
+        if queue.order() == self.order
+            && queue.len() == self.items.len()
+            && self
+                .items
+                .iter()
+                .zip(queue.items())
+                .all(|(saved, live)| saved == live && is_clean_persisted_title(&saved.title))
+        {
+            return Ok(false);
+        }
         self.sync_items(filter_persistable_items(queue.items())?, queue.order())
     }
 
@@ -385,13 +397,22 @@ fn validate_persisted_queue(
     if persisted.items.len() > MAX_QUEUE_ITEMS {
         return Err(QueueStoreError::QuotaExceeded);
     }
-    let mut items = Vec::with_capacity(persisted.items.len());
-    let mut seen = HashSet::with_capacity(persisted.items.len());
+    let mut items: Vec<QueueItem> = Vec::with_capacity(persisted.items.len());
+    let cap = persisted
+        .items
+        .len()
+        .saturating_mul(2)
+        .next_power_of_two()
+        .max(8);
+    let mask = cap - 1;
+    let mut seen_slots = vec![u32::MAX; cap];
+    let hasher = RandomState::new();
     for raw in persisted.items {
         if raw.uri.is_empty()
             || raw.uri.len() > MAX_URI_BYTES
             || raw.title.len() > MAX_TITLE_BYTES
-            || raw.uri.chars().any(is_forbidden_export_char)
+            || has_malformed_percent_escape(&raw.uri)
+            || has_forbidden_encoded_uri_char(&raw.uri)
             || raw.title.chars().any(is_forbidden_export_char)
         {
             return Err(QueueStoreError::InvalidSchema);
@@ -400,7 +421,21 @@ fn validate_persisted_queue(
         if !is_persistable_uri(&uri) {
             return Err(QueueStoreError::InvalidSchema);
         }
-        if seen.insert(uri.clone()) {
+        let mut pos = (hasher.hash_one(&uri) as usize) & mask;
+        let mut duplicate = false;
+        loop {
+            let slot = seen_slots[pos];
+            if slot == u32::MAX {
+                seen_slots[pos] = items.len() as u32;
+                break;
+            }
+            if items[slot as usize].uri == uri {
+                duplicate = true;
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+        if !duplicate {
             let title = if raw.title.trim().is_empty() {
                 uri.display_name()
             } else {
@@ -538,6 +573,35 @@ fn complete_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Que
     Ok(persisted)
 }
 
+#[inline]
+fn has_forbidden_encoded_uri_char(s: &str) -> bool {
+    if s.is_ascii() {
+        s.bytes().any(|b| b < 0x20 || b == 0x7F)
+    } else {
+        s.chars().any(is_forbidden_export_char)
+    }
+}
+
+#[inline]
+fn is_clean_persisted_title(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_TITLE_BYTES
+        || bytes[0] == b' '
+        || bytes[bytes.len() - 1] == b' '
+    {
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if !(0x20..0x7F).contains(&b) || (b == b' ' && prev_space) {
+            return false;
+        }
+        prev_space = b == b' ';
+    }
+    true
+}
+
 fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
     let mut out = Vec::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
     let mut seen = HashSet::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
@@ -546,7 +610,7 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
             continue;
         }
         let Some(encoded_len) = item.uri.with_uri_str(|encoded_uri| {
-            if encoded_uri.is_empty() || encoded_uri.chars().any(is_forbidden_export_char) {
+            if encoded_uri.is_empty() || has_forbidden_encoded_uri_char(encoded_uri) {
                 None
             } else {
                 Some(encoded_uri.len())
@@ -1048,6 +1112,14 @@ mod tests {
             (
                 "plugin-bidi-uri",
                 br#"{"version":1,"order":"sequential","items":[{"uri":"iris-plugin://plugin/source/%E2%80%AEentry","title":"Bidi","kind":"video"}]}"#.to_vec(),
+            ),
+            (
+                "malformed-percent-escape",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"iris-plugin://plugin/source/bad%ZZentry","title":"BadEscape","kind":"video"}]}"#.to_vec(),
+            ),
+            (
+                "truncated-percent-escape",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"iris-local:clip%2","title":"TruncEscape","kind":"video"}]}"#.to_vec(),
             ),
             ("oversize", vec![b' '; MAX_QUEUE_BYTES + 1]),
         ];

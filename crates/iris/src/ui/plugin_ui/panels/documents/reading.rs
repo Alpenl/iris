@@ -1,8 +1,8 @@
 //! The editor remains mounted in the document store while reading or browsing.
 use super::*;
 use crate::ui::kit::text_field::{TextFieldSpec, render_text_field};
-use gpui::{HighlightStyle, ScrollHandle, StyledText};
-use std::{cell::Cell, time::SystemTime};
+use gpui::{HighlightStyle, ListAlignment, ListOffset, ListState, ScrollHandle, StyledText};
+use std::{cell::Cell, collections::HashSet, rc::Rc, time::SystemTime};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -12,20 +12,99 @@ pub(super) enum Tab {
     History,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TranscriptRow {
+    ms: u64,
+    media: Option<String>,
+    words: String,
+    lower: String,
+    summary: Option<String>,
+    line: Option<usize>,
+}
+
 #[derive(Default)]
+struct TranscriptCache {
+    initialized: bool,
+    notebook_rev: u64,
+    excerpts_rev: u64,
+    rows: Rc<Vec<TranscriptRow>>,
+    query: String,
+    hits: Rc<Vec<usize>>,
+    width: f32,
+}
+
+fn merge_transcript_rows(
+    lines: &[notebook::Line],
+    excerpts: &[(u64, Option<String>, String)],
+) -> Vec<TranscriptRow> {
+    let seen: HashSet<(u64, &str, &str)> = lines
+        .iter()
+        .map(|l| (l.ms, l.media.as_str(), l.text.as_str()))
+        .collect();
+    let mut rows = Vec::with_capacity(lines.len() + excerpts.len());
+    for (i, l) in lines.iter().enumerate() {
+        rows.push(TranscriptRow {
+            ms: l.ms,
+            media: Some(l.media.clone()),
+            lower: l.text.to_ascii_lowercase(),
+            words: l.text.clone(),
+            summary: l.summary.clone(),
+            line: Some(i),
+        });
+    }
+    for (ms, key, words) in excerpts {
+        if key
+            .as_deref()
+            .is_none_or(|k| !seen.contains(&(*ms, k, words.as_str())))
+        {
+            rows.push(TranscriptRow {
+                ms: *ms,
+                media: key.clone(),
+                lower: words.to_ascii_lowercase(),
+                words: words.clone(),
+                summary: None,
+                line: None,
+            });
+        }
+    }
+    rows.sort_by_key(|r| r.ms);
+    rows
+}
+
 pub(super) struct Reader {
     tab: Tab,
     pub more: bool,
     scroll: ScrollHandle,
+    transcript_list: ListState,
+    transcript_cache: std::cell::RefCell<TranscriptCache>,
     paused: bool,
     target: Cell<Option<usize>>,
     last_query: std::cell::RefCell<String>,
     hit: Cell<usize>,
     visible: Cell<usize>,
-    excerpts: Vec<(u64, Option<String>, String)>,
     history: Vec<Record>,
     loading: Option<gpui::Task<()>>,
     failed: bool,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self {
+            tab: Tab::default(),
+            more: false,
+            scroll: ScrollHandle::default(),
+            transcript_list: ListState::new(0, ListAlignment::Top, px(144.)),
+            transcript_cache: Default::default(),
+            paused: false,
+            target: Cell::new(None),
+            last_query: Default::default(),
+            hit: Cell::new(0),
+            visible: Cell::new(0),
+            history: Vec::new(),
+            loading: None,
+            failed: false,
+        }
+    }
 }
 
 struct Record {
@@ -138,7 +217,17 @@ impl WindowShell {
             ..Default::default()
         };
         if tab == Tab::Transcript {
-            reader.excerpts = markdown::excerpts(body.text());
+            let weak = cx.weak_entity();
+            reader.transcript_list.set_scroll_handler(move |_, _, cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    if let Some(r) = s.note_reader(id)
+                        && !r.paused
+                    {
+                        r.paused = true;
+                        s.notify_ui(cx);
+                    }
+                });
+            });
         }
         if tab == Tab::History {
             let Some(dir) = fs_util::data_dir() else {
@@ -239,6 +328,7 @@ pub(in crate::ui::plugin_ui) fn native_contents(
         reader.last_query.replace(query.clone());
         reader.hit.set(0);
         reader.scroll.scroll_to_top_of_item(0);
+        reader.transcript_list.scroll_to(ListOffset::default());
     }
     let search = TextFieldSpec::form(
         key,
@@ -337,185 +427,268 @@ pub(in crate::ui::plugin_ui) fn native_contents(
                 "没有匹配的笔记"
             }));
         }
-    } else {
-        let media = shell.note_media(id);
-        let mut rows = doc
-            .notebook
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (l.ms, Some(l.media.clone()), l.text.as_str(), Some(i)))
-            .collect::<Vec<_>>();
-        for (ms, key, words) in &reader.excerpts {
-            if !doc
-                .notebook
-                .lines
-                .iter()
-                .any(|l| l.ms == *ms && Some(&l.media) == key.as_ref() && l.text == *words)
-            {
-                rows.push((*ms, key.clone(), words.as_str(), None));
-            }
+        children.push(bar.into_any_element());
+        children.push(list.into_any_element());
+        return children;
+    }
+
+    let media = shell.note_media(id);
+    let doc_rev = doc.revision(shell);
+    let notebook_rev = doc.notebook.revision;
+    let (rows, hits) = {
+        let mut cache = reader.transcript_cache.borrow_mut();
+        let rows_changed = !cache.initialized
+            || cache.notebook_rev != notebook_rev
+            || cache.excerpts_rev != doc_rev;
+        if rows_changed {
+            let excerpts = markdown::excerpts(shell.text_inputs.form_fields[&doc.key].text());
+            cache.rows = Rc::new(merge_transcript_rows(&doc.notebook.lines, &excerpts));
+            cache.notebook_rev = notebook_rev;
+            cache.excerpts_rev = doc_rev;
+            cache.initialized = true;
         }
-        rows.sort_by_key(|r| r.0);
-        let now = (shell.playback_view().state().time_pos * 1000.) as u64;
-        let active = rows.iter().rposition(|(ms, key, _, _)| {
-            *ms <= now
-                && (key.is_none() || *key == media)
-                && file.matches(shell)
-                && shell.playback_view().is_loaded()
-                && !shell.settings().privacy_mode
-        });
-        let hits = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| query.is_empty() || r.2.to_ascii_lowercase().contains(&query))
-            .collect::<Vec<_>>();
-        reader.visible.set(hits.len());
-        let current = reader.hit.get().min(hits.len().saturating_sub(1));
-        if query.is_empty() {
-            if !reader.paused
-                && reader.target.replace(active) != active
-                && let Some(index) = active
-            {
-                reader.scroll.scroll_to_item(index);
-            }
-            if let Some(index) = active {
-                bar = bar.child(
-                    Button::ghost(("note-here", id.0), t)
-                        .text_size(t.text_xs)
-                        .text_color(t.accent)
-                        .child(if reader.paused {
-                            "回到播放".into()
-                        } else {
-                            time(now)
-                        })
-                        .on_click(model_listener(model, move |s, _, _, cx| {
-                            if let Some(r) = s.note_reader(id) {
-                                r.paused = false;
-                                r.scroll.scroll_to_item(index);
-                                s.notify_ui(cx);
-                            }
-                        })),
-                );
-            }
-        } else {
-            reader.target.set(None);
-            let total = hits.len();
-            bar = bar.child(div().text_size(t.text_xs).text_color(t.text_muted).child(
-                if total == 0 {
+        if rows_changed || cache.query != query {
+            let filtered: Vec<usize> = (0..cache.rows.len())
+                .filter(|&i| query.is_empty() || cache.rows[i].lower.contains(&query))
+                .collect();
+            let old_count = reader.transcript_list.item_count();
+            reader.transcript_list.splice(0..old_count, filtered.len());
+            cache.hits = Rc::new(filtered);
+            cache.query = query.clone();
+            cache.width = width;
+        } else if (cache.width - width).abs() > 0.5 {
+            cache.width = width;
+            reader.transcript_list.remeasure_items(0..cache.hits.len());
+        }
+        (cache.rows.clone(), cache.hits.clone())
+    };
+
+    let now = (shell.playback_view().state().time_pos * 1000.) as u64;
+    let can_highlight =
+        file.matches(shell) && shell.playback_view().is_loaded() && !shell.settings().privacy_mode;
+    let active = can_highlight
+        .then(|| {
+            rows.iter()
+                .rposition(|r| r.ms <= now && (r.media.is_none() || r.media == media))
+        })
+        .flatten();
+    reader.visible.set(hits.len());
+    let current = reader.hit.get().min(hits.len().saturating_sub(1));
+    if query.is_empty() {
+        if !reader.paused
+            && reader.target.replace(active) != active
+            && let Some(index) = active
+        {
+            reader.transcript_list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+        }
+        if let Some(index) = active {
+            bar = bar.child(
+                Button::ghost(("note-here", id.0), t)
+                    .text_size(t.text_xs)
+                    .text_color(t.accent)
+                    .child(if reader.paused {
+                        "回到播放".into()
+                    } else {
+                        time(now)
+                    })
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        if let Some(r) = s.note_reader(id) {
+                            r.paused = false;
+                            r.transcript_list.scroll_to(ListOffset {
+                                item_ix: index,
+                                offset_in_item: px(0.),
+                            });
+                            s.notify_ui(cx);
+                        }
+                    })),
+            );
+        }
+    } else {
+        reader.target.set(None);
+        let total = hits.len();
+        bar = bar.child(
+            div()
+                .text_size(t.text_xs)
+                .text_color(t.text_muted)
+                .child(if total == 0 {
                     "0 条".to_owned()
                 } else {
                     format!("{}/{total}", current + 1)
-                },
-            ));
-            if total > 1 {
-                for (label, index) in [
-                    ("↑", (current + total - 1) % total),
-                    ("↓", (current + 1) % total),
-                ] {
-                    bar = bar.child(
-                        tool(format!("hit-{}-{label}", id.0), label, false, t).on_click(
-                            model_listener(model, move |s, _, _, cx| {
-                                if let Some(reader) = s.note_reader(id) {
-                                    reader.hit.set(index);
-                                    reader.scroll.scroll_to_item(index);
-                                    s.notify_ui(cx);
-                                }
-                            }),
-                        ),
-                    );
-                }
+                }),
+        );
+        if total > 1 {
+            for (label, index) in [
+                ("↑", (current + total - 1) % total),
+                ("↓", (current + 1) % total),
+            ] {
+                bar = bar.child(
+                    tool(format!("hit-{}-{label}", id.0), label, false, t).on_click(
+                        model_listener(model, move |s, _, _, cx| {
+                            if let Some(reader) = s.note_reader(id) {
+                                reader.hit.set(index);
+                                reader.transcript_list.scroll_to(ListOffset {
+                                    item_ix: index,
+                                    offset_in_item: px(0.),
+                                });
+                                s.notify_ui(cx);
+                            }
+                        }),
+                    ),
+                );
             }
         }
-        if hits.is_empty() {
-            list = list.child(empty(if !query.is_empty() {
+    }
+
+    children.push(bar.into_any_element());
+    if hits.is_empty() {
+        children.push(
+            list.child(empty(if !query.is_empty() {
                 "没有匹配的原文"
             } else if !shell.playback_view().is_loaded() {
                 "打开媒体后，可在这里转写声音或查看带时间的摘录。"
             } else {
                 "在正文中摘录字幕，或使用下方的本机转写。点击原文可回放对应片段。"
-            }));
-        }
-        list = list.on_scroll(model_listener(model, move |s, _, _, cx| {
-            if let Some(r) = s.note_reader(id)
-                && !r.paused
-            {
-                r.paused = true;
-                s.notify_ui(cx);
-            }
-        }));
-        for (position, (i, (ms, key, words, line))) in hits.into_iter().enumerate() {
-            let playing = Some(i) == active;
-            let selected = !query.is_empty() && position == current;
-            let ms = *ms;
-            let media = key.clone();
-            let mut top = hstack(6.)
-                .w_full()
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(if playing { t.accent } else { t.text_muted })
-                        .child(time(ms)),
-                )
-                .child(div().flex_1());
-            if let Some(index) = *line {
-                top = top.child(
-                    tool(format!("insert-{}-{index}", id.0), "加入笔记", false, t).on_click(
-                        model_listener(model, move |s, _, _, cx| {
-                            cx.stop_propagation();
-                            s.insert_transcript(id, index, cx);
-                        }),
-                    ),
-                );
-            }
-            let lower = if query.is_empty() {
-                String::new()
-            } else {
-                words.to_ascii_lowercase()
-            };
-            let styled = StyledText::new(words.to_string()).with_highlights(
-                lower
-                    .match_indices(&query)
-                    .filter(|(_, s)| !s.is_empty())
-                    .map(|(at, s)| {
-                        (
-                            at..at + s.len(),
-                            HighlightStyle {
-                                color: Some(t.accent.into()),
-                                font_weight: Some(gpui::FontWeight::BOLD),
-                                ..Default::default()
-                            },
-                        )
-                    }),
-            );
-            let mut item = vstack(4.)
-                .id(("transcript-row", i))
-                .w_full()
-                .flex_none()
-                .p(px(9.))
-                .rounded(t.radius_sm)
-                .when(playing, |d| d.bg(t.selected).text_color(t.accent))
-                .when(selected, |d| {
-                    d.border_l_2().border_color(t.accent).bg(t.hover)
-                })
-                .hover(|d| d.bg(t.hover))
-                .cursor_pointer()
-                .child(top)
-                .child(styled);
-            if let Some(summary) = line.and_then(|ix| doc.notebook.lines[ix].summary.clone()) {
-                item = item.child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_muted)
-                        .child(summary),
-                );
-            }
-            list = list.child(item.on_click(model_listener(model, move |s, _, _, cx| {
-                s.note_seek(id, ms, media.as_deref(), cx)
-            })));
-        }
+            }))
+            .into_any_element(),
+        );
+        return children;
     }
-    children.push(bar.into_any_element());
-    children.push(list.into_any_element());
+
+    let row_model = model.clone();
+    let transcript_list = reader.transcript_list.clone();
+    let virtual_list = div()
+        .id(("note-reader", id.0))
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .text_size(t.text_sm)
+        .text_color(t.text)
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(
+            gpui::list(transcript_list, move |position, _, _| {
+                let Some(&i) = hits.get(position) else {
+                    return div().into_any_element();
+                };
+                let Some(row) = rows.get(i) else {
+                    return div().into_any_element();
+                };
+                let playing = Some(i) == active;
+                let selected = !query.is_empty() && position == current;
+                let ms = row.ms;
+                let row_media = row.media.clone();
+                let mut top = hstack(6.)
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(if playing { t.accent } else { t.text_muted })
+                            .child(time(ms)),
+                    )
+                    .child(div().flex_1());
+                if let Some(index) = row.line {
+                    top = top.child(
+                        tool(format!("insert-{}-{index}", id.0), "加入笔记", false, t).on_click(
+                            model_listener(&row_model, move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                s.insert_transcript(id, index, cx);
+                            }),
+                        ),
+                    );
+                }
+                let styled = if query.is_empty() {
+                    StyledText::new(row.words.clone())
+                } else {
+                    StyledText::new(row.words.clone()).with_highlights(
+                        row.lower
+                            .match_indices(&query)
+                            .filter(|(_, s)| !s.is_empty())
+                            .map(|(at, s)| {
+                                (
+                                    at..at + s.len(),
+                                    HighlightStyle {
+                                        color: Some(t.accent.into()),
+                                        font_weight: Some(gpui::FontWeight::BOLD),
+                                        ..Default::default()
+                                    },
+                                )
+                            }),
+                    )
+                };
+                let mut item = vstack(4.)
+                    .id(("transcript-row", i))
+                    .w_full()
+                    .flex_none()
+                    .p(px(9.))
+                    .rounded(t.radius_sm)
+                    .when(playing, |d| d.bg(t.selected).text_color(t.accent))
+                    .when(selected, |d| {
+                        d.border_l_2().border_color(t.accent).bg(t.hover)
+                    })
+                    .hover(|d| d.bg(t.hover))
+                    .cursor_pointer()
+                    .child(top)
+                    .child(styled);
+                if let Some(summary) = row.summary.clone() {
+                    item = item.child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_muted)
+                            .child(summary),
+                    );
+                }
+                div()
+                    .w_full()
+                    .pb(px(4.))
+                    .child(
+                        item.on_click(model_listener(&row_model, move |s, _, _, cx| {
+                            s.note_seek(id, ms, row_media.as_deref(), cx)
+                        })),
+                    )
+                    .into_any_element()
+            })
+            .size_full(),
+        );
+    children.push(virtual_list.into_any_element());
     children
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_transcript_rows_deduplicates_in_linear_time_and_sorts_by_timestamp() {
+        let lines: Vec<notebook::Line> = (0..2_500_u64)
+            .map(|i| notebook::Line {
+                ms: i * 1_000,
+                media: "m1".into(),
+                text: format!("Line {i}"),
+                summary: (i % 500 == 0).then(|| format!("Summary {i}")),
+            })
+            .collect();
+        let mut excerpts: Vec<(u64, Option<String>, String)> = (0..2_500_u64)
+            .map(|i| (i * 1_000, Some("m1".into()), format!("Line {i}")))
+            .collect();
+        for i in 0..2_500_u64 {
+            excerpts.push((i * 1_000 + 500, None, format!("Excerpt {i}")));
+        }
+
+        let start = std::time::Instant::now();
+        let merged = merge_transcript_rows(&lines, &excerpts);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "5k transcript merge took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(merged.len(), 5_000);
+        assert!(merged.windows(2).all(|w| w[0].ms <= w[1].ms));
+        assert_eq!(merged[0].words, "Line 0");
+        assert_eq!(merged[0].line, Some(0));
+        assert_eq!(merged[1].words, "Excerpt 0");
+        assert_eq!(merged[1].line, None);
+    }
 }

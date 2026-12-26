@@ -60,6 +60,37 @@ impl CatalogRig {
         }
     }
 
+    fn new_app_model(label: &str) -> (TempDir, PathBuf, PathBuf, crate::AppModel<FakePlayer>) {
+        let dir = TempDir::new(label);
+        let data_dir = dir.0.join("app-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let locations_file = data_dir.join("locations.json");
+        let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], false)
+            .expect("open test PluginHost");
+        let now = Instant::now();
+        let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
+        let locations = LocationStore::load_from(&locations_file);
+        let store = Store::load_from_dir(&data_dir);
+        let catalog = CatalogController::with_stores(
+            locations,
+            store,
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+        );
+        let app = crate::AppModel::from_parts(
+            crate::playback::PlaybackOrchestrator::new(FakePlayer::default(), now),
+            catalog,
+            plugins,
+            crate::workbench::StartupWorkbench::from_paths(
+                data_dir.join("settings.conf"),
+                data_dir.join("keymap.json"),
+            )
+            .workbench,
+        );
+        (dir, data_dir, locations_file, app)
+    }
+
     fn data_dir(&self) -> PathBuf {
         self.dir.0.join("app-data")
     }
@@ -2122,4 +2153,210 @@ fn remove_trashed_local_photo_handles_sequential_shuffled_and_mixed_queues() {
     assert_eq!(out.next_photo, None);
     assert_eq!(rig.catalog.queue().items().len(), 1);
     assert_eq!(rig.catalog.queue().items()[0].uri, MediaUri::Local(v1));
+}
+
+#[test]
+fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_favorites() {
+    use crate::catalog::StepAction;
+
+    let mut rig = CatalogRig::new("flip-sort-unavailable");
+    let init_sources = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSources {
+            sources: vec![SourceDescriptor {
+                id: "drive".into(),
+                name: "Cloud Drive".into(),
+                subtitle: None,
+                badge: None,
+                icon: None,
+                supports_search: false,
+                requires_auth: false,
+                auth_command_id: None,
+                configurable: false,
+                removable: false,
+            }],
+        }],
+    })
+    .unwrap();
+    let entry = |id: &str, name: &str, kind: SourceEntryKind, unavailable: bool| SourceEntry {
+        playback_id: None,
+        details: unavailable.then(|| {
+            serde_json::from_value(serde_json::json!({ "unavailable_reason": "offline" })).unwrap()
+        }),
+        id: id.into(),
+        name: name.into(),
+        kind,
+        size: None,
+        modified_secs: None,
+        duration: Some(120.0),
+        subtitle: None,
+        variants: Vec::new(),
+        thumbnail: None,
+        badge: None,
+        description: None,
+        watched_ratio: None,
+        actions: Vec::new(),
+        playable_folder: false,
+    };
+    let root_page = page_json_with_req_echo(&SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: "drive".into(),
+        folder_id: None,
+        parent_id: None,
+        title: "Mixed Availability".into(),
+        entries: vec![
+            entry("dir1", "Extras", SourceEntryKind::Folder, false),
+            entry("ep1", "01_alpha.mp4", SourceEntryKind::Video, false),
+            entry("ep2", "02_beta_offline.mp4", SourceEntryKind::Video, true),
+            entry("ep3", "03_gamma.mp4", SourceEntryKind::Video, false),
+        ],
+        next_page: None,
+        filters: Vec::new(),
+        authenticated: true,
+        auth_hint: None,
+        breadcrumbs: Vec::new(),
+    });
+    let wat = build_routed_wat(
+        &[(b"w_opened", &init_sources), (b"ce_brows", &root_page)],
+        r#"{"ok":[]}"#,
+    );
+    rig.install_plugin("demo.cloud", &[Capability::MediaSource], &[], &wat);
+    rig.wait_for_source("demo.cloud", "drive");
+
+    let (started, _) = rig.catalog.browse_plugin_source(
+        &mut rig.plugins,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
+        Instant::now(),
+    );
+    assert!(started);
+    wait_until("mixed availability page loaded", || {
+        let _ = rig.poll(Instant::now());
+        matches!(rig.catalog.active_source(), ActiveSource::Plugin(ps) if !ps.loading)
+    });
+
+    let ep_uri = |id: &str| MediaUri::Plugin {
+        plugin_id: "demo.cloud".into(),
+        source_id: "drive".into(),
+        entry_id: id.into(),
+    };
+    let u1 = ep_uri("ep1");
+    let u2 = ep_uri("ep2");
+    let u3 = ep_uri("ep3");
+
+    // 1. Activate plugin `SortBy::Name` `Asc` and materialize `rows()` before flipping in place.
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, Some(&u1), None),
+        Some((SortBy::Name, SortOrder::Asc))
+    );
+    assert_eq!(rig.catalog.playable_count(), 2);
+    let asc_row_names: Vec<_> = rig
+        .catalog
+        .rows()
+        .iter()
+        .filter_map(|r| match r {
+            DirRow::Item(it) => Some(it.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        asc_row_names,
+        vec![
+            "Extras",
+            "01_alpha.mp4",
+            "02_beta_offline.mp4",
+            "03_gamma.mp4"
+        ]
+    );
+
+    // 2. Flip in place to `SortOrder::Desc`: `unavailable` `ep2` must remain excluded from
+    //    `playable_count()`, `play_source_view`, and `step`, while materialized `rows()` reverses!
+    assert_eq!(
+        rig.catalog.cycle_sort(&rig.plugins, Some(&u3), None),
+        Some((SortBy::Name, SortOrder::Desc))
+    );
+    assert_eq!(rig.catalog.playable_count(), 2);
+    let desc_row_names: Vec<_> = rig
+        .catalog
+        .rows()
+        .iter()
+        .filter_map(|r| match r {
+            DirRow::Item(it) => Some(it.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        desc_row_names,
+        vec![
+            "Extras",
+            "03_gamma.mp4",
+            "02_beta_offline.mp4",
+            "01_alpha.mp4"
+        ]
+    );
+
+    rig.catalog
+        .record_media_opened(Some(u3.clone()), true, Some("03_gamma.mp4"));
+    let (_, source, pos) = rig
+        .catalog
+        .play_source_view(Some(&u3))
+        .expect("play source committed");
+    let playable_uris: Vec<_> = source.iter().map(|it| it.uri.clone()).collect();
+    assert_eq!(playable_uris, vec![u3.clone(), u1.clone()]);
+    assert!(!playable_uris.contains(&u2));
+    assert_eq!(pos, Some(0));
+
+    let next = rig.catalog.step(
+        &mut rig.plugins,
+        &mut rig.player,
+        &rig.settings,
+        Some(&u3),
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
+        Instant::now(),
+    );
+    assert!(
+        matches!(next, StepAction::OpenCatalogItem(ref item) if item.uri == u1),
+        "stepping forward in Desc order must skip unavailable ep2 and land on ep1, got {next:?}"
+    );
+
+    // 3. Flip back to `Asc` in place and verify `play_source_view` + `FavoritesOnly` filtering.
+    rig.catalog.plugin_sort_override = Some((SortBy::Name, SortOrder::Asc));
+    rig.catalog.rebuild_rows(&rig.plugins, Some(&u1), None);
+    rig.catalog
+        .record_media_opened(Some(u1.clone()), true, Some("01_alpha.mp4"));
+    assert_eq!(rig.catalog.playable_count(), 2);
+    let (_, asc_source, asc_pos) = rig.catalog.play_source_view(Some(&u1)).unwrap();
+    let asc_uris: Vec<_> = asc_source.iter().map(|it| it.uri.clone()).collect();
+    assert_eq!(asc_uris, vec![u1.clone(), u3.clone()]);
+    assert_eq!(asc_pos, Some(0));
+
+    assert!(
+        rig.catalog
+            .toggle_favorite(&u3, &rig.plugins, Some(&u1), None)
+    );
+    assert_eq!(rig.catalog.counts().favorite, 1);
+    rig.catalog.set_filter(MediaFilter::Video, Some(&u1));
+    assert_eq!(rig.catalog.items().len(), 4);
+    assert_eq!(rig.catalog.rows().len(), 4);
+    assert_eq!(rig.catalog.playable_count(), 2);
+
+    rig.catalog
+        .set_filter(MediaFilter::FavoritesOnly, Some(&u3));
+    let fav_job = rig
+        .catalog
+        .begin_favorite_scan()
+        .expect("favorite scan scheduled for plugin favorite");
+    assert!(rig.catalog.finish_favorite_scan(fav_job.run(), Some(&u3)));
+    assert_eq!(rig.catalog.items().len(), 1);
+    assert_eq!(rig.catalog.items()[0].uri, u3);
+    assert_eq!(rig.catalog.rows().len(), 1);
 }

@@ -208,11 +208,6 @@ pub fn initial_window_state(settings: &Settings) -> InitialWindowState {
     InitialWindowState { origin, size, mode }
 }
 
-/// Computes the initial window logical `(width, height)` from restored startup `settings`.
-pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
-    initial_window_state(settings).size
-}
-
 /// Pre-window startup workbench bundle loaded before opening `PluginHost` and the GPUI window.
 pub struct StartupWorkbench {
     pub(crate) workbench: WorkbenchController,
@@ -337,10 +332,6 @@ impl StartupWorkbench {
             st.size = (w.clamp(480., 7680.), h.clamp(300., 4320.));
         }
         st
-    }
-
-    pub fn initial_window_size(&self) -> (f32, f32) {
-        self.initial_window_state().size
     }
 }
 

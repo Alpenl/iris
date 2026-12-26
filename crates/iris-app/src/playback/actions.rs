@@ -61,15 +61,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     fn execute_transport(&mut self, command: Command) -> anyhow::Result<TransportEffect> {
         let forward_frame = matches!(command, Command::FrameStep);
-        let effect = self.session.execute(command)?;
-        if forward_frame && effect == TransportEffect::Step {
-            self.eof_advance_guard.arm_frame_step();
-        }
-        if matches!(effect, TransportEffect::Seek | TransportEffect::Step)
-            && let Some(active) = self.folder_playback.as_mut()
-        {
-            active.interrupt();
-        }
+        let (session, mut control) = self.session_and_ownership_mut();
+        let effect = session.execute(command)?;
+        control.on_transport_executed(forward_frame, effect);
         Ok(effect)
     }
 

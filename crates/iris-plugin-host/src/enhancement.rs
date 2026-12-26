@@ -114,43 +114,33 @@ pub(crate) fn prepare_attachment(
     )?;
     const INLINE_SUBTITLE_LIMIT: usize = 1 << 20;
     let factory = RemoteFactory::new(ctx.network.clone(), ctx.ledger.clone())?;
-    let mut reader: Arc<dyn Reader> = match &spec.resource {
-        EnhancementResource::Remote { request } => factory.reader(request, None)?,
-        EnhancementResource::Artifact { handle } => Arc::new(ArtifactReader {
-            artifact: ctx
-                .files
-                .approved_artifact(ctx.owner, *handle, ctx.generation)?,
-            ledger: ctx.ledger.clone(),
-        }),
-        EnhancementResource::Blob { .. } => {
-            if spec.subtitle.is_none() {
-                return Err(ErrorCode::Unsupported);
-            }
-            let blob = spec.inline_blob.as_ref().ok_or(ErrorCode::StaleHandle)?;
-            if blob.owner != ctx.owner {
-                return Err(ErrorCode::Denied);
-            }
-            if blob.bytes.len() > INLINE_SUBTITLE_LIMIT {
-                return Err(ErrorCode::QuotaExceeded);
-            }
-            Arc::new(MemoryReader::new(Vec::new(), ctx.owner, ctx.ledger)?)
-        }
-    };
-    let extension = if let Some(format) = spec.subtitle {
-        let _scratch = ctx
-            .ledger
-            .reserve(ctx.owner, &[(Resource::HostBytes, 24 << 20)])?;
+    let (reader, extension): (Arc<dyn Reader>, &'static str) = if let Some(format) = spec.subtitle {
         let bytes = match &spec.resource {
             EnhancementResource::Remote { request } => {
-                factory.fetch(request, ctx.cancel, 10 << 20)?.bytes
+                factory.fetch(request, ctx.cancel, 10 << 20)?.into_bytes()
             }
-            EnhancementResource::Blob { .. } => spec
-                .inline_blob
-                .as_ref()
-                .ok_or(ErrorCode::StaleHandle)?
-                .bytes
-                .clone(),
-            EnhancementResource::Artifact { .. } => read_document(&reader, ctx.cancel)?,
+            EnhancementResource::Blob { .. } => {
+                let blob = spec.inline_blob.as_ref().ok_or(ErrorCode::StaleHandle)?;
+                if blob.owner != ctx.owner {
+                    return Err(ErrorCode::Denied);
+                }
+                if blob.bytes.len() > INLINE_SUBTITLE_LIMIT {
+                    return Err(ErrorCode::QuotaExceeded);
+                }
+                blob.bytes.clone()
+            }
+            EnhancementResource::Artifact { handle } => {
+                let artifact_reader: Arc<dyn Reader> = Arc::new(ArtifactReader {
+                    artifact: ctx
+                        .files
+                        .approved_artifact(ctx.owner, *handle, ctx.generation)?,
+                    ledger: ctx.ledger.clone(),
+                });
+                let _scratch = ctx
+                    .ledger
+                    .reserve(ctx.owner, &[(Resource::HostBytes, 10 << 20)])?;
+                read_document(&artifact_reader, ctx.cancel)?
+            }
         };
         let extension = subtitle_format(&bytes)?;
         let expected = match format {
@@ -161,11 +151,23 @@ pub(crate) fn prepare_attachment(
         if extension != expected {
             return Err(ErrorCode::InvalidArgument);
         }
-        reader = Arc::new(MemoryReader::new(bytes, ctx.owner, ctx.ledger)?);
-        extension
+        (
+            Arc::new(MemoryReader::new(bytes, ctx.owner, ctx.ledger)?) as Arc<dyn Reader>,
+            extension,
+        )
     } else {
+        let reader: Arc<dyn Reader> = match &spec.resource {
+            EnhancementResource::Remote { request } => factory.reader(request, None)?,
+            EnhancementResource::Artifact { handle } => Arc::new(ArtifactReader {
+                artifact: ctx
+                    .files
+                    .approved_artifact(ctx.owner, *handle, ctx.generation)?,
+                ledger: ctx.ledger.clone(),
+            }),
+            EnhancementResource::Blob { .. } => return Err(ErrorCode::Unsupported),
+        };
         super::stream::prepare::ensure_non_adaptive_prefix(&reader, ctx.cancel)?;
-        "bin"
+        (reader, "bin")
     };
     let mut registry = ctx
         .attachments

@@ -366,11 +366,11 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn reconcile_plugin_lifetimes(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.reconcile_lifetimes(ctx, now))
+        self.run_plugin_outcome(|ctrl, mut ctx| ctrl.reconcile_lifetimes(&mut ctx, now))
     }
 
     pub fn reconcile_plugin_enhancements(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.reconcile_enhancements(ctx, now))
+        self.run_plugin_outcome(|ctrl, mut ctx| ctrl.reconcile_enhancements(&mut ctx, now))
     }
 
     pub fn change_timed_text(&mut self, key: u64, delta_ms: Option<i64>) -> bool {
@@ -394,7 +394,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn step_timed_overlay_frame(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.step_timed_overlay_frame(ctx, now))
+        self.run_plugin_outcome(|ctrl, mut ctx| ctrl.step_timed_overlay_frame(&mut ctx, now))
     }
 
     pub fn advance_plugin_media(&mut self) -> (bool, PluginBatchOutcome) {
@@ -532,8 +532,26 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.resolve_playlist_occurrence(ctx, index, now))
     }
 
+    pub(super) fn finish_cancelled_opening_group(&mut self) {
+        self.opening_native_queue = None;
+        self.catalog.prepare_native_queue_item(None);
+        self.playback.on_media_stopped();
+        self.plugins
+            .replace_subtitle_track_revisions(std::iter::empty());
+        self.rebuild_directory_rows();
+    }
+
     pub fn cancel_playback_group(&mut self) -> bool {
-        self.plugins.cancel_playback_group()
+        let was_resolving = self.plugins.has_pending_media_load();
+        let (cancelled, stopped_opening) = self
+            .plugins
+            .cancel_playback_group_with_player(self.playback.session_mut());
+        if stopped_opening {
+            self.finish_cancelled_opening_group();
+        } else if cancelled && was_resolving && !self.plugins.has_pending_media_load() {
+            let _ = self.playback.cancel_in_flight_load(true);
+        }
+        cancelled
     }
 
     pub fn begin_playback_group(
@@ -543,7 +561,10 @@ impl<S: SessionPort> AppModel<S> {
         start: Option<iris_api::v2::source::PlaybackStart>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let mut out = self.plugins.begin_playback_group(visit, key, start, now);
+        self.cancel_playback_group();
+        let mut out =
+            self.plugins
+                .begin_playback_group(self.playback.session_mut(), visit, key, start, now);
         self.reconcile_plugin_outcome(&mut out);
         out
     }
@@ -914,8 +935,8 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         active_plugins_elsewhere: &BTreeSet<String>,
     ) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| {
-            ctrl.drain_shared_github_updater_events(ctx, active_plugins_elsewhere)
+        self.run_plugin_outcome(|ctrl, mut ctx| {
+            ctrl.drain_shared_github_updater_events(&mut ctx, active_plugins_elsewhere)
         })
     }
 

@@ -124,10 +124,15 @@ fn multiline_text(text: &str, limit: usize) -> String {
     output
 }
 
+fn first_non_ascii(s: &str) -> usize {
+    s.bytes().position(|b| !b.is_ascii()).unwrap_or(s.len())
+}
+
 pub(in crate::ui) struct TextInputState {
     projection: OnceCell<Rc<markdown::Projection>>,
     pub(in crate::ui) area: Option<AreaState>,
     content: String,
+    ascii_prefix_len: usize,
     pub(in crate::ui) selected_range: Range<usize>,
     pub(in crate::ui) selection_reversed: bool,
     pub(in crate::ui) marked_range: Option<Range<usize>>,
@@ -145,6 +150,7 @@ impl Default for TextInputState {
         Self {
             projection: Default::default(),
             content: String::new(),
+            ascii_prefix_len: 0,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -163,6 +169,7 @@ impl Clone for TextInputState {
         Self {
             projection: Default::default(),
             content: self.content.clone(),
+            ascii_prefix_len: self.ascii_prefix_len,
             selected_range: self.selected_range.clone(),
             selection_reversed: self.selection_reversed,
             marked_range: self.marked_range.clone(),
@@ -220,8 +227,10 @@ impl TextInputState {
         let mut content = s.into();
         content.retain(|c| !c.is_control());
         let len = content.len();
+        let ascii_prefix_len = first_non_ascii(&content);
         Self {
             content,
+            ascii_prefix_len,
             projection: Default::default(),
             selected_range: len..len,
             selection_reversed: false,
@@ -238,11 +247,28 @@ impl TextInputState {
     pub(in crate::ui) fn multiline(initial: &str) -> Self {
         let content = multiline_text(initial, MAX_DRAFT_BYTES);
         let len = content.len();
+        let ascii_prefix_len = first_non_ascii(&content);
         Self {
             content,
+            ascii_prefix_len,
             selected_range: len..len,
             draft: Some(Draft::new()),
             ..Self::default()
+        }
+    }
+
+    fn splice_content(&mut self, range: Range<usize>, new_text: &str) {
+        let old_prefix = self.ascii_prefix_len;
+        self.content.replace_range(range.clone(), new_text);
+        if old_prefix >= range.start {
+            if let Some(rel) = new_text.bytes().position(|b| !b.is_ascii()) {
+                self.ascii_prefix_len = range.start + rel;
+            } else if old_prefix > range.end {
+                self.ascii_prefix_len = old_prefix - range.len() + new_text.len();
+            } else {
+                let resume = range.start + new_text.len();
+                self.ascii_prefix_len = resume + first_non_ascii(&self.content[resume..]);
+            }
         }
     }
 
@@ -280,8 +306,10 @@ impl TextInputState {
 
     pub(in crate::ui) fn document(content: String, read_only: bool, limit: usize) -> Self {
         let end = content.len();
+        let ascii_prefix_len = first_non_ascii(&content);
         Self {
             content,
+            ascii_prefix_len,
             selected_range: end..end,
             area: Some(AreaState {
                 markdown: false,
@@ -373,7 +401,7 @@ impl TextInputState {
         };
         self.selected_range = map(self.selected_range.start)..map(self.selected_range.end);
         self.projection.take();
-        self.content.replace_range(range, text);
+        self.splice_content(range, text);
         if let Some(a) = &mut self.area {
             a.revision += 1;
             if follow
@@ -384,6 +412,10 @@ impl TextInputState {
             }
         }
     }
+    pub(in crate::ui) fn is_secret(&self) -> bool {
+        self.secret.get()
+    }
+
     pub(in crate::ui) fn mark_secret(&self) {
         self.secret.set(true);
     }
@@ -416,66 +448,54 @@ impl TextInputState {
         self.redo_stack.clear();
     }
 
-    pub(in crate::ui) fn undo(&mut self) -> bool {
+    fn step_history(&mut self, undo: bool) -> bool {
         if self.secret.get() {
             self.undo_stack.clear();
             self.redo_stack.clear();
             return false;
         }
-        if self.undo_stack.last().is_some_and(|s| {
+        let source = if undo {
+            &self.undo_stack
+        } else {
+            &self.redo_stack
+        };
+        if source.last().is_some_and(|s| {
             self.area
                 .as_ref()
                 .is_some_and(|a| a.read_only || s.content.len() > a.limit)
         }) {
             return false;
         }
-        let Some(prev) = self.undo_stack.pop() else {
+        let cur = self.snapshot();
+        let (source, dest) = if undo {
+            (&mut self.undo_stack, &mut self.redo_stack)
+        } else {
+            (&mut self.redo_stack, &mut self.undo_stack)
+        };
+        let Some(entry) = source.pop() else {
             return false;
         };
-        let cur = self.snapshot();
-        if self.redo_stack.len() >= MAX_UNDO_SNAPSHOTS {
-            self.redo_stack.remove(0);
+        if dest.len() >= MAX_UNDO_SNAPSHOTS {
+            dest.remove(0);
         }
-        self.redo_stack.push(cur);
+        dest.push(cur);
         self.projection.take();
         self.draft_changed();
-        self.content = prev.content;
+        self.ascii_prefix_len = first_non_ascii(&entry.content);
+        self.content = entry.content;
         self.document_changed();
-        self.selected_range = self.clamped_range(prev.selected_range);
-        self.selection_reversed = prev.selection_reversed;
+        self.selected_range = self.clamped_range(entry.selected_range);
+        self.selection_reversed = entry.selection_reversed;
         self.marked_range = None;
         true
     }
 
+    pub(in crate::ui) fn undo(&mut self) -> bool {
+        self.step_history(true)
+    }
+
     pub(in crate::ui) fn redo(&mut self) -> bool {
-        if self.secret.get() {
-            self.undo_stack.clear();
-            self.redo_stack.clear();
-            return false;
-        }
-        if self.redo_stack.last().is_some_and(|s| {
-            self.area
-                .as_ref()
-                .is_some_and(|a| a.read_only || s.content.len() > a.limit)
-        }) {
-            return false;
-        }
-        let Some(next) = self.redo_stack.pop() else {
-            return false;
-        };
-        let cur = self.snapshot();
-        if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(cur);
-        self.projection.take();
-        self.draft_changed();
-        self.content = next.content;
-        self.document_changed();
-        self.selected_range = self.clamped_range(next.selected_range);
-        self.selection_reversed = next.selection_reversed;
-        self.marked_range = None;
-        true
+        self.step_history(false)
     }
 
     fn unsaved_revision(&self) -> Option<u64> {
@@ -503,6 +523,7 @@ impl TextInputState {
         }
         self.projection.take();
         self.content.clear();
+        self.ascii_prefix_len = 0;
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -789,9 +810,9 @@ impl TextInputState {
             self.push_undo();
             self.document_changed();
         }
-        self.projection.take();
-        self.content.replace_range(range.clone(), new_text);
         let pos = range.start + new_text.len();
+        self.projection.take();
+        self.splice_content(range, new_text);
         self.selected_range = pos..pos;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -806,6 +827,16 @@ impl TextInputState {
             self.projection()
                 .map_or_else(|| self.content.clone(), |v| v.shown.clone())
         }
+    }
+
+    pub(super) fn slice_display(&self, display_range: &Range<usize>) -> Option<String> {
+        if self.secret.get() {
+            return None;
+        }
+        let text = self
+            .projection()
+            .map_or(self.content.as_str(), |v| v.shown.as_str());
+        text.get(display_range.clone()).map(str::to_owned)
     }
 
     pub(super) fn display_offset(&self, content_byte: usize) -> usize {
@@ -845,19 +876,21 @@ impl TextInputState {
                 self.projection()
                     .map_or(display_byte, |v| v.source(display_byte)),
             );
-            if clamped == 0 || clamped == self.content.len() {
+            let len = self.content.len();
+            if clamped == 0 || clamped == len {
                 return clamped;
             }
-            if self
-                .content
-                .grapheme_indices(true)
-                .any(|(i, _)| i == clamped)
-            {
+            let raw_prev = self.grapheme_start_containing(clamped);
+            if raw_prev == clamped {
                 return clamped;
             }
-            let prev = self.prev_grapheme_boundary(clamped);
-            let next = self.next_grapheme_boundary(clamped);
-            if clamped - prev <= next - clamped {
+            let prev = self.snap_boundary(raw_prev, false);
+            let raw_next = self.content[raw_prev..]
+                .graphemes(true)
+                .next()
+                .map_or(len, |g| raw_prev + g.len());
+            let next = self.snap_boundary(raw_next, true);
+            if clamped.saturating_sub(prev) <= next.saturating_sub(clamped) {
                 prev
             } else {
                 next
@@ -871,10 +904,14 @@ impl TextInputState {
     }
 
     pub(in crate::ui) fn offset_to_utf16(&self, utf8_offset: usize) -> usize {
-        let mut u16_off = 0;
-        let mut u8_cnt = 0;
-        for ch in self.content.chars() {
-            if u8_cnt >= utf8_offset {
+        let target = utf8_offset.min(self.content.len());
+        if target <= self.ascii_prefix_len {
+            return target;
+        }
+        let mut u16_off = self.ascii_prefix_len;
+        let mut u8_cnt = self.ascii_prefix_len;
+        for ch in self.content[self.ascii_prefix_len..].chars() {
+            if u8_cnt >= target {
                 break;
             }
             u8_cnt += ch.len_utf8();
@@ -884,12 +921,63 @@ impl TextInputState {
     }
 
     pub(in crate::ui) fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(r.start)..self.offset_to_utf16(r.end)
+        let len = self.content.len();
+        let start_target = r.start.min(len);
+        let end_target = r.end.min(len);
+        if start_target.max(end_target) <= self.ascii_prefix_len {
+            return start_target..end_target;
+        }
+        if end_target < start_target {
+            return self.offset_to_utf16(r.start)..self.offset_to_utf16(r.end);
+        }
+        let base = start_target.min(self.ascii_prefix_len);
+        let mut u8_cnt = base;
+        let mut u16_off = base;
+        let mut chars = self.content[base..].chars();
+        while u8_cnt < start_target {
+            let Some(ch) = chars.next() else { break };
+            u8_cnt += ch.len_utf8();
+            u16_off += ch.len_utf16();
+        }
+        let u16_start = u16_off;
+        while u8_cnt < end_target {
+            let Some(ch) = chars.next() else { break };
+            u8_cnt += ch.len_utf8();
+            u16_off += ch.len_utf16();
+        }
+        u16_start..u16_off
     }
 
     pub(in crate::ui) fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        utf16_to_utf8_in(&self.content, r.start)
-            ..utf16_to_utf8_in(&self.content, r.end.max(r.start))
+        let u16_start = r.start;
+        let u16_end = r.end.max(u16_start);
+        let len = self.content.len();
+        if self.ascii_prefix_len == len {
+            return u16_start.min(len)..u16_end.min(len);
+        }
+        if u16_end <= self.ascii_prefix_len {
+            return u16_start..u16_end;
+        }
+        let base = u16_start.min(self.ascii_prefix_len);
+        let mut utf8 = base;
+        let mut u16_acc = base;
+        let mut chars = self.content[base..].chars();
+        while u16_acc < u16_start {
+            let Some(ch) = chars.next() else {
+                return len..len;
+            };
+            u16_acc += ch.len_utf16();
+            utf8 += ch.len_utf8();
+        }
+        let utf8_start = utf8;
+        while u16_acc < u16_end {
+            let Some(ch) = chars.next() else {
+                return utf8_start..len;
+            };
+            u16_acc += ch.len_utf16();
+            utf8 += ch.len_utf8();
+        }
+        utf8_start..utf8
     }
 
     pub(in crate::ui) fn replace_utf16(
@@ -913,9 +1001,9 @@ impl TextInputState {
         if changed {
             self.push_undo();
         }
-        self.projection.take();
-        self.content.replace_range(range.clone(), new_text);
         let pos = range.start + new_text.len();
+        self.projection.take();
+        self.splice_content(range, new_text);
         self.selected_range = pos..pos;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -969,13 +1057,13 @@ impl TextInputState {
         if !was_marked && self.content[range.clone()] != clean {
             self.push_undo();
         }
+        let start = range.start;
+        let end = start + clean.len();
         self.projection.take();
-        self.content.replace_range(range.clone(), &clean);
-        let end = range.start + clean.len();
-        self.marked_range = (!clean.is_empty()).then_some(range.start..end);
+        self.splice_content(range, &clean);
+        self.marked_range = (!clean.is_empty()).then_some(start..end);
         self.selected_range = new_selected_utf16.map_or(end..end, |r| {
-            (range.start + filtered_offset(r.start))
-                ..(range.start + filtered_offset(r.end.max(r.start)))
+            (start + filtered_offset(r.start))..(start + filtered_offset(r.end.max(r.start)))
         });
         self.selection_reversed = false;
         if self.marked_range.is_none()
@@ -1001,28 +1089,59 @@ impl TextInputState {
         s..self.clamped_boundary(r.end).max(s)
     }
 
+    /// Given a valid UTF-8 char boundary `0 < clamped < len`, returns the start byte
+    /// offset of the UAX #29 extended grapheme cluster containing `clamped` in $O(1)$.
+    fn grapheme_start_containing(&self, clamped: usize) -> usize {
+        let next_char = clamped
+            + self.content[clamped..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+        self.content[..next_char]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
     fn prev_grapheme_boundary(&self, pos: usize) -> usize {
         self.snap_boundary(self.raw_prev_grapheme_boundary(pos), false)
     }
     fn raw_prev_grapheme_boundary(&self, pos: usize) -> usize {
-        if pos > self.content.len() {
-            return self.content.len();
+        let len = self.content.len();
+        if pos > len {
+            return len;
         }
-        self.content
-            .grapheme_indices(true)
-            .take_while(|(i, _)| *i < pos)
-            .last()
-            .map_or(0, |(i, _)| i)
+        if pos == 0 {
+            return 0;
+        }
+        if self.content.is_char_boundary(pos) {
+            self.content[..pos]
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(i, _)| i)
+        } else {
+            self.grapheme_start_containing(self.clamped_boundary(pos))
+        }
     }
 
     fn next_grapheme_boundary(&self, pos: usize) -> usize {
         self.snap_boundary(self.raw_next_grapheme_boundary(pos), true)
     }
     fn raw_next_grapheme_boundary(&self, pos: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .find(|(i, _)| *i > pos)
-            .map_or(self.content.len(), |(i, _)| i)
+        let len = self.content.len();
+        if pos >= len {
+            return len;
+        }
+        let clamped = self.clamped_boundary(pos);
+        let start = if clamped == 0 {
+            0
+        } else {
+            self.grapheme_start_containing(clamped)
+        };
+        self.content[start..]
+            .graphemes(true)
+            .next()
+            .map_or(len, |g| start + g.len())
     }
 
     fn prev_word_boundary(&self, pos: usize) -> usize {
@@ -1181,6 +1300,7 @@ impl TextInputBuffers {
                 return true;
             }
             if let Some(revision) = state.unsaved_revision() {
+                state.ascii_prefix_len = 0;
                 self.orphaned_drafts
                     .push((revision, std::mem::take(&mut state.content)));
             }
@@ -2811,5 +2931,135 @@ mod area_tests {
         assert_eq!(a.text(), "一\n二\n");
         assert!(a.redo());
         assert_eq!(a.text(), "一\n二\n拼");
+    }
+
+    #[test]
+    fn o1_grapheme_and_utf16_parity_across_emoji_zwj_flags_cjk_crlf_and_256kb_notes() {
+        let rich_corpus = "Hello\r\n世界👩🏽‍💻👨‍👩‍👧‍👦🇦🇺🇫🇷e\u{301}क्\u{94d}ष\r\nTail!";
+        let buf = TextInputState::multiline(rich_corpus);
+        let text = buf.text();
+        let len = text.len();
+
+        let ref_prev = |pos: usize| -> usize {
+            if pos > len {
+                return len;
+            }
+            text.grapheme_indices(true)
+                .take_while(|(i, _)| *i < pos)
+                .last()
+                .map_or(0, |(i, _)| i)
+        };
+        let ref_next = |pos: usize| -> usize {
+            text.grapheme_indices(true)
+                .find(|(i, _)| *i > pos)
+                .map_or(len, |(i, _)| i)
+        };
+        let ref_display = |display_byte: usize| -> usize {
+            let mut clamped = display_byte.min(len);
+            while clamped > 0 && !text.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            if clamped == 0 || clamped == len {
+                return clamped;
+            }
+            if text.grapheme_indices(true).any(|(i, _)| i == clamped) {
+                return clamped;
+            }
+            let prev = ref_prev(clamped);
+            let next = ref_next(clamped);
+            if clamped - prev <= next - clamped {
+                prev
+            } else {
+                next
+            }
+        };
+        let ref_to_u16 = |utf8_offset: usize| -> usize {
+            let mut u16_off = 0;
+            let mut u8_cnt = 0;
+            for ch in text.chars() {
+                if u8_cnt >= utf8_offset {
+                    break;
+                }
+                u8_cnt += ch.len_utf8();
+                u16_off += ch.len_utf16();
+            }
+            u16_off
+        };
+
+        for pos in 0..=len + 4 {
+            assert_eq!(
+                buf.raw_prev_grapheme_boundary(pos),
+                ref_prev(pos),
+                "prev@{pos}"
+            );
+            assert_eq!(
+                buf.raw_next_grapheme_boundary(pos),
+                ref_next(pos),
+                "next@{pos}"
+            );
+            assert_eq!(
+                buf.content_offset_from_display(pos),
+                ref_display(pos),
+                "disp@{pos}"
+            );
+            assert_eq!(buf.offset_to_utf16(pos), ref_to_u16(pos), "u16@{pos}");
+        }
+        let max_u16 = ref_to_u16(len) + 3;
+        for u16_s in 0..=max_u16 {
+            for u16_e in u16_s..=max_u16 {
+                let expected = utf16_to_utf8_in(text, u16_s)..utf16_to_utf8_in(text, u16_e);
+                assert_eq!(
+                    buf.range_from_utf16(&(u16_s..u16_e)),
+                    expected,
+                    "from_u16 {u16_s}..{u16_e}"
+                );
+                assert_eq!(
+                    buf.range_to_utf16(&expected),
+                    ref_to_u16(expected.start)..ref_to_u16(expected.end),
+                );
+            }
+        }
+
+        // Large 256 KB note: verify O(1) grapheme/UTF-16 performance and incremental ascii_prefix_len
+        // across edits and undo/redo roundtrips.
+        let large_ascii = "Line 0123456789abcdef\n".repeat(12_000); // ~264 KB
+        let mut doc = TextInputState::document(large_ascii.clone(), false, 512 * 1024);
+        assert_eq!(doc.ascii_prefix_len, doc.text().len());
+
+        let start = std::time::Instant::now();
+        let tail = doc.text().len();
+        for _ in 0..5_000 {
+            assert_eq!(doc.raw_prev_grapheme_boundary(tail), tail - 1);
+            assert_eq!(doc.raw_next_grapheme_boundary(tail - 5), tail - 4);
+            assert_eq!(doc.content_offset_from_display(tail - 3), tail - 3);
+            assert_eq!(doc.offset_to_utf16(tail - 7), tail - 7);
+            assert_eq!(
+                doc.range_from_utf16(&(tail - 20..tail - 2)),
+                tail - 20..tail - 2
+            );
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "256 KB O(1) operations took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Splice non-ASCII at middle, undo, redo, and replace back to ASCII.
+        let mid = 130_000;
+        doc.selected_range = mid..mid;
+        doc.insert_paste("中👩🏽‍💻");
+        assert_eq!(doc.ascii_prefix_len, mid);
+        assert_eq!(doc.offset_to_utf16(mid), mid);
+        assert_eq!(
+            doc.offset_to_utf16(doc.text().len()),
+            utf16_to_utf8_in(doc.text(), usize::MAX).min(doc.text().encode_utf16().count())
+        );
+        let edited = doc.text().to_owned();
+        assert!(doc.undo());
+        assert_eq!(doc.text(), large_ascii);
+        assert_eq!(doc.ascii_prefix_len, large_ascii.len());
+        assert!(doc.redo());
+        assert_eq!(doc.text(), edited);
+        assert_eq!(doc.ascii_prefix_len, mid);
     }
 }

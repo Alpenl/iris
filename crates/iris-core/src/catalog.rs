@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{ArchiveDirectory, ArchiveEntry};
-use crate::library::{Entry, FolderEntry, Kind, SortBy, SortOrder, natural_cmp};
+use crate::library::{Entry, FolderEntry, Kind, SortBy, SortOrder, natural_cmp, sort_by_indices};
 use crate::media_uri::MediaUri;
 
 /// Active sidebar page. Stored names belong to the preset format, independently
@@ -189,7 +189,7 @@ impl From<&Entry> for CatalogItem {
 /// Sorts `items` in-place, always keeping folders above media items.
 /// `ascending = true` sorts in ascending order (`SortOrder::Asc`); `false` sorts descending.
 pub fn sort_catalog_items(items: &mut [CatalogItem], by: SortBy, ascending: bool) {
-    items.sort_by(|a, b| match (a.is_folder(), b.is_folder()) {
+    sort_by_indices(items, |a, b| match (a.is_folder(), b.is_folder()) {
         (true, false) => Ordering::Less,
         (false, true) => Ordering::Greater,
         (true, true) => {
@@ -297,6 +297,15 @@ fn is_exact_caseless_char(c: char) -> bool {
     lc.next() == Some(c) && lc.next().is_none()
 }
 
+#[inline]
+fn lowercase_into(src: &str, scratch: &mut String) {
+    scratch.clear();
+    scratch.reserve(src.len());
+    for ch in src.chars() {
+        scratch.extend(ch.to_lowercase());
+    }
+}
+
 impl<'a> CompiledCatalogQuery<'a> {
     fn new(query: &'a str) -> Self {
         let q = query.trim();
@@ -312,11 +321,16 @@ impl<'a> CompiledCatalogQuery<'a> {
         if q.chars().all(is_exact_caseless_char) {
             return Self::ExactCaseless(q);
         }
-        Self::UnicodeLower(q.to_lowercase())
+        let lower = q.to_lowercase();
+        if lower.is_ascii() {
+            Self::AsciiLower(lower)
+        } else {
+            Self::UnicodeLower(lower)
+        }
     }
 
     #[inline]
-    fn matches_text(&self, haystack: &str) -> bool {
+    fn matches_text(&self, haystack: &str, scratch: &mut String) -> bool {
         match self {
             Self::Empty => true,
             Self::AsciiLower(needle) => {
@@ -327,12 +341,19 @@ impl<'a> CompiledCatalogQuery<'a> {
                 if !haystack.is_ascii()
                     && haystack.as_bytes().iter().any(|&b| b == 0xC4 || b == 0xE2)
                 {
-                    return haystack.to_lowercase().contains(needle.as_str());
+                    lowercase_into(haystack, scratch);
+                    return scratch.contains(needle.as_str());
                 }
                 false
             }
             Self::ExactCaseless(needle) => haystack.contains(needle),
-            Self::UnicodeLower(needle) => haystack.to_lowercase().contains(needle.as_str()),
+            Self::UnicodeLower(needle) => {
+                if haystack.is_ascii() {
+                    return false;
+                }
+                lowercase_into(haystack, scratch);
+                scratch.contains(needle.as_str())
+            }
         }
     }
 }
@@ -342,15 +363,16 @@ fn matches_compiled_filter(
     query: &CompiledCatalogQuery<'_>,
     media_filter: MediaFilter,
     is_favorite: impl Fn(&MediaUri) -> bool,
+    scratch: &mut String,
 ) -> bool {
     if !media_filter.matches_item(item, is_favorite) {
         return false;
     }
-    query.matches_text(&item.name)
+    query.matches_text(&item.name, scratch)
         || item
             .subtitle
             .as_deref()
-            .is_some_and(|sub| query.matches_text(sub))
+            .is_some_and(|sub| query.matches_text(sub, scratch))
 }
 
 /// Pure predicate checking whether `item` passes keyword `query`, `media_filter`, and `is_favorite`.
@@ -361,7 +383,8 @@ pub fn matches_catalog_filter(
     is_favorite: impl Fn(&MediaUri) -> bool,
 ) -> bool {
     let compiled = CompiledCatalogQuery::new(query);
-    matches_compiled_filter(item, &compiled, media_filter, is_favorite)
+    let mut scratch = String::new();
+    matches_compiled_filter(item, &compiled, media_filter, is_favorite, &mut scratch)
 }
 
 /// Filters `items` by keyword `query`, `media_filter`, and `is_favorite`.
@@ -372,9 +395,12 @@ pub fn filter_catalog_items(
     is_favorite: impl Fn(&MediaUri) -> bool,
 ) -> Vec<CatalogItem> {
     let compiled = CompiledCatalogQuery::new(query);
+    let mut scratch = String::new();
     items
         .iter()
-        .filter(|item| matches_compiled_filter(item, &compiled, media_filter, &is_favorite))
+        .filter(|item| {
+            matches_compiled_filter(item, &compiled, media_filter, &is_favorite, &mut scratch)
+        })
         .cloned()
         .collect()
 }
@@ -834,7 +860,7 @@ impl UriIndex {
 
 /// Independent playback queue decoupled from the currently browsed sidebar directory.
 /// Supports mixed local, HTTP(S), and `MediaSource` plugin items.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct PlayQueue {
     /// Window-local edit stamp. Never part of the persisted queue or its value equality.
     #[serde(skip)]
@@ -842,7 +868,7 @@ pub struct PlayQueue {
     items: Vec<QueueItem>,
     #[serde(default)]
     order: QueueOrder,
-    /// O(1) lookup index from `MediaUri` to its index in `items` (rebuilt lazily after deserialization).
+    /// O(1) lookup index from `MediaUri` to its index in `items`.
     #[serde(skip)]
     uri_index: UriIndex,
     /// Deterministic seed driving [`QueueOrder::Shuffle`] without mutating user's base `items`.
@@ -863,6 +889,36 @@ pub struct PlayQueue {
     /// Shuffle-slot anchors left by recent removals while in [`QueueOrder::Shuffle`].
     #[serde(skip)]
     removed_shuffle: RemovalGaps,
+}
+
+impl<'de> Deserialize<'de> for PlayQueue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct WirePlayQueue {
+            items: Vec<QueueItem>,
+            #[serde(default)]
+            order: QueueOrder,
+        }
+
+        let wire = WirePlayQueue::deserialize(deserializer)?;
+        let mut queue = Self {
+            order: wire.order,
+            ..Self::default()
+        };
+        queue.items.reserve(wire.items.len());
+        queue.uri_index.reserve(wire.items.len(), &queue.items);
+        for item in wire.items {
+            if queue.uri_index.get(&queue.items, &item.uri).is_none() {
+                let ix = queue.items.len();
+                queue.items.push(item);
+                queue.uri_index.insert_unique(&queue.items, ix);
+            }
+        }
+        Ok(queue)
+    }
 }
 
 impl PartialEq for PlayQueue {
@@ -896,8 +952,13 @@ impl PlayQueue {
     pub fn replace(&mut self, mut queue: Self) {
         queue.revision = self.revision.wrapping_add(1);
         queue.preparing = self.preparing.take();
-        queue.removed.preparing = queue.preparing.as_ref().map(|_| 0);
-        queue.removed_shuffle.preparing = None;
+        let detached = queue
+            .preparing
+            .as_ref()
+            .is_some_and(|uri| !queue.contains(uri));
+        queue.removed.preparing = detached.then_some(0);
+        queue.removed_shuffle.preparing =
+            (detached && queue.order == QueueOrder::Shuffle).then_some(0);
         *self = queue;
     }
 
@@ -2347,14 +2408,119 @@ mod tests {
             assert_eq!(q.position_of(uri), None);
         }
 
-        // Roundtrip through serde (skipped uri_index lazily rebuilt on next mutation).
+        // Roundtrip through serde rebuilds `uri_index` upfront while enforcing unique URIs.
         let json = serde_json::to_string(&q).unwrap();
         let mut decoded: PlayQueue = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.uri_index.len(), 0);
-        for (ix, item) in decoded.items().iter().enumerate() {
-            assert_eq!(decoded.position_of(&item.uri), Some(ix));
-        }
+        assert_index_exact(&decoded);
         assert!(decoded.push(make(999)));
         assert_index_exact(&decoded);
+    }
+
+    #[test]
+    fn replace_preserves_live_preparing_item_and_detaches_only_when_absent() {
+        let mk = |n: usize| {
+            QueueItem::new(
+                MediaUri::Local(PathBuf::from(format!("/q/{n}.mp4"))),
+                format!("Track {n}"),
+                Kind::Video,
+            )
+        };
+
+        // 1. Live preparing item present in replacement queue keeps live highlight and Next position.
+        let mut q = PlayQueue::new();
+        q.extend([mk(1), mk(2), mk(3)]);
+        let u2 = mk(2).uri;
+        q.prepare_selection(Some(&u2));
+
+        let mut replacement = PlayQueue::new();
+        replacement.extend([mk(1), mk(2), mk(3), mk(4)]);
+        q.replace(replacement);
+        assert!(q.select_prepared(&u2));
+        assert_eq!(q.current_position(&u2), Some(1));
+        assert_eq!(q.step(&u2, 1, false).map(|i| &i.uri), Some(&mk(3).uri));
+
+        // 2. Preparing item absent from replacement queue detaches to gap 0 so Next plays head.
+        let mut q_detached = PlayQueue::new();
+        q_detached.extend([mk(1), mk(2)]);
+        q_detached.prepare_selection(Some(&u2));
+        let mut other = PlayQueue::new();
+        other.extend([mk(10), mk(11)]);
+        other.set_order_with_seed(QueueOrder::Shuffle, 7);
+        let first_shuffled = other.first_for_step(1).unwrap().uri.clone();
+        q_detached.replace(other);
+        assert!(q_detached.select_prepared(&u2));
+        assert_eq!(q_detached.current_position(&u2), None);
+        assert_eq!(
+            q_detached.step_with_order(&u2, 1, false).map(|i| &i.uri),
+            Some(&first_shuffled)
+        );
+    }
+
+    #[test]
+    fn deserialize_deduplicates_duplicate_uris_preserving_first_occurrence_and_index_invariant() {
+        let raw = r#"{
+            "items": [
+                {"uri": "https://example.com/a.mp4", "title": "First A", "kind": "video"},
+                {"uri": "https://example.com/b.mp4", "title": "First B", "kind": "audio"},
+                {"uri": "https://example.com/a.mp4", "title": "Duplicate A", "kind": "video"},
+                {"uri": "https://example.com/c.mp4", "title": "First C", "kind": "video"},
+                {"uri": "https://example.com/b.mp4", "title": "Duplicate B", "kind": "audio"}
+            ],
+            "order": "sequential"
+        }"#;
+        let mut q: PlayQueue = serde_json::from_str(raw).unwrap();
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.uri_index.len(), 3);
+        assert_eq!(q.get(0).unwrap().title, "First A");
+        assert_eq!(q.get(1).unwrap().title, "First B");
+        assert_eq!(q.get(2).unwrap().title, "First C");
+
+        let ua = MediaUri::HttpUrl("https://example.com/a.mp4".into());
+        assert!(q.remove(&ua));
+        assert!(!q.contains(&ua));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.uri_index.len(), 2);
+    }
+
+    #[test]
+    fn large_index_sort_and_unicode_scratch_filter_preserve_exact_semantics() {
+        let mut items: Vec<CatalogItem> = (0..120)
+            .rev()
+            .map(|i| CatalogItem {
+                uri: MediaUri::Local(PathBuf::from(format!("/dir/ep{i}.mkv"))),
+                source_row: None,
+                unavailable: false,
+                name: if i % 15 == 0 {
+                    format!("Übung_{i}.mkv")
+                } else {
+                    format!("ep{i}.mkv")
+                },
+                kind: if i >= 115 {
+                    CatalogItemKind::Folder { folder_id: None }
+                } else {
+                    CatalogItemKind::Media(Kind::Video)
+                },
+                size: (i as u64) * 10,
+                modified_secs: 1000 - i as u64,
+                duration: None,
+                subtitle: (i == 7).then(|| "Москва Live".into()),
+                is_live: false,
+                variants: Vec::new(),
+            })
+            .collect();
+
+        sort_catalog_items(&mut items, SortBy::Name, true);
+        assert!(items[..5].iter().all(CatalogItem::is_folder));
+        assert_eq!(items[0].name, "ep115.mkv");
+        assert_eq!(items[4].name, "ep119.mkv");
+        assert!(!items[5].is_folder());
+
+        let umlaut = filter_catalog_items(&items, "übung_30", MediaFilter::All, |_| false);
+        assert_eq!(umlaut.len(), 1);
+        assert_eq!(umlaut[0].name, "Übung_30.mkv");
+
+        let cyrillic = filter_catalog_items(&items, "МОСКВА", MediaFilter::All, |_| false);
+        assert_eq!(cyrillic.len(), 1);
+        assert_eq!(cyrillic[0].name, "ep7.mkv");
     }
 }

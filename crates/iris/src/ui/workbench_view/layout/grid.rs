@@ -67,6 +67,9 @@ pub(super) struct ListSpec<'a> {
     pub(super) title: Option<&'a str>,
 }
 
+const LIST_GAP: f32 = 6.0;
+const LIST_VIRTUALIZE_THRESHOLD: usize = 64;
+
 pub(super) fn render_list(
     ctx: &LayoutNodeCtx<'_>,
     spec: &ListSpec<'_>,
@@ -75,10 +78,21 @@ pub(super) fn render_list(
 ) -> AnyElement {
     let model = ctx.model;
     let t = ctx.rctx.tokens;
+    let fixed_row_h = list_item_height(spec.item_tpl, ctx.allocated_w, t);
     let fixed = spec
         .source
         .and_then(|src| super::catalog::ensure_fixed(ctx, src, cx));
-    let (items, loc, list_scroll, visit_footer) = {
+    let (
+        total,
+        start_idx,
+        items,
+        top_spacer_h,
+        bottom_spacer_h,
+        pinned_row_h,
+        loc,
+        list_scroll,
+        visit_footer,
+    ) = {
         let m = model.read(cx);
         let loc = m.ui_locale();
         let visit = (spec.bind == ViewBinding::SourceEntries)
@@ -96,8 +110,40 @@ pub(super) fn render_list(
             None,
             m.app.catalog_visits(),
         );
+        let compute_window = |total: usize| -> (usize, usize, f32, f32, Option<f32>) {
+            if total > LIST_VIRTUALIZE_THRESHOLD
+                && let Some(row_h) = fixed_row_h
+            {
+                let stride = (row_h + LIST_GAP).max(1.0);
+                let scroll_y = (-f32::from(scroll.offset().y)).max(0.0);
+                let vis = ((ctx.allocated_h.max(120.0) / stride).ceil() as usize).clamp(1, 64);
+                let prefetch = 8usize;
+                let first = (scroll_y / stride).floor().max(0.0) as usize;
+                let s = first.saturating_sub(prefetch).min(total);
+                let e = (first + vis + prefetch).min(total);
+                (
+                    s,
+                    e,
+                    spacer_height(s, stride, LIST_GAP),
+                    spacer_height(total.saturating_sub(e), stride, LIST_GAP),
+                    Some(row_h),
+                )
+            } else {
+                (0, total, 0.0, 0.0, None)
+            }
+        };
         match spec.bind {
-            ViewBinding::MediaSources => (collect_media_source_items(m), loc, scroll, None),
+            ViewBinding::MediaSources => {
+                let all = collect_media_source_items(m);
+                let total = all.len();
+                let (s, e, top_h, bot_h, row_h) = compute_window(total);
+                let slice = if s == 0 && e == total {
+                    all
+                } else {
+                    all[s..e].to_vec()
+                };
+                (total, s, slice, top_h, bot_h, row_h, loc, scroll, None)
+            }
             ViewBinding::SourceEntries => {
                 let Some(visit) = visit else {
                     return div()
@@ -109,24 +155,26 @@ pub(super) fn render_list(
                         .child(loc.pick("暂无目录条目", "No catalog entries"))
                         .into_any_element();
                 };
-                let entries: Vec<ItemBindContext> = visit
-                    .entries
+                let total = visit.entries.len();
+                let (s, e, top_h, bot_h, row_h) = compute_window(total);
+                let entries: Vec<ItemBindContext> = visit.entries[s..e]
                     .iter()
                     .map(|row| catalog_item(visit, row))
                     .collect();
                 let footer = build_visit_footer_state(visit);
-                (entries, loc, scroll, footer)
+                (total, s, entries, top_h, bot_h, row_h, loc, scroll, footer)
             }
-            _ => (Vec::new(), loc, scroll, None),
+            _ => (0, 0, Vec::new(), 0.0, 0.0, None, loc, scroll, None),
         }
     };
 
-    let total = items.len();
-    let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
-    for (idx, it) in items.iter().enumerate() {
+    let item_alloc_h = pinned_row_h.unwrap_or(40.0);
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(items.len());
+    for (offset, it) in items.iter().enumerate() {
+        let idx = start_idx + offset;
         let stable_key = item_stable_key(spec.id, idx, it);
         let rendered_item = render_view_node(
-            &ctx.with_item(Some(it), true, ctx.allocated_w, 40.0),
+            &ctx.with_item(Some(it), true, ctx.allocated_w, item_alloc_h),
             spec.item_tpl,
             window,
             cx,
@@ -135,6 +183,7 @@ pub(super) fn render_list(
             div()
                 .id(stable_key)
                 .w_full()
+                .when_some(pinned_row_h, |d, h| d.h(px(h)))
                 .flex_none()
                 .role(Role::ListItem)
                 .aria_position_in_set(idx + 1)
@@ -158,10 +207,10 @@ pub(super) fn render_list(
         .track_scroll(&list_scroll)
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(LIST_GAP))
         .role(Role::List)
         .aria_label(spec.id.to_owned())
-        .when(rows.is_empty(), |d| {
+        .when(total == 0, |d| {
             if spec.bind == ViewBinding::MediaSources {
                 let providers = model.read(cx).plugins().source_providers();
                 let prompt = if providers.is_empty() {
@@ -212,7 +261,13 @@ pub(super) fn render_list(
             )
         })
         .when_some(spec.title, |d, title| d.child(title.to_owned()))
+        .when(top_spacer_h > 0.5, |d| {
+            d.child(div().w_full().flex_none().h(px(top_spacer_h)))
+        })
         .children(rows)
+        .when(bottom_spacer_h > 0.5, |d| {
+            d.child(div().w_full().flex_none().h(px(bottom_spacer_h)))
+        })
         .children(footer_el)
         .into_any_element()
 }
@@ -674,6 +729,68 @@ fn poster_card_height(node: &ViewNode, width: f32, text_size: gpui::Pixels) -> O
         ViewNode::Flow { children, .. } => children
             .iter()
             .find_map(|n| poster_card_height(n, width, text_size)),
+        _ => None,
+    }
+}
+
+fn list_item_height(node: &ViewNode, width: f32, t: ThemeTokens) -> Option<f32> {
+    use iris_api::{ButtonShape, FlowDirection};
+    match node {
+        ViewNode::Button { image: Some(_), .. } => poster_card_height(node, width, t.text_sm),
+        ViewNode::Button {
+            image: None,
+            shape: Some(ButtonShape::Rect { height, .. }),
+            ..
+        } => Some(*height),
+        ViewNode::Button {
+            image: None,
+            shape: Some(ButtonShape::Circle { radius, .. }),
+            ..
+        } => Some(*radius * 2.0),
+        ViewNode::Button {
+            image: None,
+            shape: None,
+            icon,
+            ..
+        } => {
+            let content_h =
+                (f32::from(t.text_sm) * 1.5)
+                    .ceil()
+                    .max(if icon.is_some() { 15.0 } else { 0.0 });
+            Some(content_h + 14.0)
+        }
+        ViewNode::Text { font_size, .. } => {
+            let sz = font_size.unwrap_or(14.0);
+            Some((sz * 1.5).ceil())
+        }
+        ViewNode::Flow {
+            direction,
+            compact_below,
+            gap,
+            padding,
+            children,
+            ..
+        } => {
+            let pad = padding.unwrap_or(0.0).max(0.0);
+            let inner_w = (width - pad * 2.0).max(48.0);
+            let eff_dir = if compact_below.is_some_and(|bp| width < bp) {
+                FlowDirection::Column
+            } else {
+                *direction
+            };
+            let mut heights = Vec::with_capacity(children.len());
+            for child in children {
+                heights.push(list_item_height(child, inner_w, t)?);
+            }
+            match eff_dir {
+                FlowDirection::Row => Some(pad * 2.0 + heights.into_iter().fold(0.0_f32, f32::max)),
+                FlowDirection::Column => {
+                    let g = gap.unwrap_or(0.0).max(0.0);
+                    let gaps = g * children.len().saturating_sub(1) as f32;
+                    Some(pad * 2.0 + heights.into_iter().sum::<f32>() + gaps)
+                }
+            }
+        }
         _ => None,
     }
 }

@@ -7,13 +7,13 @@ use std::rc::Rc;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use std::cell::Cell;
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+use gpui::Bounds;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Rgba, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder, px,
+    ParentElement, Pixels, Rgba, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
-#[cfg(any(debug_assertions, feature = "devtools"))]
-use gpui::{Bounds, Pixels};
 
 use super::super::WindowShell;
 use super::super::views::model_listener;
@@ -55,6 +55,7 @@ pub(in crate::ui) struct ModalShellSpec<V> {
     pub(in crate::ui) header_hint: Option<SharedString>,
     pub(in crate::ui) error: Option<SharedString>,
     pub(in crate::ui) status: Option<(SharedString, Option<Rgba>)>,
+    pub(in crate::ui) scrim_top: Pixels,
     pub(in crate::ui) width: f32,
     pub(in crate::ui) fixed_height: Option<f32>,
     pub(in crate::ui) max_height: f32,
@@ -74,6 +75,7 @@ impl<V> ModalShellSpec<V> {
     pub(in crate::ui) fn dialog(
         id_prefix: &'static str,
         title: impl Into<SharedString>,
+        scrim_top: Pixels,
         width: f32,
         max_height: f32,
         cancel_label: impl Into<SharedString>,
@@ -88,6 +90,7 @@ impl<V> ModalShellSpec<V> {
             header_hint: None,
             error: None,
             status: None,
+            scrim_top,
             width,
             fixed_height: None,
             max_height,
@@ -243,7 +246,7 @@ fn modal_root(
     t: ThemeTokens,
     cx: &App,
 ) -> Stateful<Div> {
-    let scrim_top = entity.read(cx).modal_scrim_top(ThemeTokens::of(cx));
+    let scrim_top = spec.scrim_top;
     let weak = entity.downgrade();
     let weak_surface = weak.clone();
     let (cancel_bd, cancel_x, cancel_btn) = (

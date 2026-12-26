@@ -92,6 +92,7 @@ pub(super) struct Notebook {
     job: Option<Job>,
     consent: Option<Clip>,
     pub(super) lines: Vec<Line>,
+    pub(super) revision: u64,
     message: Option<&'static str>,
 }
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -506,6 +507,7 @@ impl WindowShell {
                                 text: result.text,
                                 summary: result.summary,
                             });
+                            d.notebook.revision = d.notebook.revision.wrapping_add(1);
                             shell.notify_ui(cx);
                         }
                         true

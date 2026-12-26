@@ -6,9 +6,12 @@ use gpui::WrappedLine;
 use std::{path::PathBuf, sync::Arc};
 
 struct RichLayout {
+    revision: u64,
+    marked: Option<Range<usize>>,
+    marked_text: Option<String>,
     resize: Option<(usize, u8)>,
     cropping: Option<usize>,
-    projection: Rc<super::super::text_buffer::markdown::Projection>,
+    projection: Option<Rc<super::super::text_buffer::markdown::Projection>>,
     width: Pixels,
     scale: f32,
     font: Font,
@@ -171,7 +174,6 @@ pub(super) fn render(
     let view = snap.projection.clone();
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let stats = scroll.clone();
-    #[cfg(any(debug_assertions, feature = "devtools"))]
     let revision = area.revision;
     let cache_id = snap
         .form_key_for_layout
@@ -179,6 +181,7 @@ pub(super) fn render(
         .map(|k| SharedString::from(format!("rich-layout-{k}")));
     let dir = area.attachments.clone();
     let marked = snap.marked_display.clone();
+    let marked_text = snap.marked_text.clone();
     let caret = snap.caret_display;
     let sel = snap.sel_display.clone();
     let focused = snap.focused;
@@ -197,9 +200,11 @@ pub(super) fn render(
     let cropping = crop.map(|(offset, _)| offset);
     let searching = area.searching;
     let key = snap.form_key_for_layout.clone();
+    let layout_key = key.clone();
     let active = snap.active_layout.clone();
     let handle = snap.focus_handle.clone();
     let entity = model.clone();
+    let layout_model = model.clone();
     canvas(
         move |bounds, w, cx| {
             let width = (bounds.size.width - px(5.)).max(px(1.));
@@ -209,11 +214,18 @@ pub(super) fn render(
             #[cfg(any(debug_assertions, feature = "devtools"))]
             stats.paints.update(|v| v.saturating_add(1));
             let cache = cache_id
-                .filter(|_| view.is_some() && !empty && marked.is_none())
+                .filter(|_| !empty)
                 .map(|id| w.use_keyed_state(id, cx, |_, _| RefCell::new(None::<RichLayout>)));
-            if let (Some(cache), Some(view)) = (&cache, &view)
+            if let Some(cache) = &cache
                 && let Some(layout) = cache.read(cx).borrow().as_ref()
-                && Rc::ptr_eq(&layout.projection, view)
+                && layout.revision == revision
+                && layout.marked == marked
+                && layout.marked_text == marked_text
+                && match (&layout.projection, &view) {
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
                 && layout.resize == resize
                 && layout.cropping == cropping
                 && layout.width == width
@@ -226,8 +238,15 @@ pub(super) fn render(
             }
             #[cfg(any(debug_assertions, feature = "devtools"))]
             stats.layouts.update(|v| v.saturating_add(1));
-            let shown = if !empty && let Some(v) = &view {
+            let shown = if empty {
+                shown
+            } else if let Some(v) = &view {
                 SharedString::from(v.shown.clone())
+            } else if shown.is_empty()
+                && let Some(k) = layout_key.as_deref()
+                && let Some(st) = layout_model.read(cx).text_inputs.form_fields.get(k)
+            {
+                SharedString::from(st.display_text())
             } else {
                 shown
             };
@@ -241,7 +260,7 @@ pub(super) fn render(
             let runs = if styles.is_empty() || marked.is_some() || empty {
                 build_text_runs(
                     shown.len(),
-                    marked,
+                    marked.clone(),
                     w.text_style().font(),
                     if empty { t.text_dim } else { t.text },
                     t.accent,
@@ -373,9 +392,12 @@ pub(super) fn render(
                 })
                 .collect::<Vec<_>>();
             let rows = Rc::new(lines);
-            if let (Some(cache), Some(projection)) = (cache, view) {
+            if let Some(cache) = cache {
                 *cache.read(cx).borrow_mut() = Some(RichLayout {
-                    projection,
+                    revision,
+                    marked,
+                    marked_text,
+                    projection: view,
                     resize,
                     cropping,
                     width,

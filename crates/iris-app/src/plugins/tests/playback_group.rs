@@ -173,8 +173,13 @@ fn group_visit() -> (LoopbackMediaServer, AppRig, u64, crate::CatalogEntryKey) {
 fn loaded_group() -> (LoopbackMediaServer, AppRig) {
     let (server, mut rig, visit, key) = group_visit();
     let before = rig.ctrl.playlist_revision();
-    rig.ctrl
-        .begin_playback_group(visit, &key, Some(PlaybackStart::Beginning), Instant::now());
+    rig.ctrl.begin_playback_group(
+        &mut rig.player,
+        visit,
+        &key,
+        Some(PlaybackStart::Beginning),
+        Instant::now(),
+    );
     assert_eq!(rig.ctrl.playback_group_progress(), Some(0));
     rig.ctrl.catalog_visits.close_visit(visit);
     wait_until(
@@ -234,7 +239,7 @@ fn manual_next_returns_from_a_cut_in_to_a_single_occurrence() {
         .key
         .clone();
     rig.ctrl
-        .begin_playback_group(id, &key, None, Instant::now());
+        .begin_playback_group(&mut rig.player, id, &key, None, Instant::now());
     wait_until("solo album", || {
         rig.poll(Instant::now());
         rig.ctrl.stream.opening.is_some()
@@ -315,7 +320,7 @@ fn playback_group_replacement_timeout_and_manual_cancel_discard_late_pages() {
     let begin = |rig: &mut AppRig| {
         let out = rig
             .ctrl
-            .begin_playback_group(visit, &key, None, Instant::now());
+            .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
         let [PluginSideEffect::ScheduleBrowseTimeout { request_id, .. }] = out.effects.as_slice()
         else {
             panic!("no private browse request")
@@ -327,8 +332,8 @@ fn playback_group_replacement_timeout_and_manual_cancel_discard_late_pages() {
     assert_ne!(old, current);
     assert!(!rig.ctrl.is_browse_pending(old));
     assert!(rig.ctrl.is_browse_pending(current));
-    assert!(rig.ctrl.cancel_playback_group());
-    assert!(!rig.ctrl.cancel_playback_group());
+    assert!(rig.ctrl.cancel_playback_group(&mut rig.player));
+    assert!(!rig.ctrl.cancel_playback_group(&mut rig.player));
     let timed = begin(&mut rig);
     let result = rig.poll(Instant::now() + SOURCE_TIMEOUT);
     assert!(
@@ -350,7 +355,7 @@ fn cancelling_or_superseding_a_group_before_loaded_releases_the_candidate() {
     let (_server, mut rig, visit, key) = group_visit();
     let open = |rig: &mut AppRig| {
         rig.ctrl
-            .begin_playback_group(visit, &key, None, Instant::now());
+            .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
         let view = rig.ctrl.playback_group_view().unwrap();
         wait_until("candidate stream admitted", || {
             rig.poll(Instant::now());
@@ -362,13 +367,13 @@ fn cancelling_or_superseding_a_group_before_loaded_releases_the_candidate() {
     let old = open(&mut rig);
     let before = rig.ctrl.playlist_revision();
     rig.ctrl
-        .begin_playback_group(visit, &key, None, Instant::now());
+        .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
     assert_ne!(rig.ctrl.playback_group_view(), Some(old));
     assert!(!rig.confirm_loaded());
     assert_eq!(rig.ctrl.playlist_revision(), before);
-    assert!(rig.ctrl.cancel_playback_group());
+    assert!(rig.ctrl.cancel_playback_group(&mut rig.player));
     open(&mut rig);
-    assert!(rig.ctrl.cancel_playback_group());
+    assert!(rig.ctrl.cancel_playback_group(&mut rig.player));
     assert!(rig.ctrl.stream.opening.is_none());
     assert!(!rig.ctrl.window().has_active_stream_for(None));
     assert!(!rig.confirm_loaded());
@@ -386,7 +391,7 @@ fn withdrawing_interrupted_source_keeps_the_local_cut_in_playing() {
     rig.ctrl.sync_media_open_state(&rig.player, true);
     assert_eq!(rig.ctrl.playlist().len(), 3);
     let out = rig.ctrl.cleanup_playback(
-        super::PluginContext {
+        &mut super::PluginContext {
             player: &mut rig.player,
             store: &mut rig.store,
             settings: &rig.settings,
@@ -395,6 +400,7 @@ fn withdrawing_interrupted_source_keeps_the_local_cut_in_playing() {
         },
         Some(PLUGIN),
         Some("album"),
+        Instant::now(),
     );
     assert!(!out.effects.contains(&PluginSideEffect::PlaybackStopped));
     assert!(rig.player.loaded);
@@ -494,7 +500,7 @@ fn playback_group_rejects_a_changed_target_and_a_revoked_provider() {
         .entry
         .playback_id = Some("earlier-target".into());
     rig.ctrl
-        .begin_playback_group(visit, &key, None, Instant::now());
+        .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
     wait_until("changed target discarded before resolve", || {
         let out = rig.poll(Instant::now());
         out.effects
@@ -507,7 +513,7 @@ fn playback_group_rejects_a_changed_target_and_a_revoked_provider() {
     assert_eq!(rig.ctrl.playlist_revision(), before);
 
     rig.ctrl
-        .begin_playback_group(visit, &key, None, Instant::now());
+        .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
     assert!(rig.ctrl.playback_group_progress().is_some());
     let _ = rig.ctrl.toggle_plugin_enabled(
         super::PluginContext {
@@ -676,7 +682,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     report.changes.loaded = true;
     let item = rig
         .ctrl
-        .confirm_new_stream_item(&rig.player, &mut report)
+        .confirm_new_stream_item(&mut rig.player, &mut report)
         .unwrap();
     catalog.confirm_stream_item(&rig.ctrl, item);
     assert_eq!(
@@ -734,7 +740,7 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
     let old = MediaUri::Local("old.mp4".into());
     catalog.begin_queue_cut_in(&rig.ctrl, &old);
     rig.ctrl
-        .begin_playback_group(visit, &key, None, Instant::now());
+        .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
     let opened = |rig: &mut AppRig| {
         wait_until("selected group starts load", || {
             rig.poll(Instant::now());
@@ -748,7 +754,7 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
     };
     assert!(
         rig.ctrl
-            .confirm_new_stream_item(&rig.player, &mut failure)
+            .confirm_new_stream_item(&mut rig.player, &mut failure)
             .is_none()
     );
     assert_eq!(catalog.queue_return_anchor(), Some(&old));
@@ -761,7 +767,7 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
     report.changes.loaded = true;
     let item = rig
         .ctrl
-        .confirm_new_stream_item(&rig.player, &mut report)
+        .confirm_new_stream_item(&mut rig.player, &mut report)
         .unwrap();
     catalog.confirm_stream_item(&rig.ctrl, item);
     assert!(catalog.queue_return_anchor().is_none());
@@ -1207,7 +1213,7 @@ fn playback_group_collects_more_than_one_wire_message_before_resolving_and_cross
         .key
         .clone();
     rig.ctrl
-        .begin_playback_group(visit, &key, None, Instant::now());
+        .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
     wait_until("full three-page snapshot resolved", || {
         rig.poll(Instant::now());
         if rig.ctrl.playback_group_progress().is_some_and(|n| n < 96) {
@@ -1264,7 +1270,7 @@ fn playback_group_stops_on_last_page_failure_or_stagnation_without_committing() 
         rig.ctrl.stream.playlist = vec![row.entry.as_playlist_entry("album")];
         let before = rig.ctrl.playlist_revision();
         rig.ctrl
-            .begin_playback_group(visit, &key, None, Instant::now());
+            .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
         wait_until("no partial playlist on a broken continuation", || {
             let batch = rig.poll(Instant::now());
             batch
@@ -3000,4 +3006,210 @@ fn loaded_uses_admission_privacy_for_plugin_and_http_history_and_progress() {
             app.shutdown_plugins();
         }
     }
+}
+
+#[test]
+fn pending_playback_group_rejects_cursor_cycles_and_deduplicates_seen_entry_ids() {
+    use iris_api::v2::ErrorCode;
+    use iris_plugin_host::Notice;
+
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let first = page(
+        json!([
+            {"kind":"audio","id":"row-1","name":"A1","playback_id":"song-A"},
+            {"kind":"audio","id":"row-2","name":"B","playback_id":"song-B"}
+        ]),
+        Some("cursor02"),
+    );
+
+    // 1. Direct unit verification of `PendingPlaybackGroup::append` on cursor self-loop,
+    //    multi-hop cursor cycle, and `seen_ids` cross-page deduplication.
+    let (mut rig, visit) = first_page(&server, &first, &[]);
+    let key = rig.ctrl.catalog_visits.visit(visit).unwrap().entries[0]
+        .key
+        .clone();
+    rig.ctrl
+        .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
+    let mut polled = None;
+    wait_until("group first page notice arrives", || {
+        for notice in rig.ctrl.window.poll().notices {
+            if let Notice::Page { binding, page, .. } = notice {
+                polled = Some((binding, page));
+            }
+        }
+        polled.is_some()
+    });
+    let (binding, base_page) = polled.unwrap();
+    let mut group = rig.ctrl.pending_group.take().unwrap();
+    let now = Instant::now();
+
+    group.append(&binding, &base_page, now).unwrap();
+    assert_eq!(group.entries.len(), 2);
+    assert_eq!(group.index, Some(0));
+
+    // Requesting `cursor02` and receiving `next_page: Some("cursor02")` halts with `BadState`.
+    group.requested_cursor = Some("cursor02".into());
+    let mut self_loop = iris_plugin_host::AcceptedPage {
+        view: base_page.view,
+        append: true,
+        page: base_page.page.clone(),
+        lease: base_page.lease.clone(),
+    };
+    self_loop.page.next_page = Some("cursor02".into());
+    assert_eq!(
+        group.append(&binding, &self_loop, now),
+        Err(ErrorCode::BadState)
+    );
+
+    // Advancing `cursor02 -> cursor03` deduplicates repeated `row-2` while accepting new `row-3`,
+    // and then cycling `cursor03 -> cursor02` halts with `BadState` via `seen_cursors`.
+    let mut page_two = iris_plugin_host::AcceptedPage {
+        view: base_page.view,
+        append: true,
+        page: serde_json::from_value(json!({
+            "source_id":"album",
+            "folder_id":"disc",
+            "revision":"snapshot-1",
+            "title":"Album",
+            "entries":[
+                {"kind":"audio","id":"row-2","name":"B","playback_id":"song-B"},
+                {"kind":"audio","id":"row-3","name":"A2","playback_id":"song-A"}
+            ],
+            "next_page":"cursor03"
+        }))
+        .unwrap(),
+        lease: base_page.lease.clone(),
+    };
+    group.append(&binding, &page_two, now).unwrap();
+    assert_eq!(
+        group
+            .entries
+            .iter()
+            .map(|e| e.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["song-A", "song-B", "song-A"],
+        "duplicate row-2 must be skipped while distinct row-3 sharing song-A is kept"
+    );
+
+    group.requested_cursor = Some("cursor03".into());
+    page_two.page.entries.clear();
+    page_two.page.next_page = Some("cursor02".into());
+    assert_eq!(
+        group.append(&binding, &page_two, now),
+        Err(ErrorCode::BadState)
+    );
+
+    // 2. End-to-end Wasm pagination: both self-loop (`cursor02 -> cursor02`) and 2-hop cycle
+    //    (`cursor02 -> cursor03 -> cursor02`) abort with an error toast and commit nothing.
+    let loop_self = page(
+        json!([{"kind":"audio","id":"row-3","name":"A2","playback_id":"song-A"}]),
+        Some("cursor02"),
+    );
+    let hop_to_3 = page(
+        json!([{"kind":"audio","id":"row-3","name":"A2","playback_id":"song-A"}]),
+        Some("cursor03"),
+    );
+    let hop_back_2 = page(
+        json!([{"kind":"audio","id":"row-4","name":"B2","playback_id":"song-B"}]),
+        Some("cursor02"),
+    );
+    let cycle_cases: &[&[(&[u8; 8], &str)]] = &[
+        &[(b"cursor02", &loop_self)],
+        &[(b"cursor02", &hop_to_3), (b"cursor03", &hop_back_2)],
+    ];
+    for more in cycle_cases {
+        let (mut rig, visit) = first_page(&server, &first, more);
+        let key = rig.ctrl.catalog_visits.visit(visit).unwrap().entries[0]
+            .key
+            .clone();
+        let before = rig.ctrl.playlist_revision();
+        rig.ctrl
+            .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
+        wait_until("cursor cycle aborted with error toast", || {
+            let batch = rig.poll(Instant::now());
+            batch
+                .effects
+                .iter()
+                .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+        });
+        assert_eq!(rig.ctrl.playlist_revision(), before);
+        assert!(rig.ctrl.playlist().is_empty());
+        assert!(rig.ctrl.playback_group_progress().is_none());
+        assert!(rig.ctrl.stream.opening.is_none());
+    }
+}
+
+#[test]
+fn cancel_playback_group_during_opening_stream_stops_player_and_active_playing_tracks_opening() {
+    use super::support::RecordedOp;
+    use crate::playback::SessionPort;
+    use std::collections::BTreeSet;
+
+    let (_server, mut rig, visit, key) = group_visit();
+    let mut app = queue_model(&mut rig);
+    app.begin_playback_group(visit, &key, None, Instant::now());
+    wait_until("group stream admitted and opening", || {
+        app.poll_plugins(Instant::now());
+        app.plugins.stream.opening.is_some()
+    });
+
+    // A5: While admitted and opening (`!is_loaded()`, `has_scoped_stream() == true`),
+    // the plugin MUST be treated as actively playing so hot-reload / preset switch guards fire!
+    assert!(!app.playback.session().is_loaded());
+    assert!(app.playback.session().has_scoped_stream());
+    assert_eq!(
+        app.active_playing_plugin_ids(),
+        BTreeSet::from([PLUGIN.to_owned()])
+    );
+    assert!(
+        app.plugins
+            .is_plugin_actively_playing(app.playback.session(), PLUGIN)
+    );
+
+    let scoped = app.playback.session().scoped.clone().unwrap();
+    assert!(!scoped.stream.is_cancelled());
+    let ops_before = app.playback.session().ops.len();
+
+    // A4: Cancelling the playback group while its candidate stream is already opening
+    // must tear down the scoped relay AND stop the player session cleanly.
+    assert!(app.cancel_playback_group());
+    assert!(scoped.stream.is_cancelled());
+    assert!(!app.playback.session().has_scoped_stream());
+    assert!(!app.plugins.window().has_active_stream_for(None));
+    assert!(app.plugins.stream.opening.is_none());
+    assert_eq!(
+        &app.playback.session().ops[ops_before..],
+        &[RecordedOp::ReleaseScoped, RecordedOp::Stop]
+    );
+    assert!(app.active_playing_plugin_ids().is_empty());
+    assert!(
+        !app.plugins
+            .is_plugin_actively_playing(app.playback.session(), PLUGIN)
+    );
+
+    // Re-opening and confirming `Loaded` normally must NOT tear down the newly confirmed stream.
+    app.begin_playback_group(visit, &key, None, Instant::now());
+    wait_until("second group stream admitted", || {
+        app.poll_plugins(Instant::now());
+        app.plugins.stream.opening.is_some()
+    });
+    app.playback.session_mut().simulate_loaded();
+    let mut report = crate::playback::PlaybackEventReport::default();
+    report.changes.loaded = true;
+    report.changes.loaded_or_reconfigured = true;
+    assert!(
+        app.plugins
+            .confirm_new_stream_item(app.playback.session_mut(), &mut report)
+            .is_some()
+    );
+    assert!(app.playback.session().has_scoped_stream());
+    assert_eq!(
+        app.active_playing_plugin_ids(),
+        BTreeSet::from([PLUGIN.to_owned()])
+    );
+
+    // Once ended, the plugin is no longer reported as actively playing.
+    app.playback.session_mut().state.ended = true;
+    assert!(app.active_playing_plugin_ids().is_empty());
+    app.shutdown_plugins();
 }

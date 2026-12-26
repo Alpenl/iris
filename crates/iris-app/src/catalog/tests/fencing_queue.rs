@@ -910,7 +910,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                 rig.player.loaded = true;
                 let item = rig
                     .plugins
-                    .confirm_new_stream_item(&rig.player, &mut report)
+                    .confirm_new_stream_item(&mut rig.player, &mut report)
                     .expect("source selection must be confirmed");
                 rig.catalog.confirm_stream_item(&rig.plugins, item);
             }
@@ -1149,8 +1149,8 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
 
 #[test]
 fn queue_import_reports_unsaved_changes_and_recovers_after_removal() {
-    let mut rig = CatalogRig::new("catalog-queue-quota");
-    let path = rig.data_dir().join("queue.json");
+    let (_dir, data_dir, _, mut app) = CatalogRig::new_app_model("catalog-queue-quota");
+    let path = data_dir.join("queue.json");
     let entry = |n| {
         QueueItem::new(
             MediaUri::Local(PathBuf::from(format!("/media/clip-{n}.mp4"))),
@@ -1158,42 +1158,41 @@ fn queue_import_reports_unsaved_changes_and_recovers_after_removal() {
             Kind::Video,
         )
     };
-    let batch = rig
-        .catalog
-        .import_playlist_items((0..2001).map(entry).collect(), 0, false);
+    let batch = app.import_playlist_items((0..2001).map(entry).collect(), 0, false);
     assert_eq!(batch.added, 2001);
-    assert_eq!(rig.catalog.queue_save_error(), None);
+    assert_eq!(app.catalog.queue_save_error(), None);
     let original = std::fs::read(&path).unwrap();
     let limit = iris_core::store::MAX_QUEUE_ITEMS;
-    rig.catalog
-        .import_playlist_items((2001..=limit).map(entry).collect(), 0, false);
-    assert_eq!(rig.catalog.queue().len(), limit + 1);
+    app.import_playlist_items((2001..=limit).map(entry).collect(), 0, false);
+    assert_eq!(app.catalog.queue().len(), limit + 1);
     assert_eq!(
-        rig.catalog.queue_save_error(),
+        app.catalog.queue_save_error(),
         Some(QueueStoreError::QuotaExceeded)
     );
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    assert!(!rig.catalog.is_queue_write_blocked());
-    assert!(rig.catalog.sync_queue_privacy(true));
-    assert_eq!(rig.catalog.queue_save_error(), None);
-    assert!(rig.catalog.sync_queue_privacy(false));
+    assert!(!app.catalog.is_queue_write_blocked());
+    assert!(app.catalog.sync_queue_privacy(true));
+    assert_eq!(app.catalog.queue_save_error(), None);
+    assert!(app.catalog.sync_queue_privacy(false));
     assert_eq!(
-        rig.catalog.queue_save_error(),
+        app.catalog.queue_save_error(),
         Some(QueueStoreError::QuotaExceeded)
     );
-    rig.catalog.remove_queue_at(limit);
-    assert_eq!(rig.catalog.save_queue(), Ok(true));
-    assert_eq!(rig.catalog.queue_save_error(), None);
+    app.catalog.remove_queue_at(limit);
+    assert_eq!(app.catalog.save_queue(), Ok(true));
+    assert_eq!(app.catalog.queue_save_error(), None);
     assert_eq!(
         iris_core::store::QueueStore::load_from(&path).items().len(),
         limit
     );
+    app.shutdown_plugins();
 }
 
 #[test]
 fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() {
-    let mut rig = CatalogRig::new("catalog-queue-persist");
-    let media_dir = rig.dir.0.join("Library");
+    let (dir, data_dir, locations_file, mut app) =
+        CatalogRig::new_app_model("catalog-queue-persist");
+    let media_dir = dir.0.join("Library");
     std::fs::create_dir_all(&media_dir).unwrap();
     let clip_a = media_dir.join("01.mp4");
     let track_b = media_dir.join("02.flac");
@@ -1220,9 +1219,7 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     assert_eq!(skipped, 2);
     assert_eq!(loaded_items.len(), 3);
 
-    let import_out = rig
-        .catalog
-        .import_playlist_items(loaded_items, skipped, true);
+    let import_out = app.import_playlist_items(loaded_items, skipped, true);
     assert_eq!(import_out.added, 3);
     assert_eq!(import_out.skipped, 2);
     assert!(import_out.auto_open.is_some());
@@ -1230,22 +1227,22 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     // Add a tokenized HTTP URL (session-only) and switch queue order, then flush on shutdown.
     let secret_uri =
         MediaUri::HttpUrl("https://cdn.example.com/private.m3u8?token=do_not_persist".into());
-    assert!(rig.catalog.push_queue_item(QueueItem::new(
+    assert!(app.catalog.push_queue_item(QueueItem::new(
         secret_uri.clone(),
         "Private",
         Kind::Video
     )));
-    rig.catalog.set_queue_order(QueueOrder::RepeatAll);
-    rig.catalog.flush_on_shutdown(None, true, false, false);
+    app.catalog.set_queue_order(QueueOrder::RepeatAll);
+    app.catalog.flush_on_shutdown(None, true, false, false);
 
-    let queue_file = rig.data_dir().join("queue.json");
+    let queue_file = data_dir.join("queue.json");
     let disk_raw = std::fs::read_to_string(&queue_file).unwrap();
     assert!(!disk_raw.contains("do_not_persist"));
 
     // Reload a fresh CatalogController against the same data_dir and verify queue restoration!
     let mut restarted = CatalogController::with_stores(
-        LocationStore::load_from(&rig.locations_file()),
-        Store::load_from_dir(&rig.data_dir()),
+        LocationStore::load_from(&locations_file),
+        Store::load_from_dir(&data_dir),
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
@@ -1289,8 +1286,8 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     restarted.clear_queue();
     assert_eq!(restarted.save_queue(), Ok(true));
     let cleared = CatalogController::with_stores(
-        LocationStore::load_from(&rig.locations_file()),
-        Store::load_from_dir(&rig.data_dir()),
+        LocationStore::load_from(&locations_file),
+        Store::load_from_dir(&data_dir),
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
@@ -1301,8 +1298,8 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     let corrupt_payload = r#"{"version":1,"order":"sequential","items":[],"unknown_key":42}"#;
     std::fs::write(&queue_file, corrupt_payload).unwrap();
     let mut blocked = CatalogController::with_stores(
-        LocationStore::load_from(&rig.locations_file()),
-        Store::load_from_dir(&rig.data_dir()),
+        LocationStore::load_from(&locations_file),
+        Store::load_from_dir(&data_dir),
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
@@ -1324,6 +1321,7 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
         std::fs::read_to_string(&queue_file).unwrap(),
         corrupt_payload
     );
+    app.shutdown_plugins();
 }
 
 #[test]

@@ -25,7 +25,7 @@ use crate::ui::kit::{ellipsis_text, icon, tip};
 use crate::ui::plugin_ui::overlay::resolve_overlay_color;
 use crate::ui::plugin_ui::plugin_icon_svg;
 use crate::ui::strings::settings::media::{
-    hold_right_speed_boost_copy, hold_speed_boost_rate_options, on_eof_label,
+    effective_on_eof_label, hold_right_speed_boost_copy, hold_speed_boost_rate_options,
 };
 use crate::ui::views::model_listener;
 
@@ -174,20 +174,13 @@ pub(super) fn build_playback_mode_model(
     let in_queue = m.app.is_queue_active_for_current();
     let nodes = OnEof::ALL
         .into_iter()
-        .map(|mode| {
-            let label = if in_queue && mode == OnEof::Pause {
-                loc.pick("本曲播完暂停", "Pause After Current")
-            } else {
-                on_eof_label(loc, mode)
-            };
-            ScrollNode::Action {
-                label: label.into(),
-                action: PopoverAction::SetPlaybackMode(mode),
-                row: PlaybackModeRow {
-                    mode,
-                    active: current == mode,
-                },
-            }
+        .map(|mode| ScrollNode::Action {
+            label: effective_on_eof_label(loc, mode, in_queue).into(),
+            action: PopoverAction::SetPlaybackMode(mode),
+            row: PlaybackModeRow {
+                mode,
+                active: current == mode,
+            },
         })
         .collect();
     PopoverModel::scroll_only(nodes)

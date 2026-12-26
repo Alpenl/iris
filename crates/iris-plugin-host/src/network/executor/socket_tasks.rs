@@ -1,5 +1,5 @@
 use super::super::{
-    TransportKind, normalize_url, raw,
+    TransportKind, normalize_url,
     socket::{Action, Socket},
 };
 use super::NetworkExecutor;
@@ -26,22 +26,13 @@ impl NetworkExecutor {
                 url,
                 headers,
                 origin_grant,
-            } => {
-                raw::validate_headers(&headers)?;
-                if headers
-                    .iter()
-                    .any(|(n, _)| n.to_ascii_lowercase().starts_with("sec-websocket-"))
-                {
-                    return Err(ErrorCode::Denied);
-                }
-                self.connect_socket(
-                    url,
-                    headers,
-                    TransportKind::WebSocket,
-                    origin_grant,
-                    context,
-                )
-            }
+            } => self.connect_socket(
+                url,
+                headers,
+                TransportKind::WebSocket,
+                origin_grant,
+                context,
+            ),
             Task::TcpConnect {
                 host,
                 port,

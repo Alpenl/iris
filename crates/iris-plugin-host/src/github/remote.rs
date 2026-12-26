@@ -14,7 +14,7 @@ use url::Url;
 
 use super::spec::{
     GithubPluginSpec, GithubPluginTarget, infer_version_from_asset_name,
-    is_safe_irisplugin_filename, valid_sha256_hex,
+    is_safe_irisplugin_filename,
 };
 use crate::package::PACKAGE_LIMIT;
 
@@ -459,18 +459,12 @@ fn select_plugin_candidate(
             .collect()
     } else if let Some(pid) = expected_plugin_id {
         let exact = format!("{pid}.irisplugin");
-        let versioned_prefix = format!("{pid}-v");
-        let dash_prefix = format!("{pid}-");
         candidates
             .iter()
             .filter(|c| {
                 c.name.eq_ignore_ascii_case(&exact)
-                    || c.name
-                        .to_ascii_lowercase()
-                        .starts_with(&versioned_prefix.to_ascii_lowercase())
-                    || c.name
-                        .to_ascii_lowercase()
-                        .starts_with(&dash_prefix.to_ascii_lowercase())
+                    || infer_version_from_asset_name(&c.name)
+                        .is_some_and(|(parsed_id, _)| parsed_id.eq_ignore_ascii_case(pid))
             })
             .collect()
     } else {
@@ -593,12 +587,7 @@ pub(super) fn read_verified_package(
         out.extend_from_slice(&buf[..n]);
     }
 
-    let actual_hex: String = hasher
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let actual_hex = crate::hex_encode(hasher.finish().as_ref());
     if actual_hex != expected {
         return Err(format!(
             "Plugin package SHA-256 verification failed (expected {expected:.12}..., got {actual_hex:.12}...)"
@@ -633,7 +622,7 @@ pub(super) fn normalize_sha256(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed).trim();
     let lower = hex.to_ascii_lowercase();
-    valid_sha256_hex(&lower).then_some(lower)
+    crate::is_valid_sha256_hex(&lower).then_some(lower)
 }
 
 fn fetch_small_bytes(

@@ -15,7 +15,7 @@ use iris_core::ownership::{
 };
 use iris_core::player::{
     AudioDevice, Command, MediaStats, PlaybackState, Session, SessionUpdate, SubtitleSlot,
-    TrackKind,
+    TrackKind, TransportEffect,
 };
 use iris_core::settings::{HoldSpeedBoostRate, MAX_SPEED, MIN_SPEED};
 
@@ -76,9 +76,22 @@ pub struct AutomationContext<'a> {
     boost: &'a TemporarySpeedBoost,
     baseline: &'a mut Option<f64>,
     requests: &'a mut AutomationRequests,
+    folder_playback: &'a mut Option<super::folder_skip::FolderPlayback>,
+    eof_advance_guard: &'a mut EofAdvanceGuard,
 }
 
 impl AutomationContext<'_> {
+    pub(crate) fn on_transport_executed(&mut self, forward_frame: bool, effect: TransportEffect) {
+        if forward_frame && effect == TransportEffect::Step {
+            self.eof_advance_guard.arm_frame_step();
+        }
+        if matches!(effect, TransportEffect::Seek | TransportEffect::Step)
+            && let Some(active) = self.folder_playback.as_mut()
+        {
+            active.interrupt();
+        }
+    }
+
     pub(crate) fn conflict_id(&self, key: ControlledStateKey) -> u64 {
         self.requests.conflicts[&key].id
     }
@@ -212,15 +225,6 @@ impl PendingSubtitles {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-}
-
-/// Splits user-opened paths into media files and external subtitle sidecars while preserving order.
-pub fn split_open_paths(mut paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    paths.retain(|path| !path.as_os_str().is_empty());
-    let subtitles = paths
-        .extract_if(.., |path| library::is_subtitle(path))
-        .collect();
-    (paths, subtitles)
 }
 
 /// Pure predicate deciding whether `Session::recover_unloaded_after_gpu_reset` should run
@@ -748,6 +752,8 @@ impl<S> PlaybackOrchestrator<S> {
                 boost: &self.temp_speed_boost,
                 baseline: &mut self.speed_before_automation,
                 requests: &mut self.requests,
+                folder_playback: &mut self.folder_playback,
+                eof_advance_guard: &mut self.eof_advance_guard,
             },
         )
     }
@@ -1157,22 +1163,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// clearing failed-photo anchors, subtitles, speed boosts, and ownership before calling
     /// [`SessionPort::stop`]).
     pub fn stop_to_idle(&mut self) -> Result<()> {
-        self.load.generation = self.load.generation.wrapping_add(1);
-        self.load.committed_generation = self.load.generation;
-        self.load.pending_local = None;
-        self.load.failed_photo = None;
-        self.load.loading_visible = false;
-        self.load.pending_photo_actual = false;
-        self.pending_subtitles.clear();
-        self.cached_stats = None;
-        self.deferred_osd.clear();
-        self.speed_ramp = None;
-        self.temp_speed_boost.reset_idle();
-        self.eof_advance_guard.reset();
-        self.folder_playback = None;
-        self.seek_progress_ready = false;
-        self.playback_claim = PlaybackClaimState::Active;
-        self.reset_media_ownership();
+        self.on_media_stopped();
         self.session.stop()
     }
 

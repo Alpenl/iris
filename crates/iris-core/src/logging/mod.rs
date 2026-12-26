@@ -35,7 +35,12 @@ fn format_log_line(
     target: &str,
     args: std::fmt::Arguments<'_>,
 ) -> String {
-    let body = redact_text(&args.to_string());
+    if let Some(static_str) = args.as_str() {
+        let body = redact::redact_text_cow(static_str);
+        return format!("[{timestamp} {level:<5} {target}] {body}\n");
+    }
+    let raw = args.to_string();
+    let body = redact::redact_text_cow(&raw);
     format!("[{timestamp} {level:<5} {target}] {body}\n")
 }
 

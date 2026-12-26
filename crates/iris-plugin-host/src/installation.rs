@@ -255,6 +255,7 @@ pub(crate) struct Installer {
     root: PathBuf,
     state_directory: PathBuf,
     ledger: Ledger,
+    faults: FaultStore,
     bundled: OfficialPins,
     pub(crate) recovery: RecoveryPins,
 }
@@ -283,13 +284,19 @@ impl Installer {
         ledger: Ledger,
         bundled: OfficialPins,
     ) -> Self {
+        let faults = FaultStore::new(&root);
         Self {
             root,
             state_directory,
             ledger,
+            faults,
             bundled,
             recovery: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn fault_store(&self) -> &FaultStore {
+        &self.faults
     }
 
     pub(crate) fn install_bundled(
@@ -439,7 +446,7 @@ impl Installer {
             }
         } else {
             remove_data(&current.installation_id)?;
-            FaultStore::new(&self.root).remove_installation(&current.installation_id)?;
+            self.faults.remove_installation(&current.installation_id)?;
             if archived.is_some() {
                 std::fs::remove_file(&archived_path).map_err(|_| ErrorCode::IoError)?;
             }
@@ -541,7 +548,11 @@ impl Installer {
         if unattended_upgrade && suspended {
             return Err(ErrorCode::Cancelled);
         }
-        let object = format!("{}-{}.irisplugin", installation_id, hex(&package.digest));
+        let object = format!(
+            "{}-{}.irisplugin",
+            installation_id,
+            crate::hex_encode(&package.digest)
+        );
         let objects = self.root.join("objects");
         let records = self.root.join("installed");
         std::fs::create_dir_all(&objects).map_err(|_| ErrorCode::IoError)?;
@@ -639,17 +650,21 @@ impl Installer {
             // Resolve the prior identity only after syncing the new package
             // and record. A staging failure must leave a live init untouched.
             let mut cleanup = Some(|| {
+                self.faults.allow_installation(&record.installation_id);
                 // The approval starts a new first-use attempt, not a new
                 // installation identity. It cannot clear a version suspension.
                 if suspended
                     && record.commit_state == UpdateCommitState::PendingFirstUse
                     && record.previous_good.is_some()
                 {
-                    FaultStore::new(&self.root)
+                    self.faults
                         .begin_reviewed_attempt(&record.installation_id, record.digest)?;
                 }
                 match (obsolete, &state.current) {
-                    (Some(id), _) => remove_data(id),
+                    (Some(id), _) => {
+                        remove_data(id)?;
+                        self.faults.remove_installation(id)
+                    }
                     (None, Some(current)) if current.digest != record.digest => {
                         self.recover_init_state(current)
                     }
@@ -743,11 +758,8 @@ impl Installer {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        FaultStore::new(&self.root).prepare_manual_retry(
-            &current.installation_id,
-            version,
-            current.digest,
-        )?;
+        self.faults
+            .prepare_manual_retry(&current.installation_id, version, current.digest)?;
         Ok(current)
     }
 
@@ -807,7 +819,7 @@ impl Installer {
         let expected_obj = format!(
             "{}-{}.irisplugin",
             current.installation_id,
-            hex(&prev.digest)
+            crate::hex_encode(&prev.digest)
         );
         if prev.object != expected_obj {
             return Ok(None);
@@ -830,7 +842,7 @@ impl Installer {
         {
             return Ok(None);
         }
-        match FaultStore::new(&self.root).version_state(
+        match self.faults.version_state(
             &current.installation_id,
             Some(&prev_pkg.manifest.version),
             prev.digest,
@@ -947,14 +959,14 @@ impl Installer {
                 != format!(
                     "{}-{}.irisplugin",
                     record.installation_id,
-                    hex(&record.digest)
+                    crate::hex_encode(&record.digest)
                 )
             || record.previous_good.as_ref().is_some_and(|prev| {
                 prev.object
                     != format!(
                         "{}-{}.irisplugin",
                         record.installation_id,
-                        hex(&prev.digest)
+                        crate::hex_encode(&prev.digest)
                     )
                     || prev
                         .github
@@ -989,7 +1001,8 @@ impl Installer {
     }
 
     fn suspended(&self, installation: &str, digest: [u8; 32]) -> Result<bool, ErrorCode> {
-        Ok(FaultStore::new(&self.root)
+        Ok(self
+            .faults
             .version_state(installation, None, digest)?
             .is_some_and(|f| f.suspended))
     }
@@ -1005,15 +1018,29 @@ impl Installer {
     ) -> Result<Package, ErrorCode> {
         let id = &record.plugin_id;
         let path = self.root.join("objects").join(object);
+        let file = open_regular_nofollow(&path)?;
+        let file_len = file.metadata().map_err(|_| ErrorCode::IoError)?.len();
+        if file_len > PACKAGE_LIMIT as u64 {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let scratch_bytes = file_len
+            .saturating_mul(3)
+            .saturating_add(128 << 10)
+            .min((PACKAGE_LIMIT + super::package::EXPANDED_LIMIT) as u64);
+        let _scratch = self.ledger.reserve(
+            &record.installation_id,
+            &[(Resource::HostBytes, scratch_bytes)],
+        )?;
+        let bytes = super::package::read_bounded(file, PACKAGE_LIMIT)?;
         if !iris_api::is_reserved_official_id(id) {
-            return Package::read_zip(&path, Provenance::User);
+            return Package::from_zip(&bytes, Provenance::User);
         }
         if self
             .bundled
             .get(id)
             .is_some_and(|pin| pin.content == digest)
         {
-            return Package::read_zip(&path, Provenance::Bundled(&self.bundled));
+            return Package::from_zip(&bytes, Provenance::Bundled(&self.bundled));
         }
         let pin = self
             .recovery
@@ -1023,7 +1050,7 @@ impl Installer {
             return Err(ErrorCode::Denied);
         }
         let pins = BTreeMap::from([(id.clone(), pin.clone())]);
-        let package = Package::read_zip(&path, Provenance::Bundled(&pins))?;
+        let package = Package::from_zip(&bytes, Provenance::Bundled(&pins))?;
         if !package
             .manifest
             .check_api_compatibility(iris_api::PLUGIN_API_VERSION)
@@ -1053,13 +1080,6 @@ impl Installer {
         if !current.same_security_binding(record) || current.commit_state != record.commit_state {
             return Err(ErrorCode::StaleHandle);
         }
-        let _memory = self.ledger.reserve(
-            &format!("package-read-{}", record.installation_id),
-            &[(
-                Resource::HostBytes,
-                (PACKAGE_LIMIT as u64).saturating_mul(2),
-            )],
-        )?;
         // Only confirmed installations may execute a recovery pin. A pending
         // intermediate distribution must first unwind to its previous_good.
         if current.commit_state != UpdateCommitState::Confirmed
@@ -1141,7 +1161,8 @@ impl Installer {
         let current = read()?;
         if current.commit_state == UpdateCommitState::PendingFirstUse
             && current.previous_good.is_some()
-            && FaultStore::new(&self.root)
+            && self
+                .faults
                 .version_state(&current.installation_id, None, current.digest)?
                 .is_some_and(|f| {
                     f.suspended && f.consecutive_init_failures >= UPDATE_CANDIDATE_FAILURE_THRESHOLD
@@ -1396,21 +1417,6 @@ fn host_rule_covers(superset: &str, subset: &str) -> bool {
     }
 }
 
-fn is_public_rule_host(host: &str) -> bool {
-    let base = host.strip_prefix("*.").unwrap_or(host);
-    if let Ok(ip) = base.parse::<std::net::IpAddr>() {
-        return iris_base::net::http_client::address_kind(ip)
-            == iris_base::net::http_client::AddressKind::Public;
-    }
-    let d = base.trim_end_matches('.').to_ascii_lowercase();
-    !d.is_empty()
-        && d != "localhost"
-        && !d.ends_with(".localhost")
-        && !d.ends_with(".local")
-        && !d.ends_with(".internal")
-        && d.contains('.')
-}
-
 /// Returns `true` iff every destination/scheme/port/public/TCP target permitted by `prev`
 /// is also permitted by `current` (so rolling back never widens network authority).
 pub(crate) fn network_is_subset(prev: &NetworkDeclaration, current: &NetworkDeclaration) -> bool {
@@ -1434,7 +1440,7 @@ pub(crate) fn network_is_subset(prev: &NetworkDeclaration, current: &NetworkDecl
         }
     }
     for prev_rule in &prev.net_hosts {
-        let public_host = is_public_rule_host(&prev_rule.host);
+        let public_host = crate::url_resolver::is_public_host_str(&prev_rule.host);
         for scheme in &prev_rule.schemes {
             for &port in &prev_rule.ports {
                 let covered_by_public = current.net_public
@@ -1466,10 +1472,6 @@ pub(crate) fn network_is_subset(prev: &NetworkDeclaration, current: &NetworkDecl
         }
     }
     true
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

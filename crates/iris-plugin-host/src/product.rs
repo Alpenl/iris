@@ -22,15 +22,51 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+enum HubOrigin {
+    DefaultSystem,
+    Custom {
+        data_dir: PathBuf,
+        plugins_dir: PathBuf,
+        vault: iris_core::vault::CredentialVault,
+        include_bundled: bool,
+    },
+    #[cfg(feature = "test-support")]
+    External,
+}
+
+impl HubOrigin {
+    fn spawn(&self, resources: &Resources, disabled: BTreeSet<String>) -> Result<Hub, ErrorCode> {
+        match self {
+            Self::DefaultSystem => make_hub(resources, disabled),
+            Self::Custom {
+                data_dir,
+                plugins_dir,
+                vault,
+                include_bundled,
+            } => make_hub_in(
+                resources,
+                data_dir.clone(),
+                plugins_dir.clone(),
+                vault.clone(),
+                disabled,
+                *include_bundled,
+            ),
+            #[cfg(feature = "test-support")]
+            Self::External => Err(ErrorCode::Cancelled),
+        }
+    }
+}
 
 enum HostMode {
     Normal {
         resources: Result<Resources, ErrorCode>,
         hub: Mutex<Option<Hub>>,
+        origin: HubOrigin,
         plugins_dir: Option<PathBuf>,
         shutdown: AtomicBool,
     },
@@ -63,6 +99,7 @@ impl PluginHost {
                     mode: HostMode::Normal {
                         resources: Ok(resources),
                         hub: Mutex::new(hub),
+                        origin: HubOrigin::DefaultSystem,
                         plugins_dir: pkg_dir,
                         shutdown: AtomicBool::new(false),
                     },
@@ -73,6 +110,7 @@ impl PluginHost {
                 mode: HostMode::Normal {
                     resources: Err(error),
                     hub: Mutex::new(None),
+                    origin: HubOrigin::DefaultSystem,
                     plugins_dir: pkg_dir,
                     shutdown: AtomicBool::new(false),
                 },
@@ -97,7 +135,7 @@ impl PluginHost {
             &resources,
             data_dir.to_path_buf(),
             pkg_dir.clone(),
-            vault,
+            vault.clone(),
             disabled_set,
             include_bundled,
         )?;
@@ -105,6 +143,12 @@ impl PluginHost {
             mode: HostMode::Normal {
                 resources: Ok(resources),
                 hub: Mutex::new(Some(hub)),
+                origin: HubOrigin::Custom {
+                    data_dir: data_dir.to_path_buf(),
+                    plugins_dir: pkg_dir.clone(),
+                    vault,
+                    include_bundled,
+                },
                 plugins_dir: Some(pkg_dir),
                 shutdown: AtomicBool::new(false),
             },
@@ -153,6 +197,7 @@ impl PluginHost {
             mode: HostMode::Normal {
                 resources: Ok(resources),
                 hub: Mutex::new(Some(hub)),
+                origin: HubOrigin::External,
                 plugins_dir: None,
                 shutdown: AtomicBool::new(false),
             },
@@ -294,7 +339,9 @@ impl PluginHost {
             return Err(ErrorCode::Denied);
         }
         for dir in [root.clone(), root.join("installed")] {
-            if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            if !std::fs::symlink_metadata(dir)
+                .is_ok_and(|meta| meta.is_dir() && !super::package::is_symlink_or_reparse(&meta))
+            {
                 return Err(ErrorCode::IoError);
             }
         }
@@ -315,6 +362,7 @@ impl PluginHost {
         let HostMode::Normal {
             resources,
             hub,
+            origin,
             shutdown,
             ..
         } = &self.mode
@@ -330,7 +378,7 @@ impl PluginHost {
         let disabled_set: BTreeSet<String> = disabled.iter().cloned().collect();
         let opened = match resources {
             Ok(resources) => {
-                let mut slot = hub.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slot = hub.lock().unwrap_or_else(PoisonError::into_inner);
                 if shutdown.load(Ordering::Acquire) {
                     Err(ErrorCode::Cancelled)
                 } else {
@@ -345,7 +393,7 @@ impl PluginHost {
                     match attempt {
                         Some(result) => result,
                         None if !shutdown.load(Ordering::Acquire) => {
-                            match make_hub(resources, disabled_set) {
+                            match origin.spawn(resources, disabled_set) {
                                 Ok(new_hub) => {
                                     let opened = new_hub.open_window(Generation::default(), None);
                                     *slot = Some(new_hub);
@@ -456,4 +504,149 @@ pub fn plugins_dir() -> Option<PathBuf> {
     std::env::var_os("IRIS_PLUGINS_V2")
         .map(PathBuf::from)
         .or_else(|| iris_core::fs_util::data_dir().map(|root| root.join("plugins-v2")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        installation::Approval,
+        package::{Package, Provenance},
+    };
+    use iris_core::vault::CredentialVault;
+    use std::{
+        io::{Cursor, Write},
+        time::{Duration, Instant},
+    };
+
+    fn minimal_plugin_archive(id: &str) -> Vec<u8> {
+        let manifest = serde_json::json!({
+            "id": id,
+            "name": "Isolated Respawn Fixture",
+            "version": "1.0.0",
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "permissions": [],
+            "preset": { "name": "Isolated" },
+        });
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("plugin.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn open_in_respawn_preserves_custom_data_dir_vault_and_bundled_exclusion() {
+        let root = std::env::temp_dir().join(format!(
+            "iris-open-in-respawn-{}-{}",
+            std::process::id(),
+            crate::instance::next_id().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let archive = minimal_plugin_archive("vendor.isolated-respawn");
+        let pkg = Package::from_zip(&archive, Provenance::User).unwrap();
+        let mut installer = Installer::new(
+            root.join("plugins-v2"),
+            root.join("plugin-v2-state"),
+            Ledger::default(),
+        );
+        installer
+            .install(
+                &archive,
+                Approval {
+                    digest: pkg.digest,
+                    grants: BTreeSet::new(),
+                    network: Default::default(),
+                    local_files: Vec::new(),
+                    subtitle_transfer: None,
+                    previous: None,
+                },
+            )
+            .unwrap();
+
+        let vault = CredentialVault::in_memory();
+        let host = PluginHost::open_in(&root, vault, &[], false).unwrap();
+
+        // Simulate a dropped/cancelled Hub inside `HostMode::Normal` while `shutdown == false`
+        // to trigger the fallback respawn branch in `PluginHost::open_window`.
+        if let HostMode::Normal { hub, .. } = &host.mode {
+            let _ = hub.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+        let (mut ws, _) = host.open_window(&[], "dark");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            ws.poll();
+            if ws.list().iter().any(|p| p.id == "vendor.isolated-respawn") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "respawned Hub must load isolated data_dir plugins"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !ws.list().iter().any(|p| p.id.starts_with("iris.")),
+            "respawned Hub must preserve include_bundled=false and never escape to OS data_dir"
+        );
+
+        ws.shutdown();
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_mode_rejects_directory_symlinks_and_ntfs_junctions() {
+        let root = std::env::temp_dir().join(format!(
+            "iris-safe-mode-junc-{}-{}",
+            std::process::id(),
+            crate::instance::next_id().unwrap()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "iris-safe-mode-outside-{}-{}",
+            std::process::id(),
+            crate::instance::next_id().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outside.join("installed")).unwrap();
+
+        let plugins_link = root.join("plugins-v2");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &plugins_link).is_ok();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&plugins_link)
+            .arg(&outside)
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+
+        if linked {
+            let safe_host = PluginHost::open_safe_mode(Some(root.clone()));
+            let inv = safe_host.read_safe_mode_inventory();
+            assert!(
+                inv.corrupt_error.is_some(),
+                "Safe Mode inventory must reject symlink/junction plugins-v2 root"
+            );
+            assert_eq!(
+                safe_host.safe_mode_uninstall("vendor.any", true),
+                Err(ErrorCode::IoError),
+                "Safe Mode uninstall must reject symlink/junction plugins-v2 root"
+            );
+        }
+
+        let _ = std::fs::remove_dir(&plugins_link);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 }

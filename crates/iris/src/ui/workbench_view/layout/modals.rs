@@ -271,6 +271,7 @@ struct ModalChrome {
     loc: UiLocale,
     tokens: ThemeTokens,
     mono_font: SharedString,
+    scrim_top: gpui::Pixels,
     width: f32,
     max_height: f32,
 }
@@ -284,7 +285,8 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
 ) -> Vec<AnyElement> {
     let m = model.read(cx);
     let vp = window.viewport_size();
-    let scrim_top = f32::from(m.modal_scrim_top(ThemeTokens::of(cx)));
+    let scrim_top_px = m.modal_scrim_top(ThemeTokens::of(cx));
+    let scrim_top = f32::from(scrim_top_px);
     let builtin_fonts = ThemeFonts::builtin();
     let chrome = ModalChrome {
         loc: m.ui_locale(),
@@ -292,6 +294,7 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         // tokens and built-in fonts (never plugin themes or plugin bundled fonts).
         tokens: ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size),
         mono_font: builtin_fonts.mono,
+        scrim_top: scrim_top_px,
         width: (f32::from(vp.width) - 24.).clamp(0., 600.),
         max_height: (f32::from(vp.height) - scrim_top - 24.).clamp(0., 580.),
     };
@@ -405,6 +408,7 @@ fn render_preset_stream_guard_modal(
         ModalShellSpec::dialog(
             "host-preset-stream-guard",
             p_str::stream_guard_title(loc),
+            chrome.scrim_top,
             chrome.width,
             chrome.max_height,
             p_str::stream_guard_cancel_btn(loc),
@@ -522,6 +526,7 @@ fn render_workbench_consent_modal(
         ModalShellSpec::dialog(
             "host-workbench-consent",
             prompt.title.clone(),
+            chrome.scrim_top,
             chrome.width,
             chrome.max_height,
             super::super::super::strings::settings::workspace::workbench_consent_cancel_btn(loc),
@@ -572,6 +577,7 @@ fn render_entry_menu_modal(
         ModalShellSpec::dialog(
             "host-entry-menu",
             loc.pick("选择条目操作", "Choose an entry action"),
+            chrome.scrim_top,
             chrome.width,
             chrome.max_height,
             loc.pick("取消", "Cancel"),
@@ -816,6 +822,7 @@ fn render_subtitle_transfer_modal(
     let spec = ModalShellSpec::dialog(
         "host-subtitle-transfer-consent",
         super::super::super::strings::settings::workspace::subtitle_transfer_consent_title(loc),
+        chrome.scrim_top,
         chrome.width,
         chrome.max_height,
         super::super::super::strings::settings::workspace::subtitle_transfer_cancel_btn(loc),
@@ -900,6 +907,7 @@ fn render_automation_conflict_modal(
                 "Iris · 解决播放自动规则冲突",
                 "Iris · Resolve Automation Rule Conflict",
             ),
+            chrome.scrim_top,
             chrome.width,
             chrome.max_height,
             loc.pick("保留当前规则", "Keep Current Owner"),

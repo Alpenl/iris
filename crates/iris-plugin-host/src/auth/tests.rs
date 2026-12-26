@@ -58,7 +58,7 @@ fn start(pool: &IoPool, operation: Operation) -> mpsc::Receiver<Result<IoOutcome
     rx
 }
 fn begin(auth: &AuthExecutor, pool: &IoPool, ledger: &Ledger) -> serde_json::Value {
-    start(
+    let mut outcome = start(
         pool,
         auth.prepare(
             Task::BeginAuth {
@@ -72,8 +72,9 @@ fn begin(auth: &AuthExecutor, pool: &IoPool, ledger: &Ledger) -> serde_json::Val
     )
     .recv_timeout(Duration::from_secs(2))
     .unwrap()
-    .unwrap()
-    .value
+    .unwrap();
+    outcome.acknowledge();
+    outcome.value
 }
 fn open_task(value: &serde_json::Value) -> Task {
     let mut url = Url::parse("https://login.example/authorize").unwrap();
@@ -281,22 +282,25 @@ fn auth_transaction_survives_media_switch_and_cancels_on_context_change() {
     let mut ctx0 = context(&ledger);
     ctx0.window = Some(Id(7));
     ctx0.generation = gen0;
-    let value = start(
-        &pool,
-        auth.prepare(
-            Task::BeginAuth {
-                callback_path: "/oauth/cb".into(),
-                issuer: None,
-            },
-            &BTreeMap::new(),
-            ctx0,
+    let value = {
+        let mut outcome = start(
+            &pool,
+            auth.prepare(
+                Task::BeginAuth {
+                    callback_path: "/oauth/cb".into(),
+                    issuer: None,
+                },
+                &BTreeMap::new(),
+                ctx0,
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    )
-    .recv_timeout(Duration::from_secs(2))
-    .unwrap()
-    .unwrap()
-    .value;
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+        outcome.acknowledge();
+        outcome.value
+    };
 
     // Switching media (same context) keeps the transaction alive and openable.
     auth.window_changed(Id(7), Some(gen_next_media));
@@ -328,4 +332,40 @@ fn auth_transaction_survives_media_switch_and_cancels_on_context_change() {
         Err(ErrorCode::Cancelled)
     ));
     released(&ledger);
+}
+
+#[test]
+fn discarded_begin_auth_completion_closes_listener_and_releases_auth_quota() {
+    let (auth, _network, ledger, _browser) = setup();
+    let pool = IoPool::new().unwrap();
+    let outcome = start(
+        &pool,
+        auth.prepare(
+            Task::BeginAuth {
+                callback_path: "/oauth/discarded".into(),
+                issuer: None,
+            },
+            &BTreeMap::new(),
+            context(&ledger),
+        )
+        .unwrap(),
+    )
+    .recv_timeout(Duration::from_secs(2))
+    .unwrap()
+    .unwrap();
+    assert_eq!(ledger.used(None, Resource::Auth), 1);
+    let value = outcome.value.clone();
+    // Simulate discarded completion before reaching guest (do NOT call `outcome.acknowledge()`).
+    drop(outcome);
+
+    released(&ledger);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !auth.is_quiescent() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        auth.prepare(open_task(&value), &BTreeMap::new(), context(&ledger)),
+        Err(ErrorCode::StaleHandle)
+    ));
 }

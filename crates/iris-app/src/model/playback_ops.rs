@@ -33,9 +33,11 @@ use crate::workbench::{PersistMode, WorkbenchDomainChanges};
 
 impl<S> AppModel<S> {
     pub fn set_screenshot_format(&mut self, format: ScreenshotFormat) -> WorkbenchDomainChanges {
-        self.workbench.settings.screenshot_format = format;
-        self.workbench.save_settings();
-        WorkbenchDomainChanges::changed()
+        self.workbench.commit_field(
+            |s| &mut s.screenshot_format,
+            format,
+            WorkbenchDomainChanges::changed(),
+        )
     }
 
     pub fn set_screenshot_dir(
@@ -378,30 +380,39 @@ impl<S: SessionPort> AppModel<S> {
         true
     }
 
-    pub fn step_sub_pos(&mut self, delta: i64) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        let pos = self
+    fn commit_playback_field<T: PartialEq>(
+        &mut self,
+        project: impl FnOnce(&mut Settings) -> &mut T,
+        next: T,
+        apply: impl FnOnce(&mut Self) -> PlaybackActionOutcome,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let wb = self
             .workbench
-            .settings
-            .sub_pos
-            .saturating_add(delta)
-            .clamp(MIN_SUB_POS, MAX_SUB_POS);
-        self.workbench.settings.sub_pos = pos;
-        self.workbench.save_settings();
-        let mut out = self.playback.set_sub_pos(pos);
-        if out.error.is_none() {
-            out.error = self.sync_stacked_secondary_sub_pos().error;
-        }
-        (out, WorkbenchDomainChanges::changed())
+            .commit_field(project, next, WorkbenchDomainChanges::changed());
+        (apply(self), wb)
+    }
+
+    fn set_primary_sub_pos(&mut self, pos: i64) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let pos = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
+        self.commit_playback_field(
+            |s| &mut s.sub_pos,
+            pos,
+            |this| {
+                let mut out = this.playback.set_sub_pos(pos);
+                if out.error.is_none() {
+                    out.error = this.sync_stacked_secondary_sub_pos().error;
+                }
+                out
+            },
+        )
+    }
+
+    pub fn step_sub_pos(&mut self, delta: i64) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.set_primary_sub_pos(self.workbench.settings.sub_pos.saturating_add(delta))
     }
 
     pub fn reset_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.sub_pos = DEFAULT_SUB_POS;
-        self.workbench.save_settings();
-        let mut out = self.playback.set_sub_pos(DEFAULT_SUB_POS);
-        if out.error.is_none() {
-            out.error = self.sync_stacked_secondary_sub_pos().error;
-        }
-        (out, WorkbenchDomainChanges::changed())
+        self.set_primary_sub_pos(DEFAULT_SUB_POS)
     }
 
     pub fn step_secondary_sub_pos(
@@ -414,17 +425,19 @@ impl<S: SessionPort> AppModel<S> {
             .secondary_sub_pos
             .saturating_add(delta)
             .clamp(MIN_SUB_POS, MAX_SUB_POS);
-        self.workbench.settings.secondary_sub_pos = pos;
-        self.workbench.save_settings();
-        let out = self.push_independent_secondary_sub_pos(pos);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.secondary_sub_pos,
+            pos,
+            |this| this.push_independent_secondary_sub_pos(pos),
+        )
     }
 
     pub fn reset_secondary_sub_pos(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.secondary_sub_pos = DEFAULT_SECONDARY_SUB_POS;
-        self.workbench.save_settings();
-        let out = self.push_independent_secondary_sub_pos(DEFAULT_SECONDARY_SUB_POS);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.secondary_sub_pos,
+            DEFAULT_SECONDARY_SUB_POS,
+            |this| this.push_independent_secondary_sub_pos(DEFAULT_SECONDARY_SUB_POS),
+        )
     }
 
     /// Announces an independent secondary position step. While the secondary
@@ -490,17 +503,19 @@ impl<S: SessionPort> AppModel<S> {
             .secondary_sub_gap
             .saturating_add(delta)
             .clamp(MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP);
-        self.workbench.settings.secondary_sub_gap = gap;
-        self.workbench.save_settings();
-        let out = self.push_stacked_secondary_sub_gap(gap);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.secondary_sub_gap,
+            gap,
+            |this| this.push_stacked_secondary_sub_gap(gap),
+        )
     }
 
     pub fn reset_secondary_sub_gap(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.secondary_sub_gap = DEFAULT_SECONDARY_SUB_GAP;
-        self.workbench.save_settings();
-        let out = self.push_stacked_secondary_sub_gap(DEFAULT_SECONDARY_SUB_GAP);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.secondary_sub_gap,
+            DEFAULT_SECONDARY_SUB_GAP,
+            |this| this.push_stacked_secondary_sub_gap(DEFAULT_SECONDARY_SUB_GAP),
+        )
     }
 
     /// Pushes the stacked secondary position after its gap changed; the gap has
@@ -591,50 +606,55 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let enabled = !self.workbench.settings.audio_pitch_correction;
-        self.workbench.settings.audio_pitch_correction = enabled;
-        self.workbench.save_settings();
-        let out = self.playback.set_audio_pitch_correction(enabled);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.audio_pitch_correction,
+            enabled,
+            |this| this.playback.set_audio_pitch_correction(enabled),
+        )
     }
 
     pub fn set_deinterlace(
         &mut self,
         mode: DeinterlaceMode,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.deinterlace = mode;
-        self.workbench.save_settings();
-        let out = self.playback.set_deinterlace(mode);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.deinterlace,
+            mode,
+            |this| this.playback.set_deinterlace(mode),
+        )
     }
 
     pub fn set_audio_channels(
         &mut self,
         mode: AudioChannelsMode,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.audio_channels = mode;
-        self.workbench.save_settings();
-        let out = self.playback.set_audio_channels(mode);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.audio_channels,
+            mode,
+            |this| this.playback.set_audio_channels(mode),
+        )
     }
 
     pub fn set_audio_passthrough(
         &mut self,
         mode: AudioPassthroughMode,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.audio_passthrough = mode;
-        self.workbench.save_settings();
-        let out = self.playback.set_audio_passthrough(mode);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.audio_passthrough,
+            mode,
+            |this| this.playback.set_audio_passthrough(mode),
+        )
     }
 
     pub fn toggle_audio_normalize_downmix(
         &mut self,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let enabled = !self.workbench.settings.audio_normalize_downmix;
-        self.workbench.settings.audio_normalize_downmix = enabled;
-        self.workbench.save_settings();
-        let out = self.playback.set_audio_normalize_downmix(enabled);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.audio_normalize_downmix,
+            enabled,
+            |this| this.playback.set_audio_normalize_downmix(enabled),
+        )
     }
 
     fn apply_audio_downmix_levels(
@@ -724,17 +744,19 @@ impl<S: SessionPort> AppModel<S> {
         let next = (((self.workbench.settings.audio_gain_db + delta) * 10.0).round() / 10.0)
             .clamp(MIN_AUDIO_GAIN_DB, MAX_AUDIO_GAIN_DB);
         let next = if next.abs() < 0.05 { 0.0 } else { next };
-        self.workbench.settings.audio_gain_db = next;
-        self.workbench.save_settings();
-        let out = self.playback.set_audio_gain_db(next);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.audio_gain_db,
+            next,
+            |this| this.playback.set_audio_gain_db(next),
+        )
     }
 
     pub fn reset_audio_gain_db(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.audio_gain_db = DEFAULT_AUDIO_GAIN_DB;
-        self.workbench.save_settings();
-        let out = self.playback.set_audio_gain_db(DEFAULT_AUDIO_GAIN_DB);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.audio_gain_db,
+            DEFAULT_AUDIO_GAIN_DB,
+            |this| this.playback.set_audio_gain_db(DEFAULT_AUDIO_GAIN_DB),
+        )
     }
 
     /// Resets audio processing parameters (downmix normalization, LFE mix, center/surround
@@ -785,10 +807,11 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         preset: AudioEqPreset,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.audio_eq_preset = preset;
-        self.workbench.save_settings();
-        let out = self.playback.set_audio_eq_preset(preset);
-        (out, WorkbenchDomainChanges::changed())
+        self.commit_playback_field(
+            |s| &mut s.audio_eq_preset,
+            preset,
+            |this| this.playback.set_audio_eq_preset(preset),
+        )
     }
 
     fn persist_video_eq_state(&mut self) {
@@ -846,19 +869,17 @@ impl<S: SessionPort> AppModel<S> {
         (out, WorkbenchDomainChanges::changed())
     }
 
-    fn commit_sub_style(
-        &mut self,
-        osd: Option<String>,
-    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.save_settings();
+    fn apply_live_sub_style(&mut self) -> PlaybackActionOutcome {
         let live = self.session_settings();
-        let out = self.playback.apply_sub_style(&live, osd);
-        (out, WorkbenchDomainChanges::changed())
+        self.playback.apply_sub_style(&live, None)
     }
 
     pub fn set_sub_font(&mut self, font: &str) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.sub_font = sanitize_sub_font(font);
-        self.commit_sub_style(None)
+        self.commit_playback_field(
+            |s| &mut s.sub_font,
+            sanitize_sub_font(font),
+            Self::apply_live_sub_style,
+        )
     }
 
     pub fn step_sub_border_size(
@@ -867,13 +888,15 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let next = (((self.workbench.settings.sub_border_size + delta) * 100.).round() / 100.)
             .clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE);
-        self.workbench.settings.sub_border_size = next;
-        self.commit_sub_style(None)
+        self.commit_playback_field(|s| &mut s.sub_border_size, next, Self::apply_live_sub_style)
     }
 
     pub fn reset_sub_border_size(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.sub_border_size = DEFAULT_SUB_BORDER_SIZE;
-        self.commit_sub_style(None)
+        self.commit_playback_field(
+            |s| &mut s.sub_border_size,
+            DEFAULT_SUB_BORDER_SIZE,
+            Self::apply_live_sub_style,
+        )
     }
 
     pub fn step_sub_shadow_offset(
@@ -882,13 +905,19 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let next = (((self.workbench.settings.sub_shadow_offset + delta) * 100.).round() / 100.)
             .clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET);
-        self.workbench.settings.sub_shadow_offset = next;
-        self.commit_sub_style(None)
+        self.commit_playback_field(
+            |s| &mut s.sub_shadow_offset,
+            next,
+            Self::apply_live_sub_style,
+        )
     }
 
     pub fn reset_sub_shadow_offset(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.sub_shadow_offset = DEFAULT_SUB_SHADOW_OFFSET;
-        self.commit_sub_style(None)
+        self.commit_playback_field(
+            |s| &mut s.sub_shadow_offset,
+            DEFAULT_SUB_SHADOW_OFFSET,
+            Self::apply_live_sub_style,
+        )
     }
 
     pub fn step_sub_back_opacity(
@@ -899,30 +928,43 @@ impl<S: SessionPort> AppModel<S> {
             i16::from(MIN_SUB_BACK_OPACITY),
             i16::from(MAX_SUB_BACK_OPACITY),
         ) as u8;
-        self.workbench.settings.sub_back_opacity = next;
-        self.commit_sub_style(None)
+        self.commit_playback_field(
+            |s| &mut s.sub_back_opacity,
+            next,
+            Self::apply_live_sub_style,
+        )
     }
 
     pub fn reset_sub_back_opacity(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.sub_back_opacity = DEFAULT_SUB_BACK_OPACITY;
-        self.commit_sub_style(None)
+        self.commit_playback_field(
+            |s| &mut s.sub_back_opacity,
+            DEFAULT_SUB_BACK_OPACITY,
+            Self::apply_live_sub_style,
+        )
     }
 
     pub fn set_sub_ass_override(
         &mut self,
         mode: AssOverride,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.sub_ass_override = mode;
-        self.commit_sub_style(None)
+        self.commit_playback_field(
+            |s| &mut s.sub_ass_override,
+            mode,
+            Self::apply_live_sub_style,
+        )
     }
 
     pub fn reset_sub_style(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.sub_font.clear();
-        self.workbench.settings.sub_border_size = DEFAULT_SUB_BORDER_SIZE;
-        self.workbench.settings.sub_shadow_offset = DEFAULT_SUB_SHADOW_OFFSET;
-        self.workbench.settings.sub_back_opacity = DEFAULT_SUB_BACK_OPACITY;
-        self.workbench.settings.sub_ass_override = AssOverride::No;
-        self.commit_sub_style(None)
+        let wb = self
+            .workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| {
+                s.sub_font.clear();
+                s.sub_border_size = DEFAULT_SUB_BORDER_SIZE;
+                s.sub_shadow_offset = DEFAULT_SUB_SHADOW_OFFSET;
+                s.sub_back_opacity = DEFAULT_SUB_BACK_OPACITY;
+                s.sub_ass_override = AssOverride::No;
+            });
+        (self.apply_live_sub_style(), wb)
     }
 
     fn seek_dispatched(&mut self) {
@@ -1288,7 +1330,7 @@ impl<S: SessionPort> AppModel<S> {
         }
         if let Some(item) = self
             .plugins
-            .confirm_new_stream_item(self.playback.session(), &mut report)
+            .confirm_new_stream_item(self.playback.session_mut(), &mut report)
         {
             self.confirm_opened_item(item);
         } else if report.error_code.is_some() {

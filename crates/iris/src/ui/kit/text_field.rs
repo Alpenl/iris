@@ -309,6 +309,7 @@ struct TextFieldSnapshot {
     all_selected: bool,
     scroll_offset_cell: Rc<std::cell::Cell<f32>>,
     marked_display: Option<Range<usize>>,
+    marked_text: Option<String>,
     active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
 }
 
@@ -375,12 +376,19 @@ fn capture_text_field_snapshot(
 
     let is_empty = state_ref.is_empty();
     let projection = state_ref.projection();
-    let shown = if projection.is_some() {
+    let defer_doc_text = state_ref.area.is_some() && !state_ref.is_secret();
+    let shown = if projection.is_some() || defer_doc_text {
         SharedString::default()
     } else {
         SharedString::from(state_ref.display_text())
     };
-    let shown_len = projection.map_or(shown.len(), |v| v.shown.len());
+    let shown_len = if let Some(v) = projection {
+        v.shown.len()
+    } else if defer_doc_text {
+        state_ref.text().len()
+    } else {
+        shown.len()
+    };
     let caret_display = state_ref.display_caret_index();
     let sel_display = state_ref.display_range(&state_ref.selected_range);
     let all_selected = !is_empty && sel_display == (0..shown_len);
@@ -389,6 +397,9 @@ fn capture_text_field_snapshot(
         .marked_range
         .as_ref()
         .map(|r| state_ref.display_range(r));
+    let marked_text = marked_display
+        .as_ref()
+        .and_then(|r| state_ref.slice_display(r));
 
     TextFieldSnapshot {
         upstream: state_ref.draft.as_ref().is_some_and(|d| d.upstream),
@@ -407,6 +418,7 @@ fn capture_text_field_snapshot(
         all_selected,
         scroll_offset_cell,
         marked_display,
+        marked_text,
         active_layout: ti.active_layout.clone(),
     }
 }

@@ -129,8 +129,7 @@ fn wait_for_notice<T>(
 #[test]
 fn private_release_download_requires_review_and_installs_without_credentials_or_update_source() {
     let archive = plugin_archive();
-    let sha =
-        crate::installation::hex(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref());
+    let sha = crate::hex_encode(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref());
     let mut candidate = asset(42, "my-release.irisplugin", &sha);
     candidate["size"] = json!(archive.len());
     let (url, worker) = serve(vec![

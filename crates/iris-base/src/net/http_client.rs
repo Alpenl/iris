@@ -56,21 +56,25 @@ pub fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// Cleans a header value received from a server before it is stored.
+/// Cleans a header value received from a server before it is stored:
+/// strips NUL, C0 controls (except HTAB), and DEL (`0x7F`), then trims HTTP OWS (`SP` / `HTAB`).
 pub fn sanitize_header_value(value: &str) -> String {
-    let clean = !value.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t'));
-    if clean {
-        return value.trim().to_owned();
+    let trimmed = value.trim_matches([' ', '\t']);
+    if !trimmed
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return trimmed.to_owned();
     }
-    let filtered: String = value
+    let filtered: String = trimmed
         .chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0' && (c == '\t' || (c as u32) >= 0x20))
+        .filter(|&c| c == '\t' || ((c as u32) >= 0x20 && c != '\x7f'))
         .collect();
-    let trimmed = filtered.trim();
-    if trimmed.len() == filtered.len() {
+    let retrimmed = filtered.trim_matches([' ', '\t']);
+    if retrimmed.len() == filtered.len() {
         filtered
     } else {
-        trimmed.to_owned()
+        retrimmed.to_owned()
     }
 }
 
@@ -224,9 +228,7 @@ fn header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'
 }
 
 pub fn parse_decimal_u64(raw: &str) -> Option<u64> {
-    (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| raw.parse::<u64>().ok())
-        .flatten()
+    super::range::parse_decimal_u64(raw).ok()
 }
 
 fn ensure_identity_headers(headers: &BTreeMap<String, String>) -> Result<()> {
@@ -512,33 +514,53 @@ pub struct ParsedResponseHead {
     pub set_cookies: Vec<String>,
 }
 
-/// Parses buffered HTTP/1.1 response blocks, skipping up to 8 informational `1xx` (`101` rejected).
+#[derive(Default)]
+struct ResponseHeadCursor {
+    header_start: usize,
+    scan_offset: usize,
+    interim_count: usize,
+}
+
+/// Parses buffered HTTP response blocks, skipping up to 8 informational `1xx` (`101` rejected).
 pub fn parse_response_head(raw: &[u8]) -> Result<Option<ParsedResponseHead>> {
+    parse_response_head_from(raw, &mut ResponseHeadCursor::default())
+}
+
+fn parse_response_head_from(
+    raw: &[u8],
+    cursor: &mut ResponseHeadCursor,
+) -> Result<Option<ParsedResponseHead>> {
     if raw.len() > MAX_RESPONSE_HEADER_BYTES {
         bail!("HTTP response headers exceed limit");
     }
-    let mut header_start = 0usize;
-    let mut interim = 0usize;
     loop {
-        let Some(i) = raw[header_start..]
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-        else {
+        let search_from = cursor.scan_offset.max(cursor.header_start);
+        let Some(i) = raw[search_from..].windows(4).position(|w| w == b"\r\n\r\n") else {
+            cursor.scan_offset = raw.len().saturating_sub(3).max(cursor.header_start);
             return Ok(None);
         };
-        let end = header_start + i + 4;
+        let end = search_from + i + 4;
         let mut slots = [httparse::EMPTY_HEADER; 128];
         let mut parsed = httparse::Response::new(&mut slots);
-        if !parsed.parse(&raw[header_start..end])?.is_complete() {
+        if !parsed.parse(&raw[cursor.header_start..end])?.is_complete() {
             bail!("incomplete HTTP response headers");
         }
+        let version = parsed.version.context("missing HTTP version")?;
         let status = parsed.code.context("missing HTTP status")?;
         if (100..200).contains(&status) {
-            interim += 1;
-            if status == 101 || interim > 8 {
+            cursor.interim_count += 1;
+            if status == 101
+                || cursor.interim_count > 8
+                || version == 0
+                || parsed
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+            {
                 bail!("unsupported HTTP informational response");
             }
-            header_start = end;
+            cursor.header_start = end;
+            cursor.scan_offset = end;
             continue;
         }
         let mut values = BTreeMap::<String, String>::new();
@@ -564,6 +586,12 @@ pub fn parse_response_head(raw: &[u8]) -> Result<Option<ParsedResponseHead>> {
             } else {
                 values.insert(name, val);
             }
+        }
+        if version == 0 && values.contains_key("transfer-encoding") {
+            bail!("HTTP/1.0 response must not include Transfer-Encoding");
+        }
+        if values.contains_key("transfer-encoding") && values.contains_key("content-length") {
+            bail!("HTTP response must not include both Transfer-Encoding and Content-Length");
         }
         return Ok(Some(ParsedResponseHead {
             status,
@@ -679,18 +707,14 @@ fn open_stream_inner(
         transport.flush()?;
 
         let (mut raw, mut tmp) = (Vec::with_capacity(2048), [0u8; 4096]);
+        let mut head_cursor = ResponseHeadCursor::default();
         let ParsedResponseHead {
             status,
             header_end,
-            headers: mut resp_headers,
+            headers: resp_headers,
             set_cookies,
         } = loop {
             remaining_timeout(cancel, Some(header_deadline), IO_TIMEOUT)?;
-            if !raw.is_empty()
-                && let Some(parsed) = parse_response_head(&raw)?
-            {
-                break parsed;
-            }
             if raw.len() >= MAX_RESPONSE_HEADER_BYTES {
                 bail!("HTTP response headers exceed limit");
             }
@@ -702,6 +726,9 @@ fn open_stream_inner(
                     .context(HttpPhase::ResponseHeaders);
             }
             raw.extend_from_slice(&tmp[..n]);
+            if let Some(parsed) = parse_response_head_from(&raw, &mut head_cursor)? {
+                break parsed;
+            }
         };
 
         if matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -741,10 +768,7 @@ fn open_stream_inner(
         prefix.set_position(header_end as u64);
         let chained = prefix.chain(transport);
         let is_chunked = match resp_headers.get("transfer-encoding").map(String::as_str) {
-            Some(te) if te.eq_ignore_ascii_case("chunked") => {
-                resp_headers.remove("content-length");
-                true
-            }
+            Some(te) if te.eq_ignore_ascii_case("chunked") => true,
             Some(_) => bail!("unsupported HTTP Transfer-Encoding"),
             None => false,
         };
@@ -1348,5 +1372,68 @@ mod tests {
                 .read_to_end(&mut bad)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_http10_transfer_encoding_te_plus_cl_smuggling_and_sanitizes_del_and_ows() {
+        assert_eq!(
+            super::sanitize_header_value(" \tval\x7fue\x00\x07\t "),
+            "value"
+        );
+        assert_eq!(
+            super::sanitize_header_value("\x7f  inner\ttab \x7f"),
+            "inner\ttab"
+        );
+        // Non-ASCII UTF-8 whitespace (U+00A0 NBSP) is not HTTP OWS and must not be trimmed.
+        assert_eq!(
+            super::sanitize_header_value(" \u{00a0}v\u{00a0}\t"),
+            "\u{00a0}v\u{00a0}"
+        );
+
+        for smuggled in [
+            &b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.0 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        ] {
+            assert!(super::parse_response_head(smuggled).is_err());
+            assert!(bounded_response("GET", smuggled, false).is_err());
+        }
+    }
+
+    #[test]
+    fn incremental_header_cursor_scans_fragmented_64kib_headers_and_skips_1xx_linearly() {
+        let mut wire = Vec::with_capacity(super::MAX_RESPONSE_HEADER_BYTES);
+        wire.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\nLink: </a.js>; rel=preload\r\n\r\n");
+        wire.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n");
+        // Pad close to 64 KiB across 60 headers so an O(N^2) byte-by-byte rescan would take
+        // > 2e9 comparisons while incremental cursor scanning takes ~64K steps.
+        for idx in 0..60 {
+            let line = format!("X-Pad-{idx:02}: {}\r\n", "p".repeat(1030));
+            wire.extend_from_slice(line.as_bytes());
+        }
+        wire.extend_from_slice(b"\r\n");
+        assert!(wire.len() > 60 * 1024 && wire.len() <= super::MAX_RESPONSE_HEADER_BYTES);
+
+        let mut cur = super::ResponseHeadCursor::default();
+        // Feed 17-byte fragments (splitting `\r\n\r\n` boundaries repeatedly) and verify
+        // `header_start` advances past both `1xx` responses as soon as they arrive.
+        let mut pos = 0usize;
+        let mut parsed = None;
+        while pos < wire.len() {
+            pos = (pos + 17).min(wire.len());
+            if let Some(done) = super::parse_response_head_from(&wire[..pos], &mut cur).unwrap() {
+                parsed = Some(done);
+                break;
+            }
+        }
+        let head = parsed.expect("complete 64 KiB fragmented response head");
+        assert_eq!(head.status, 200);
+        assert_eq!(head.header_end, wire.len());
+        assert_eq!(cur.interim_count, 2);
+        assert!(cur.header_start > 0, "1xx blocks must advance header_start");
+        assert_eq!(head.headers["content-length"], "4");
     }
 }

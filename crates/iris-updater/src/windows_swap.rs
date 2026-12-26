@@ -48,61 +48,110 @@ pub(crate) fn is_staged_helper_filename(name: &str) -> bool {
         && lower.len() > WINDOWS_HELPER_STAGE_PREFIX.len() + 4
 }
 
-/// Returns true when `name` refers to a protected Inno Setup uninstaller file that must
-/// never be removed during `dir_delta` swaps (`[CORE-24]`).
+/// Strips safe Win32 verbatim prefixes (`\\?\C:...` -> `C:...` and `\\?\UNC\server\share...`
+/// -> `\\server\share...`) so volume comparisons, Inno Setup `/DIR="..."`, and registry
+/// `InstallLocation` checks agree across canonicalized and standard Win32 paths.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn is_protected_inno_uninstaller_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "unins000.exe" | "unins000.dat" | "unins001.exe" | "unins001.dat"
-    )
+pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+        {
+            return std::borrow::Cow::Borrowed(rest);
+        }
+        if bytes.len() >= 3
+            && bytes[..3].eq_ignore_ascii_case(b"UNC")
+            && (bytes.len() == 3 || matches!(bytes[3], b'\\' | b'/'))
+        {
+            let tail = rest[3..].trim_start_matches(['\\', '/']);
+            if tail.is_empty() {
+                return std::borrow::Cow::Borrowed(r"\\");
+            }
+            return std::borrow::Cow::Owned(format!(r"\\{tail}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
-/// Validates and formats silent Inno Setup arguments with a quoted `/DIR="..."` target.
+/// Normalizes a directory path to a canonical trailing-backslash Win32 comparison form
+/// with verbatim `\\?\` / `\\?\UNC\` stripped.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn canonical_dir_compare_key(normalized_path: &str) -> String {
+    let stripped = strip_windows_verbatim_prefix(normalized_path.trim());
+    let mut clean = stripped.trim_end_matches(['\\', '/']).replace('/', "\\");
+    if !clean.is_empty() {
+        clean.push('\\');
+    }
+    clean
+}
+
+/// Validates and formats silent Inno Setup arguments with a quoted `/DIR="..."` target,
+/// stripping safe `\\?\` / `\\?\UNC\` prefixes and trimming trailing `\` so `\"` never
+/// escapes the closing quote in Win32 command-line parsing.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn format_inno_arguments(dst: &Path) -> Result<String, String> {
-    let dst_str = dst
+    let raw = dst
         .to_str()
         .ok_or_else(|| "installation directory is not valid UTF-8".to_owned())?;
-    if dst_str.is_empty()
-        || dst_str
-            .chars()
-            .any(|ch| matches!(ch, '"' | '\r' | '\n' | '\0'))
-    {
+    if raw.is_empty() || raw.chars().any(|ch| matches!(ch, '"' | '\r' | '\n' | '\0')) {
         return Err(
             "installation directory contains unsupported control or quote characters".into(),
         );
     }
+    let unprefixed = strip_windows_verbatim_prefix(raw.trim());
+    if unprefixed.starts_with(r"\\?\") {
+        return Err("installation directory uses an unsupported Win32 device namespace".into());
+    }
+    let cleaned = unprefixed.trim_end_matches(['\\', '/']);
+    if is_unsafe_cache_root(cleaned) {
+        return Err("installation directory cannot be an empty or bare volume root".into());
+    }
     Ok(format!(
-        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=\"{dst_str}\""
+        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=\"{cleaned}\""
     ))
 }
 
 /// Extracts the Windows volume root (e.g. `C:` or `\\server\share`) from a normalized path,
-/// stripped of trailing separators.
+/// stripped of safe verbatim prefixes and trailing separators.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn windows_volume_root(normalized_path: &str) -> String {
-    let trimmed = normalized_path.trim_end_matches(['\\', '/']);
+    let unprefixed = strip_windows_verbatim_prefix(normalized_path.trim());
+    let trimmed = unprefixed.trim_end_matches(['\\', '/']);
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+    {
         return trimmed[..2].to_owned();
     }
-    if let Some(rest) = trimmed.strip_prefix(r"\\") {
-        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
-        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
-            return format!(r"\\{server}\{share}");
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        if let Some(vol) = rest.split(['\\', '/']).find(|s| !s.is_empty()) {
+            return format!(r"\\?\{vol}");
         }
-        return r"\\".to_owned();
+        return r"\\?\".to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+        return match (parts.next(), parts.next()) {
+            (Some(server), Some(share)) => format!(r"\\{server}\{share}"),
+            (Some(server), None) => format!(r"\\{server}"),
+            _ => r"\\".to_owned(),
+        };
     }
     String::new()
 }
 
-/// Returns true if `normalized_path` is empty, relative `.`, or a filesystem volume root
+/// Returns true if `normalized_path` is empty, relative `.` / `..`, or a filesystem volume root
 /// that must never be recursively cleared.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_unsafe_cache_root(normalized_path: &str) -> bool {
-    let trimmed = normalized_path.trim().trim_end_matches(['\\', '/']);
-    if trimmed.is_empty() || trimmed == "." {
+    let unprefixed = strip_windows_verbatim_prefix(normalized_path.trim());
+    let trimmed = unprefixed.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return true;
     }
     let root = windows_volume_root(trimmed);
@@ -153,9 +202,10 @@ mod win {
         WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, GetFullPathNameW, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
-        OPEN_EXISTING, SYNCHRONIZE, SetFileAttributesW, SetFileTime,
+        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+        GetFullPathNameW, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE,
+        SetFileAttributesW, SetFileTime,
     };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
@@ -175,13 +225,12 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     use super::{
-        format_inno_arguments, is_protected_inno_uninstaller_name, is_unsafe_cache_root,
-        path_within_dir_ci, random_nonce_hex, windows_volume_root,
+        canonical_dir_compare_key, format_inno_arguments, is_unsafe_cache_root, path_within_dir_ci,
+        random_nonce_hex, strip_windows_verbatim_prefix, windows_volume_root,
     };
     use crate::delta::{hex_encode, sanitize_delete_rel_path};
-    use crate::open_regular_nofollow;
+    use crate::{is_protected_inno_uninstaller_name, open_regular_nofollow};
 
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}_is1";
 
@@ -415,7 +464,9 @@ mod win {
         }
         for attempt in 0..20 {
             let res: io::Result<()> = (|| {
-                if fs::symlink_metadata(dst).is_ok() {
+                if let Ok(meta) = fs::symlink_metadata(dst)
+                    && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                {
                     clear_readonly_attr(dst);
                 }
                 if use_move {
@@ -473,17 +524,16 @@ mod win {
     }
 
     /// Recursively deletes a file or directory without following symlinks/junctions,
-    /// clearing read-only attributes as needed.
+    /// clearing read-only attributes on non-reparse targets as needed.
     fn remove_entry_force(path: &Path) -> io::Result<()> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        let is_reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-        if is_reparse {
-            clear_readonly_attr(path);
-            if meta.file_type().is_dir() {
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
                 return fs::remove_dir(path);
             }
             return fs::remove_file(path);
@@ -787,13 +837,11 @@ mod win {
         }
         let guard = OwnedRegKey(hkey);
 
+        let dst_key = canonical_dir_compare_key(dst_full_with_sep);
         let loc_matches = match read_reg_sz(guard.0, "InstallLocation") {
-            Some(inst_loc) if !inst_loc.is_empty() => {
-                let mut inst_full = full_path_string(Path::new(&inst_loc))
-                    .trim_end_matches(['\\', '/'])
-                    .to_owned();
-                inst_full.push('\\');
-                inst_full.eq_ignore_ascii_case(dst_full_with_sep)
+            Some(inst_loc) if !inst_loc.trim().is_empty() => {
+                let inst_full = full_path_string(Path::new(inst_loc.trim()));
+                canonical_dir_compare_key(&inst_full).eq_ignore_ascii_case(&dst_key)
             }
             _ => true,
         };
@@ -946,7 +994,8 @@ mod win {
                 continue;
             }
             if let Some(ref self_exe) = self_exe_full
-                && full_path_string(&path).eq_ignore_ascii_case(self_exe)
+                && strip_windows_verbatim_prefix(&full_path_string(&path))
+                    .eq_ignore_ascii_case(&strip_windows_verbatim_prefix(self_exe))
             {
                 // Our own staged helper executable stays image-locked until process exit;
                 // the relaunched Iris instance removes it on startup via `cleanup_stale_updates`.
@@ -1457,12 +1506,57 @@ mod win {
 
             let _ = fs::remove_dir_all(&root);
         }
+
+        #[test]
+        fn remove_entry_force_unlinks_ntfs_junction_without_following_or_clearing_target_attrs() {
+            let root =
+                std::env::temp_dir().join(format!("iris-reparse-unlink-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let external = root.join("external_target");
+            let stage = root.join("stage");
+            fs::create_dir_all(&external).unwrap();
+            fs::create_dir_all(&stage).unwrap();
+
+            let sentinel = external.join("keep.txt");
+            fs::write(&sentinel, b"precious").unwrap();
+
+            // Mark `external` directory as read-only (`FILE_ATTRIBUTE_READONLY = 0x1`) to prove
+            // `remove_entry_force` never invokes `SetFileAttributesW` across the junction target.
+            let ext_w = to_wide_null(external.as_os_str());
+            unsafe {
+                let _ = SetFileAttributesW(ext_w.as_ptr(), FILE_ATTRIBUTE_DIRECTORY | 0x1);
+            }
+            let junction = stage.join("linked_dir");
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&external)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+
+            remove_entry_force(&stage).unwrap();
+            assert!(fs::symlink_metadata(&stage).is_err());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"precious");
+            let target_attrs = fs::symlink_metadata(&external).unwrap().file_attributes();
+            assert_ne!(
+                target_attrs & 0x1,
+                0,
+                "target directory read-only attribute must not be cleared through junction"
+            );
+
+            clear_readonly_attr(&external);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::is_protected_inno_uninstaller_name;
 
     #[test]
     fn protected_inno_uninstaller_names_are_case_insensitive() {
@@ -1472,6 +1566,8 @@ mod tests {
             "unins000.dat",
             "unins001.exe",
             "Unins001.Dat",
+            "unins000.exe.",
+            "unins000.exe ",
         ] {
             assert!(is_protected_inno_uninstaller_name(protected), "{protected}");
         }
@@ -1496,35 +1592,80 @@ mod tests {
     }
 
     #[test]
-    fn cache_root_safety_guard_rejects_drive_and_unc_roots() {
+    fn cache_root_safety_guard_and_volume_root_handle_verbatim_drive_and_unc_roots() {
         for unsafe_root in [
             "",
             " ",
             ".",
+            "..",
             r"C:",
             r"C:\",
             r"c:/",
+            r"\\?\C:",
+            r"\\?\C:\",
+            r"\\server",
             r"\\server\share",
             r"\\server\share\",
+            r"\\?\UNC\server\share",
+            r"\\?\UNC\server\share\",
+            r"\\?\unc\server\share\",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
         ] {
             assert!(is_unsafe_cache_root(unsafe_root), "{unsafe_root:?}");
         }
         for safe_root in [
             r"C:\Users\Alice\AppData\Roaming\Iris\updates",
+            r"\\?\C:\Users\Alice\AppData\Roaming\Iris\updates",
             r"\\server\share\Iris\updates",
+            r"\\?\UNC\server\share\Iris\updates",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Iris\updates",
         ] {
             assert!(!is_unsafe_cache_root(safe_root), "{safe_root:?}");
         }
+
+        // Same-volume comparison normalizes verbatim `\\?\C:` to `C:` and `\\?\UNC\...` to `\\...`.
+        assert_eq!(
+            windows_volume_root(r"\\?\C:\Program Files\Iris"),
+            windows_volume_root(r"C:\Users\Alice\AppData\Roaming\Iris")
+        );
+        assert_eq!(
+            windows_volume_root(r"\\?\UNC\nas\apps\Iris"),
+            windows_volume_root(r"\\nas\apps\Iris\updates")
+        );
+        assert!(
+            canonical_dir_compare_key(r"\\?\C:\Users\Alice\AppData\Local\Programs\Iris")
+                .eq_ignore_ascii_case(&canonical_dir_compare_key(
+                    r"C:\Users\Alice\AppData\Local\Programs\Iris\"
+                ))
+        );
     }
 
     #[test]
-    fn format_inno_arguments_quotes_path_and_rejects_injection_chars() {
+    fn format_inno_arguments_strips_verbatim_trims_trailing_slash_and_rejects_injection_chars() {
         let formatted = format_inno_arguments(Path::new(r"C:\Program Files\Iris [Media]")).unwrap();
         assert_eq!(
             formatted,
             r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="C:\Program Files\Iris [Media]""#
         );
-        for bad in ["", "C:\\bad\"quote", "C:\\bad\nline", "C:\\bad\rline"] {
+        // Trailing backslashes and safe verbatim `\\?\C:\` / `\\?\UNC\` prefixes must never
+        // produce `\"` before the closing quote or pass `\\?\` to Inno Setup.
+        assert_eq!(
+            format_inno_arguments(Path::new(r"\\?\C:\Program Files\Iris\")).unwrap(),
+            r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="C:\Program Files\Iris""#
+        );
+        assert_eq!(
+            format_inno_arguments(Path::new(r"\\?\UNC\nas\apps\Iris\")).unwrap(),
+            r#"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="\\nas\apps\Iris""#
+        );
+        for bad in [
+            "",
+            r"C:\",
+            r"\\?\C:\",
+            r"\\server\share\",
+            "C:\\bad\"quote",
+            "C:\\bad\nline",
+            "C:\\bad\rline",
+        ] {
             assert!(format_inno_arguments(Path::new(bad)).is_err(), "{bad:?}");
         }
     }

@@ -236,7 +236,7 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
                 .iter()
                 .any(|n| matches!(n, Notice::SourceError { .. }));
             let batch = rig.ctrl.apply_poll_report(
-                PluginContext {
+                &mut PluginContext {
                     player: &mut rig.player,
                     store: &mut rig.store,
                     settings: &rig.settings,

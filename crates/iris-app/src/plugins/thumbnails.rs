@@ -2,9 +2,10 @@
 //! owned alongside [`super::PluginController`], shared between `SourcePage`
 //! entries, visible playback covers and `Widget::ListItem` thumbnails.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::channel::oneshot::Canceled;
@@ -88,6 +89,7 @@ pub struct StartedThumbnailFetch<T> {
 struct CachedThumbnail<T> {
     binding: Arc<Binding>,
     retained: RetainedThumbnail<T>,
+    last_access: AtomicU64,
 }
 
 fn widget_key_prefix(plugin_id: &str) -> String {
@@ -214,7 +216,7 @@ struct ThumbnailCooldownEntry {
 /// Generic LRU cache + concurrency/cooldown tracker for decoded remote plugin thumbnails.
 pub struct ThumbnailCache<T> {
     cache: HashMap<ThumbKey, CachedThumbnail<T>>,
-    order: VecDeque<ThumbKey>,
+    access_clock: AtomicU64,
     pending: HashMap<ThumbKey, PendingThumbnailFetch>,
     next_fetch_id: u64,
     cooldown: HashMap<ThumbKey, ThumbnailCooldownEntry>,
@@ -227,7 +229,7 @@ impl<T> Default for ThumbnailCache<T> {
     fn default() -> Self {
         Self {
             cache: HashMap::new(),
-            order: VecDeque::new(),
+            access_clock: AtomicU64::new(0),
             pending: HashMap::new(),
             next_fetch_id: 0,
             cooldown: HashMap::new(),
@@ -261,7 +263,6 @@ impl<T> ThumbnailCache<T> {
         self.source_cancel.cancel();
         self.source_cancel = HttpCancel::default();
         self.cache.retain(|k, _| !is_directory_key(k));
-        self.order.retain(|k| !is_directory_key(k));
         self.pending.retain(|k, _| !is_directory_key(k));
         self.cooldown.retain(|k, _| !is_directory_key(k));
     }
@@ -269,17 +270,7 @@ impl<T> ThumbnailCache<T> {
     /// Drops cached entries whose owning plugin `Binding` is no longer live, releasing
     /// their `Ledger` `HostBytes` leases immediately.
     pub fn prune_dead(&mut self) {
-        let mut removed = false;
-        self.cache.retain(|_, entry| {
-            let live = entry.binding.is_live();
-            if !live {
-                removed = true;
-            }
-            live
-        });
-        if removed {
-            self.order.retain(|k| self.cache.contains_key(k));
-        }
+        self.cache.retain(|_, entry| entry.binding.is_live());
     }
 
     /// Evicts all cached, pending, and cooled-down thumbnail entries (both `SourcePage` and
@@ -300,7 +291,6 @@ impl<T> ThumbnailCache<T> {
         self.cache.retain(|k, entry| {
             entry.binding.installed.plugin_id != plugin_id && !k.0.starts_with(&prefix)
         });
-        self.order.retain(|k| self.cache.contains_key(k));
         self.pending
             .retain(|k, entry| entry.plugin_id != plugin_id && !k.0.starts_with(&prefix));
         self.cooldown.retain(|k, entry| {
@@ -382,17 +372,27 @@ impl<T> ThumbnailCache<T> {
             })
     }
 
+    fn next_access_stamp(&self) -> u64 {
+        self.access_clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn insert_lru(&mut self, key: ThumbKey, binding: Arc<Binding>, retained: RetainedThumbnail<T>) {
         let already_present = self.cache.contains_key(&key);
         evict_lru_for_insert(
             &mut self.cache,
-            &mut self.order,
-            &key,
             already_present,
             MAX_CACHED_REMOTE_THUMBS,
+            |e| e.last_access.load(Ordering::Relaxed),
         );
-        self.cache
-            .insert(key, CachedThumbnail { binding, retained });
+        let stamp = self.next_access_stamp();
+        self.cache.insert(
+            key,
+            CachedThumbnail {
+                binding,
+                retained,
+                last_access: AtomicU64::new(stamp),
+            },
+        );
     }
 
     #[allow(clippy::type_complexity)]
@@ -621,10 +621,13 @@ impl<T> ThumbnailCache<T> {
     }
 
     pub fn cached_cover(&self, request: &CoverRequest<'_>) -> Option<&T> {
-        self.cache
-            .get(&request.key)
-            .filter(|entry| entry.binding.is_live() && Arc::ptr_eq(&entry.binding, request.binding))
-            .and_then(|entry| entry.retained.image.as_ref())
+        let entry = self.cache.get(&request.key).filter(|entry| {
+            entry.binding.is_live() && Arc::ptr_eq(&entry.binding, request.binding)
+        })?;
+        entry
+            .last_access
+            .store(self.next_access_stamp(), Ordering::Relaxed);
+        entry.retained.image.as_ref()
     }
 
     /// Keep one demand per resource in caller priority order. A dense grid can
@@ -639,9 +642,7 @@ impl<T> ThumbnailCache<T> {
             .retain(|r| visible.len() < MAX_CACHED_REMOTE_THUMBS && visible.insert(r.key.clone()));
         let keep = |key: &ThumbKey| !is_cover_key(key) || visible.contains(key);
         self.pending.retain(|key, _| keep(key));
-        self.cooldown.retain(|key, _| keep(key));
         self.cache.retain(|key, _| keep(key));
-        self.order.retain(keep);
         requests
     }
 
@@ -655,6 +656,9 @@ impl<T> ThumbnailCache<T> {
     where
         T: Send + 'static,
     {
+        if !self.cooldown.is_empty() {
+            self.cooldown.retain(|_, entry| now < entry.until);
+        }
         let CoverRequest {
             window,
             key,
@@ -716,10 +720,14 @@ impl<T> ThumbnailCache<T> {
             return None;
         }
         let lookup: &dyn PairKey = &(source_id.as_str(), entry_id.as_str());
-        self.cache
+        let entry = self
+            .cache
             .get(lookup)
-            .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))
-            .and_then(|e| e.retained.image.as_ref())
+            .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))?;
+        entry
+            .last_access
+            .store(self.next_access_stamp(), Ordering::Relaxed);
+        entry.retained.image.as_ref()
     }
 
     pub fn needs_fetch(&self, ctrl: &PluginController, uri: &MediaUri, now: Instant) -> bool {
@@ -828,10 +836,14 @@ impl<T> ThumbnailCache<T> {
             resource,
             |scope, item| {
                 let lookup: &dyn PairKey = &(scope, item);
-                self.cache
+                let entry = self
+                    .cache
                     .get(lookup)
-                    .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))
-                    .and_then(|e| e.retained.image.as_ref())
+                    .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))?;
+                entry
+                    .last_access
+                    .store(self.next_access_stamp(), Ordering::Relaxed);
+                entry.retained.image.as_ref()
             },
         )
     }
@@ -920,20 +932,22 @@ impl<T> ThumbnailCache<T> {
 
 fn evict_lru_for_insert<V>(
     cache: &mut HashMap<ThumbKey, V>,
-    order: &mut VecDeque<ThumbKey>,
-    key: &ThumbKey,
     already_present: bool,
     max_entries: usize,
+    access_of: impl Fn(&V) -> u64,
 ) {
     if !already_present {
-        while cache.len() >= max_entries
-            && let Some(oldest) = order.pop_front()
-        {
+        while cache.len() >= max_entries {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| access_of(entry))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
             cache.remove(&oldest);
         }
     }
-    order.retain(|k| k != key);
-    order.push_back(key.clone());
 }
 
 #[cfg(test)]
@@ -1066,45 +1080,41 @@ mod tests {
 
     #[test]
     fn evict_lru_updating_existing_key_at_capacity_preserves_other_entries() {
-        let mut cache: HashMap<ThumbKey, u32> = HashMap::new();
-        let mut order: VecDeque<ThumbKey> = VecDeque::new();
+        let mut cache: HashMap<ThumbKey, (u32, u64)> = HashMap::new();
+        let mut stamp = 0u64;
         for i in 0..MAX_CACHED_REMOTE_THUMBS {
             let k = ("src".to_owned(), format!("e{i}"));
             let exists = cache.contains_key(&k);
-            evict_lru_for_insert(&mut cache, &mut order, &k, exists, MAX_CACHED_REMOTE_THUMBS);
-            cache.insert(k, i as u32);
+            evict_lru_for_insert(&mut cache, exists, MAX_CACHED_REMOTE_THUMBS, |v| v.1);
+            stamp += 1;
+            cache.insert(k, (i as u32, stamp));
         }
         assert_eq!(cache.len(), MAX_CACHED_REMOTE_THUMBS);
 
         // Updating an already-present key at full capacity must NOT evict `("src", "e0")`.
         let update_key = ("src".to_owned(), "e5".to_owned());
         let exists = cache.contains_key(&update_key);
-        evict_lru_for_insert(
-            &mut cache,
-            &mut order,
-            &update_key,
-            exists,
-            MAX_CACHED_REMOTE_THUMBS,
-        );
-        cache.insert(update_key.clone(), 999);
+        evict_lru_for_insert(&mut cache, exists, MAX_CACHED_REMOTE_THUMBS, |v| v.1);
+        stamp += 1;
+        cache.insert(update_key.clone(), (999, stamp));
         assert_eq!(cache.len(), MAX_CACHED_REMOTE_THUMBS);
         assert!(cache.contains_key(&("src".to_owned(), "e0".to_owned())));
-        assert_eq!(cache[&update_key], 999);
-        assert_eq!(order.back(), Some(&update_key));
+        assert_eq!(cache[&update_key].0, 999);
 
-        // Inserting a brand-new key at capacity evicts the oldest key (`e0`).
+        // Touching `e0` bumps its access stamp so inserting a brand-new key evicts `e1` instead.
+        stamp += 1;
+        cache
+            .get_mut(&("src".to_owned(), "e0".to_owned()))
+            .unwrap()
+            .1 = stamp;
         let fresh_key = ("src".to_owned(), "brand-new".to_owned());
         let exists = cache.contains_key(&fresh_key);
-        evict_lru_for_insert(
-            &mut cache,
-            &mut order,
-            &fresh_key,
-            exists,
-            MAX_CACHED_REMOTE_THUMBS,
-        );
-        cache.insert(fresh_key, 1000);
+        evict_lru_for_insert(&mut cache, exists, MAX_CACHED_REMOTE_THUMBS, |v| v.1);
+        stamp += 1;
+        cache.insert(fresh_key, (1000, stamp));
         assert_eq!(cache.len(), MAX_CACHED_REMOTE_THUMBS);
-        assert!(!cache.contains_key(&("src".to_owned(), "e0".to_owned())));
+        assert!(cache.contains_key(&("src".to_owned(), "e0".to_owned())));
+        assert!(!cache.contains_key(&("src".to_owned(), "e1".to_owned())));
     }
 
     #[test]
@@ -1155,5 +1165,23 @@ mod tests {
         assert!(cache.pending.is_empty());
         let id3 = cache.alloc_fetch_id();
         assert_eq!(id3, 3);
+    }
+
+    #[test]
+    fn select_visible_covers_preserves_unexpired_cooldown_across_offscreen_scroll() {
+        let mut cache: ThumbnailCache<u32> = ThumbnailCache::default();
+        let now = Instant::now();
+        let key = ("visit-cover".to_owned(), "row-1".to_owned());
+        cache.record_cooldown_for_plugin(key.clone(), Some("demo.src".into()), now);
+        assert!(cache.cooldown.contains_key(&key));
+
+        // Scrolling offscreen (`visible = []`) must NOT wipe unexpired quota cooldowns,
+        // preventing immediate 429/quota retry storms when scrolling 1px back onscreen.
+        let selected = cache.select_visible_covers(Vec::new());
+        assert!(selected.is_empty());
+        assert!(
+            cache.cooldown.contains_key(&key),
+            "unexpired cooldown must survive offscreen scroll"
+        );
     }
 }

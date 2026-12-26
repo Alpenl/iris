@@ -439,7 +439,11 @@ impl RemoteReader {
         let mut first = vec![0u8; initial_cap];
         let mut used = 0usize;
         let mut eof = initial_cap == 0;
-        let probe_min = initial_cap.min(min_first);
+        let probe_min = if !exact_length && expected.is_some() {
+            initial_cap
+        } else {
+            initial_cap.min(min_first)
+        };
         while used < probe_min {
             let deadline = Instant::now() + STREAM_IDLE_TIMEOUT;
             let n = response.state.read(&mut first[used..], deadline)?;
@@ -470,7 +474,12 @@ impl RemoteReader {
             if known.is_some_and(|size| size != end) {
                 return Err(ErrorCode::StaleHandle);
             }
+            self.target.remember_stream(&[], Some(end), false)?;
             (Some(end), Some(used as u64))
+        } else if !exact_length && expected.is_some_and(|n| (used as u64) < n) {
+            // Upstream returned an unsized 200 OK exceeding the initial bounded
+            // pre-read; never promise an unverified 206 Content-Length.
+            (None, None)
         } else {
             (total, expected)
         };

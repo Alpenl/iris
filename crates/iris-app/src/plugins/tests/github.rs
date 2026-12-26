@@ -328,7 +328,7 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
 
 fn drain_shared(rig: &mut AppRig) {
     rig.ctrl.drain_shared_github_updater_events(
-        PluginContext {
+        &mut PluginContext {
             player: &mut rig.player,
             store: &mut rig.store,
             settings: &rig.settings,
@@ -644,7 +644,7 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
     );
     wait_until("manual update deferred by sibling playback", || {
         rig.ctrl.drain_shared_github_updater_events(
-            PluginContext {
+            &mut PluginContext {
                 player: &mut rig.player,
                 store: &mut rig.store,
                 settings: &rig.settings,

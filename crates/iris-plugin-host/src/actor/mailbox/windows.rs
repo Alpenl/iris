@@ -162,7 +162,7 @@ impl Mailbox {
         )?;
         let memory = self.ledger.reserve(
             &self.owner,
-            &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
+            &[(Resource::HostBytes, (bytes.len() + 1024) as u64)],
         )?;
         {
             let mut state = self.lock();
@@ -417,7 +417,7 @@ impl Mailbox {
         }
         let memory = self.ledger.reserve(
             &self.owner,
-            &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
+            &[(Resource::HostBytes, (bytes.len() + 1024) as u64)],
         )?;
         let mut state = self.lock();
         if self.cancel.is_cancelled() {

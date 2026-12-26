@@ -13,7 +13,7 @@ use crate::catalog::QueueItem;
 use crate::export::{self, ExportError};
 use crate::fs_util;
 use crate::library::{self, Kind};
-use crate::media_uri::MediaUri;
+use crate::media_uri::{MediaUri, strip_prefix_ci};
 
 /// Hard upper bound on playlist file size (8 MiB).
 pub const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
@@ -408,16 +408,6 @@ fn has_rfc3986_scheme_prefix(s: &str) -> bool {
         && b[1..]
             .iter()
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len()
-        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-    {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
 }
 
 fn is_forbidden_char(ch: char) -> bool {

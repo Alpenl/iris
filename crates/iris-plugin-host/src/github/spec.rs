@@ -88,7 +88,10 @@ impl GithubSourceRecord {
             && valid_github_segment(&self.repo, 100)
             && self.pinned_tag.as_deref().is_none_or(valid_release_tag)
             && self.release_tag.as_deref().is_none_or(valid_release_tag)
-            && self.archive_sha256.as_deref().is_none_or(valid_sha256_hex)
+            && self
+                .archive_sha256
+                .as_deref()
+                .is_none_or(crate::is_valid_sha256_hex)
     }
 }
 
@@ -337,13 +340,6 @@ pub(crate) fn valid_release_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
-pub(crate) fn valid_sha256_hex(hex: &str) -> bool {
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 pub(crate) fn is_safe_irisplugin_filename(name: &str) -> bool {
     name.len() > ".irisplugin".len()
         && name.len() <= 160
@@ -358,14 +354,15 @@ pub(crate) fn is_safe_irisplugin_filename(name: &str) -> bool {
 
 /// Extracts `(plugin_id_prefix, semver_string)` from `<plugin_id>-v<X.Y.Z>.irisplugin` if present.
 pub(crate) fn infer_version_from_asset_name(asset_name: &str) -> Option<(String, String)> {
-    let stem = asset_name.strip_suffix(".irisplugin")?;
-    let (prefix, ver_part) = stem.rsplit_once("-v")?;
-    if prefix.is_empty() {
+    let lower = asset_name.to_ascii_lowercase();
+    let stem_lower = lower.strip_suffix(".irisplugin")?;
+    let (prefix_lower, ver_part) = stem_lower.rsplit_once("-v")?;
+    if prefix_lower.is_empty() || !ver_part.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
         return None;
     }
     let semver = parse_semver(ver_part)?;
     Some((
-        prefix.to_owned(),
+        asset_name[..prefix_lower.len()].to_owned(),
         format!("{}.{}.{}", semver.major, semver.minor, semver.patch),
     ))
 }

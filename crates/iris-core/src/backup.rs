@@ -107,15 +107,6 @@ pub struct BackupSummary {
     pub preset_count: Option<usize>,
 }
 
-impl BackupSummary {
-    pub fn section_count(&self) -> usize {
-        usize::from(self.has_settings)
-            + usize::from(self.keymap_override_count.is_some())
-            + usize::from(self.bookmark_count.is_some())
-            + usize::from(self.preset_count.is_some())
-    }
-}
-
 /// Pre-validated bundle returned by [`inspect_backup_bundle`] before any disk writes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidatedBundle {
@@ -493,7 +484,7 @@ mod tests {
         );
         assert_eq!(parsed.summary.bookmark_count, None);
         assert_eq!(parsed.summary.preset_count, Some(0));
-        assert_eq!(parsed.summary.section_count(), 3);
+        assert!(parsed.summary.has_settings);
 
         // Full selection includes only non-private bookmarks.
         let full = export_profile_bundle(
@@ -509,7 +500,9 @@ mod tests {
         let full_parsed = inspect_backup_bundle(full_json.as_bytes()).expect("inspect full");
         assert_eq!(full_parsed.summary.bookmark_count, Some(1));
         assert_eq!(full_parsed.summary.preset_count, Some(0));
-        assert_eq!(full_parsed.summary.section_count(), 4);
+        assert!(
+            full_parsed.summary.has_settings && full_parsed.summary.keymap_override_count.is_some()
+        );
         assert_eq!(full_parsed.bookmarks.as_ref().unwrap()[0].id, "bm-1");
     }
 
@@ -573,7 +566,12 @@ mod tests {
         let parse = |json: &str| super::inspect_selected_backup(json.as_bytes(), settings_only);
         let partial = r#"{"schema_version":1,"app_version":"1","sections":{"settings_conf":"theme_id = daylight","keymap_json":"broken","bookmarks":false,"presets":[{}]}}"#;
         let decoded = parse(partial).unwrap();
-        assert_eq!(decoded.summary.section_count(), 1);
+        assert!(
+            decoded.summary.has_settings
+                && decoded.summary.keymap_override_count.is_none()
+                && decoded.summary.bookmark_count.is_none()
+                && decoded.summary.preset_count.is_none()
+        );
         assert_eq!(decoded.settings.unwrap().theme_id, "daylight");
         assert!(
             decoded.keymap.is_none() && decoded.bookmarks.is_none() && decoded.presets.is_none()

@@ -224,10 +224,8 @@ impl Client {
             return None;
         };
         Some(
-            crate::installation::panel_layout_dir(&hub.0.1, installation).join(format!(
-                "{}.tsv",
-                crate::installation::hex(panel.as_bytes())
-            )),
+            crate::installation::panel_layout_dir(&hub.0.1, installation)
+                .join(format!("{}.tsv", crate::hex_encode(panel.as_bytes()))),
         )
     }
 

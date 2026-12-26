@@ -1308,10 +1308,7 @@ impl ActiveCustomWorkbench {
 
     /// Maps `WorkbenchWindowSpec.frame` to host [`WindowFrame`].
     pub const fn map_window_frame(frame: PresetWindowFrame) -> WindowFrame {
-        match frame {
-            PresetWindowFrame::Standard => WindowFrame::Standard,
-            PresetWindowFrame::Frameless => WindowFrame::Frameless,
-        }
+        super::presets::map_window_frame(frame)
     }
 }
 

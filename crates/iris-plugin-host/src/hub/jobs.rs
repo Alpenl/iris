@@ -422,6 +422,8 @@ impl Worker {
                 let Some(control) = self.plugins.get(&plugin).and_then(Plugin::control) else {
                     return;
                 };
+                let mut outcome = outcome;
+                drop(outcome._memory.take());
                 let (response_blob, attachment, error_code, error_message) = match outcome
                     .response_body
                 {

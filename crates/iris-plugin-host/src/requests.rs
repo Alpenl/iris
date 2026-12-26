@@ -102,9 +102,8 @@ impl PlaylistBudget {
         if entries.is_empty() {
             return Ok(());
         }
-        let json = serde_json::to_vec(entries).map_err(|_| ErrorCode::Internal)?;
-        let cost = json
-            .len()
+        let json_bytes = crate::json_len(entries, MAX_BYTES)?;
+        let cost = json_bytes
             .saturating_add(std::mem::size_of_val(entries))
             .saturating_mul(2);
         let bytes = self.bytes.saturating_add(cost);
@@ -500,8 +499,7 @@ fn estimate_page_bytes(page: &SourcePage) -> Result<u64, ErrorCode> {
             .saturating_add(entry.badge.as_ref().map_or(0, String::len))
             .saturating_add(entry.description.as_ref().map_or(0, String::len));
         if let Some(details) = &entry.details {
-            let bytes = serde_json::to_vec(details).map_err(|_| ErrorCode::Internal)?;
-            total = total.saturating_add(bytes.len());
+            total = total.saturating_add(crate::json_len(details, iris_api::v2::MESSAGE_LIMIT)?);
         }
         for action in &entry.actions {
             total = total

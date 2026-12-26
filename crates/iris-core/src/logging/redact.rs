@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use serde_json::Value;
 use url::Url;
@@ -15,6 +15,21 @@ const MIN_TRACKED_SECRET_LEN: usize = 8;
 
 static HAS_DYNAMIC_KEYS: AtomicBool = AtomicBool::new(false);
 static HAS_TRACKED_SECRETS: AtomicBool = AtomicBool::new(false);
+static TRACKED_FIRST_BLOOM: AtomicU64 = AtomicU64::new(0);
+
+struct TrackedSecretEntry {
+    bloom: u64,
+    value: Box<str>,
+}
+
+#[derive(Default)]
+struct TrackedSecretsSnapshot {
+    first_bloom: u64,
+    last_bloom: u64,
+    min_len: usize,
+    /// Pre-sorted by descending byte length so longest secrets are replaced first on read.
+    entries: Box<[TrackedSecretEntry]>,
+}
 
 #[derive(Default)]
 struct RedactionRegistry {
@@ -25,6 +40,61 @@ struct RedactionRegistry {
 fn registry() -> &'static Mutex<RedactionRegistry> {
     static REGISTRY: OnceLock<Mutex<RedactionRegistry>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(RedactionRegistry::default()))
+}
+
+fn dynamic_keys_snapshot() -> &'static RwLock<Arc<BTreeSet<String>>> {
+    static SNAPSHOT: OnceLock<RwLock<Arc<BTreeSet<String>>>> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| RwLock::new(Arc::new(BTreeSet::new())))
+}
+
+fn tracked_secrets_snapshot() -> &'static RwLock<Arc<TrackedSecretsSnapshot>> {
+    static SNAPSHOT: OnceLock<RwLock<Arc<TrackedSecretsSnapshot>>> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| RwLock::new(Arc::new(TrackedSecretsSnapshot::default())))
+}
+
+#[inline]
+const fn fourgram_bit(w: [u8; 4]) -> u64 {
+    let v = u32::from_le_bytes(w);
+    let h = v.wrapping_mul(0x9E37_79B1);
+    1u64 << (h >> 26)
+}
+
+#[inline]
+fn text_fourgram_bloom(bytes: &[u8]) -> u64 {
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        mask |= fourgram_bit([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        i += 1;
+    }
+    mask
+}
+
+fn build_tracked_secrets_snapshot(secrets: &VecDeque<String>) -> TrackedSecretsSnapshot {
+    let mut first_bloom = 0u64;
+    let mut last_bloom = 0u64;
+    let mut min_len = usize::MAX;
+    let mut entries: Vec<TrackedSecretEntry> = secrets
+        .iter()
+        .map(|s| {
+            let b = s.as_bytes();
+            let n = b.len();
+            min_len = min_len.min(n);
+            first_bloom |= fourgram_bit([b[0], b[1], b[2], b[3]]);
+            last_bloom |= fourgram_bit([b[n - 4], b[n - 3], b[n - 2], b[n - 1]]);
+            TrackedSecretEntry {
+                bloom: text_fourgram_bloom(b),
+                value: s.as_str().into(),
+            }
+        })
+        .collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.value.len()));
+    TrackedSecretsSnapshot {
+        first_bloom,
+        last_bloom,
+        min_len: if entries.is_empty() { 0 } else { min_len },
+        entries: entries.into_boxed_slice(),
+    }
 }
 
 #[cfg(test)]
@@ -62,21 +132,27 @@ where
     S: AsRef<str>,
 {
     let mut added = false;
-    let mut reg = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    for raw in keys {
-        let lower = raw.as_ref().trim().to_ascii_lowercase();
-        let trimmed = lower.trim_matches(['_', '-']);
-        if trimmed.len() < 3 || lower.len() > 128 || !lower.bytes().all(is_key_char) {
-            continue;
+    let snap = {
+        let mut reg = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        for raw in keys {
+            let lower = raw.as_ref().trim().to_ascii_lowercase();
+            let trimmed = lower.trim_matches(['_', '-', '.']);
+            if trimmed.len() < 3 || lower.len() > 128 || !lower.bytes().all(is_key_char) {
+                continue;
+            }
+            if reg.keys.len() < MAX_DYNAMIC_KEYS {
+                added |= reg.keys.insert(lower.clone());
+            }
+            if trimmed != lower && reg.keys.len() < MAX_DYNAMIC_KEYS {
+                added |= reg.keys.insert(trimmed.to_owned());
+            }
         }
-        if reg.keys.len() < MAX_DYNAMIC_KEYS {
-            added |= reg.keys.insert(lower.clone());
-        }
-        if trimmed != lower && reg.keys.len() < MAX_DYNAMIC_KEYS {
-            added |= reg.keys.insert(trimmed.to_owned());
-        }
-    }
-    if added {
+        added.then(|| Arc::new(reg.keys.clone()))
+    };
+    if let Some(snap) = snap {
+        *dynamic_keys_snapshot()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = snap;
         HAS_DYNAMIC_KEYS.store(true, Ordering::Release);
     }
 }
@@ -93,13 +169,22 @@ pub(crate) fn record_secret_value(secret: &str) {
     {
         return;
     }
-    let mut reg = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(pos) = reg.secrets.iter().position(|s| s == trimmed) {
-        reg.secrets.remove(pos);
-    } else if reg.secrets.len() >= MAX_TRACKED_SECRETS {
-        reg.secrets.pop_front();
-    }
-    reg.secrets.push_back(trimmed.to_owned());
+    let tb = trimmed.as_bytes();
+    let first_bit = fourgram_bit([tb[0], tb[1], tb[2], tb[3]]);
+    let snap = {
+        let mut reg = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = reg.secrets.iter().position(|s| s == trimmed) {
+            reg.secrets.remove(pos);
+        } else if reg.secrets.len() >= MAX_TRACKED_SECRETS {
+            reg.secrets.pop_front();
+        }
+        reg.secrets.push_back(trimmed.to_owned());
+        Arc::new(build_tracked_secrets_snapshot(&reg.secrets))
+    };
+    *tracked_secrets_snapshot()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = snap;
+    TRACKED_FIRST_BLOOM.fetch_or(first_bit, Ordering::Release);
     HAS_TRACKED_SECRETS.store(true, Ordering::Release);
 }
 
@@ -125,23 +210,17 @@ const MASK_SECRET: u32 = letter_mask(b"secret");
 const MASK_PASSWD: u32 = letter_mask(b"passwd");
 const MASK_PASSWORD: u32 = letter_mask(b"password");
 const MASK_APIKEY: u32 = letter_mask(b"apikey");
+const MASK_AUTHORIZATION: u32 = letter_mask(b"authorization");
+const MASK_SIGNATURE: u32 = letter_mask(b"signature");
+const MASK_AUTHKEY: u32 = letter_mask(b"authkey");
+const MASK_ACCESSKEY: u32 = letter_mask(b"accesskey");
 
 fn is_sensitive_key_lower(lower: &str, mask: u32) -> bool {
-    let trimmed = lower.trim_matches(['_', '-']);
+    let trimmed = lower.trim_matches(['_', '-', '.']);
     if trimmed.is_empty() {
         return false;
     }
-    let exact_hit = match trimmed.len() {
-        8 => matches!(trimmed, "auth_key" | "auth-key"),
-        9 => trimmed == "signature",
-        10 => matches!(trimmed, "access_key" | "access-key"),
-        13 => trimmed == "authorization",
-        15 => trimmed == "oauth_signature",
-        19 => trimmed == "proxy-authorization",
-        _ => false,
-    };
-    if exact_hit
-        || ((mask & MASK_COOKIE) == MASK_COOKIE && trimmed.contains("cookie"))
+    if ((mask & MASK_COOKIE) == MASK_COOKIE && trimmed.contains("cookie"))
         || ((mask & MASK_TOKEN) == MASK_TOKEN && trimmed.contains("token"))
         || ((mask & MASK_CSRF) == MASK_CSRF && trimmed.contains("csrf"))
         || ((mask & MASK_XSRF) == MASK_XSRF && trimmed.contains("xsrf"))
@@ -154,14 +233,32 @@ fn is_sensitive_key_lower(lower: &str, mask: u32) -> bool {
             && (trimmed.contains("apikey")
                 || trimmed.contains("api_key")
                 || trimmed.contains("api-key")))
+        || ((mask & MASK_AUTHORIZATION) == MASK_AUTHORIZATION && trimmed.contains("authorization"))
+        || ((mask & MASK_SIGNATURE) == MASK_SIGNATURE && trimmed.contains("signature"))
+        || ((mask & MASK_AUTHKEY) == MASK_AUTHKEY
+            && (trimmed.contains("auth_key")
+                || trimmed.contains("auth-key")
+                || trimmed.contains("authkey")))
+        || ((mask & MASK_ACCESSKEY) == MASK_ACCESSKEY
+            && (trimmed.contains("access_key")
+                || trimmed.contains("access-key")
+                || trimmed.contains("accesskey")))
     {
         return true;
     }
     if !HAS_DYNAMIC_KEYS.load(Ordering::Acquire) {
         return false;
     }
-    let reg = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    reg.keys.contains(lower) || reg.keys.contains(trimmed)
+    let keys = Arc::clone(
+        &dynamic_keys_snapshot()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    keys.contains(lower)
+        || keys.contains(trimmed)
+        || trimmed
+            .rsplit_once('.')
+            .is_some_and(|(_, tail)| keys.contains(tail.trim_matches(['_', '-'])))
 }
 
 fn is_sensitive_key_ci(raw: &str) -> bool {
@@ -227,18 +324,71 @@ pub(super) fn redact_url(raw: &str) -> String {
     }
 }
 
-fn redact_text_cow(raw: &str) -> Cow<'_, str> {
+struct TextScan {
+    has_ctrl_or_non_ascii: bool,
+    has_url_scheme: bool,
+    has_slash: bool,
+    has_assign_or_auth: bool,
+}
+
+#[inline]
+fn classify_raw_text(bytes: &[u8]) -> TextScan {
+    let mut scan = TextScan {
+        has_ctrl_or_non_ascii: false,
+        has_url_scheme: false,
+        has_slash: false,
+        has_assign_or_auth: false,
+    };
+    for (i, &b) in bytes.iter().enumerate() {
+        if (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b >= 0x7F {
+            scan.has_ctrl_or_non_ascii = true;
+        } else if b == b'/' || b == b'\\' {
+            scan.has_slash = true;
+        } else if b == b'=' {
+            scan.has_assign_or_auth = true;
+        } else if b == b':' {
+            scan.has_assign_or_auth = true;
+            if bytes.get(i + 1) == Some(&b'/') && bytes.get(i + 2) == Some(&b'/') {
+                scan.has_url_scheme = true;
+                scan.has_slash = true;
+            }
+        } else if (b | 0x20) == b'b'
+            && (i == 0 || !is_key_start_char(bytes[i - 1]))
+            && match_auth_scheme_ci(bytes, i).is_some()
+        {
+            scan.has_assign_or_auth = true;
+        }
+    }
+    scan
+}
+
+pub(super) fn redact_text_cow(raw: &str) -> Cow<'_, str> {
+    let scan = classify_raw_text(raw.as_bytes());
+    if !scan.has_ctrl_or_non_ascii && !scan.has_slash && !scan.has_assign_or_auth {
+        return redact_tracked_secrets_cow(Cow::Borrowed(raw));
+    }
     // Filtering after secret detection could reconstruct a previously split
     // URL, field name, or credential in the resulting diagnostic.
-    let mut text = strip_log_controls(raw);
-    for redact in [
-        redact_embedded_urls_cow,
-        redact_home_paths_cow,
-        redact_secret_assignments_cow,
-    ] {
-        if let Cow::Owned(redacted) = redact(&text) {
-            text = Cow::Owned(redacted);
-        }
+    let mut text = if scan.has_ctrl_or_non_ascii {
+        strip_log_controls(raw)
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let stripped_controls = matches!(text, Cow::Owned(_));
+    if (stripped_controls || scan.has_url_scheme)
+        && let Cow::Owned(redacted) = redact_embedded_urls_cow(&text)
+    {
+        text = Cow::Owned(redacted);
+    }
+    if (stripped_controls || scan.has_slash)
+        && let Cow::Owned(redacted) = redact_home_paths_cow(&text)
+    {
+        text = Cow::Owned(redacted);
+    }
+    if (stripped_controls || scan.has_assign_or_auth)
+        && let Cow::Owned(redacted) = redact_secret_assignments_cow(&text)
+    {
+        text = Cow::Owned(redacted);
     }
     redact_tracked_secrets_cow(text)
 }
@@ -253,25 +403,35 @@ fn redact_tracked_secrets_cow(text: Cow<'_, str>) -> Cow<'_, str> {
     if !HAS_TRACKED_SECRETS.load(Ordering::Acquire) || text.len() < MIN_TRACKED_SECRET_LEN {
         return text;
     }
-    let mut matched: Vec<String> = {
-        let reg = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        reg.secrets
-            .iter()
-            .filter(|secret| text.contains(secret.as_str()))
-            .cloned()
-            .collect()
-    };
-    if matched.is_empty() {
+    let text_bloom = text_fourgram_bloom(text.as_bytes());
+    if (text_bloom & TRACKED_FIRST_BLOOM.load(Ordering::Acquire)) == 0 {
         return text;
     }
-    matched.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    let mut owned = text.into_owned();
-    for secret in matched {
-        if owned.contains(&secret) {
-            owned = owned.replace(&secret, REDACTED);
+    let snap = Arc::clone(
+        &tracked_secrets_snapshot()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    if text.len() < snap.min_len
+        || (text_bloom & snap.first_bloom) == 0
+        || (text_bloom & snap.last_bloom) == 0
+    {
+        return text;
+    }
+    let mut owned: Option<String> = None;
+    for entry in &snap.entries {
+        if entry.value.len() <= text.len() && (text_bloom & entry.bloom) == entry.bloom {
+            let pat: &str = entry.value.as_ref();
+            let current = owned.as_deref().unwrap_or(&text);
+            if current.contains(pat) {
+                owned = Some(current.replace(pat, REDACTED));
+            }
         }
     }
-    Cow::Owned(owned)
+    match owned {
+        Some(replaced) => Cow::Owned(replaced),
+        None => text,
+    }
 }
 
 fn strip_log_controls(text: &str) -> Cow<'_, str> {
@@ -337,17 +497,16 @@ fn redact_home_paths_cow(input: &str) -> Cow<'_, str> {
             && matches!(bytes[i + 6], b'\\' | b'/')
         {
             let match_start = i - 2;
-            let sep = bytes[i + 6];
             let name_start = i + 7;
-            // Scan up to the next matching path separator first so Windows profile names
-            // containing spaces (`C:\Users\John Doe\...`) are fully redacted without eating
-            // unrelated prose when no trailing separator exists.
+            // Scan up to the next path separator first so Windows profile names containing
+            // spaces (`C:\Users\John Doe\...` or mixed-separator `C:\Users\John Doe/AppData/...`)
+            // are fully redacted without eating unrelated prose when no trailing separator exists.
             let mut end = {
                 let mut scan = name_start;
                 let mut found_sep = None;
                 while scan < bytes.len() && scan - name_start <= 128 {
                     let c = bytes[scan];
-                    if c == sep {
+                    if matches!(c, b'\\' | b'/') {
                         if scan > name_start && bytes[scan - 1] != b' ' {
                             found_sep = Some(scan);
                         }
@@ -355,9 +514,7 @@ fn redact_home_paths_cow(input: &str) -> Cow<'_, str> {
                     }
                     if matches!(
                         c,
-                        b'\\'
-                            | b'/'
-                            | b'\r'
+                        b'\r'
                             | b'\n'
                             | b'\t'
                             | b'"'
@@ -394,7 +551,7 @@ fn redact_home_paths_cow(input: &str) -> Cow<'_, str> {
                 buf.push_str(&input[copied..match_start]);
                 buf.push_str("<USER_HOME>");
                 if end < bytes.len() && matches!(bytes[end], b'\\' | b'/') {
-                    buf.push(sep as char);
+                    buf.push(bytes[end] as char);
                     end += 1;
                 }
                 copied = end;
@@ -577,8 +734,12 @@ enum RedactMode {
     FullLine,
 }
 
-fn is_key_char(b: u8) -> bool {
+fn is_key_start_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_key_char(b: u8) -> bool {
+    is_key_start_char(b) || b == b'.'
 }
 
 fn skip_hspace(bytes: &[u8], mut pos: usize) -> usize {
@@ -591,10 +752,16 @@ fn skip_hspace(bytes: &[u8], mut pos: usize) -> usize {
 #[inline]
 fn match_auth_scheme_ci(bytes: &[u8], pos: usize) -> Option<usize> {
     let rest = bytes.get(pos..)?;
-    if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"bearer ") {
+    if rest.len() >= 7
+        && rest[..6].eq_ignore_ascii_case(b"bearer")
+        && matches!(rest[6], b' ' | b'\t')
+    {
         return Some(skip_hspace(bytes, pos + 7));
     }
-    if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"basic ") {
+    if rest.len() >= 6
+        && rest[..5].eq_ignore_ascii_case(b"basic")
+        && matches!(rest[5], b' ' | b'\t')
+    {
         return Some(skip_hspace(bytes, pos + 6));
     }
     None
@@ -673,14 +840,15 @@ fn scan_quoted_value(bytes: &[u8], mut pos: usize, quote: u8, slashes: usize) ->
 }
 
 #[inline]
+fn contains_ascii_ci_word(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle_lower.len();
+    n <= hb.len() && hb.windows(n).any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+#[inline]
 fn is_full_line_header_ci(key: &str) -> bool {
-    match key.len() {
-        6 => key.eq_ignore_ascii_case("cookie"),
-        10 => key.eq_ignore_ascii_case("set-cookie"),
-        13 => key.eq_ignore_ascii_case("authorization"),
-        19 => key.eq_ignore_ascii_case("proxy-authorization"),
-        _ => false,
-    }
+    contains_ascii_ci_word(key, b"cookie") || contains_ascii_ci_word(key, b"authorization")
 }
 
 fn redact_secret_assignments_cow(input: &str) -> Cow<'_, str> {
@@ -689,7 +857,7 @@ fn redact_secret_assignments_cow(input: &str) -> Cow<'_, str> {
     let mut copied = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if !is_key_char(bytes[i]) {
+        if !is_key_start_char(bytes[i]) {
             i += 1;
             continue;
         }
@@ -702,7 +870,7 @@ fn redact_secret_assignments_cow(input: &str) -> Cow<'_, str> {
         let mut matched: Option<(usize, RedactMode)> = None;
         let word_len = key_end - i;
         if (word_len == 6 || word_len == 5)
-            && bytes.get(key_end) == Some(&b' ')
+            && matches!(bytes.get(key_end), Some(b' ' | b'\t'))
             && let Some(val_start) = match_auth_scheme_ci(bytes, i)
         {
             let (val_start, mode) = match consume_any_open_quote(bytes, val_start) {
@@ -723,22 +891,29 @@ fn redact_secret_assignments_cow(input: &str) -> Cow<'_, str> {
             };
             if open_quote.is_none() || key_quoted {
                 let after_ws = skip_hspace(bytes, pos);
-                if let Some(&sep @ (b'=' | b':')) = bytes.get(after_ws) {
+                if matches!(bytes.get(after_ws), Some(b'=' | b':')) {
                     let raw_key = &input[i..key_end];
                     if is_sensitive_key_ci(raw_key) {
                         let mut val_start = skip_hspace(bytes, after_ws + 1);
-                        if let Some(after_scheme) = match_auth_scheme_ci(bytes, val_start) {
-                            val_start = after_scheme;
-                        }
                         let mode = if let Some((after_q, quote, slashes)) =
                             consume_any_open_quote(bytes, val_start)
                         {
                             val_start = after_q;
                             RedactMode::Quoted { quote, slashes }
-                        } else if !key_quoted && sep == b':' && is_full_line_header_ci(raw_key) {
+                        } else if !key_quoted && is_full_line_header_ci(raw_key) {
                             RedactMode::FullLine
                         } else {
-                            RedactMode::Token
+                            if let Some(after_scheme) = match_auth_scheme_ci(bytes, val_start) {
+                                val_start = after_scheme;
+                            }
+                            if let Some((after_q, quote, slashes)) =
+                                consume_any_open_quote(bytes, val_start)
+                            {
+                                val_start = after_q;
+                                RedactMode::Quoted { quote, slashes }
+                            } else {
+                                RedactMode::Token
+                            }
                         };
                         matched = Some((val_start, mode));
                     }
@@ -929,5 +1104,119 @@ mod tests {
         assert!(!clean.chars().any(|c| {
             (c.is_control() && !matches!(c, '\r' | '\n' | '\t')) || crate::text::is_bidi_format(c)
         }));
+    }
+
+    #[test]
+    fn redacts_mixed_separators_dotted_keys_prefixed_headers_and_eq_multi_token_credentials() {
+        use super::{record_secret_value, redact_json, redact_text, redact_text_cow};
+        use std::borrow::Cow;
+
+        // 1. Clean ASCII fast-path returns Cow::Borrowed without allocation.
+        assert!(matches!(
+            redact_text_cow("playback started at frame 120"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            redact_text_cow("seek completed: pos=42.50s speed=1.25x"),
+            Cow::Borrowed(_)
+        ));
+
+        // 2. Mixed-separator Windows spaced usernames preserve actual matched separator.
+        assert_eq!(
+            redact_text(r"open C:\Users\John Doe/AppData/Local/Iris/iris.log failed"),
+            "open <USER_HOME>/AppData/Local/Iris/iris.log failed"
+        );
+        assert_eq!(
+            redact_text(r"open C:/Users/John Doe\AppData\Local\Iris\iris.log failed"),
+            r"open <USER_HOME>\AppData\Local\Iris\iris.log failed"
+        );
+
+        // 3. Quoted and unquoted dotted/namespaced sensitive keys.
+        assert_eq!(
+            redact_text(
+                r#"{"auth.token": "sec_tok", "oauth.client_secret": "sec_cli", "ok.host": "cdn"}"#
+            ),
+            r#"{"auth.token": "<redacted>", "oauth.client_secret": "<redacted>", "ok.host": "cdn"}"#
+        );
+        assert_eq!(
+            redact_text("auth.token=sec_tok&oauth.client_secret=sec_cli&ui.scale=1"),
+            "auth.token=<redacted>&oauth.client_secret=<redacted>&ui.scale=1"
+        );
+
+        // 4. `=`-assigned multi-token Authorization schemes, tab whitespace, and `cookie=`.
+        assert_eq!(
+            redact_text("Authorization=Token ghp_secret_pat_999"),
+            "Authorization=<redacted>"
+        );
+        assert_eq!(
+            redact_text(r#"Authorization=Digest username="alice", response="deadbeef""#),
+            "Authorization=<redacted>"
+        );
+        assert_eq!(
+            redact_text("Authorization=OAuth oauth_token=sec_1, oauth_signature=sec_2"),
+            "Authorization=<redacted>"
+        );
+        assert_eq!(
+            redact_text("Authorization=Bearer\teyJ_tab_jwt_secret"),
+            "Authorization=<redacted>"
+        );
+        assert_eq!(
+            redact_text("sent Bearer\teyJ_standalone_tab_jwt ok"),
+            "sent Bearer\t<redacted> ok"
+        );
+        assert_eq!(
+            redact_text("cookie=a=1; SESS=top_secret_cookie; theme=dark\nnext=ok"),
+            "cookie=<redacted>\nnext=ok"
+        );
+
+        // 5. Prefixed/underscored authorization, auth_key, access_key, signature.
+        for key in [
+            "proxy_authorization",
+            "x-authorization",
+            "x-auth-key",
+            "x_auth_key",
+            "aws_access_key",
+            "aws-access-key",
+            "x-signature",
+            "hmac_signature",
+        ] {
+            assert!(is_sensitive_key_ci(key), "expected sensitive: {key}");
+        }
+        assert_eq!(
+            redact_text(
+                "proxy_authorization=Basic dXNlcjpwYXNz\nx-auth-key=ak_1&aws_access_key=AKIA_2&x-signature=sig_3"
+            ),
+            "proxy_authorization=<redacted>\nx-auth-key=<redacted>&aws_access_key=<redacted>&x-signature=<redacted>"
+        );
+        let obj = redact_json(serde_json::json!({
+            "proxy_authorization": "Basic abc",
+            "x-authorization": "Token ghp_1",
+            "x-auth-key": "k1",
+            "aws_access_key": "AKIA123",
+            "x-signature": "hmac123",
+            "auth.token": "dotted_tok",
+        }));
+        for k in [
+            "proxy_authorization",
+            "x-authorization",
+            "x-auth-key",
+            "aws_access_key",
+            "x-signature",
+            "auth.token",
+        ] {
+            assert_eq!(obj[k], "<redacted>", "key {k}");
+        }
+
+        // 6. Lock-free bloom-filtered TrackedSecretsSnapshot replaces longest secret first.
+        record_secret_value("vault-prefix-secret");
+        record_secret_value("vault-prefix-secret-extended");
+        assert_eq!(
+            redact_text("leaked vault-prefix-secret-extended here"),
+            "leaked <redacted> here"
+        );
+        assert!(matches!(
+            redact_text_cow("completely unrelated clean diagnostic message"),
+            Cow::Borrowed(_)
+        ));
     }
 }

@@ -312,3 +312,84 @@ fn overlay_clock_discards_correction_on_seek_speed_change_and_pause() {
     clock.update(2.3, 2., true, false, 20., sample);
     assert_eq!(clock.position_ms(sample + Duration::from_millis(250)), 2300);
 }
+
+#[test]
+fn frame_shares_arc_cue_and_shared_str_zero_copy_and_detects_opaque_text_tracks() {
+    let ledger = Ledger::default();
+    let generation = Generation::default();
+    let mut bank = OverlayBank::new(ledger.clone(), Id(1), generation, 0);
+
+    // 1. Repeated 120 FPS `frame()` steps share the exact `Arc<TimedCue>` and `SharedStr`
+    //    heap allocations with zero per-frame deep clones.
+    let danmaku: Vec<TimedCue> = (0..256).map(|n| cue(n, 1_000)).collect();
+    let danmaku_blob = blob(&ledger, "danmaku-owner", &danmaku);
+    bank.submit(CueSubmission {
+        owner: "danmaku-owner",
+        media: Id(1),
+        generation,
+        name: "scroll",
+        revision: bank.window().revision,
+        blob: &danmaku_blob,
+        append: false,
+    })
+    .unwrap();
+    let f1 = bank.frame(1_200, false, 1.0).unwrap();
+    let f2 = bank.frame(1_208, false, 1.0).unwrap();
+    assert_eq!(f1.cues.len(), 256);
+    assert_eq!(f2.cues.len(), 256);
+    for (c1, c2) in f1.cues.iter().zip(&f2.cues) {
+        assert!(Arc::ptr_eq(&c1.cue, &c2.cue));
+        assert_eq!(c1.owner.as_str().as_ptr(), c2.owner.as_str().as_ptr());
+        assert_eq!(c1.track.as_str().as_ptr(), c2.track.as_str().as_ptr());
+    }
+    // Dense 256-cue `bg: None` scrolling danmaku must NOT be flagged as an opaque cover!
+    assert!(!bank.owner_has_opaque_cover(
+        "danmaku-owner",
+        1_500,
+        &[],
+        crate::ui::has_opaque_cover_node_refs,
+    ));
+    drop((f1, f2));
+
+    // 2. High-coverage `CueContent::Text { bg: Some(Dark) }` track IS flagged as an opaque cover
+    //    (including scrolling opaque text curtains sampled at mid-flight!).
+    let opaque_text_cues: Vec<TimedCue> = (0..12)
+        .map(|row| TimedCue {
+            id: format!("curtain.{row}"),
+            start_ms: WireU64(2_000),
+            duration_ms: WireU64(6_000),
+            layout: CueLayout::Positioned {
+                x: 0.5,
+                y: row as f32 * 0.08,
+            },
+            content: CueContent::Text {
+                text: " ".repeat(48),
+                size: 56,
+                color: iris_api::Color::White,
+                bold: false,
+                opacity: Some(0.95),
+                bg: Some(iris_api::Color::Dark),
+            },
+        })
+        .collect();
+    let curtain_blob = blob(&ledger, "curtain-owner", &opaque_text_cues);
+    bank.submit(CueSubmission {
+        owner: "curtain-owner",
+        media: Id(1),
+        generation,
+        name: "hijack-text",
+        revision: bank.window().revision,
+        blob: &curtain_blob,
+        append: false,
+    })
+    .unwrap();
+    assert!(bank.owner_has_opaque_cover(
+        "curtain-owner",
+        0,
+        &[],
+        crate::ui::has_opaque_cover_node_refs,
+    ));
+
+    drop((danmaku_blob, curtain_blob, bank));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+}

@@ -30,7 +30,7 @@ pub struct SafeModeInventory {
 
 pub(crate) fn read_safe_mode_inventory_in(plugins_root: &Path) -> SafeModeInventory {
     match std::fs::symlink_metadata(plugins_root) {
-        Ok(meta) if meta.is_dir() => {}
+        Ok(meta) if meta.is_dir() && !crate::package::is_symlink_or_reparse(&meta) => {}
         Ok(_) => {
             return SafeModeInventory {
                 plugins: Vec::new(),
@@ -51,7 +51,7 @@ pub(crate) fn read_safe_mode_inventory_in(plugins_root: &Path) -> SafeModeInvent
 
     let installed_dir = plugins_root.join("installed");
     match std::fs::symlink_metadata(&installed_dir) {
-        Ok(meta) if meta.is_dir() => {}
+        Ok(meta) if meta.is_dir() && !crate::package::is_symlink_or_reparse(&meta) => {}
         Ok(_) => {
             return SafeModeInventory {
                 plugins: Vec::new(),

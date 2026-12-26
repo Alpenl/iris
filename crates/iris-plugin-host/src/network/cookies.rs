@@ -225,8 +225,7 @@ fn scopes_overlap_for_https(existing: &CookieScope, incoming: &CookieScope) -> b
         (CookieScope::Exact(orig), CookieScope::Domain(dom)) => {
             orig.scheme == "https" && !is_ip_literal(&orig.host) && domain_matches(&orig.host, dom)
         }
-        (CookieScope::Exact(a), CookieScope::Exact(b)) => a == b,
-        (CookieScope::Domain(_), CookieScope::Exact(orig)) => orig.scheme == "https",
+        _ => false,
     }
 }
 

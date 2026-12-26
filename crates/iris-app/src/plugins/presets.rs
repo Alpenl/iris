@@ -2,14 +2,16 @@
 //! [`iris_core::preset::WorkspacePreset`] items while enforcing `Capability::UiTheme`,
 //! `Capability::MediaSource`, and `Capability::ControlPlayback` boundaries.
 
-use iris_api::v2::{Capability, SidebarTab as ApiSidebarTab, source::SourceDescriptor};
+use iris_api::v2::{
+    Capability, QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab, source::SourceDescriptor,
+};
 use iris_api::{
     AspectMode as ApiAspectMode, AudioChannelsMode as ApiAudioChannelsMode,
     AudioEqPreset as ApiAudioEqPreset, DeinterlaceMode as ApiDeinterlaceMode, PresetAssOverride,
     PresetDockStyle, PresetLayoutSpec, PresetOnEof, PresetOsdAnchor, PresetPhotoDefault,
     PresetPlaybackSpec, PresetSide, PresetSpec, PresetThemeSpec, PresetWindowFrame,
 };
-use iris_core::catalog::SidebarMode;
+use iris_core::catalog::{QueueOrder, SidebarMode};
 use iris_core::player::AspectMode;
 use iris_core::preset::{
     LayoutPatch, PlaybackPatch, PresetOrigin, WorkspacePreset, parse_plugin_preset_id,
@@ -21,110 +23,36 @@ use iris_core::settings::{
 };
 use iris_plugin_host::{PluginInfo, WindowSession};
 
-fn map_window_frame(frame: PresetWindowFrame) -> WindowFrame {
-    match frame {
-        PresetWindowFrame::Standard => WindowFrame::Standard,
-        PresetWindowFrame::Frameless => WindowFrame::Frameless,
-    }
+macro_rules! map_1to1 {
+    ($vis:vis fn $name:ident($src:ty) -> $dst:ty { $($variant:ident),+ $(,)? }) => {
+        $vis const fn $name(val: $src) -> $dst {
+            match val {
+                $(<$src>::$variant => <$dst>::$variant,)+
+            }
+        }
+    };
 }
 
-fn map_dock_style(style: PresetDockStyle) -> DockStyle {
-    match style {
-        PresetDockStyle::Standard => DockStyle::Standard,
-        PresetDockStyle::Floating => DockStyle::Floating,
-    }
-}
+map_1to1!(pub(super) fn map_window_frame(PresetWindowFrame) -> WindowFrame { Standard, Frameless });
+map_1to1!(pub(super) fn map_sidebar_mode_to_api(SidebarMode) -> ApiSidebarTab { Browse, Playlist });
+map_1to1!(pub(super) fn map_queue_order_to_api(QueueOrder) -> ApiQueueOrder { Sequential, RepeatAll, Shuffle });
+map_1to1!(fn map_dock_style(PresetDockStyle) -> DockStyle { Standard, Floating });
+map_1to1!(fn map_side(PresetSide) -> Side { Left, Right });
+map_1to1!(fn map_sidebar_tab(ApiSidebarTab) -> SidebarMode { Browse, Playlist });
+map_1to1!(fn map_osd_anchor(PresetOsdAnchor) -> OsdAnchor { TopCenter, TopLeft, TopRight, BottomCenter });
+map_1to1!(fn map_on_eof(PresetOnEof) -> OnEof { Pause, Next, RepeatAll, Loop, Shuffle });
+map_1to1!(fn map_ass_override(PresetAssOverride) -> AssOverride { No, Scale, Force, Strip });
+map_1to1!(fn map_deinterlace(ApiDeinterlaceMode) -> DeinterlaceMode { Auto, Yes, No });
+map_1to1!(fn map_audio_channels(ApiAudioChannelsMode) -> AudioChannelsMode { AutoSafe, Stereo, Mono });
+map_1to1!(fn map_audio_eq(ApiAudioEqPreset) -> AudioEqPreset { Flat, Voice, BassBoost, Cinema, LateNight });
+map_1to1!(fn map_aspect(ApiAspectMode) -> AspectMode { Original, Ratio16x9, Ratio4x3, Ratio21x9, FillCrop });
+map_1to1!(fn map_photo_default(PresetPhotoDefault) -> PhotoDefault { Fit, Actual });
 
-fn map_fit_window(fit: bool) -> FitWindowToVideoPreference {
+const fn map_fit_window(fit: bool) -> FitWindowToVideoPreference {
     if fit {
         FitWindowToVideoPreference::On
     } else {
         FitWindowToVideoPreference::Off
-    }
-}
-
-fn map_side(side: PresetSide) -> Side {
-    match side {
-        PresetSide::Left => Side::Left,
-        PresetSide::Right => Side::Right,
-    }
-}
-
-fn map_sidebar_tab(tab: ApiSidebarTab) -> SidebarMode {
-    match tab {
-        ApiSidebarTab::Browse => SidebarMode::Browse,
-        ApiSidebarTab::Playlist => SidebarMode::Playlist,
-    }
-}
-
-fn map_osd_anchor(anchor: PresetOsdAnchor) -> OsdAnchor {
-    match anchor {
-        PresetOsdAnchor::TopCenter => OsdAnchor::TopCenter,
-        PresetOsdAnchor::TopLeft => OsdAnchor::TopLeft,
-        PresetOsdAnchor::TopRight => OsdAnchor::TopRight,
-        PresetOsdAnchor::BottomCenter => OsdAnchor::BottomCenter,
-    }
-}
-
-fn map_on_eof(eof: PresetOnEof) -> OnEof {
-    match eof {
-        PresetOnEof::Pause => OnEof::Pause,
-        PresetOnEof::Next => OnEof::Next,
-        PresetOnEof::RepeatAll => OnEof::RepeatAll,
-        PresetOnEof::Loop => OnEof::Loop,
-        PresetOnEof::Shuffle => OnEof::Shuffle,
-    }
-}
-
-fn map_ass_override(mode: PresetAssOverride) -> AssOverride {
-    match mode {
-        PresetAssOverride::No => AssOverride::No,
-        PresetAssOverride::Scale => AssOverride::Scale,
-        PresetAssOverride::Force => AssOverride::Force,
-        PresetAssOverride::Strip => AssOverride::Strip,
-    }
-}
-
-fn map_deinterlace(mode: ApiDeinterlaceMode) -> DeinterlaceMode {
-    match mode {
-        ApiDeinterlaceMode::Auto => DeinterlaceMode::Auto,
-        ApiDeinterlaceMode::Yes => DeinterlaceMode::Yes,
-        ApiDeinterlaceMode::No => DeinterlaceMode::No,
-    }
-}
-
-fn map_audio_channels(mode: ApiAudioChannelsMode) -> AudioChannelsMode {
-    match mode {
-        ApiAudioChannelsMode::AutoSafe => AudioChannelsMode::AutoSafe,
-        ApiAudioChannelsMode::Stereo => AudioChannelsMode::Stereo,
-        ApiAudioChannelsMode::Mono => AudioChannelsMode::Mono,
-    }
-}
-
-fn map_audio_eq(preset: ApiAudioEqPreset) -> AudioEqPreset {
-    match preset {
-        ApiAudioEqPreset::Flat => AudioEqPreset::Flat,
-        ApiAudioEqPreset::Voice => AudioEqPreset::Voice,
-        ApiAudioEqPreset::BassBoost => AudioEqPreset::BassBoost,
-        ApiAudioEqPreset::Cinema => AudioEqPreset::Cinema,
-        ApiAudioEqPreset::LateNight => AudioEqPreset::LateNight,
-    }
-}
-
-fn map_aspect(aspect: ApiAspectMode) -> AspectMode {
-    match aspect {
-        ApiAspectMode::Original => AspectMode::Original,
-        ApiAspectMode::Ratio16x9 => AspectMode::Ratio16x9,
-        ApiAspectMode::Ratio4x3 => AspectMode::Ratio4x3,
-        ApiAspectMode::Ratio21x9 => AspectMode::Ratio21x9,
-        ApiAspectMode::FillCrop => AspectMode::FillCrop,
-    }
-}
-
-fn map_photo_default(mode: PresetPhotoDefault) -> PhotoDefault {
-    match mode {
-        PresetPhotoDefault::Fit => PhotoDefault::Fit,
-        PresetPhotoDefault::Actual => PhotoDefault::Actual,
     }
 }
 

@@ -2,7 +2,6 @@
 
 use super::super::duplex::Wire;
 use iris_api::v2::{CHUNK_LIMIT, ErrorCode};
-use iris_base::net::http_client::{HeaderValidationError, validate_header_pairs};
 use std::io::{self, Read, Write};
 use tungstenite::{Message, WebSocket, client::IntoClientRequest, protocol::WebSocketConfig};
 use url::Url;
@@ -24,6 +23,17 @@ pub(super) enum ReadStep {
     Pending,
 }
 
+pub(super) fn validate_ws_headers(headers: &[(String, String)]) -> Result<(), ErrorCode> {
+    crate::url_resolver::validate_headers(headers)?;
+    if headers
+        .iter()
+        .any(|(name, _)| name.to_ascii_lowercase().starts_with("sec-websocket-"))
+    {
+        return Err(ErrorCode::Denied);
+    }
+    Ok(())
+}
+
 impl Protocol {
     pub(super) fn new(
         wire: Wire,
@@ -34,26 +44,15 @@ impl Protocol {
         if !ws {
             return Ok(Self::Tcp(wire));
         }
-        validate_header_pairs(headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))).map_err(
-            |(_, err)| match err {
-                HeaderValidationError::QuotaExceeded => ErrorCode::QuotaExceeded,
-                HeaderValidationError::ForbiddenHeader => ErrorCode::Denied,
-                HeaderValidationError::InvalidName | HeaderValidationError::InvalidValue => {
-                    ErrorCode::InvalidArgument
-                }
-            },
-        )?;
+        validate_ws_headers(headers)?;
         let mut request = url
             .as_str()
             .into_client_request()
             .map_err(|_| ErrorCode::InvalidArgument)?;
         for (name, value) in headers {
-            if name.to_ascii_lowercase().starts_with("sec-websocket-") {
-                return Err(ErrorCode::Denied);
-            }
             let name = tungstenite::http::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| ErrorCode::InvalidArgument)?;
-            let bytes: Vec<u8> = value.chars().map(|c| c as u8).collect();
+            let bytes = crate::url_resolver::http_wire_bytes(value);
             let value = tungstenite::http::HeaderValue::from_bytes(&bytes)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             request.headers_mut().append(name, value);

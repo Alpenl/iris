@@ -2,7 +2,7 @@
 //! plugin playlists, and stream variant metadata for [`super::PluginController`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use iris_api::StreamVariant;
@@ -23,7 +23,7 @@ use super::ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginSideEffect, SessionPort,
 };
 use crate::playback::QueueReplay;
-use crate::state_util::ShufflePlan;
+use crate::state_util::{EpisodeGridLayout, ShufflePlan};
 
 pub const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -633,6 +633,7 @@ pub(super) struct StreamPlaybackState {
     pub playlist_snapshot: Option<String>,
     pub active_binding: Option<Arc<Binding>>,
     pub playlist_shuffle: ShufflePlan,
+    pub episode_grid: OnceLock<Option<EpisodeGridLayout>>,
     pub active_stream_meta: Option<ActiveStreamMeta>,
     pub resolved_timeline: Option<(Arc<Binding>, Vec<HeatRange>, Vec<SkipRange>)>,
 }
@@ -666,6 +667,7 @@ impl StreamPlaybackState {
         self.playlist_binding = None;
         self.playlist_current = None;
         self.playlist_shuffle.clear();
+        self.episode_grid = OnceLock::new();
     }
 
     pub fn clear_resolved_timeline(&mut self) {

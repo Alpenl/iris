@@ -194,7 +194,7 @@ pub(crate) fn random_identity() -> Result<String, ErrorCode> {
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| ErrorCode::Internal)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(crate::hex_encode(&bytes))
 }
 
 pub(crate) fn valid_identity(id: &str) -> bool {

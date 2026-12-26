@@ -171,10 +171,7 @@ fn validate_text_field(
     max_bytes: usize,
     locale: UiLocale,
 ) -> Result<String, String> {
-    if raw
-        .chars()
-        .any(|c| c.is_control() || iris_api::is_bidi_control(c))
-    {
+    if iris_base::text::has_control_or_bidi(raw) {
         return Err(match locale {
             UiLocale::ZhHans => format!("目录字段 `{field}` 包含不允许的控制或双向格式字符"),
             UiLocale::En => {

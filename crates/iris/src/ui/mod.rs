@@ -1679,6 +1679,62 @@ impl WindowShell {
     }
 
     #[inline]
+    pub(in crate::ui) fn is_player_window(&self, window: &Window) -> bool {
+        window.window_handle().window_id() == self.window_handle.window_id()
+    }
+
+    /// Runs `f` immediately when `window` is this player's native `IrisWindow`,
+    /// or defers onto `self.window_handle` when `window` is `None` or a companion window.
+    pub(in crate::ui) fn on_player_window(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if let Some(window) = window.filter(|w| self.is_player_window(w)) {
+            f(self, window, cx);
+            return;
+        }
+        self.defer_on_player_window(cx, f);
+    }
+
+    pub(in crate::ui) fn defer_on_player_window(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.spawn_after_on_player_window(cx, std::future::ready(()), move |this, (), w, cx| {
+            f(this, w, cx);
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn spawn_timer_on_player_window(
+        &self,
+        delay: Duration,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let timer = cx.background_executor().timer(delay);
+        self.spawn_after_on_player_window(cx, timer, move |this, (), w, cx| f(this, w, cx))
+    }
+
+    pub(in crate::ui) fn spawn_after_on_player_window<T: 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        work: impl std::future::Future<Output = T> + 'static,
+        f: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let out = work.await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| f(this, out, window, cx));
+            });
+        })
+    }
+
+    #[inline]
     pub(in crate::ui) fn modal_scrim_top(&self, t: ThemeTokens) -> Pixels {
         if self.shell_presentation().titlebar == TitlebarState::Docked {
             t.titlebar_h
@@ -2242,6 +2298,42 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
     })
 }
 
+pub(super) fn render_drop_target_overlay(
+    label: impl Into<gpui::SharedString>,
+    url_drop_hover: bool,
+    t: ThemeTokens,
+    place: impl FnOnce(gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div>,
+) -> gpui::Stateful<gpui::Div> {
+    let mut tint = t.accent;
+    tint.a = 0.12;
+    place(
+        div()
+            .id("drop-target-overlay")
+            .group("drop-target-overlay")
+            .absolute(),
+    )
+    .flex()
+    .items_center()
+    .justify_center()
+    .border_2()
+    .border_color(t.accent)
+    .bg(tint)
+    .opacity(if url_drop_hover { 1. } else { 0. })
+    .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
+    .child(
+        div()
+            .px(px(14.))
+            .py(px(8.))
+            .rounded(t.radius_lg)
+            .bg(t.overlay)
+            .border_1()
+            .border_color(t.accent)
+            .text_size(t.text_md)
+            .text_color(t.text)
+            .child(label.into()),
+    )
+}
+
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = ThemeTokens::of(cx);
@@ -2664,38 +2756,12 @@ impl Render for IrisWindow {
             // Fallback drop overlay for custom workbench pages or folded notebook
             // pages where no `#video` viewport surface is mounted.
             .when(show_root_fallback_drop, |d| {
-                let mut tint = t.accent;
-                tint.a = 0.12;
-                d.child(
-                    div()
-                        .id("drop-target-overlay")
-                        .group("drop-target-overlay")
-                        .absolute()
-                        .top(root_drop_top)
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .border_2()
-                        .border_color(t.accent)
-                        .bg(tint)
-                        .opacity(if root_url_drop_hover { 1. } else { 0. })
-                        .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
-                        .child(
-                            div()
-                                .px(px(14.))
-                                .py(px(8.))
-                                .rounded(t.radius_lg)
-                                .bg(t.overlay)
-                                .border_1()
-                                .border_color(t.accent)
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(root_drop_label),
-                        ),
-                )
+                d.child(render_drop_target_overlay(
+                    root_drop_label,
+                    root_url_drop_hover,
+                    t,
+                    |el| el.top(root_drop_top).left_0().right_0().bottom_0(),
+                ))
             })
             // Layer 2: anchored overlays mounted in strict `ActiveOverlayLayer` order
             // (`Popover < AppMenu < ContextMenu`, matching keyboard & `Esc` priority).

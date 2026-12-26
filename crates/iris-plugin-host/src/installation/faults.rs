@@ -6,13 +6,16 @@ use iris_api::v2::{ErrorCode, MESSAGE_LIMIT};
 use iris_core::{bounded_json, fs_util};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeSet, VecDeque},
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const FAULT_SCHEMA_VERSION: u32 = 1;
 const MAX_FAULT_VERSIONS: usize = 16;
+const MAX_REMOVED_INSTALLATIONS: usize = 1024;
 pub(crate) const NORMAL_INIT_FAILURE_THRESHOLD: u32 = 2;
 pub(crate) const UPDATE_CANDIDATE_FAILURE_THRESHOLD: u32 = 1;
 
@@ -98,15 +101,55 @@ impl FaultIsolationRecord {
     }
 }
 
+#[derive(Default)]
+struct FaultStoreSync {
+    removed: BTreeSet<String>,
+    removed_order: VecDeque<String>,
+}
+
+impl FaultStoreSync {
+    fn mark_removed(&mut self, installation_id: &str) {
+        if self.removed.contains(installation_id) {
+            self.removed_order.retain(|id| id != installation_id);
+        } else {
+            while self.removed.len() >= MAX_REMOVED_INSTALLATIONS {
+                let Some(oldest) = self.removed_order.pop_front() else {
+                    break;
+                };
+                self.removed.remove(&oldest);
+            }
+            self.removed.insert(installation_id.to_owned());
+        }
+        self.removed_order.push_back(installation_id.to_owned());
+    }
+
+    fn allow(&mut self, installation_id: &str) {
+        if self.removed.remove(installation_id) {
+            self.removed_order.retain(|id| id != installation_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct FaultStore {
     dir: PathBuf,
+    sync: Arc<Mutex<FaultStoreSync>>,
 }
 
 impl FaultStore {
     pub(crate) fn new(plugins_root: &Path) -> Self {
         Self {
             dir: plugins_root.join("faults"),
+            sync: Arc::new(Mutex::new(FaultStoreSync::default())),
+        }
+    }
+
+    pub(crate) fn allow_installation(&self, installation_id: &str) {
+        if valid_identity(installation_id) {
+            self.sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .allow(installation_id);
         }
     }
 
@@ -118,6 +161,15 @@ impl FaultStore {
     }
 
     pub(crate) fn read(&self, installation_id: &str) -> Result<FaultIsolationRecord, ErrorCode> {
+        let guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.removed.contains(installation_id) {
+            let _ = self.path_for(installation_id)?;
+            return Ok(FaultIsolationRecord::empty(installation_id));
+        }
+        self.read_unlocked(installation_id)
+    }
+
+    fn read_unlocked(&self, installation_id: &str) -> Result<FaultIsolationRecord, ErrorCode> {
         let path = self.path_for(installation_id)?;
         let Some(bytes) =
             fs_util::read_regular_file_bounded(&path, MESSAGE_LIMIT).map_err(|err| {
@@ -141,7 +193,7 @@ impl FaultStore {
         Ok(record)
     }
 
-    fn write(&self, record: &FaultIsolationRecord) -> Result<(), ErrorCode> {
+    fn write_unlocked(&self, record: &FaultIsolationRecord) -> Result<(), ErrorCode> {
         let path = self.path_for(&record.installation_id)?;
         let bytes = bounded_json::encode(record, MESSAGE_LIMIT).map_err(json_error)?;
         fs_util::atomic_write_private(&path, bytes).map_err(|_| ErrorCode::IoError)
@@ -172,7 +224,19 @@ impl FaultStore {
         cause: InitFailureCause,
         pending_first_use: bool,
     ) -> Result<FaultVersionRecord, ErrorCode> {
-        let mut record = self.read(installation_id)?;
+        let guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.path_for(installation_id)?;
+        if guard.removed.contains(installation_id) {
+            return Ok(FaultVersionRecord {
+                version: version.unwrap_or_default().to_owned(),
+                content_digest,
+                consecutive_init_failures: 0,
+                suspended: false,
+                last_error: Some(cause.code() as i32),
+                updated_at_ms: now_ms(),
+            });
+        }
+        let mut record = self.read_unlocked(installation_id)?;
         if !cause.is_attributable() {
             return Ok(record
                 .entries
@@ -229,7 +293,7 @@ impl FaultStore {
             }
             entry
         };
-        self.write(&record)?;
+        self.write_unlocked(&record)?;
         Ok(entry)
     }
 
@@ -240,7 +304,12 @@ impl FaultStore {
         version: Option<&str>,
         content_digest: [u8; 32],
     ) -> Result<(), ErrorCode> {
-        let mut record = self.read(installation_id)?;
+        let guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.path_for(installation_id)?;
+        if guard.removed.contains(installation_id) {
+            return Ok(());
+        }
+        let mut record = self.read_unlocked(installation_id)?;
         let Some(existing) = record
             .entries
             .iter_mut()
@@ -255,7 +324,7 @@ impl FaultStore {
         existing.suspended = false;
         existing.last_error = None;
         existing.updated_at_ms = now_ms();
-        self.write(&record)
+        self.write_unlocked(&record)
     }
 
     /// Approval starts a fresh series of initialization attempts. Prior
@@ -266,7 +335,11 @@ impl FaultStore {
         installation_id: &str,
         digest: [u8; 32],
     ) -> Result<(), ErrorCode> {
-        let mut record = self.read(installation_id)?;
+        let guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.removed.contains(installation_id) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let mut record = self.read_unlocked(installation_id)?;
         let entry = record
             .entries
             .iter_mut()
@@ -274,7 +347,7 @@ impl FaultStore {
             .ok_or(ErrorCode::StaleHandle)?;
         entry.consecutive_init_failures = 0;
         entry.updated_at_ms = now_ms();
-        self.write(&record)
+        self.write_unlocked(&record)
     }
 
     /// Clears `suspended` for a single explicit user-triggered retry on this version.
@@ -286,7 +359,11 @@ impl FaultStore {
         version: Option<&str>,
         content_digest: [u8; 32],
     ) -> Result<(), ErrorCode> {
-        let mut record = self.read(installation_id)?;
+        let guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.removed.contains(installation_id) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let mut record = self.read_unlocked(installation_id)?;
         if let Some(existing) = record
             .entries
             .iter_mut()
@@ -297,13 +374,15 @@ impl FaultStore {
                 .consecutive_init_failures
                 .min(NORMAL_INIT_FAILURE_THRESHOLD.saturating_sub(1));
             existing.updated_at_ms = now_ms();
-            self.write(&record)?;
+            self.write_unlocked(&record)?;
         }
         Ok(())
     }
 
     pub(crate) fn remove_installation(&self, installation_id: &str) -> Result<(), ErrorCode> {
+        let mut guard = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.path_for(installation_id)?;
+        guard.mark_removed(installation_id);
         if let Err(err) = std::fs::remove_file(&path)
             && err.kind() != ErrorKind::NotFound
         {
@@ -334,13 +413,14 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_fault_record_fails_closed_without_overwrite() {
+        use std::os::unix::fs::symlink;
         let root = std::env::temp_dir().join(format!("iris-fault-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("faults")).unwrap();
@@ -363,5 +443,91 @@ mod tests {
         );
         assert!(path.is_symlink());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_rmw_serializes_updates_and_never_resurrects_removed_installation() {
+        let root = std::env::temp_dir().join(format!(
+            "iris-fault-store-race-{}-{}",
+            std::process::id(),
+            crate::instance::next_id().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("faults")).unwrap();
+        let id = "fedcba9876543210fedcba9876543210";
+        let store = FaultStore::new(&root);
+        let digest = [0x42; 32];
+
+        // 1. 8 concurrent threads recording 5 failures each on shared `FaultStore` clones
+        //    must accumulate exact `40` failures without lost read-modify-write updates.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = store.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..5 {
+                    s.record_init_failure(
+                        id,
+                        Some("1.2.3"),
+                        digest,
+                        InitFailureCause::WasmFault(ErrorCode::BadState),
+                        false,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let state = store
+            .version_state(id, Some("1.2.3"), digest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.consecutive_init_failures, 40);
+        assert!(state.suspended);
+
+        // 2. Once `remove_installation` runs on uninstall, late worker `record_init_failure` /
+        //    `record_init_success` calls must NEVER resurrect `faults/<id>.json` on disk.
+        let fault_path = store.path_for(id).unwrap();
+        assert!(fault_path.exists());
+        store.remove_installation(id).unwrap();
+        assert!(!fault_path.exists());
+
+        let late = store
+            .record_init_failure(
+                id,
+                Some("1.2.3"),
+                digest,
+                InitFailureCause::WasmFault(ErrorCode::BadState),
+                false,
+            )
+            .unwrap();
+        assert!(!late.suspended);
+        assert_eq!(late.consecutive_init_failures, 0);
+        store
+            .record_init_success(id, Some("1.2.3"), digest)
+            .unwrap();
+        assert!(
+            !fault_path.exists(),
+            "late fault updates after uninstall must never resurrect deleted fault file"
+        );
+
+        // Re-allowing the installation permits recording again.
+        store.allow_installation(id);
+        store
+            .record_init_failure(
+                id,
+                Some("1.2.3"),
+                digest,
+                InitFailureCause::WasmFault(ErrorCode::BadState),
+                true,
+            )
+            .unwrap();
+        assert!(fault_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

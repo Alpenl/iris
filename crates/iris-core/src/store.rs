@@ -126,17 +126,16 @@ fn parse_record_line(
     if uri.has_forbidden_non_local_char() {
         return RowStatus::Corrupt;
     }
+    if tail.is_some_and(|extra| !valid_extra_tail(extra)) {
+        return RowStatus::Corrupt;
+    }
     if !uri.may_share_identity() {
         return RowStatus::NeedsRewrite;
     }
     let mut needs_rewrite = !canonical_hex_matches(raw, &key);
     if let Some(extra) = tail {
-        if valid_extra_tail(extra) {
-            extras.insert(key.clone(), extra.to_owned());
-        } else {
-            return RowStatus::Corrupt;
-        }
-    } else {
+        extras.insert(key.clone(), extra.to_owned());
+    } else if !extras.is_empty() {
         extras.remove(&key);
     }
     let cost = key.len() * 2 + MAX_RECORD_FIELDS;
@@ -1087,22 +1086,13 @@ impl Store {
     }
 
     pub fn resume_path(&self, path: &Path) -> f64 {
-        #[cfg(unix)]
-        if let Some(raw) = crate::media_uri::clean_unix_file_uri_path(path)
-            && 7 + raw.len() <= 512
-        {
-            let mut buf = [0u8; 512];
-            buf[..7].copy_from_slice(b"file://");
-            buf[7..7 + raw.len()].copy_from_slice(raw.as_bytes());
-            let key = std::str::from_utf8(&buf[..7 + raw.len()]).expect("ASCII file URI");
-            return self
-                .records
+        MediaUri::with_local_path_uri_str(path, |key| {
+            self.records
                 .fast
                 .get(key)
                 .filter(|r| r.position >= 5. && r.position < r.duration - 5.)
-                .map_or(0., |r| r.position);
-        }
-        self.resume(&MediaUri::from(path))
+                .map_or(0., |r| r.position)
+        })
     }
 
     /// Bind the resolved playable identity once per newly opened item.

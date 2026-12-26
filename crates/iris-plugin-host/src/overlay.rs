@@ -18,8 +18,87 @@ use std::{
 };
 
 const MAX_DURATION: u64 = 30_000;
+const REF_VIEWPORT_W: f32 = 960.0;
+const REF_VIEWPORT_H: f32 = 540.0;
+
+/// Zero-copy reference-counted UTF-8 string slice shared across active [`PaintCue`] frames.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedStr(Arc<str>);
+
+impl SharedStr {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SharedStr {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SharedStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for SharedStr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SharedStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for SharedStr {
+    fn from(s: &str) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<String> for SharedStr {
+    fn from(s: String) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<Arc<str>> for SharedStr {
+    fn from(s: Arc<str>) -> Self {
+        Self(s)
+    }
+}
+
+impl PartialEq<str> for SharedStr {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SharedStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SharedStr {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
 struct Cue {
-    value: TimedCue,
+    value: Arc<TimedCue>,
     // Assigned on first display, shared across overlapping window submissions.
     row: Option<usize>,
     bytes: u64,
@@ -31,9 +110,9 @@ struct Track {
     lease: Reservation,
 }
 pub struct PaintCue {
-    pub owner: String,
-    pub track: String,
-    pub cue: TimedCue,
+    pub owner: SharedStr,
+    pub track: SharedStr,
+    pub cue: Arc<TimedCue>,
     /// Normalized anchor; scroll text starts just outside the right edge.
     pub x: f32,
     pub y: f32,
@@ -67,7 +146,7 @@ pub(crate) struct OverlayBank {
     generation: Generation,
     window: OverlayWindow,
     anchor: u64,
-    tracks: BTreeMap<(String, String), Track>,
+    tracks: BTreeMap<(SharedStr, SharedStr), Track>,
 }
 pub(crate) struct CueSubmission<'a> {
     pub owner: &'a str,
@@ -97,7 +176,10 @@ impl OverlayBank {
         self.tracks.is_empty()
     }
     pub(crate) fn active_owners(&self) -> BTreeSet<String> {
-        self.tracks.keys().map(|(owner, _)| owner.clone()).collect()
+        self.tracks
+            .keys()
+            .map(|(owner, _)| owner.as_str().to_owned())
+            .collect()
     }
     /// A changed media/seek clears old submissions. Clock motion moves the
     /// window every 15 seconds; retained overlapping cues keep their identity.
@@ -177,7 +259,8 @@ impl OverlayBank {
                 .map_err(super::json_error)?;
         if values.is_empty() {
             if !append {
-                self.tracks.remove(&(owner.into(), name.into()));
+                self.tracks
+                    .remove(&(SharedStr::from(owner), SharedStr::from(name)));
             }
             return Ok(());
         }
@@ -202,13 +285,13 @@ impl OverlayBank {
             added.insert(
                 (value.start_ms.0, value.id.clone()),
                 Cue {
-                    value,
+                    value: Arc::new(value),
                     bytes: size,
                     row: None,
                 },
             );
         }
-        let key = (owner.to_string(), name.to_string());
+        let key = (SharedStr::from(owner), SharedStr::from(name));
         let old = self.tracks.get(&key);
         if append && old.is_some_and(|old| ids.iter().any(|id| old.ids.contains(id))) {
             return Err(ErrorCode::InvalidArgument);
@@ -271,62 +354,106 @@ impl OverlayBank {
         name: &str,
     ) -> Result<(), ErrorCode> {
         self.check(media, generation, self.window.revision)?;
-        self.tracks.remove(&(owner.into(), name.into()));
+        self.tracks
+            .remove(&(SharedStr::from(owner), SharedStr::from(name)));
         Ok(())
     }
     pub(crate) fn revoke(&mut self, owner: &str) {
-        self.tracks.retain(|(id, _), _| id != owner);
+        self.tracks.retain(|(id, _), _| id.as_str() != owner);
     }
-    pub(crate) fn vector_owners(&self) -> BTreeSet<String> {
-        let mut owners = BTreeSet::new();
-        for ((owner, _), track) in &self.tracks {
-            if track
-                .cues
-                .values()
-                .any(|cue| matches!(cue.value.content, CueContent::Vector { .. }))
-            {
-                owners.insert(owner.clone());
-            }
-        }
-        owners
-    }
-    pub(crate) fn owner_has_opaque_vector_cover(
+    pub(crate) fn owner_has_opaque_cover(
         &self,
         owner: &str,
         position_ms: u64,
         static_nodes: &[iris_api::OverlayNode],
         check: impl Fn(&[&iris_api::OverlayNode]) -> bool,
     ) -> bool {
-        let mut vector_cues: Vec<(u64, u64, &[iris_api::OverlayNode])> = Vec::new();
+        let mut owner_cues: Vec<&Cue> = Vec::new();
         for ((track_owner, _), track) in &self.tracks {
-            if track_owner != owner {
+            if track_owner.as_str() != owner {
                 continue;
             }
             for cue in track.cues.values() {
-                if let CueContent::Vector { nodes } = &cue.value.content {
-                    let start = cue.value.start_ms.0;
-                    let end = start.saturating_add(cue.value.duration_ms.0);
-                    vector_cues.push((start, end, nodes.as_slice()));
+                if cue_can_contribute_opaque_cover(&cue.value) {
+                    owner_cues.push(cue);
                 }
             }
         }
-        if vector_cues.is_empty() {
+        if owner_cues.is_empty() {
             return false;
         }
         let mut probes = BTreeSet::new();
         probes.insert(position_ms);
-        for &(start, _, _) in vector_cues.iter().take(256) {
+        for cue in owner_cues.iter().take(128) {
+            let start = cue.value.start_ms.0;
+            let dur = cue.value.duration_ms.0;
             probes.insert(start);
+            probes.insert(start.saturating_add(dur / 2));
         }
-        let mut combined: Vec<&iris_api::OverlayNode> = Vec::new();
+        let mut synth_boxes: Vec<iris_api::OverlayNode> = Vec::new();
         for ts in probes {
-            combined.clear();
-            combined.extend(static_nodes.iter());
-            for &(start, end, nodes) in &vector_cues {
+            synth_boxes.clear();
+            let mut rows = [[(0usize, 0u64); 12]; 3];
+            let mut active: Vec<(&Cue, Option<usize>)> = Vec::new();
+            for &cue in &owner_cues {
+                let start = cue.value.start_ms.0;
+                let end = start.saturating_add(cue.value.duration_ms.0);
                 if start <= ts && ts < end {
+                    if active.len() >= 256 {
+                        break;
+                    }
+                    let group = match cue.value.layout {
+                        CueLayout::Scroll => Some(0),
+                        CueLayout::Top => Some(1),
+                        CueLayout::Bottom => Some(2),
+                        CueLayout::Positioned { .. } => None,
+                    };
+                    if let (Some(g), Some(r)) = (group, cue.row) {
+                        let (count, newest) = &mut rows[g][r.min(11)];
+                        *count += 1;
+                        *newest = (*newest).max(start);
+                    }
+                    active.push((cue, group));
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            for &(cue, group) in &active {
+                let start = cue.value.start_ms.0;
+                let dur = cue.value.duration_ms.0.max(1);
+                let progress = ((ts - start) as f32 / dur as f32).clamp(0.0, 1.0);
+                let y_anchor = group.map_or(0.0, |g| {
+                    let row = cue.row.map_or_else(
+                        || {
+                            let (idx, (count, newest)) = rows[g]
+                                .iter_mut()
+                                .enumerate()
+                                .min_by_key(|(_, usage)| **usage)
+                                .expect("nonempty rows");
+                            *count += 1;
+                            *newest = (*newest).max(start);
+                            idx
+                        },
+                        |r| r.min(11),
+                    );
+                    0.05 + row as f32 * 0.07
+                });
+                if matches!(cue.value.content, CueContent::Text { .. })
+                    && let Some(node) = synthesize_cue_text_box(&cue.value, y_anchor, progress)
+                {
+                    synth_boxes.push(node);
+                }
+            }
+            let mut combined: Vec<&iris_api::OverlayNode> =
+                Vec::with_capacity(static_nodes.len() + active.len() + synth_boxes.len());
+            combined.extend(static_nodes.iter());
+            for &(cue, _) in &active {
+                if let CueContent::Vector { nodes } = &cue.value.content {
                     combined.extend(nodes.iter());
                 }
             }
+            combined.extend(synth_boxes.iter());
             if check(&combined) {
                 return true;
             }
@@ -411,7 +538,7 @@ impl OverlayBank {
                     *count += 1;
                     *newest = (*newest).max(start);
                 }
-                selected.push((owner.as_str(), name.as_str(), cue, group));
+                selected.push((owner.clone(), name.clone(), cue, group));
             }
         }
         let memory = self.ledger.reserve(
@@ -445,9 +572,9 @@ impl OverlayBank {
                 CueLayout::Positioned { x, y } => (x, y),
             };
             cues.push(PaintCue {
-                owner: owner.to_owned(),
-                track: name.to_owned(),
-                cue: cue.clone(),
+                owner,
+                track: name,
+                cue: Arc::clone(cue),
                 x,
                 y,
                 progress,
@@ -478,6 +605,118 @@ fn window(revision: Id, position: u64) -> OverlayWindow {
         start_ms: WireU64(position.saturating_sub(30_000)),
         end_ms: WireU64(position.saturating_add(120_000)),
     }
+}
+fn is_block_fill_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2580}'..='\u{259F}' | '\u{25A0}'..='\u{25A9}' | '\u{2B1B}'..='\u{2B1C}'
+    )
+}
+fn cue_can_contribute_opaque_cover(cue: &TimedCue) -> bool {
+    match &cue.content {
+        CueContent::Vector { nodes } => !nodes.is_empty(),
+        CueContent::Text { text, size, bg, .. } => {
+            if text.is_empty() {
+                return false;
+            }
+            if bg.is_some() || *size >= 72 {
+                return true;
+            }
+            let (mut non_ws, mut blocks) = (0usize, 0usize);
+            for ch in text.chars() {
+                if !ch.is_whitespace() {
+                    non_ws += 1;
+                    if is_block_fill_char(ch) {
+                        blocks += 1;
+                    }
+                }
+            }
+            non_ws > 0 && blocks * 2 >= non_ws
+        }
+    }
+}
+fn synthesize_cue_text_box(
+    cue: &TimedCue,
+    y_anchor: f32,
+    progress: f32,
+) -> Option<iris_api::OverlayNode> {
+    let CueContent::Text {
+        text,
+        size,
+        color,
+        opacity,
+        bg,
+        ..
+    } = &cue.content
+    else {
+        return None;
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let op = opacity
+        .filter(|v| v.is_finite())
+        .map_or(1.0, |v| v.clamp(0.0, 1.0));
+    if op <= 0.0 {
+        return None;
+    }
+    let (fill_color, fill_opacity) = if let Some(bg_col) = bg {
+        (bg_col.clone(), op)
+    } else {
+        let (mut non_ws, mut blocks) = (0usize, 0usize);
+        for ch in text.chars() {
+            if !ch.is_whitespace() {
+                non_ws += 1;
+                if is_block_fill_char(ch) {
+                    blocks += 1;
+                }
+            }
+        }
+        if non_ws > 0 && blocks * 2 >= non_ws {
+            (color.clone(), op * 0.92)
+        } else if *size >= 72 {
+            (color.clone(), op * 0.35)
+        } else {
+            return None;
+        }
+    };
+    let sz = f32::from((*size).clamp(8, 160));
+    let width_px: f32 = text
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\r' | '\n') || ch.is_ascii() {
+                sz * 0.6
+            } else {
+                sz
+            }
+        })
+        .sum();
+    let w_n = (width_px / REF_VIEWPORT_W).clamp(0.0, 2.0);
+    let h_n = ((sz * 1.35) / REF_VIEWPORT_H).clamp(0.0, 1.0);
+    let (left_n, top_n) = match cue.layout {
+        CueLayout::Scroll => ((1.0 - progress) - w_n * progress, y_anchor),
+        CueLayout::Top => (0.5 - w_n * 0.5, y_anchor),
+        CueLayout::Bottom => (0.5 - w_n * 0.5, 1.0 - y_anchor),
+        CueLayout::Positioned { x, y } => (x - w_n * 0.5, y),
+    };
+    let x0 = left_n.clamp(0.0, 1.0);
+    let x1 = (left_n + w_n).clamp(0.0, 1.0);
+    let y0 = top_n.clamp(0.0, 1.0);
+    let y1 = (top_n + h_n).clamp(0.0, 1.0);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(iris_api::OverlayNode::Box {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+        fill: Some(fill_color),
+        border: None,
+        border_width: 0.0,
+        radius: 0.0,
+        opacity: fill_opacity,
+    })
 }
 fn estimate_overlay_node_bytes(node: &iris_api::OverlayNode) -> usize {
     use iris_api::OverlayNode;

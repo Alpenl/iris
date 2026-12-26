@@ -196,11 +196,6 @@ impl StartupHealthStore {
         store
     }
 
-    /// Backing file path, if any.
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
     /// Returns `true` when disk loading failed and writes are blocked to preserve
     /// the original file on disk.
     pub fn is_write_blocked(&self) -> bool {

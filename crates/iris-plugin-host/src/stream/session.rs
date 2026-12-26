@@ -279,6 +279,29 @@ impl StreamSession {
         format: ManifestFormat,
         bytes: &[u8],
     ) -> Result<Prepared, ErrorCode> {
+        self.prepare_manifest_with_init_keys(expected, format, bytes, None)
+    }
+
+    pub(crate) fn prepare_converted_manifest(
+        &self,
+        expected: Id,
+        converted: &super::remote_manifest::Converted,
+    ) -> Result<Prepared, ErrorCode> {
+        self.prepare_manifest_with_init_keys(
+            expected,
+            converted.format,
+            &converted.bytes,
+            Some(&converted.init_keys),
+        )
+    }
+
+    fn prepare_manifest_with_init_keys(
+        &self,
+        expected: Id,
+        format: ManifestFormat,
+        bytes: &[u8],
+        init_keys: Option<&manifest::InitKeyMap>,
+    ) -> Result<Prepared, ErrorCode> {
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
@@ -307,7 +330,7 @@ impl StreamSession {
             }
             Ok(self.url(&value.0, &value.1))
         };
-        let mut compiled = manifest::compile(format, bytes, &local)?;
+        let mut compiled = manifest::compile_with_init_keys(format, bytes, init_keys, &local)?;
         let mut changed = false;
         for (id, binding) in &compiled.resources {
             if let Some(old) = previous.resources.get(id)
@@ -319,7 +342,7 @@ impl StreamSession {
             }
         }
         if changed {
-            compiled = manifest::compile(format, bytes, &local)?;
+            compiled = manifest::compile_with_init_keys(format, bytes, init_keys, &local)?;
         }
         let mut resources: BTreeMap<_, _> = previous
             .resources

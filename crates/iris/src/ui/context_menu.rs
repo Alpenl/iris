@@ -29,7 +29,7 @@ use super::kit::{IconSize, ellipsis_text, hstack, icon};
 use super::nav::{ListCursor, MenuKeyAction};
 use super::photo_transfer::CopyPhoto;
 use super::state::{BuiltinDialog, PopoverKind};
-use super::strings::settings::media::on_eof_label;
+use super::strings::settings::media::effective_on_eof_label;
 use super::views::model_listener;
 use super::window_manager::{WindowLaunchAction, WindowManager};
 use crate::assets::Icon;
@@ -557,11 +557,7 @@ fn after_playback_context_entries(
         loc.pick("播完后", "After Playback").to_string(),
     ));
     for mode in OnEof::ALL {
-        let label = if in_queue && mode == OnEof::Pause {
-            loc.pick("本曲播完暂停", "Pause After Current")
-        } else {
-            on_eof_label(loc, mode)
-        };
+        let label = effective_on_eof_label(loc, mode, in_queue);
         out.push(ContextEntry::checked_item(
             after_playback_entry_id(mode),
             Some(playback_mode_icon(mode)),

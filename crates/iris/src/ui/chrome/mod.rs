@@ -1487,15 +1487,9 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn schedule_sync_window_fit(&self, cx: &mut Context<Self>) {
-        let window_handle = self.window_handle;
-        cx.spawn(async move |this, cx| {
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.sync_window_fit(window, cx);
-                });
-            });
-        })
-        .detach();
+        self.defer_on_player_window(cx, |this, window, cx| {
+            this.sync_window_fit(window, cx);
+        });
     }
 
     pub(super) fn zoom_by_key(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1564,23 +1558,18 @@ impl WindowShell {
             desired.0.max(MIN_WINDOW_SIZE.0),
             desired.1.max(MIN_WINDOW_SIZE.1),
         );
+        let window = window.filter(|w| self.is_player_window(w));
         match plan_normal_window_resize(window.as_deref().map(is_normal_window)) {
             NormalWindowResizePlan::ApplyNow => {
                 self.apply_preset_window_resize(clamped, window, cx);
             }
             NormalWindowResizePlan::Skip => {}
             NormalWindowResizePlan::DeferCheckLiveWindow => {
-                let window_handle = self.window_handle;
-                cx.spawn(async move |this, cx| {
-                    let _ = window_handle.update(cx, |_, window, app| {
-                        let _ = this.update(app, |this, cx| {
-                            if is_normal_window(window) {
-                                this.apply_preset_window_resize(clamped, Some(window), cx);
-                            }
-                        });
-                    });
-                })
-                .detach();
+                self.on_player_window(None, cx, move |this, window, cx| {
+                    if is_normal_window(window) {
+                        this.apply_preset_window_resize(clamped, Some(window), cx);
+                    }
+                });
             }
         }
     }
@@ -1601,16 +1590,10 @@ impl WindowShell {
         {
             return;
         }
-        let Some(window) = window else {
-            let window_handle = self.window_handle;
-            cx.spawn(async move |this, cx| {
-                let _ = window_handle.update(cx, |_, window, app| {
-                    let _ = this.update(app, |this, cx| {
-                        this.apply_window_resize_with_min(desired, min_size, Some(window), cx);
-                    });
-                });
-            })
-            .detach();
+        let Some(window) = window.filter(|w| self.is_player_window(w)) else {
+            self.on_player_window(None, cx, move |this, window, cx| {
+                this.apply_window_resize_with_min(desired, min_size, Some(window), cx);
+            });
             return;
         };
         let fs = window.is_fullscreen();
@@ -1724,29 +1707,23 @@ impl WindowShell {
     }
 
     fn schedule_enter_fullscreen_for_open(&mut self, generation: u64, cx: &mut Context<Self>) {
-        let window_handle = self.window_handle;
-        cx.spawn(async move |this, cx| {
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    if this.loaded_video_generation() != Some(generation)
-                        || this.settings().open_window_size != OpenWindowSize::Fullscreen
-                        || this.app.preset_owns_window_size()
-                        || this.app.active_custom_workbench().is_some()
-                        || window.is_fullscreen()
-                        || this.chrome.geometry.is_pending_startup_fullscreen()
-                    {
-                        return;
-                    }
-                    this.overlays.close_menus();
-                    if this.chrome.geometry.prepare_manual_fullscreen_toggle(false) {
-                        this.record_windowed_display(window, cx);
-                        platform::sync_window_aspect_lock(window, None);
-                    }
-                    platform::toggle_fullscreen(window, this.always_on_top_target());
-                });
-            });
-        })
-        .detach();
+        self.on_player_window(None, cx, move |this, window, cx| {
+            if this.loaded_video_generation() != Some(generation)
+                || this.settings().open_window_size != OpenWindowSize::Fullscreen
+                || this.app.preset_owns_window_size()
+                || this.app.active_custom_workbench().is_some()
+                || window.is_fullscreen()
+                || this.chrome.geometry.is_pending_startup_fullscreen()
+            {
+                return;
+            }
+            this.overlays.close_menus();
+            if this.chrome.geometry.prepare_manual_fullscreen_toggle(false) {
+                this.record_windowed_display(window, cx);
+                platform::sync_window_aspect_lock(window, None);
+            }
+            platform::toggle_fullscreen(window, this.always_on_top_target());
+        });
     }
 
     /// Retries Fit-to-Video after native live resize ends. On both platforms the
@@ -1756,18 +1733,11 @@ impl WindowShell {
         if self.chrome.geometry.has_resize_settle_task() {
             return;
         }
-        let window_handle = self.window_handle;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(32))
-                .await;
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.chrome.geometry.clear_resize_settle_task();
-                    this.sync_window_fit(window, cx);
-                });
+        let task =
+            self.spawn_timer_on_player_window(Duration::from_millis(32), cx, |this, window, cx| {
+                this.chrome.geometry.clear_resize_settle_task();
+                this.sync_window_fit(window, cx);
             });
-        });
         self.chrome.geometry.set_resize_settle_task(task);
     }
 
@@ -1801,54 +1771,50 @@ impl WindowShell {
             self.chrome.geometry.clear_settle_task();
             return;
         }
-        let window_handle = self.window_handle;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(140))
-                .await;
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.chrome.geometry.clear_settle_task();
-                    if !is_normal_window(window) || this.panels.drag.is_some() {
-                        return;
-                    }
-                    let Some(video) = this.active_aspect_settle_size() else {
-                        return;
-                    };
-                    let (cw, ch) = this.fit_chrome_insets(window, cx);
-                    if cw <= 0.5 && ch <= 0.5 {
-                        return;
-                    }
-                    let current = bounds_to_window_rect(window.bounds());
-                    if !rect_has_positive_geometry(current) {
-                        return;
-                    }
-                    let raw = active_display_work_bounds(window, cx);
-                    let work = this
-                        .chrome
-                        .geometry
-                        .effective_windowed_display(raw, false, Instant::now())
-                        .usable_work_rect();
-                    let cur_vw = (current.w - cw).max(1.0);
-                    let cur_vh_actual = (current.h - ch).max(1.0);
-                    if aspect_within_deadband((cur_vw, cur_vh_actual), video, FIT_ASPECT_DEADBAND) {
-                        return;
-                    }
-                    let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
-                    let target = compute_fitted_window_rect(
-                        video,
-                        Some((cur_vw, cur_vh)),
-                        (cw, ch),
-                        work,
-                        MIN_WINDOW_SIZE,
-                        WindowFitAnchor::KeepCenter(current),
-                    );
-                    if !rect_approx_eq_within(current, target, 1.0) {
-                        this.schedule_set_window_bounds(window, target, cx);
-                    }
-                });
-            });
-        });
+        let task = self.spawn_timer_on_player_window(
+            Duration::from_millis(140),
+            cx,
+            |this, window, cx| {
+                this.chrome.geometry.clear_settle_task();
+                if !is_normal_window(window) || this.panels.drag.is_some() {
+                    return;
+                }
+                let Some(video) = this.active_aspect_settle_size() else {
+                    return;
+                };
+                let (cw, ch) = this.fit_chrome_insets(window, cx);
+                if cw <= 0.5 && ch <= 0.5 {
+                    return;
+                }
+                let current = bounds_to_window_rect(window.bounds());
+                if !rect_has_positive_geometry(current) {
+                    return;
+                }
+                let raw = active_display_work_bounds(window, cx);
+                let work = this
+                    .chrome
+                    .geometry
+                    .effective_windowed_display(raw, false, Instant::now())
+                    .usable_work_rect();
+                let cur_vw = (current.w - cw).max(1.0);
+                let cur_vh_actual = (current.h - ch).max(1.0);
+                if aspect_within_deadband((cur_vw, cur_vh_actual), video, FIT_ASPECT_DEADBAND) {
+                    return;
+                }
+                let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
+                let target = compute_fitted_window_rect(
+                    video,
+                    Some((cur_vw, cur_vh)),
+                    (cw, ch),
+                    work,
+                    MIN_WINDOW_SIZE,
+                    WindowFitAnchor::KeepCenter(current),
+                );
+                if !rect_approx_eq_within(current, target, 1.0) {
+                    this.schedule_set_window_bounds(window, target, cx);
+                }
+            },
+        );
         self.chrome.geometry.set_settle_task(task);
     }
 
@@ -2114,15 +2080,9 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn schedule_reconcile_dock_hover(&self, cx: &mut Context<Self>) {
-        let window_handle = self.window_handle;
-        cx.spawn(async move |this, cx| {
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.reconcile_dock_hover(window, cx);
-                });
-            });
-        })
-        .detach();
+        self.defer_on_player_window(cx, |this, window, cx| {
+            this.reconcile_dock_hover(window, cx);
+        });
     }
 
     /// Immediately restores OS and UI cursor visibility without re-arming cursor auto-hide.

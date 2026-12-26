@@ -516,17 +516,13 @@ impl WindowShell {
     }
 
     fn schedule_edge_hover_dwell(&mut self, seq: u64, cx: &mut Context<Self>) {
-        let window_handle = self.window_handle;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(WINDOWED_EDGE_HOVER_DWELL)
-                .await;
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.complete_edge_hover_dwell(seq, window, cx);
-                });
-            });
-        });
+        let task = self.spawn_timer_on_player_window(
+            WINDOWED_EDGE_HOVER_DWELL,
+            cx,
+            move |this, window, cx| {
+                this.complete_edge_hover_dwell(seq, window, cx);
+            },
+        );
         self.chrome.edge_hover_dwell_task = Some(task);
     }
 

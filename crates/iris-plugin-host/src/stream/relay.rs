@@ -400,6 +400,12 @@ fn serve(
                     .ok_or(ErrorCode::RangeInvalid)?;
                 range.total = Some(total);
                 range.len = Some(stream.first.len() as u64);
+            } else if range.partial && range.offset == 0 {
+                // Upstream ignored Range and returned an unsized 200 OK stream
+                // larger than the bounded pre-read; serve chunked 200 OK so an
+                // upstream EOF < requested N never aborts with Content-Length mismatch.
+                range.partial = false;
+                range.len = None;
             }
         }
         if (range.partial && range.len == Some(0))

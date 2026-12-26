@@ -838,19 +838,20 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                 || (!matches!(job, WorkerJob::Hover { .. }) && st.pending_first_frame.is_some())
         };
         let frame = match &job {
-            WorkerJob::Hover { path, bucket_sec } => decode_hover_frame(
+            WorkerJob::Hover { path, bucket_sec } => decode_frame_at(
                 mpv_ref,
                 &mut loaded_path,
                 path,
-                f64::from(*bucket_sec),
+                Some(f64::from(*bucket_sec)),
                 &mut next_seek_id,
                 &shared.cancel,
                 &is_superseded,
             ),
-            WorkerJob::FirstFrame { path } => decode_first_frame(
+            WorkerJob::FirstFrame { path } => decode_frame_at(
                 mpv_ref,
                 &mut loaded_path,
                 path,
+                None,
                 &mut next_seek_id,
                 &shared.cancel,
                 &is_superseded,
@@ -1016,62 +1017,34 @@ fn capture_frame(
     }
 }
 
-fn decode_hover_frame(
+fn decode_frame_at(
     mpv: &Mpv,
     loaded_path: &mut Option<PathBuf>,
     path: &Path,
-    sec: f64,
+    start_sec: Option<f64>,
     next_seek_id: &mut u64,
     cancel: &CancelToken,
     is_superseded: &dyn Fn() -> bool,
 ) -> Option<PreviewFrame> {
-    if loaded_path.as_deref() == Some(path) {
-        if !seek_and_wait(mpv, sec, next_seek_id, cancel, is_superseded) {
-            *loaded_path = None;
-            if cancel.is_cancelled() || is_superseded() {
-                return None;
-            }
-            if !load_file_paused(mpv, path, Some(sec), cancel, is_superseded) {
-                return None;
-            }
-            *loaded_path = Some(path.to_path_buf());
-        }
-    } else {
-        *loaded_path = None;
-        if !load_file_paused(mpv, path, Some(sec), cancel, is_superseded) {
-            return None;
-        }
-        *loaded_path = Some(path.to_path_buf());
+    if loaded_path.as_deref() == Some(path)
+        && seek_and_wait(
+            mpv,
+            start_sec.unwrap_or(0.0),
+            next_seek_id,
+            cancel,
+            is_superseded,
+        )
+    {
+        return capture_frame(mpv, loaded_path, cancel, is_superseded, CAPTURE_TIMEOUT);
     }
-    capture_frame(mpv, loaded_path, cancel, is_superseded, CAPTURE_TIMEOUT)
-}
-
-fn decode_first_frame(
-    mpv: &Mpv,
-    loaded_path: &mut Option<PathBuf>,
-    path: &Path,
-    next_seek_id: &mut u64,
-    cancel: &CancelToken,
-    is_superseded: &dyn Fn() -> bool,
-) -> Option<PreviewFrame> {
-    if loaded_path.as_deref() == Some(path) {
-        if !seek_and_wait(mpv, 0.0, next_seek_id, cancel, is_superseded) {
-            *loaded_path = None;
-            if cancel.is_cancelled() || is_superseded() {
-                return None;
-            }
-            if !load_file_paused(mpv, path, None, cancel, is_superseded) {
-                return None;
-            }
-            *loaded_path = Some(path.to_path_buf());
-        }
-    } else {
-        *loaded_path = None;
-        if !load_file_paused(mpv, path, None, cancel, is_superseded) {
-            return None;
-        }
-        *loaded_path = Some(path.to_path_buf());
+    *loaded_path = None;
+    if cancel.is_cancelled() || is_superseded() {
+        return None;
     }
+    if !load_file_paused(mpv, path, start_sec, cancel, is_superseded) {
+        return None;
+    }
+    *loaded_path = Some(path.to_path_buf());
     capture_frame(mpv, loaded_path, cancel, is_superseded, CAPTURE_TIMEOUT)
 }
 

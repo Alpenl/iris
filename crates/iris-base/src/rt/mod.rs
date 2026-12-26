@@ -26,11 +26,7 @@ pub mod budget {
     pub const CONTROL_PIPE_THREADS: usize = 1;
     pub const SINGLE_INSTANCE_THREADS: usize = 1;
     pub const APP_UPDATER_THREADS: usize = 1;
-    pub const PLUGIN_UPDATER_THREADS_PER_HANDLE: usize = 1;
-    pub const VIDEO_SURFACE_THREADS_PER_VIEWPORT: usize = 1;
-    pub const MPV_EVENT_PUMP_THREADS_PER_SESSION: usize = 1;
     pub const HLS_PROBE_WORKERS_GLOBAL: usize = 16;
-    pub const VIDEO_PREVIEW_WORKER_THREADS_PER_SERVICE: usize = 1;
 
     pub const MEDIA_RELAY_LISTENERS_GLOBAL: usize = 8;
     pub const MEDIA_RELAY_REAPERS_GLOBAL: usize = 8;
@@ -39,10 +35,6 @@ pub mod budget {
 
     pub const SYSTEM_DNS_ACTIVE_LOOKUPS: usize = 16;
     pub const SYSTEM_DNS_WORKERS_GLOBAL: usize = 64;
-
-    pub const WASM_EPOCH_THREADS_PER_ENGINE: usize = 1;
-    pub const ARTIFACT_CLEANUP_THREADS_PER_HOST: usize = 1;
-    pub const PLUGIN_COORDINATOR_THREADS_PER_HUB: usize = 1;
 
     pub const PLUGIN_CONTROL_STORES_PER_PLUGIN: u64 = 1;
     pub const PLUGIN_CONTROL_STORES_GLOBAL: u64 = 64;
@@ -95,7 +87,7 @@ impl Deadline {
     }
 
     pub fn after(duration: Duration) -> Self {
-        Self(Instant::now() + duration)
+        Self(saturating_instant_add(Instant::now(), duration))
     }
 
     pub fn from_optional(instant: Option<Instant>) -> Option<Self> {
@@ -128,6 +120,23 @@ impl Deadline {
     pub fn remaining_capped(self, cap: Duration) -> std::result::Result<Duration, WaitError> {
         self.remaining().map(|d| d.min(cap))
     }
+}
+
+fn saturating_instant_add(now: Instant, duration: Duration) -> Instant {
+    if let Some(target) = now.checked_add(duration) {
+        return target;
+    }
+    let mut lo = 0u64;
+    let mut hi = u64::MAX;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if now.checked_add(Duration::from_secs(mid)).is_some() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    now.checked_add(Duration::from_secs(lo)).unwrap_or(now)
 }
 
 /// Hierarchical, lock-free-polled cancellation token that interrupts blocked
@@ -356,7 +365,7 @@ impl CancelToken {
                 return Ok(());
             };
             let (guard, _) = cv
-                .wait_timeout(cancelled, remaining)
+                .wait_timeout(cancelled, remaining.min(Duration::from_secs(3600)))
                 .unwrap_or_else(PoisonError::into_inner);
             cancelled = guard;
         }
@@ -511,31 +520,6 @@ pub enum ThreadRole {
 impl ThreadRole {
     pub const COUNT: usize = 22;
 
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::ControlPipe,
-        Self::SingleInstanceIpc,
-        Self::VideoSurface,
-        Self::MpvEventPump,
-        Self::MediaRelayListener,
-        Self::MediaRelayReaper,
-        Self::MediaRelayWorker,
-        Self::SystemDnsWorker,
-        Self::WasmEpochTimer,
-        Self::ArtifactCleanup,
-        Self::PluginCoordinator,
-        Self::PluginStoreActor,
-        Self::PluginPoolWorker,
-        Self::PluginAuthCallback,
-        Self::PluginOriginDns,
-        Self::PluginSocketPump,
-        Self::PluginRelayListener,
-        Self::PluginRelayWorker,
-        Self::AppUpdater,
-        Self::PluginUpdater,
-        Self::HlsProbeWorker,
-        Self::VideoPreviewWorker,
-    ];
-
     /// Canonical OS thread name (or prefix for suffixed actor/pool roles).
     pub const fn base_name(self) -> &'static str {
         match self {
@@ -573,13 +557,13 @@ impl ThreadRole {
             Self::SingleInstanceIpc => Some(budget::SINGLE_INSTANCE_THREADS),
             Self::AppUpdater => Some(budget::APP_UPDATER_THREADS),
             Self::HlsProbeWorker => Some(budget::HLS_PROBE_WORKERS_GLOBAL),
+            Self::SystemDnsWorker => Some(budget::SYSTEM_DNS_WORKERS_GLOBAL),
             Self::VideoSurface
             | Self::MpvEventPump
             | Self::VideoPreviewWorker
             | Self::MediaRelayListener
             | Self::MediaRelayReaper
             | Self::MediaRelayWorker
-            | Self::SystemDnsWorker
             | Self::WasmEpochTimer
             | Self::ArtifactCleanup
             | Self::PluginCoordinator
@@ -875,5 +859,19 @@ mod tests {
         canceller.join().unwrap();
         assert_eq!(err, RetryError::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn deadline_after_saturates_cleanly_on_duration_max_without_panicking() {
+        let far = Deadline::after(Duration::MAX);
+        assert!(!far.is_expired());
+        let rem = far
+            .remaining()
+            .expect("saturated deadline must lie in the future");
+        assert!(rem >= Duration::from_secs(86_400 * 365));
+        assert_eq!(
+            far.remaining_capped(Duration::from_secs(10)).unwrap(),
+            Duration::from_secs(10)
+        );
     }
 }

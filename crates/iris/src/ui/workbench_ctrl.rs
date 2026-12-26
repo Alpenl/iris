@@ -73,6 +73,39 @@ const fn should_reassert_player_topmost_last(pinned: bool, player_active: bool) 
     pinned && player_active
 }
 
+type DeferredAppOps = Vec<Box<dyn FnOnce(&mut gpui::App)>>;
+
+fn apply_companion_topmost<V: gpui::Render>(
+    handles: impl IntoIterator<Item = gpui::WindowHandle<V>>,
+    pinned: bool,
+    player_active: bool,
+    mut apply: impl FnMut(&mut V, &Window, bool) + Copy + 'static,
+    deferred: &mut DeferredAppOps,
+    cx: &mut gpui::App,
+) {
+    let mut last = None;
+    for h in handles {
+        let defer_last = h
+            .update(cx, |view, window, _| {
+                let (first, defer) =
+                    plan_companion_always_on_top_order(window.is_window_active(), player_active);
+                if first {
+                    apply(view, window, pinned);
+                }
+                defer
+            })
+            .unwrap_or(false);
+        if defer_last {
+            last = Some(h);
+        }
+    }
+    if let Some(h) = last {
+        deferred.push(Box::new(move |cx| {
+            let _ = h.update(cx, |view, window, _| apply(view, window, pinned));
+        }));
+    }
+}
+
 fn reconcile_sidebar_visibility_state(
     visible: bool,
     sidebar_kb_active: &mut bool,
@@ -233,10 +266,10 @@ impl WindowShell {
             self.reveal_dock(cx);
         }
         self.reconcile_app_menu();
-        if platform::IS_MACOS
-            && let Some(w) = window.as_deref()
-        {
-            self.sync_macos_traffic_lights(w, cx);
+        if platform::IS_MACOS {
+            self.on_player_window(window.as_deref_mut(), cx, |this, w, cx| {
+                this.sync_macos_traffic_lights(w, cx);
+            });
         }
         if self.titlebar_hover_poll_active() {
             self.arm_chrome_hide(cx);
@@ -338,74 +371,33 @@ impl WindowShell {
         }
         let player_handle = self.window_handle;
         cx.defer(move |cx| {
-            let mut active_settings = None;
-            if let Some(h) = settings {
-                let defer_last = h
-                    .update(cx, |view, window, _| {
-                        let (first, defer) = plan_companion_always_on_top_order(
-                            window.is_window_active(),
-                            player_active,
-                        );
-                        if first {
-                            view.apply_always_on_top(window, pinned, true);
-                        }
-                        defer
-                    })
-                    .unwrap_or(false);
-                if defer_last {
-                    active_settings = Some(h);
-                }
-            }
-            let mut active_panel = None;
-            for h in panels {
-                let defer_last = h
-                    .update(cx, |view, window, _| {
-                        let (first, defer) = plan_companion_always_on_top_order(
-                            window.is_window_active(),
-                            player_active,
-                        );
-                        if first {
-                            view.apply_always_on_top(window, pinned, true);
-                        }
-                        defer
-                    })
-                    .unwrap_or(false);
-                if defer_last {
-                    active_panel = Some(h);
-                }
-            }
-            let mut active_aux = None;
-            for h in auxiliaries {
-                let defer_last = h
-                    .update(cx, |view, window, _| {
-                        let (first, defer) = plan_companion_always_on_top_order(
-                            window.is_window_active(),
-                            player_active,
-                        );
-                        if first {
-                            view.apply_always_on_top(window, pinned, true);
-                        }
-                        defer
-                    })
-                    .unwrap_or(false);
-                if defer_last {
-                    active_aux = Some(h);
-                }
-            }
-            if let Some(h) = active_settings {
-                let _ = h.update(cx, |view, window, _| {
-                    view.apply_always_on_top(window, pinned, true);
-                });
-            }
-            if let Some(h) = active_panel {
-                let _ = h.update(cx, |view, window, _| {
-                    view.apply_always_on_top(window, pinned, true);
-                });
-            }
-            if let Some(h) = active_aux {
-                let _ = h.update(cx, |view, window, _| {
-                    view.apply_always_on_top(window, pinned, true);
-                });
+            let mut deferred = Vec::new();
+            apply_companion_topmost(
+                settings,
+                pinned,
+                player_active,
+                |v, w, p| v.apply_always_on_top(w, p, true),
+                &mut deferred,
+                cx,
+            );
+            apply_companion_topmost(
+                panels,
+                pinned,
+                player_active,
+                |v, w, p| v.apply_always_on_top(w, p, true),
+                &mut deferred,
+                cx,
+            );
+            apply_companion_topmost(
+                auxiliaries,
+                pinned,
+                player_active,
+                |v, w, p| v.apply_always_on_top(w, p, true),
+                &mut deferred,
+                cx,
+            );
+            for run in deferred {
+                run(cx);
             }
             if should_reassert_player_topmost_last(pinned, player_active) {
                 let _ = player_handle.update(cx, |_, window, _| {
@@ -424,8 +416,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         // Settings and detached panels edit the owning player's native shell.
-        let mut window =
-            window.filter(|w| w.window_handle().window_id() == self.window_handle.window_id());
+        let mut window = window.filter(|w| self.is_player_window(w));
         if changes.keymap_changed {
             rebind_keys(cx, self.keymap());
         }
@@ -439,19 +430,9 @@ impl WindowShell {
             platform::mark_app_menus_dirty();
         }
         if changes.always_on_top_changed.is_some() {
-            if let Some(w) = window.as_deref() {
-                self.sync_native_always_on_top(w, cx);
-            } else {
-                let window_handle = self.window_handle;
-                cx.spawn(async move |this, cx| {
-                    let _ = window_handle.update(cx, |_, window, app| {
-                        let _ = this.update(app, |this, cx| {
-                            this.sync_native_always_on_top(window, cx);
-                        });
-                    });
-                })
-                .detach();
-            }
+            self.on_player_window(window.as_deref_mut(), cx, |this, w, cx| {
+                this.sync_native_always_on_top(w, cx);
+            });
         }
         self.apply_shell_changes(&changes, window.as_deref_mut(), cx);
         self.sync_timeline_curve(cx);
@@ -823,13 +804,15 @@ impl WindowShell {
 
         self.refresh_cached_shell_config();
         self.reconcile_app_menu();
-        if platform::IS_MACOS
-            && let Some(w) = window.as_deref()
-        {
-            self.sync_macos_traffic_lights(w, cx);
-        }
-        if let Some((w, h)) = restore_size {
-            self.restore_normal_window_size((w as f32, h as f32), window, cx);
+        if platform::IS_MACOS || restore_size.is_some() {
+            self.on_player_window(window, cx, move |this, player_win, cx| {
+                if platform::IS_MACOS {
+                    this.sync_macos_traffic_lights(player_win, cx);
+                }
+                if let Some((w, h)) = restore_size {
+                    this.restore_normal_window_size((w as f32, h as f32), Some(player_win), cx);
+                }
+            });
         }
         self.sync_view_timer(cx);
         self.sync_viewport_effects(cx);
@@ -1115,7 +1098,7 @@ impl WindowShell {
         id: &str,
         confirmed: bool,
         is_reapply: bool,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let win_size = self.current_window_size_for_preset(window.as_deref());
@@ -1138,11 +1121,16 @@ impl WindowShell {
                         preset_id,
                         affected_plugins,
                     });
-                if let Some(w) = window.as_deref_mut() {
-                    self.reconcile_input_focus(w, cx);
-                } else {
-                    self.chrome.pending_focus_reconcile = true;
-                }
+                let from_companion = window.as_deref().is_some_and(|w| !self.is_player_window(w));
+                let settings_handle = self.settings_window;
+                self.on_player_window(window, cx, move |this, player_win, cx| {
+                    if from_companion
+                        || (settings_handle.is_some() && cx.active_window() == settings_handle)
+                    {
+                        player_win.activate_window();
+                    }
+                    this.reconcile_input_focus(player_win, cx);
+                });
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -1213,6 +1201,15 @@ impl WindowShell {
         self.activate_preset_inner(&active_id, false, true, window, cx);
     }
 
+    pub(in crate::ui) fn preset_save_error_message(&self) -> &'static str {
+        let loc = self.ui_locale();
+        if self.app.workbench().is_presets_write_blocked() {
+            p_str::write_blocked_error(loc)
+        } else {
+            p_str::save_preset_failed_error(loc)
+        }
+    }
+
     pub(in crate::ui) fn update_preset_from_current(
         &mut self,
         id: &str,
@@ -1241,12 +1238,7 @@ impl WindowShell {
             }
             Ok(None) => {}
             Err(_) => {
-                let msg = if self.app.workbench().is_presets_write_blocked() {
-                    p_str::write_blocked_error(loc)
-                } else {
-                    p_str::save_preset_failed_error(loc)
-                };
-                self.show_error_toast(msg, cx);
+                self.show_error_toast(self.preset_save_error_message(), cx);
             }
         }
     }
@@ -1277,12 +1269,7 @@ impl WindowShell {
                 );
             }
             Err(_) => {
-                let msg = if self.app.workbench().is_presets_write_blocked() {
-                    p_str::write_blocked_error(loc)
-                } else {
-                    p_str::save_preset_failed_error(loc)
-                };
-                self.show_error_toast(msg, cx);
+                self.show_error_toast(self.preset_save_error_message(), cx);
             }
         }
     }
@@ -1311,12 +1298,7 @@ impl WindowShell {
             }
             Ok(None) => {}
             Err(_) => {
-                let msg = if self.app.workbench().is_presets_write_blocked() {
-                    p_str::write_blocked_error(loc)
-                } else {
-                    p_str::save_preset_failed_error(loc)
-                };
-                self.show_error_toast(msg, cx);
+                self.show_error_toast(self.preset_save_error_message(), cx);
             }
         }
     }

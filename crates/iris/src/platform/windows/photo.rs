@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use image::ImageFormat;
@@ -18,14 +17,12 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICColorContextExifColorSpace, WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{Interface, PCWSTR};
 
-use super::ComScope;
+use super::{ComScope, encode_wide_path};
 use crate::platform::photo::Charge;
-use crate::platform::{ComInitAction, classify_com_init_hr, valid_thumbnail_source};
+use crate::platform::valid_thumbnail_source;
 
 const MAX_BYTES: u32 = 200 << 20;
 const MAX_PHOTO_DIM: u32 = u16::MAX as u32;
@@ -65,23 +62,31 @@ fn scaled_size((w, h): (u32, u32), max_edge: u32) -> Option<(u32, u32)> {
     (size.0.checked_mul(size.1)?.checked_mul(4)? <= MAX_BYTES).then_some(size)
 }
 
+#[derive(Clone, Copy)]
+enum PhotoInput<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8]),
+}
+
 /// WIC's PNG decoder can expose an APNG as just its first frame. Check the container
 /// before entering WIC, with the same bounded header reader used by the image crate.
-fn still_format_bytes(bytes: &[u8]) -> Option<ImageFormat> {
-    if bytes.len() < 12 || bytes.len() > 256 << 20 {
+fn still_format_reader<R: std::io::BufRead + Seek>(mut reader: R, len: u64) -> Option<ImageFormat> {
+    if !(12..=256 << 20).contains(&len) {
         return None;
     }
-    match image::guess_format(&bytes[..12]).ok()? {
+    let mut signature = [0; 12];
+    reader.read_exact(&mut signature).ok()?;
+    match image::guess_format(&signature).ok()? {
         format @ (ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Tiff) => {
             Some(format)
         }
         ImageFormat::Png => {
+            reader.rewind().ok()?;
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(8 << 20);
             limits.max_image_width = Some(MAX_PHOTO_DIM);
             limits.max_image_height = Some(MAX_PHOTO_DIM);
-            let png =
-                image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits).ok()?;
+            let png = image::codecs::png::PngDecoder::with_limits(reader, limits).ok()?;
             if png.is_apng().ok()?
                 || png
                     .gamma_value()
@@ -96,37 +101,17 @@ fn still_format_bytes(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
-fn still_format(path: &Path) -> Option<ImageFormat> {
-    let mut file = File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > 256 << 20 {
-        return None;
-    }
-    let mut signature = [0; 12];
-    file.read_exact(&mut signature).ok()?;
-    match image::guess_format(&signature).ok()? {
-        format @ (ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Tiff) => {
-            Some(format)
+fn still_format(input: PhotoInput<'_>) -> Option<ImageFormat> {
+    match input {
+        PhotoInput::Bytes(bytes) => {
+            still_format_reader(Cursor::new(bytes), u64::try_from(bytes.len()).ok()?)
         }
-        ImageFormat::Png => {
-            file.rewind().ok()?;
-            let mut limits = image::Limits::default();
-            limits.max_alloc = Some(8 << 20);
-            limits.max_image_width = Some(MAX_PHOTO_DIM);
-            limits.max_image_height = Some(MAX_PHOTO_DIM);
-            let png =
-                image::codecs::png::PngDecoder::with_limits(BufReader::new(file), limits).ok()?;
-            if png.is_apng().ok()?
-                || png
-                    .gamma_value()
-                    .ok()?
-                    .is_some_and(|gamma| (gamma - 0.45455).abs() > 1e-4)
-            {
-                return None;
-            }
-            Some(ImageFormat::Png)
+        PhotoInput::File(path) => {
+            let file = File::open(path).ok()?;
+            let meta = file.metadata().ok()?;
+            meta.is_file()
+                .then(|| still_format_reader(BufReader::new(file), meta.len()))?
         }
-        _ => None,
     }
 }
 
@@ -285,49 +270,44 @@ unsafe fn decoder_source(
     }
 }
 
-fn file_source(
+fn wic_source(
     factory: &IWICImagingFactory,
-    path: &Path,
+    input: PhotoInput<'_>,
     container: windows::core::GUID,
     original: (u32, u32),
     tagged: bool,
 ) -> Option<IWICBitmapSource> {
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
-        return None;
-    }
-    wide.push(0);
-    // SAFETY: The filename stays alive and NUL-terminated. All interfaces
-    // stay on this thread within the caller's COM scope.
-    unsafe {
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .ok()?;
-        decoder_source(factory, &decoder, container, original, tagged)
-    }
-}
-
-fn stream_source(
-    factory: &IWICImagingFactory,
-    bytes: &[u8],
-    container: windows::core::GUID,
-    original: (u32, u32),
-    tagged: bool,
-) -> Option<IWICBitmapSource> {
-    // SAFETY: `bytes` outlives the WIC stream and decoder created within this function.
-    // All COM interfaces drop before `decode_photo_bytes` returns.
-    unsafe {
-        let stream = factory.CreateStream().ok()?;
-        stream.InitializeFromMemory(bytes).ok()?;
-        let decoder = factory
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-            .ok()?;
-        decoder_source(factory, &decoder, container, original, tagged)
+    match input {
+        PhotoInput::File(path) => {
+            let wide = encode_wide_path(path)?;
+            // SAFETY: `wide` stays alive and NUL-terminated; all COM interfaces stay on this thread.
+            unsafe {
+                let decoder = factory
+                    .CreateDecoderFromFilename(
+                        PCWSTR(wide.as_ptr()),
+                        None,
+                        GENERIC_READ,
+                        WICDecodeMetadataCacheOnDemand,
+                    )
+                    .ok()?;
+                decoder_source(factory, &decoder, container, original, tagged)
+            }
+        }
+        PhotoInput::Bytes(bytes) => {
+            // SAFETY: `bytes` outlives the WIC stream and decoder created within this scope.
+            unsafe {
+                let stream = factory.CreateStream().ok()?;
+                stream.InitializeFromMemory(bytes).ok()?;
+                let decoder = factory
+                    .CreateDecoderFromStream(
+                        &stream,
+                        std::ptr::null(),
+                        WICDecodeMetadataCacheOnDemand,
+                    )
+                    .ok()?;
+                decoder_source(factory, &decoder, container, original, tagged)
+            }
+        }
     }
 }
 
@@ -352,83 +332,77 @@ fn premultiplied(
     }
 }
 
+fn bmp_bgra_bitmap(
+    factory: &IWICImagingFactory,
+    (w, h): (u32, u32),
+    pitch: u32,
+    pixels: &[u8],
+) -> Option<IWICBitmapSource> {
+    let format = if pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
+        GUID_WICPixelFormat32bppBGRA
+    } else {
+        GUID_WICPixelFormat32bppBGR
+    };
+    // SAFETY: Caller verified `pitch * h == pixels.len()`. WIC copies `pixels` immediately.
+    let source = unsafe {
+        factory
+            .CreateBitmapFromMemory(w, h, &format, pitch, pixels)
+            .ok()?
+    };
+    premultiplied(factory, &source)
+}
+
 /// WIC's BMP decoder discards BI_RGB's fourth byte. Supply straight BGRA
 /// directly, preserving mpv's convention that an entirely zero plane is
 /// unused. Convert before scaling so transparent colours cannot bleed.
 fn bmp_source(
     factory: &IWICImagingFactory,
-    path: &Path,
+    input: PhotoInput<'_>,
     (w, h): (u32, u32),
     offset: u32,
     output_bytes: u32,
 ) -> Option<(IWICBitmapSource, Charge<'static>)> {
     let pitch = w.checked_mul(4)?;
     let total = pitch.checked_mul(h)?;
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len > 256 << 20 || u64::from(offset) + u64::from(total) > len {
-        return None;
+    match input {
+        PhotoInput::File(path) => {
+            let mut file = File::open(path).ok()?;
+            let len = file.metadata().ok()?.len();
+            if len > 256 << 20 || u64::from(offset) + u64::from(total) > len {
+                return None;
+            }
+            file.seek(SeekFrom::Start(offset.into())).ok()?;
+            let bitmap = Charge::workspace(total.into())?;
+            let extra = total.checked_sub(output_bytes)?;
+            let _scratch = if extra > 0 {
+                Some(Charge::workspace(extra.into())?)
+            } else {
+                None
+            };
+            let mut pixels = Vec::new();
+            pixels.try_reserve_exact(total as usize).ok()?;
+            file.take(total.into()).read_to_end(&mut pixels).ok()?;
+            if pixels.len() != total as usize {
+                return None;
+            }
+            Some((bmp_bgra_bitmap(factory, (w, h), pitch, &pixels)?, bitmap))
+        }
+        PhotoInput::Bytes(bytes) => {
+            let start = usize::try_from(offset).ok()?;
+            let end = start.checked_add(usize::try_from(total).ok()?)?;
+            let pixels = bytes.get(start..end)?;
+            let bitmap = Charge::workspace(total.into())?;
+            Some((bmp_bgra_bitmap(factory, (w, h), pitch, pixels)?, bitmap))
+        }
     }
-    file.seek(SeekFrom::Start(offset.into())).ok()?;
-    // WIC copies the bytes. The input is dropped before allocating the
-    // output, so only charge the excess over the reserved output buffer.
-    let bitmap = Charge::workspace(total.into())?;
-    let extra = total.checked_sub(output_bytes)?;
-    let _scratch = if extra > 0 {
-        Some(Charge::workspace(extra.into())?)
-    } else {
-        None
-    };
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(total as usize).ok()?;
-    file.take(total.into()).read_to_end(&mut pixels).ok()?;
-    if pixels.len() != total as usize {
-        return None;
-    }
-    let format = if pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
-        GUID_WICPixelFormat32bppBGRA
-    } else {
-        GUID_WICPixelFormat32bppBGR
-    };
-    // SAFETY: The checked pitch and height cover exactly the owned buffer.
-    let source = unsafe {
-        factory
-            .CreateBitmapFromMemory(w, h, &format, pitch, &pixels)
-            .ok()?
-    };
-    Some((premultiplied(factory, &source)?, bitmap))
 }
 
-fn bmp_source_bytes(
-    factory: &IWICImagingFactory,
-    bytes: &[u8],
-    (w, h): (u32, u32),
-    offset: u32,
-) -> Option<(IWICBitmapSource, Charge<'static>)> {
-    let pitch = w.checked_mul(4)?;
-    let total = pitch.checked_mul(h)?;
-    let start = usize::try_from(offset).ok()?;
-    let end = start.checked_add(usize::try_from(total).ok()?)?;
-    let pixels = bytes.get(start..end)?;
-    let bitmap = Charge::workspace(total.into())?;
-    let format = if pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
-        GUID_WICPixelFormat32bppBGRA
-    } else {
-        GUID_WICPixelFormat32bppBGR
+fn decode_photo_input(input: PhotoInput<'_>, max_edge: u32) -> Option<PhotoPixels> {
+    let format = still_format(input)?;
+    let header = match input {
+        PhotoInput::File(path) => iris_core::photo::probe(path),
+        PhotoInput::Bytes(bytes) => iris_core::photo::probe_bytes(bytes, None),
     };
-    // SAFETY: The checked pitch and height cover exactly the slice `pixels`.
-    let source = unsafe {
-        factory
-            .CreateBitmapFromMemory(w, h, &format, pitch, pixels)
-            .ok()?
-    };
-    Some((premultiplied(factory, &source)?, bitmap))
-}
-
-/// Decodes bounded in-memory image bytes via WIC or libwebp with zero temporary files.
-pub(crate) fn decode_photo_bytes(bytes: &[u8], max_edge: u32) -> Option<PhotoPixels> {
-    let format = still_format_bytes(bytes)?;
-    let header = iris_core::photo::probe_bytes(bytes, None);
     let original = header.size?;
     let (w, h) = scaled_size(original, max_edge)?;
     let mut exif = header.normalized_orientation();
@@ -442,7 +416,10 @@ pub(crate) fn decode_photo_bytes(bytes: &[u8], max_edge: u32) -> Option<PhotoPix
         ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
         ImageFormat::Png => GUID_ContainerFormatPng,
         ImageFormat::WebP if header.colour.is_none() => {
-            let bgra = webp_pixels_bytes(bytes, original, (w, h))?;
+            let bgra = match input {
+                PhotoInput::File(path) => webp_pixels(path, original, (w, h))?,
+                PhotoInput::Bytes(bytes) => webp_pixels_bytes(bytes, original, (w, h))?,
+            };
             return Some(PhotoPixels {
                 source: exif.transformed_dimensions(original.0, original.1),
                 size: exif.transformed_dimensions(w, h),
@@ -453,14 +430,8 @@ pub(crate) fn decode_photo_bytes(bytes: &[u8], max_edge: u32) -> Option<PhotoPix
         }
         _ => return None,
     };
-    // SAFETY: Balance only successful initializations. All interfaces drop before the scope.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let _scope = ComScope(match classify_com_init_hr(hr.0) {
-        ComInitAction::ProceedAndUninit => true,
-        ComInitAction::ProceedWithoutUninit => false,
-        ComInitAction::Abort => return None,
-    });
-    // SAFETY: All interfaces belong to this COM scope and drop before `bytes` ends.
+    let _scope = ComScope::enter()?;
+    // SAFETY: All COM interfaces belong to `_scope` and drop before `_scope` and `input`.
     unsafe {
         let _bitmap;
         let factory: IWICImagingFactory =
@@ -468,16 +439,17 @@ pub(crate) fn decode_photo_bytes(bytes: &[u8], max_edge: u32) -> Option<PhotoPix
         let pitch = w.checked_mul(4)?;
         let total = pitch.checked_mul(h)?;
         let mut source = if let Some(BmpLayout::Bgra { offset, bottom_up }) = header.bmp {
-            let (source, charge) = bmp_source_bytes(&factory, bytes, original, offset)?;
+            let (source, charge) = bmp_source(&factory, input, original, offset, total)?;
             _bitmap = charge;
             if bottom_up {
+                // Fold scanline order into the existing GPU transform.
                 exif = OrientationTransform::from_exif_orientation(4);
             }
             source
         } else {
-            stream_source(
+            wic_source(
                 &factory,
-                bytes,
+                input,
                 container,
                 original,
                 header.colour.is_some(),
@@ -507,81 +479,13 @@ pub(crate) fn decode_photo_bytes(bytes: &[u8], max_edge: u32) -> Option<PhotoPix
     }
 }
 
+/// Decodes bounded in-memory image bytes via WIC or libwebp with zero temporary files.
+pub(crate) fn decode_photo_bytes(bytes: &[u8], max_edge: u32) -> Option<PhotoPixels> {
+    decode_photo_input(PhotoInput::Bytes(bytes), max_edge)
+}
+
 pub(crate) fn decode_photo(path: &Path, max_edge: u32) -> Option<PhotoPixels> {
-    let format = still_format(path)?;
-    let header = iris_core::photo::probe(path);
-    let original = header.size?;
-    let (w, h) = scaled_size(original, max_edge)?;
-    let mut exif = header.normalized_orientation();
-    let container = match format {
-        ImageFormat::Bmp
-            if matches!(header.bmp, Some(BmpLayout::Opaque | BmpLayout::Bgra { .. })) =>
-        {
-            GUID_ContainerFormatBmp
-        }
-        ImageFormat::Tiff if header.primary_tiff => GUID_ContainerFormatTiff,
-        ImageFormat::Jpeg => GUID_ContainerFormatJpeg,
-        ImageFormat::Png => GUID_ContainerFormatPng,
-        ImageFormat::WebP if header.colour.is_none() => {
-            let bgra = webp_pixels(path, original, (w, h))?;
-            return Some(PhotoPixels {
-                source: exif.transformed_dimensions(original.0, original.1),
-                size: exif.transformed_dimensions(w, h),
-                bytes: bgra.len() as u64,
-                exif,
-                bgra,
-            });
-        }
-        _ => return None,
-    };
-    // SAFETY: Balance only successful initializations. All interfaces drop before the scope.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let _scope = ComScope(match classify_com_init_hr(hr.0) {
-        ComInitAction::ProceedAndUninit => true,
-        ComInitAction::ProceedWithoutUninit => false,
-        ComInitAction::Abort => return None,
-    });
-    // SAFETY: All interfaces belong to this COM scope. Output length and
-    // stride are checked before CopyPixels.
-    unsafe {
-        let _bitmap;
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let pitch = w.checked_mul(4)?;
-        let total = pitch.checked_mul(h)?;
-        let mut source = if let Some(BmpLayout::Bgra { offset, bottom_up }) = header.bmp {
-            let (source, charge) = bmp_source(&factory, path, original, offset, total)?;
-            _bitmap = charge;
-            if bottom_up {
-                // Fold scanline order into the existing GPU transform.
-                exif = OrientationTransform::from_exif_orientation(4);
-            }
-            source
-        } else {
-            file_source(&factory, path, container, original, header.colour.is_some())?
-        };
-        if (w, h) != original {
-            let scaler = factory.CreateBitmapScaler().ok()?;
-            scaler
-                .Initialize(&source, w, h, WICBitmapInterpolationModeFant)
-                .ok()?;
-            source = scaler.cast().ok()?;
-        }
-        if source.GetPixelFormat().ok()? != GUID_WICPixelFormat32bppPBGRA {
-            source = premultiplied(&factory, &source)?;
-        }
-        let mut bgra = Vec::new();
-        bgra.try_reserve_exact(total as usize).ok()?;
-        bgra.resize(total as usize, 0);
-        source.CopyPixels(std::ptr::null(), pitch, &mut bgra).ok()?;
-        Some(PhotoPixels {
-            source: exif.transformed_dimensions(original.0, original.1),
-            size: exif.transformed_dimensions(w, h),
-            bytes: total.into(),
-            exif,
-            bgra: bgra.into_boxed_slice(),
-        })
-    }
+    decode_photo_input(PhotoInput::File(path), max_edge)
 }
 
 #[cfg(test)]
@@ -606,6 +510,15 @@ mod tests {
         File::create_new(&path).unwrap().write_all(bytes).unwrap();
         let decoded = decode_photo(&path, edge);
         std::fs::remove_file(path).unwrap();
+        if let Some(ref f) = decoded {
+            let mem = super::decode_photo_bytes(bytes, edge).expect("in-memory parity");
+            assert_eq!(f.source, mem.source);
+            assert_eq!(f.size, mem.size);
+            assert_eq!(f.exif, mem.exif);
+            assert_eq!(f.bgra, mem.bgra);
+        } else {
+            assert!(super::decode_photo_bytes(bytes, edge).is_none());
+        }
         decoded
     }
 

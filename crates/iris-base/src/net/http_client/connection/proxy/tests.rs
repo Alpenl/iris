@@ -967,42 +967,76 @@ fn connect_http_transport_distinguishes_tunnel_route_from_loopback_proxy_direct_
 }
 
 #[test]
-fn windows_reg_exe_resolution_requires_absolute_system_root_file_with_no_bare_fallback() {
-    use super::os_probe::resolve_windows_reg_exe;
-    use std::ffi::OsStr;
+fn wininet_proxy_settings_support_nonzero_dword_whitespace_schemes_and_auth_equals() {
+    use super::matches_no_proxy_rules;
+    use super::os_probe::parse_wininet_proxy_settings;
 
-    assert!(resolve_windows_reg_exe(None).is_none());
-    assert!(resolve_windows_reg_exe(Some(OsStr::new(""))).is_none());
-    assert!(resolve_windows_reg_exe(Some(OsStr::new("relative/windows"))).is_none());
+    assert!(parse_wininet_proxy_settings(0, "127.0.0.1:7890", "").is_none());
+    assert!(parse_wininet_proxy_settings(1, "   ", "").is_none());
 
-    let unique = format!(
-        "iris-reg-probe-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let root = std::env::temp_dir().join(unique);
-    let sys32 = root.join("System32");
-    std::fs::create_dir_all(&sys32).unwrap();
-
-    // Missing file fails closed (no bare "reg.exe" fallback).
-    assert!(resolve_windows_reg_exe(Some(root.as_os_str())).is_none());
-
-    // Directory named reg.exe must be rejected.
-    let reg_path = sys32.join("reg.exe");
-    std::fs::create_dir(&reg_path).unwrap();
-    assert!(resolve_windows_reg_exe(Some(root.as_os_str())).is_none());
-    std::fs::remove_dir(&reg_path).unwrap();
-
-    // Regular file at %SystemRoot%\System32\reg.exe resolves to that exact path.
-    std::fs::write(&reg_path, b"MZ").unwrap();
+    // Any non-zero REG_DWORD (e.g. 2) is enabled, and `=` inside userinfo password
+    // (`://` precedes `=`) must NOT be misparsed as a `scheme=endpoint` list.
+    let single_auth = parse_wininet_proxy_settings(
+        2,
+        "http://user:p=1@127.0.0.1:7890",
+        "*.corp <local>\t203.0.114.*",
+    )
+    .unwrap();
     assert_eq!(
-        resolve_windows_reg_exe(Some(root.as_os_str())).as_deref(),
-        Some(reg_path.as_path())
+        single_auth.http.as_ref().unwrap().canonical_string(),
+        "http://user:p=1@127.0.0.1:7890"
     );
-    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        single_auth.https.as_ref().unwrap().canonical_string(),
+        "http://user:p=1@127.0.0.1:7890"
+    );
+
+    // Semicolon- AND whitespace-delimited `scheme=endpoint` lists with `=` in credentials.
+    for list in [
+        "http=http://u:p=1@127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080",
+        "http=http://u:p=1@127.0.0.1:7890 https=127.0.0.1:7891\tsocks=127.0.0.1:1080",
+    ] {
+        let snap = parse_wininet_proxy_settings(1, list, "*.corp; <local> 198.51.100.*").unwrap();
+        assert_eq!(
+            snap.http.as_ref().unwrap().canonical_string(),
+            "http://u:p=1@127.0.0.1:7890"
+        );
+        assert_eq!(
+            snap.https.as_ref().unwrap().canonical_string(),
+            "http://127.0.0.1:7891"
+        );
+        assert_eq!(
+            snap.socks.as_ref().unwrap().canonical_string(),
+            "socks5://127.0.0.1:1080"
+        );
+    }
+
+    // Whitespace- and `;`-delimited WinINET `ProxyOverride` tokens match properly,
+    // and `<local>` does not falsely match public IPv6 literals (which contain no `.`).
+    let wininet_bypass = "*.corp <local>; api-*.partner.example\t203.0.114.*";
+    assert!(matches_no_proxy_rules("git.corp", 443, wininet_bypass));
+    assert!(matches_no_proxy_rules("intranet", 80, wininet_bypass));
+    assert!(matches_no_proxy_rules(
+        "api-eu1.partner.example",
+        443,
+        wininet_bypass
+    ));
+    assert!(matches_no_proxy_rules("203.0.114.77", 443, wininet_bypass));
+    assert!(!matches_no_proxy_rules("evilcorp.com", 443, wininet_bypass));
+    assert!(!matches_no_proxy_rules("203.0.115.1", 443, wininet_bypass));
+    assert!(!matches_no_proxy_rules(
+        "2606:4700:4700::1111",
+        443,
+        "<local>"
+    ));
+
+    #[cfg(target_os = "windows")]
+    {
+        // Direct Win32 registry probe runs in-process in microseconds without spawning `reg.exe`.
+        let started = Instant::now();
+        let _ = super::os_probe::probe_os_system_proxy();
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
 }
 
 #[test]

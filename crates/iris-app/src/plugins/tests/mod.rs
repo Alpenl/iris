@@ -859,7 +859,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     reconfigured.changes.loaded_or_reconfigured = true;
     assert!(
         rig.ctrl
-            .confirm_new_stream_item(&rig.player, &mut reconfigured)
+            .confirm_new_stream_item(&mut rig.player, &mut reconfigured)
             .is_none()
     );
     assert!(rig.confirm_loaded());
@@ -1208,7 +1208,8 @@ fn assert_parent_decode_retry(rig: &mut AppRig, same_episode: bool) {
         error_code: Some(-1),
         ..Default::default()
     };
-    rig.ctrl.confirm_new_stream_item(&rig.player, &mut failure);
+    rig.ctrl
+        .confirm_new_stream_item(&mut rig.player, &mut failure);
     let before = rig.player.ops.len();
     assert!(rig.retry().is_some());
     let pending = rig.ctrl.browse.pending_resolve.as_mut().unwrap();
@@ -1362,7 +1363,7 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
     assert!(rig.ctrl.can_retry_stream());
     rig.player.state.ended = true;
     rig.ctrl
-        .confirm_new_stream_item(&rig.player, &mut Default::default());
+        .confirm_new_stream_item(&mut rig.player, &mut Default::default());
     assert!(!rig.ctrl.can_retry_stream());
     assert!(!switch(rig, "720p"));
     rig.player.state.ended = false;
@@ -1397,7 +1398,7 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
     };
     assert!(
         rig.ctrl
-            .confirm_new_stream_item(&rig.player, &mut failure)
+            .confirm_new_stream_item(&mut rig.player, &mut failure)
             .is_none()
     );
     assert!(failure.osd_messages.is_empty());
@@ -1419,7 +1420,7 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
     loaded.changes.loaded = true;
     assert!(
         rig.ctrl
-            .confirm_new_stream_item(&rig.player, &mut loaded)
+            .confirm_new_stream_item(&mut rig.player, &mut loaded)
             .is_none(),
         "switches are not new history entries"
     );
@@ -1507,9 +1508,14 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
     assert_eq!(rig.ctrl.last_state_snapshot.as_ref(), Some(&seeded));
 
     // Mutating each meaningful field must invalidate the fast path and update `last_state_snapshot`.
-    let mut assert_detects_change = |label: &str, mutate: &dyn Fn(&mut AppRig)| {
+    fn assert_detects_change(
+        rig: &mut AppRig,
+        now: Instant,
+        label: &str,
+        mutate: impl FnOnce(&mut AppRig),
+    ) {
         let before = rig.ctrl.last_state_snapshot.clone().unwrap();
-        mutate(&mut rig);
+        mutate(rig);
         let _ = rig.ctrl.broadcast_state_changed(
             PluginContext {
                 player: &mut rig.player,
@@ -1525,26 +1531,37 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
             super::dispatch::state_changed_meaningfully(&before, &after),
             "fast path missed meaningful change: {label}"
         );
-    };
+    }
 
-    assert_detects_change("paused", &|r| r.player.state.paused = true);
-    assert_detects_change("favorite", &|r| {
+    assert_detects_change(&mut rig, now, "paused", |r| r.player.state.paused = true);
+    assert_detects_change(&mut rig, now, "favorite", |r| {
         let u = r.player.uri.clone().unwrap();
         r.store.toggle_favorite(&u);
     });
-    assert_detects_change("track selected", &|r| {
+    assert_detects_change(&mut rig, now, "track selected", |r| {
         r.player.state.tracks[0].selected = false
     });
-    assert_detects_change("chapter title", &|r| {
+    assert_eq!(
+        rig.ctrl.last_state_snapshot.as_ref().unwrap().tracks[0].title,
+        "External Sub",
+        "track update while identity is reused must preserve external track titles on public files"
+    );
+    assert_detects_change(&mut rig, now, "chapter title", |r| {
         r.player.state.chapters[0].title = "Opening".into();
     });
-    assert_detects_change("private identity", &|r| r.player.share_identity = false);
-    assert_detects_change("fullscreen", &|r| r.ctrl.set_window_fullscreen(true));
-    assert_detects_change("queue_len", &|r| r.ctrl.workspace_meta_mut().queue_len = 3);
-    assert_detects_change("video_fps", &|r| {
+    assert_detects_change(&mut rig, now, "private identity", |r| {
+        r.player.share_identity = false
+    });
+    assert_detects_change(&mut rig, now, "fullscreen", |r| {
+        r.ctrl.set_window_fullscreen(true)
+    });
+    assert_detects_change(&mut rig, now, "queue_len", |r| {
+        r.ctrl.workspace_meta_mut().queue_len = 3
+    });
+    assert_detects_change(&mut rig, now, "video_fps", |r| {
         r.ctrl.workspace_meta_mut().video_fps = Some(23.976);
     });
-    assert_detects_change("on_eof", &|r| {
+    assert_detects_change(&mut rig, now, "on_eof", |r| {
         r.ctrl.workspace_meta_mut().on_eof = iris_core::settings::OnEof::RepeatAll;
     });
 
@@ -1569,7 +1586,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         ..Default::default()
     };
     let out = rig.ctrl.apply_poll_report(
-        PluginContext {
+        &mut PluginContext {
             player: &mut rig.player,
             store: &mut rig.store,
             settings: &rig.settings,
@@ -1824,7 +1841,7 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
     rig.ctrl.consent.consent_busy.insert(summary.id);
     for plugin in [Some("demo.other"), None] {
         let out = rig.ctrl.apply_poll_report(
-            PluginContext {
+            &mut PluginContext {
                 player: &mut rig.player,
                 store: &mut rig.store,
                 settings: &rig.settings,
@@ -2226,7 +2243,7 @@ fn dirty_sources_preserves_active_plugin_catalog_unless_descriptor_or_availabili
         ..Default::default()
     };
     let noop_out = rig.ctrl.apply_poll_report(
-        PluginContext {
+        &mut PluginContext {
             player: &mut rig.player,
             store: &mut rig.store,
             settings: &rig.settings,
@@ -2248,7 +2265,7 @@ fn dirty_sources_preserves_active_plugin_catalog_unless_descriptor_or_availabili
         ps.source_name = "Stale Title".into();
     }
     let meta_out = rig.ctrl.apply_poll_report(
-        PluginContext {
+        &mut PluginContext {
             player: &mut rig.player,
             store: &mut rig.store,
             settings: &rig.settings,

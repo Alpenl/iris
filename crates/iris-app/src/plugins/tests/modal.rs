@@ -167,3 +167,97 @@ fn modal_update_precedes_show_toast_while_toast_only_reply_stays_inline() {
     assert!(!leaked_toast);
     assert_eq!(rig.ctrl.modal().error(), Some("bad_input"));
 }
+
+#[test]
+fn reset_theme_plugins_and_modals_delivers_modal_cancel_to_non_theme_plugin_and_localizes_size_limit()
+ {
+    use super::PluginSideEffect;
+    use iris_core::locale::UiLocale;
+
+    let pid = "demo.non_theme_modal";
+    let open = r#"{"ok":[{"command":"open_modal","modal":{"id":"connect","title":"Connect"}}]}"#;
+    let on_cancel = r#"{"ok":[{"command":"show_toast","message":"cancelled_connect"}]}"#;
+    let wat = build_routed_wat(
+        &[(b"open_mdl", open), (b"l_cancel", on_cancel)],
+        r#"{"ok":[]}"#,
+    );
+    let package = package_zip(
+        pid,
+        &[Capability::UiModal, Capability::Notifications],
+        &[CommandSpec {
+            id: "open_mdl".into(),
+            title: "Open".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("modal-cancel-and-locale");
+    rig.install_zip(pid, &package);
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        pid,
+        "open_mdl",
+        Instant::now(),
+    );
+    wait_until("active modal opened", || {
+        rig.poll(Instant::now());
+        rig.ctrl.active_modal().is_some()
+    });
+
+    // 1. Oversized form submission localizes its inline error message under English and ZhHans.
+    let oversized = "x".repeat(iris_api::TEXT_FORM_BYTES + 1);
+    rig.ctrl.set_locale(UiLocale::En);
+    assert!(submit(&mut rig, None, &oversized));
+    assert_eq!(
+        rig.ctrl.modal().error(),
+        Some("Form input exceeds the size limit. Shorten it and try again.")
+    );
+    assert!(!rig.ctrl.modal().is_submitting(pid, "connect"));
+
+    rig.ctrl.set_locale(UiLocale::ZhHans);
+    assert!(submit(&mut rig, None, &oversized));
+    assert_eq!(
+        rig.ctrl.modal().error(),
+        Some("表单内容超过限制，请缩短后再提交。")
+    );
+
+    // 2. `reset_theme_plugins_and_modals` closes the surviving non-theme plugin's active modal
+    //    via `close_modal` + `apply_poll_report` so the live guest receives `HostEvent::ModalCancel`.
+    let (disabled, reset_out) = rig.ctrl.reset_theme_plugins_and_modals(
+        &mut rig.player,
+        &mut rig.store,
+        &mut rig.settings,
+        &mut rig.active_source,
+        Instant::now(),
+    );
+    assert!(disabled.is_empty());
+    assert!(reset_out.domain.modal_changed);
+    assert!(rig.ctrl.active_modal().is_none());
+
+    let mut saw_cancel_ack = reset_out.effects.iter().any(|e| {
+        matches!(
+            e,
+            PluginSideEffect::ShowToast { message, .. } if message == "cancelled_connect"
+        )
+    });
+    wait_until("surviving guest received HostEvent::ModalCancel", || {
+        let out = rig.poll(Instant::now());
+        saw_cancel_ack |= out.effects.iter().any(|e| {
+            matches!(
+                e,
+                PluginSideEffect::ShowToast { message, .. } if message == "cancelled_connect"
+            )
+        });
+        saw_cancel_ack
+    });
+}

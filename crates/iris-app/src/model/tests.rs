@@ -5828,3 +5828,178 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
     blocked_app.shutdown_plugins();
     app.shutdown_plugins();
 }
+
+#[test]
+fn imported_profile_bundle_reconciles_session_baselines_and_clears_automation_speed() {
+    use iris_core::backup::BackupSelection;
+    use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
+    use iris_core::photo::PhotoBackground;
+
+    let dir = TempAppDir::new("import-session-baseline");
+    let (mut source, _, _, _) = build_test_app_model(&dir, Default::default());
+    source.workbench.settings.photo_background = PhotoBackground::Checker;
+    source.workbench.settings.audio_device = "wasapi/speakers".into();
+    source.workbench.settings.volume = Some(44.0);
+    source.workbench.settings.muted = true;
+    source.workbench.settings.sub_visible = false;
+    source.workbench.settings.speed = Some(1.75);
+    source.workbench.save_settings();
+    let custom_bundle = source
+        .export_profile_bundle_json("0.0.39", BackupSelection::default())
+        .unwrap();
+
+    source.workbench.settings.photo_background = PhotoBackground::Dark;
+    source.workbench.settings.audio_device = String::new();
+    source.workbench.settings.volume = None;
+    source.workbench.settings.muted = false;
+    source.workbench.settings.sub_visible = true;
+    source.workbench.settings.speed = None;
+    source.workbench.save_settings();
+    let default_bundle = source
+        .export_profile_bundle_json("0.0.39", BackupSelection::default())
+        .unwrap();
+    source.shutdown_plugins();
+
+    let target_dir = TempAppDir::new("import-session-baseline-target");
+    let (mut app, _, _, media) = build_test_app_model(&target_dir, Default::default());
+    app.playback.session_mut().state.speed = 1.0;
+
+    // Simulate a plugin automation speed override (`1.0 -> 1.25`), stashing `speed_before_automation = Some(1.0)`.
+    {
+        let (session, mut control) = app.playback.session_and_ownership_mut();
+        let (res, exec) = control.apply(
+            session,
+            AutomationOwner::new("demo.auto", "r1"),
+            ControlledStateKey::PlaybackSpeed,
+            Command::SetSpeed(1.25),
+        );
+        assert_eq!(res, AutomationOutcome::Applied);
+        exec.unwrap();
+    }
+    assert!(app.playback.is_speed_owned_by_automation());
+    assert_eq!(app.playback.effective_baseline_speed(), 1.0);
+    app.playback.session_mut().commands.clear();
+
+    // 1. Importing `custom_bundle` reconciles live session baselines and clears `speed_before_automation`.
+    let now = Instant::now();
+    app.import_profile_bundle_bytes(custom_bundle.as_bytes(), BackupSelection::default(), now)
+        .unwrap();
+    assert_eq!(
+        app.playback.session().photo_background,
+        PhotoBackground::Checker
+    );
+    assert_eq!(app.playback.session().state.volume, 44.0);
+    assert!(app.playback.session().state.muted);
+    assert!(!app.playback.session().state.subs_visible);
+    assert_eq!(app.playback.session().state.speed, 1.75);
+    assert!(!app.playback.is_speed_owned_by_automation());
+    assert_eq!(app.playback.effective_baseline_speed(), 1.75);
+    assert!(
+        app.playback
+            .session()
+            .commands
+            .contains(&"SetAudioDevice(wasapi/speakers)".to_owned())
+    );
+
+    // Opening the next media item must preserve the imported `1.75x` rather than clobbering back to `1.0x`.
+    let generation = app.begin_local_open(Some(media.clone()));
+    assert!(app.playback.accept_prepared_load(generation));
+    app.finish_local_media_open(0.0, None);
+    assert_eq!(app.playback.session().state.speed, 1.75);
+
+    // 2. While idle, importing `default_bundle` (`volume: None`, `speed: None`, `audio_device: ""`)
+    //    resets volume to 100.0, mute to false, subs_visible to true, audio_device to "auto", and speed to 1.0.
+    app.playback.stop_to_idle().unwrap();
+    app.playback.session_mut().commands.clear();
+    app.import_profile_bundle_bytes(default_bundle.as_bytes(), BackupSelection::default(), now)
+        .unwrap();
+    assert_eq!(
+        app.playback.session().photo_background,
+        PhotoBackground::Dark
+    );
+    assert_eq!(app.playback.session().state.volume, 100.0);
+    assert!(!app.playback.session().state.muted);
+    assert!(app.playback.session().state.subs_visible);
+    assert_eq!(app.playback.session().state.speed, 1.0);
+    assert!(
+        app.playback
+            .session()
+            .commands
+            .contains(&"SetAudioDevice(auto)".to_owned())
+    );
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn plugin_control_playback_seek_interrupts_folder_intro_skip() {
+    use iris_core::store::FolderSkip;
+
+    let dir = TempAppDir::new("plugin-seek-interrupts-intro-skip");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let folder = media.parent().unwrap();
+    app.catalog
+        .store()
+        .save_folder_skip(
+            folder,
+            FolderSkip::default(),
+            FolderSkip {
+                intro_seconds: 30,
+                outro_seconds: 10,
+            },
+        )
+        .unwrap();
+
+    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let seek_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SeekAbsolute { seconds: 5.0 }],
+    })
+    .unwrap();
+    let wat = build_simple_routed_wat(&[(b"cmd_seek", &seek_reply)], &empty_reply);
+    let zip = package_model_plugin_zip(
+        "demo.seeker",
+        &[Capability::ControlPlayback],
+        &[CommandSpec {
+            id: "cmd_seek".into(),
+            title: "Seek 5s".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        None,
+        &wat,
+    );
+    install_plugin_with_grants(
+        &mut app,
+        &dir,
+        "demo.seeker",
+        &zip,
+        BTreeSet::from([Capability::ControlPlayback]),
+    );
+
+    // Open local video from position 0.0 so `FolderPlayback` arms `opening = true`.
+    let generation = app.begin_local_open(Some(media));
+    assert!(app.playback.accept_prepared_load(generation));
+    app.finish_local_media_open(0.0, None);
+    app.playback.session_mut().commands.clear();
+
+    // Dispatch an explicit plugin seek (`SeekAbsolute(5.0)`) before the first `Position` tick.
+    let _ = app.invoke_plugin_command("demo.seeker", "cmd_seek", Instant::now());
+    wait_until_app("cmd_seek", || {
+        let (out, _) = app.poll_plugins(Instant::now());
+        out.domain.playback_changed
+    });
+    assert_eq!(app.playback.session().commands, ["SeekAbsolute(5.0)"]);
+
+    // Subsequent `Position(5.2)` must NOT jump to `30.0s` because the explicit plugin seek
+    // cancelled `FolderPlayback` intro-skip (`opening = false`).
+    app.playback.session_mut().commands.clear();
+    app.process_session_updates(vec![SessionEvent::Position(5.2)], false, Instant::now());
+    assert!(
+        app.playback.session().commands.is_empty(),
+        "folder intro-skip must not override an explicit plugin seek, got {:?}",
+        app.playback.session().commands
+    );
+
+    app.shutdown_plugins();
+}

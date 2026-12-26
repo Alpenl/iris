@@ -963,3 +963,88 @@ fn media_audio_requires_its_grant_and_a_bounded_length() {
         );
     }
 }
+
+#[test]
+fn local_files_and_media_audio_reject_intermediate_directory_symlinks_and_junctions() {
+    use super::local::LocalFiles;
+
+    let home = directory();
+    let outside = directory();
+    std::fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+    write_wav(&outside.join("speech.wav"));
+
+    let real_dir = home.join("real_dir");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::write(real_dir.join("allowed.txt"), b"ok-content").unwrap();
+
+    let linked_dir = home.join("linked_dir");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside, &linked_dir).is_ok();
+    #[cfg(windows)]
+    let linked = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&linked_dir)
+        .arg(&outside)
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+
+    let ledger = Ledger::default();
+    let ctx = || TaskContext {
+        instance_id: Id(1),
+        window: None,
+        owner: "local-link-test".into(),
+        role: Role::Control,
+        generation: at(1, 0),
+        cancel: HttpCancel::default(),
+        ledger: ledger.clone(),
+    };
+
+    let grants = BTreeSet::from([
+        Capability::ReadLocalFiles,
+        Capability::ReadState,
+        Capability::ReadMediaAudio,
+    ]);
+    let local = LocalFiles::new(
+        &grants,
+        vec![
+            "~/real_dir/allowed.txt".into(),
+            "~/linked_dir/secret.txt".into(),
+        ],
+        Some(home.clone()),
+    );
+
+    let ok_out = execute(local.read("~/real_dir/allowed.txt", ctx()).unwrap()).unwrap();
+    assert_eq!(ok_out.blob.as_ref().unwrap().bytes, b"ok-content");
+    drop(ok_out);
+
+    if linked {
+        assert_eq!(
+            execute(local.read("~/linked_dir/secret.txt", ctx()).unwrap()).err(),
+            Some(ErrorCode::Denied),
+            "LocalFiles::read must reject traversal through intermediate directory link/junction"
+        );
+
+        let f = AudioFixture::new(&[Capability::ReadState, Capability::ReadMediaAudio]);
+        let generation = at(1, 0);
+        f.executor
+            .set_current_path(
+                generation.media,
+                generation,
+                Some(linked_dir.join("speech.wav")),
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(
+            execute(f.read(generation, 1, 0, 200).unwrap()).err(),
+            Some(ErrorCode::Denied),
+            "FileExecutor::read_audio must reject traversal through intermediate directory link/junction"
+        );
+    }
+
+    let _ = std::fs::remove_dir(&linked_dir);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&outside);
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+}

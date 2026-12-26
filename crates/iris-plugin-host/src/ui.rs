@@ -13,6 +13,8 @@ mod overlay_rt;
 mod panels;
 pub use panels::{PanelMount, PanelUpdate, TextSession};
 mod slots;
+#[cfg(test)]
+pub(crate) use slots::has_opaque_cover_node_refs;
 mod snapshot;
 mod stream_gate;
 mod timed_text;
@@ -1515,8 +1517,8 @@ impl WindowSession {
 
     /// Returns enabled plugin IDs holding an active large opaque viewport cover
     /// (aggregate effective opacity `> 0.75` over `> 65%` of the viewport across declarative
-    /// `SetOverlay` nodes and resident `TimedOverlay` `CueContent::Vector` cues) for the
-    /// `ResetAppearance` escape net.
+    /// `SetOverlay` nodes and resident `TimedOverlay` `CueContent::Vector` / `CueContent::Text`
+    /// cues) for the `ResetAppearance` escape net.
     pub fn opaque_overlay_plugin_ids(&self) -> Vec<String> {
         let mut ids = std::collections::BTreeSet::new();
         for (id, slots) in &self.slots {
@@ -1527,7 +1529,7 @@ impl WindowSession {
         if let Some(bank) = &self.enhance.bank {
             let pos_ms = self.enhance.clock.position_ms(Instant::now());
             let bank = bank.lock().unwrap_or_else(PoisonError::into_inner);
-            for owner in bank.vector_owners() {
+            for owner in bank.active_owners() {
                 let plugin_id = self
                     .enhance
                     .bindings
@@ -1548,7 +1550,7 @@ impl WindowSession {
                     continue;
                 }
                 let static_nodes = self.slots.get(pid).map_or(&[][..], |s| s.overlay());
-                if bank.owner_has_opaque_vector_cover(
+                if bank.owner_has_opaque_cover(
                     &owner,
                     pos_ms,
                     static_nodes,
