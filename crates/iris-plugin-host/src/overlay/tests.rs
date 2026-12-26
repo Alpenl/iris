@@ -168,6 +168,19 @@ fn window_and_seek_generation_reject_stale_or_far_future_submissions_without_tru
     assert!(empty.next_change.is_none());
 }
 #[test]
+fn exact_millisecond_seeks_round_trip_without_activating_the_next_cue_early() {
+    let mut clock = OverlayClock::default();
+    let now = Instant::now();
+    for ms in [1_001_u64, 1_500, 2_002, 60_001] {
+        let at = ms as f64 / 1000.;
+        clock.update(at, 1.01, true, false, at, now);
+        assert_eq!(clock.position_ms(now), ms);
+        clock.update(at.next_down(), 1., true, false, at, now);
+        assert_eq!(clock.position_ms(now), ms - 1);
+    }
+}
+
+#[test]
 fn host_clock_interpolates_without_guest_ticks_and_freezes_when_paused_or_buffering() {
     let now = Instant::now();
     let mut clock = OverlayClock::default();

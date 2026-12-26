@@ -4,6 +4,7 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Keep the selected transcript line highlighted when changing playback speed after a paused audio seek (#353).
 - Select multiple manual playlist entries with Ctrl-click (⌘-click on Mac) or Shift-click. Delete removes the selection from the queue and leaves the files on disk (#453).
 - Fix intermittent failures when scanning loudness or extracting study audio from short clips.
 - Raise the contrast of secondary and faint text in all six built-in themes, including theme-card descriptions, settings hints and metadata, so every text tier stays readable on dark and light surfaces (#444).

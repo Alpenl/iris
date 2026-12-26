@@ -138,6 +138,19 @@ macOS arm64 的真实播放器使用 [#381](https://github.com/Alpenl/iris/pull/
 - **Windows 无头音频探针与真实 HLS 解码**：`player::audio:: --include-ignored` 4 / 4 通过（AAC 48 kHz mono `floatp` ~96 kbit/s `bit_depth=None`；`Off=0`、`Levels=6` 帧 RMS `-21.07` / 峰值 `-17.92 dBFS`、`Spectrum=7` 帧 6 频带 `[-66.36, -36.22, -23.88, -42.46, -91.53, -102.04] dBFS` 主带 300–750 Hz、`Off=0`）；`scripts/test-plugin-v2-playback.py` 通过（原生 HLS 解码与跳转 `|avsync| p95=0.000013s`, `n=97`）。
 - **工作区、插件 V2 套件与社区目录门禁**：`cargo fmt`、`scripts/check-project.py`、`build-official-plugins.py --check`、双模式严格 Clippy（含 `iris/devtools` 与默认特性均 0 警告）、`cargo test --locked --workspace`（**2,040 通过 / 0 失败 / 22 忽略**）及 Windows 原生离线 `scripts/run-plugin-v2-ci.py`（Zig `0.14.1` 构建 C/Rust 契约与 20 示例包、5 组宿主 Wasm 套件、`#[ignore]` 审计 16 项通过 / 6 项手动、宿主/SDK/CLI **41 / 41** 归档判断一致、JIT 冒烟）全部通过；`scripts/release/community_plugins.py` 驱动本机已安装 `v0.0.61` 正式版与候选调试构建校验线上全部 **6 / 6** 社区包（均 `API 0.0.3 → 0.1.4 OK`）。
 
+## 2026-12-26 暂停变速与同步文本分段边界
+
+在 macOS arm64 和 Windows 10 x64 上，用声页打开虚拟音频的 8 kHz PCM，静音并将音量设为 0。暂停后点击从 1.500 秒开始的第二段，调到 1.01 倍。旧版 `0343cc01` 两端都退回第一段。修复版观察如下。
+
+| 输出 | 1.01 倍时 mpv 原始位置 | 2 倍时 mpv 原始位置 | Iris 高亮和定位次数 |
+| --- | --- | --- | --- |
+| CoreAudio | 1.497960 秒 | 1.296000 秒 | 第二段，1 次 |
+| WASAPI | 1.497951 秒 | 1.296943 秒 | 第二段，1 次 |
+
+音频输出延迟参与 mpv 的位置估算。暂停时收到最新定位的成功回执、Seek 和位置事件后，首次落点在一个默认音频缓冲范围内才保持精确目标。变速不会再次定位。恢复播放、切换音轨、媒体或发起新定位会释放目标。视频继续按解码帧的位置显示。
+
+[工作台实窗回归](../../scripts/test-window-interactions.py)使用空输出，依次调到 1.25、1.5 和 1 倍，每次持续检查 0.6 秒。两端都通过。另在真实设备和空输出下补测 0.5 至 2 倍往返切换，复核恢复播放、双窗不同段落和关联窗隔离。此项验证播放位置及文字高亮，未测量声音从扬声器输出的延迟。
+
 ## 交付前仍需验证
 
 - 内容面板已随 #356 合入。停靠、拆窗和转写按 #351 的记录单独验收。

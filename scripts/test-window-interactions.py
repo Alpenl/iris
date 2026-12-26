@@ -2371,7 +2371,7 @@ def check_playback_desk(binary, examples):
         # This test measures decoded samples and the playback clock. A muted
         # Windows endpoint can still stall that clock in a remote session.
         (Path(folder) / "settings.conf").write_text(
-            "muted=true\nvolume=0\naudio_device=null\nauto_update=off\n", encoding="utf-8")
+            "muted=true\nvolume=0\nspeed_step=0.25\naudio_device=null\nauto_update=off\n", encoding="utf-8")
         with IrisHarnessSession(binary, profile=profile) as session:
             show_test_window(session)
             layout = "example.playback-desk"
@@ -2510,6 +2510,20 @@ def check_playback_desk(binary, examples):
             landed = wait(metrics, lambda v: v["active"] == 1, "re-anchor to confirmed native position")
             check(landed["seeks"] == initial["seeks"] + 1, "segment activated more than once")
             check(abs(number(session, "time-pos") - 1.5) < 0.25, "timed text seek")
+            # A provisional seek sample can be exact before mpv recomputes the
+            # output delay. Observe the paused cue across a real rate change.
+            for stroke, speed in (("]", 1.25), ("]", 1.5), ("backspace", 1.0)):
+                key(session, stroke)
+                wait(lambda: number(session, "speed"), lambda v: v and abs(v - speed) < 1e-5,
+                     "paused speed change")
+                until = time.monotonic() + 0.6
+                while time.monotonic() < until:
+                    frame = metrics()
+                    check(frame["active"] == 1 and frame["seeks"] == landed["seeks"],
+                          f"paused cue changed at {speed}x: {frame}")
+                    time.sleep(0.05)
+                check(session.get_prop("pause") == "yes", "speed change resumed playback")
+
             press("version")
             wait(lambda: reply(session, "state"), lambda s: "popover=Some(Variants)" in s,
                  "native version menu")
