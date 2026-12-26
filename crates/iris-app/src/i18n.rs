@@ -9,7 +9,6 @@ use iris_core::player::{AspectMode, PlayerActionError, Track};
 use iris_core::settings::{
     AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DeinterlaceMode, VideoEqProfile,
 };
-use iris_plugin_host::PluginStatus;
 
 /// Fallback display title when a plugin item has no title.
 pub const fn default_plugin_media_title(locale: UiLocale) -> &'static str {
@@ -298,21 +297,6 @@ pub const fn capability_label(locale: UiLocale, cap: Capability) -> &'static str
         Capability::SubtitleTranslate => {
             locale.pick("宿主中介字幕翻译", "Host-mediated subtitle translation")
         }
-    }
-}
-
-/// Exhaustive localized label for a plugin [`PluginStatus`].
-pub const fn plugin_status_label(locale: UiLocale, status: PluginStatus) -> &'static str {
-    match status {
-        PluginStatus::Dormant => locale.pick("待机（按需启动）", "Dormant (on demand)"),
-        PluginStatus::Loading => locale.pick("加载中", "Loading"),
-        PluginStatus::Ready => locale.pick("运行中", "Ready"),
-        PluginStatus::Disabled => locale.pick("已停用", "Disabled"),
-        PluginStatus::Stopping => locale.pick("正在停止", "Stopping"),
-        PluginStatus::FaultSuspended => {
-            locale.pick("异常挂起（需手动重试）", "Fault-suspended (retry required)")
-        }
-        PluginStatus::Failed(_) => locale.pick("加载失败", "Failed"),
     }
 }
 

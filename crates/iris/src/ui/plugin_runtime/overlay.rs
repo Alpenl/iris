@@ -192,7 +192,7 @@ pub(in crate::ui) fn render_timed_overlay(
                 layer
                     .children(render_overlay_nodes(
                         model,
-                        nodes.iter().map(|n| (cue.owner.as_str(), n)),
+                        nodes.iter().map(|n| (cue.owner.as_ref(), n)),
                         cx,
                     ))
                     .into_any_element(),

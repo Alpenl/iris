@@ -354,6 +354,13 @@ impl PluginHost {
         })
     }
 
+    /// Creates a permanently disconnected [`WindowSession`] with zero background
+    /// runtime or coordinator threads.
+    pub fn disconnected_window() -> (WindowSession, UnboundedReceiver<()>) {
+        let (client, wake) = Client::unavailable_silent();
+        (WindowSession::new(client, None), wake)
+    }
+
     pub fn open_window(
         &self,
         disabled: &[String],
@@ -368,8 +375,7 @@ impl PluginHost {
         } = &self.mode
         else {
             // Safe Mode: permanently disconnected WindowSession; NEVER lazily spawns Hub!
-            let (client, wake) = Client::unavailable_silent();
-            return (WindowSession::new(client, None), wake);
+            return Self::disconnected_window();
         };
         if shutdown.load(Ordering::Acquire) {
             let (client, wake) = Client::unavailable(ErrorCode::Cancelled);

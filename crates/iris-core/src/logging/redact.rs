@@ -1,9 +1,8 @@
 //! Privacy-first PII, path, and credential redaction for logs and structured telemetry events.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::cmp::Reverse;
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use serde_json::Value;
 use url::Url;
@@ -13,88 +12,16 @@ const MAX_DYNAMIC_KEYS: usize = 1024;
 const MAX_TRACKED_SECRETS: usize = 256;
 const MIN_TRACKED_SECRET_LEN: usize = 8;
 
-static HAS_DYNAMIC_KEYS: AtomicBool = AtomicBool::new(false);
-static HAS_TRACKED_SECRETS: AtomicBool = AtomicBool::new(false);
-static TRACKED_FIRST_BLOOM: AtomicU64 = AtomicU64::new(0);
-
-struct TrackedSecretEntry {
-    bloom: u64,
-    value: Box<str>,
-}
-
-#[derive(Default)]
-struct TrackedSecretsSnapshot {
-    first_bloom: u64,
-    last_bloom: u64,
-    min_len: usize,
-    /// Pre-sorted by descending byte length so longest secrets are replaced first on read.
-    entries: Box<[TrackedSecretEntry]>,
-}
-
 #[derive(Default)]
 struct RedactionRegistry {
-    keys: BTreeSet<String>,
-    secrets: VecDeque<String>,
+    dynamic_keys: Vec<String>,
+    /// Pre-sorted by descending byte length so longest secrets are replaced first on read.
+    secrets: Vec<String>,
 }
 
-fn registry() -> &'static Mutex<RedactionRegistry> {
-    static REGISTRY: OnceLock<Mutex<RedactionRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(RedactionRegistry::default()))
-}
-
-fn dynamic_keys_snapshot() -> &'static RwLock<Arc<BTreeSet<String>>> {
-    static SNAPSHOT: OnceLock<RwLock<Arc<BTreeSet<String>>>> = OnceLock::new();
-    SNAPSHOT.get_or_init(|| RwLock::new(Arc::new(BTreeSet::new())))
-}
-
-fn tracked_secrets_snapshot() -> &'static RwLock<Arc<TrackedSecretsSnapshot>> {
-    static SNAPSHOT: OnceLock<RwLock<Arc<TrackedSecretsSnapshot>>> = OnceLock::new();
-    SNAPSHOT.get_or_init(|| RwLock::new(Arc::new(TrackedSecretsSnapshot::default())))
-}
-
-#[inline]
-const fn fourgram_bit(w: [u8; 4]) -> u64 {
-    let v = u32::from_le_bytes(w);
-    let h = v.wrapping_mul(0x9E37_79B1);
-    1u64 << (h >> 26)
-}
-
-#[inline]
-fn text_fourgram_bloom(bytes: &[u8]) -> u64 {
-    let mut mask = 0u64;
-    let mut i = 0;
-    while i + 4 <= bytes.len() {
-        mask |= fourgram_bit([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        i += 1;
-    }
-    mask
-}
-
-fn build_tracked_secrets_snapshot(secrets: &VecDeque<String>) -> TrackedSecretsSnapshot {
-    let mut first_bloom = 0u64;
-    let mut last_bloom = 0u64;
-    let mut min_len = usize::MAX;
-    let mut entries: Vec<TrackedSecretEntry> = secrets
-        .iter()
-        .map(|s| {
-            let b = s.as_bytes();
-            let n = b.len();
-            min_len = min_len.min(n);
-            first_bloom |= fourgram_bit([b[0], b[1], b[2], b[3]]);
-            last_bloom |= fourgram_bit([b[n - 4], b[n - 3], b[n - 2], b[n - 1]]);
-            TrackedSecretEntry {
-                bloom: text_fourgram_bloom(b),
-                value: s.as_str().into(),
-            }
-        })
-        .collect();
-    entries.sort_by_key(|e| std::cmp::Reverse(e.value.len()));
-    TrackedSecretsSnapshot {
-        first_bloom,
-        last_bloom,
-        min_len: if entries.is_empty() { 0 } else { min_len },
-        entries: entries.into_boxed_slice(),
-    }
+fn registry() -> &'static RwLock<RedactionRegistry> {
+    static REGISTRY: OnceLock<RwLock<RedactionRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(RedactionRegistry::default()))
 }
 
 #[cfg(test)]
@@ -125,35 +52,49 @@ const SENSITIVE_KEYS: &[&str] = &[
     "apikey",
 ];
 
+const SENSITIVE_PATTERNS: &[&str] = &[
+    "cookie",
+    "token",
+    "csrf",
+    "xsrf",
+    "sessionid",
+    "sessid",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "api-key",
+    "authorization",
+    "signature",
+    "auth_key",
+    "auth-key",
+    "authkey",
+    "access_key",
+    "access-key",
+    "accesskey",
+];
+
 /// Registers plugin-declared sensitive field/cookie/parameter names for log redaction.
 pub fn register_sensitive_keys<I, S>(keys: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut added = false;
-    let snap = {
-        let mut reg = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        for raw in keys {
-            let lower = raw.as_ref().trim().to_ascii_lowercase();
-            let trimmed = lower.trim_matches(['_', '-', '.']);
-            if trimmed.len() < 3 || lower.len() > 128 || !lower.bytes().all(is_key_char) {
-                continue;
-            }
-            if reg.keys.len() < MAX_DYNAMIC_KEYS {
-                added |= reg.keys.insert(lower.clone());
-            }
-            if trimmed != lower && reg.keys.len() < MAX_DYNAMIC_KEYS {
-                added |= reg.keys.insert(trimmed.to_owned());
+    let mut reg = registry().write().unwrap_or_else(PoisonError::into_inner);
+    for raw in keys {
+        let lower = raw.as_ref().trim().to_ascii_lowercase();
+        let trimmed = lower.trim_matches(['_', '-', '.']);
+        if trimmed.len() < 3 || lower.len() > 128 || !lower.bytes().all(is_key_char) {
+            continue;
+        }
+        for candidate in [lower.as_str(), trimmed] {
+            if reg.dynamic_keys.len() < MAX_DYNAMIC_KEYS
+                && !reg.dynamic_keys.iter().any(|k| k == candidate)
+            {
+                reg.dynamic_keys.push(candidate.to_owned());
             }
         }
-        added.then(|| Arc::new(reg.keys.clone()))
-    };
-    if let Some(snap) = snap {
-        *dynamic_keys_snapshot()
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = snap;
-        HAS_DYNAMIC_KEYS.store(true, Ordering::Release);
     }
 }
 
@@ -169,125 +110,35 @@ pub(crate) fn record_secret_value(secret: &str) {
     {
         return;
     }
-    let tb = trimmed.as_bytes();
-    let first_bit = fourgram_bit([tb[0], tb[1], tb[2], tb[3]]);
-    let snap = {
-        let mut reg = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pos) = reg.secrets.iter().position(|s| s == trimmed) {
-            reg.secrets.remove(pos);
-        } else if reg.secrets.len() >= MAX_TRACKED_SECRETS {
-            reg.secrets.pop_front();
+    let mut reg = registry().write().unwrap_or_else(PoisonError::into_inner);
+    if !reg.secrets.iter().any(|s| s == trimmed) {
+        if reg.secrets.len() >= MAX_TRACKED_SECRETS {
+            reg.secrets.pop();
         }
-        reg.secrets.push_back(trimmed.to_owned());
-        Arc::new(build_tracked_secrets_snapshot(&reg.secrets))
-    };
-    *tracked_secrets_snapshot()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner) = snap;
-    TRACKED_FIRST_BLOOM.fetch_or(first_bit, Ordering::Release);
-    HAS_TRACKED_SECRETS.store(true, Ordering::Release);
-}
-
-const fn letter_mask(s: &[u8]) -> u32 {
-    let mut mask = 0u32;
-    let mut i = 0;
-    while i < s.len() {
-        let b = s[i];
-        if b >= b'a' && b <= b'z' {
-            mask |= 1u32 << (b - b'a');
-        }
-        i += 1;
+        reg.secrets.push(trimmed.to_owned());
+        reg.secrets.sort_by_key(|s| Reverse(s.len()));
     }
-    mask
-}
-
-const MASK_COOKIE: u32 = letter_mask(b"cookie");
-const MASK_TOKEN: u32 = letter_mask(b"token");
-const MASK_CSRF: u32 = letter_mask(b"csrf");
-const MASK_XSRF: u32 = letter_mask(b"xsrf");
-const MASK_SESSID: u32 = letter_mask(b"sessid");
-const MASK_SECRET: u32 = letter_mask(b"secret");
-const MASK_PASSWD: u32 = letter_mask(b"passwd");
-const MASK_PASSWORD: u32 = letter_mask(b"password");
-const MASK_APIKEY: u32 = letter_mask(b"apikey");
-const MASK_AUTHORIZATION: u32 = letter_mask(b"authorization");
-const MASK_SIGNATURE: u32 = letter_mask(b"signature");
-const MASK_AUTHKEY: u32 = letter_mask(b"authkey");
-const MASK_ACCESSKEY: u32 = letter_mask(b"accesskey");
-
-fn is_sensitive_key_lower(lower: &str, mask: u32) -> bool {
-    let trimmed = lower.trim_matches(['_', '-', '.']);
-    if trimmed.is_empty() {
-        return false;
-    }
-    if ((mask & MASK_COOKIE) == MASK_COOKIE && trimmed.contains("cookie"))
-        || ((mask & MASK_TOKEN) == MASK_TOKEN && trimmed.contains("token"))
-        || ((mask & MASK_CSRF) == MASK_CSRF && trimmed.contains("csrf"))
-        || ((mask & MASK_XSRF) == MASK_XSRF && trimmed.contains("xsrf"))
-        || ((mask & MASK_SESSID) == MASK_SESSID
-            && (trimmed.contains("sessionid") || trimmed.contains("sessid")))
-        || ((mask & MASK_SECRET) == MASK_SECRET && trimmed.contains("secret"))
-        || ((mask & MASK_PASSWORD) == MASK_PASSWORD && trimmed.contains("password"))
-        || ((mask & MASK_PASSWD) == MASK_PASSWD && trimmed.contains("passwd"))
-        || ((mask & MASK_APIKEY) == MASK_APIKEY
-            && (trimmed.contains("apikey")
-                || trimmed.contains("api_key")
-                || trimmed.contains("api-key")))
-        || ((mask & MASK_AUTHORIZATION) == MASK_AUTHORIZATION && trimmed.contains("authorization"))
-        || ((mask & MASK_SIGNATURE) == MASK_SIGNATURE && trimmed.contains("signature"))
-        || ((mask & MASK_AUTHKEY) == MASK_AUTHKEY
-            && (trimmed.contains("auth_key")
-                || trimmed.contains("auth-key")
-                || trimmed.contains("authkey")))
-        || ((mask & MASK_ACCESSKEY) == MASK_ACCESSKEY
-            && (trimmed.contains("access_key")
-                || trimmed.contains("access-key")
-                || trimmed.contains("accesskey")))
-    {
-        return true;
-    }
-    if !HAS_DYNAMIC_KEYS.load(Ordering::Acquire) {
-        return false;
-    }
-    let keys = Arc::clone(
-        &dynamic_keys_snapshot()
-            .read()
-            .unwrap_or_else(PoisonError::into_inner),
-    );
-    keys.contains(lower)
-        || keys.contains(trimmed)
-        || trimmed
-            .rsplit_once('.')
-            .is_some_and(|(_, tail)| keys.contains(tail.trim_matches(['_', '-'])))
 }
 
 fn is_sensitive_key_ci(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.is_empty() {
+    if raw.trim_matches(['_', '-', '.']).is_empty() {
         return false;
     }
-    if bytes.len() <= 128 {
-        let mut buf = [0u8; 128];
-        let mut mask = 0u32;
-        for (dst, &b) in buf.iter_mut().zip(bytes) {
-            let lb = b.to_ascii_lowercase();
-            *dst = lb;
-            if lb.is_ascii_lowercase() {
-                mask |= 1u32 << (lb - b'a');
-            }
-        }
-        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
-            return is_sensitive_key_lower(lower, mask);
-        }
-    }
     let lower = raw.to_ascii_lowercase();
-    let mut mask = 0u32;
-    for b in lower.bytes() {
-        if b.is_ascii_lowercase() {
-            mask |= 1u32 << (b - b'a');
-        }
+    let trimmed = lower.trim_matches(['_', '-', '.']);
+    if SENSITIVE_PATTERNS.iter().any(|pat| trimmed.contains(pat)) {
+        return true;
     }
-    is_sensitive_key_lower(&lower, mask)
+    let reg = registry().read().unwrap_or_else(PoisonError::into_inner);
+    if reg.dynamic_keys.is_empty() {
+        return false;
+    }
+    let tail = trimmed
+        .rsplit_once('.')
+        .map(|(_, t)| t.trim_matches(['_', '-']));
+    reg.dynamic_keys
+        .iter()
+        .any(|k| k == &lower || k == trimmed || tail == Some(k.as_str()))
 }
 
 /// Extracts only `host` (and non-default port if present) from a URL, never exposing
@@ -324,70 +175,35 @@ pub(super) fn redact_url(raw: &str) -> String {
     }
 }
 
-struct TextScan {
-    has_ctrl_or_non_ascii: bool,
-    has_url_scheme: bool,
-    has_slash: bool,
-    has_assign_or_auth: bool,
-}
-
-#[inline]
-fn classify_raw_text(bytes: &[u8]) -> TextScan {
-    let mut scan = TextScan {
-        has_ctrl_or_non_ascii: false,
-        has_url_scheme: false,
-        has_slash: false,
-        has_assign_or_auth: false,
-    };
+fn is_clean_plain_ascii(bytes: &[u8]) -> bool {
     for (i, &b) in bytes.iter().enumerate() {
-        if (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b >= 0x7F {
-            scan.has_ctrl_or_non_ascii = true;
-        } else if b == b'/' || b == b'\\' {
-            scan.has_slash = true;
-        } else if b == b'=' {
-            scan.has_assign_or_auth = true;
-        } else if b == b':' {
-            scan.has_assign_or_auth = true;
-            if bytes.get(i + 1) == Some(&b'/') && bytes.get(i + 2) == Some(&b'/') {
-                scan.has_url_scheme = true;
-                scan.has_slash = true;
-            }
-        } else if (b | 0x20) == b'b'
-            && (i == 0 || !is_key_start_char(bytes[i - 1]))
-            && match_auth_scheme_ci(bytes, i).is_some()
+        if (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+            || b >= 0x7F
+            || matches!(b, b':' | b'=' | b'/' | b'\\' | b'@')
+            || ((b | 0x20) == b'b'
+                && (i == 0 || !is_key_start_char(bytes[i - 1]))
+                && match_auth_scheme_ci(bytes, i).is_some())
         {
-            scan.has_assign_or_auth = true;
+            return false;
         }
     }
-    scan
+    true
 }
 
 pub(super) fn redact_text_cow(raw: &str) -> Cow<'_, str> {
-    let scan = classify_raw_text(raw.as_bytes());
-    if !scan.has_ctrl_or_non_ascii && !scan.has_slash && !scan.has_assign_or_auth {
+    if is_clean_plain_ascii(raw.as_bytes()) {
         return redact_tracked_secrets_cow(Cow::Borrowed(raw));
     }
     // Filtering after secret detection could reconstruct a previously split
     // URL, field name, or credential in the resulting diagnostic.
-    let mut text = if scan.has_ctrl_or_non_ascii {
-        strip_log_controls(raw)
-    } else {
-        Cow::Borrowed(raw)
-    };
-    let stripped_controls = matches!(text, Cow::Owned(_));
-    if (stripped_controls || scan.has_url_scheme)
-        && let Cow::Owned(redacted) = redact_embedded_urls_cow(&text)
-    {
+    let mut text = strip_log_controls(raw);
+    if let Cow::Owned(redacted) = redact_embedded_urls_cow(&text) {
         text = Cow::Owned(redacted);
     }
-    if (stripped_controls || scan.has_slash)
-        && let Cow::Owned(redacted) = redact_home_paths_cow(&text)
-    {
+    if let Cow::Owned(redacted) = redact_home_paths_cow(&text) {
         text = Cow::Owned(redacted);
     }
-    if (stripped_controls || scan.has_assign_or_auth)
-        && let Cow::Owned(redacted) = redact_secret_assignments_cow(&text)
-    {
+    if let Cow::Owned(redacted) = redact_secret_assignments_cow(&text) {
         text = Cow::Owned(redacted);
     }
     redact_tracked_secrets_cow(text)
@@ -400,38 +216,23 @@ pub fn redact_text(raw: &str) -> String {
 }
 
 fn redact_tracked_secrets_cow(text: Cow<'_, str>) -> Cow<'_, str> {
-    if !HAS_TRACKED_SECRETS.load(Ordering::Acquire) || text.len() < MIN_TRACKED_SECRET_LEN {
+    if text.len() < MIN_TRACKED_SECRET_LEN {
         return text;
     }
-    let text_bloom = text_fourgram_bloom(text.as_bytes());
-    if (text_bloom & TRACKED_FIRST_BLOOM.load(Ordering::Acquire)) == 0 {
-        return text;
-    }
-    let snap = Arc::clone(
-        &tracked_secrets_snapshot()
-            .read()
-            .unwrap_or_else(PoisonError::into_inner),
-    );
-    if text.len() < snap.min_len
-        || (text_bloom & snap.first_bloom) == 0
-        || (text_bloom & snap.last_bloom) == 0
-    {
+    let reg = registry().read().unwrap_or_else(PoisonError::into_inner);
+    if reg.secrets.is_empty() {
         return text;
     }
     let mut owned: Option<String> = None;
-    for entry in &snap.entries {
-        if entry.value.len() <= text.len() && (text_bloom & entry.bloom) == entry.bloom {
-            let pat: &str = entry.value.as_ref();
+    for secret in &reg.secrets {
+        if secret.len() <= text.len() {
             let current = owned.as_deref().unwrap_or(&text);
-            if current.contains(pat) {
-                owned = Some(current.replace(pat, REDACTED));
+            if current.contains(secret.as_str()) {
+                owned = Some(current.replace(secret.as_str(), REDACTED));
             }
         }
     }
-    match owned {
-        Some(replaced) => Cow::Owned(replaced),
-        None => text,
-    }
+    owned.map_or(text, Cow::Owned)
 }
 
 fn strip_log_controls(text: &str) -> Cow<'_, str> {
@@ -962,6 +763,8 @@ fn redact_secret_assignments_cow(input: &str) -> Cow<'_, str> {
                 }
             }
             copied = i;
+        } else if let Some(dot_pos) = bytes[i..key_end].iter().position(|&b| b == b'.') {
+            i += dot_pos + 1;
         } else {
             i = key_end;
         }
@@ -1207,7 +1010,19 @@ mod tests {
             assert_eq!(obj[k], "<redacted>", "key {k}");
         }
 
-        // 6. Lock-free bloom-filtered TrackedSecretsSnapshot replaces longest secret first.
+        // 6. Tracked secrets replace longest secret first; dot-preceded Bearer/Basic schemes redact.
+        assert_eq!(
+            redact_text("auth failed.Bearer ghp_secret123"),
+            "auth failed.Bearer <redacted>"
+        );
+        assert_eq!(
+            redact_text("err.Basic dXNlcjpwYXNz"),
+            "err.Basic <redacted>"
+        );
+        assert_eq!(
+            redact_text(r#"{"auth.token":"xyz12345"}"#),
+            r#"{"auth.token":"<redacted>"}"#
+        );
         record_secret_value("vault-prefix-secret");
         record_secret_value("vault-prefix-secret-extended");
         assert_eq!(

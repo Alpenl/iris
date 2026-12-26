@@ -162,44 +162,52 @@ impl TrustedModalStack {
         })
     }
 
+    fn take_matching<T>(
+        &mut self,
+        kind: TrustedModalKind,
+        extract: impl FnOnce(TrustedModal) -> Option<T>,
+    ) -> Option<T> {
+        extract(self.remove_kind(kind)?)
+    }
+
     pub(in crate::ui) fn take_subtitle_transfer(&mut self) -> Option<SubtitleTransferPromptState> {
-        match self.remove_kind(TrustedModalKind::SubtitleTransfer)? {
+        self.take_matching(TrustedModalKind::SubtitleTransfer, |m| match m {
             TrustedModal::SubtitleTransfer(state) => Some(state),
-            _ => unreachable!("matched by TrustedModalKind::SubtitleTransfer"),
-        }
+            _ => None,
+        })
     }
 
     pub(in crate::ui) fn take_workbench_consent(
         &mut self,
     ) -> Option<Box<iris_app::WorkbenchConsentPrompt>> {
-        match self.remove_kind(TrustedModalKind::WorkbenchConsent)? {
+        self.take_matching(TrustedModalKind::WorkbenchConsent, |m| match m {
             TrustedModal::WorkbenchConsent(prompt) => Some(prompt),
-            _ => unreachable!("matched by TrustedModalKind::WorkbenchConsent"),
-        }
+            _ => None,
+        })
     }
 
     pub(in crate::ui) fn take_preset_stream_guard(&mut self) -> Option<(String, Vec<String>)> {
-        match self.remove_kind(TrustedModalKind::PresetStreamGuard)? {
+        self.take_matching(TrustedModalKind::PresetStreamGuard, |m| match m {
             TrustedModal::PresetStreamGuard {
                 preset_id,
                 affected_plugins,
             } => Some((preset_id, affected_plugins)),
-            _ => unreachable!("matched by TrustedModalKind::PresetStreamGuard"),
-        }
+            _ => None,
+        })
     }
 
     pub(in crate::ui) fn take_automation_conflict(
         &mut self,
     ) -> Option<(ControlledStateKey, u64, AutomationOwner)> {
-        match self.remove_kind(TrustedModalKind::AutomationConflict)? {
+        self.take_matching(TrustedModalKind::AutomationConflict, |m| match m {
             TrustedModal::AutomationConflict {
                 key,
                 request,
                 challenger,
                 ..
             } => Some((key, request, challenger)),
-            _ => unreachable!("matched by TrustedModalKind::AutomationConflict"),
-        }
+            _ => None,
+        })
     }
 
     pub(in crate::ui) fn retain_pending_conflicts(
@@ -610,6 +618,33 @@ const TARGET_LANGUAGES: [(&str, &str); 15] = [
     ("vi", "Tiếng Việt"),
 ];
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn probe_modal_chip<K: Copy + 'static>(
+    chip: crate::ui::kit::Button,
+    slot: Rc<std::cell::RefCell<Vec<super::super::ModalChipProbe<K>>>>,
+    key: K,
+    selected: bool,
+) -> crate::ui::kit::Button {
+    chip.relative().child(
+        gpui::canvas(
+            move |rect, window, _| {
+                let bounds = rect.intersect(&window.content_mask().bounds);
+                if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                    slot.borrow_mut().push(super::super::ModalChipProbe {
+                        key,
+                        selected,
+                        bounds,
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full(),
+    )
+}
+
 fn render_subtitle_transfer_modal(
     model: &Entity<WindowShell>,
     sub: &SubtitleTransferPromptState,
@@ -667,27 +702,7 @@ fn render_subtitle_transfer_modal(
         let label = format!("{} ({})", route.name, route.plugin_id);
         let route_chip = chip_button(("translator", i), label, selected, t);
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let route_chip = {
-            let routes_slot = probes.modal_routes.clone();
-            route_chip.relative().child(
-                gpui::canvas(
-                    move |rect, window, _| {
-                        let bounds = rect.intersect(&window.content_mask().bounds);
-                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-                            routes_slot.borrow_mut().push(super::super::ModalChipProbe {
-                                key: i,
-                                selected,
-                                bounds,
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
-        };
+        let route_chip = probe_modal_chip(route_chip, probes.modal_routes.clone(), i, selected);
         body = body.child(
             surface_card(5., t)
                 .min_w(px(0.))
@@ -719,27 +734,12 @@ fn render_subtitle_transfer_modal(
             t,
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let lang_chip = {
-            let langs_slot = probes.modal_languages.clone();
-            lang_chip.relative().child(
-                gpui::canvas(
-                    move |rect, window, _| {
-                        let bounds = rect.intersect(&window.content_mask().bounds);
-                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-                            langs_slot.borrow_mut().push(super::super::ModalChipProbe {
-                                key: code,
-                                selected: lang_selected,
-                                bounds,
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
-        };
+        let lang_chip = probe_modal_chip(
+            lang_chip,
+            probes.modal_languages.clone(),
+            code,
+            lang_selected,
+        );
         languages = languages.child(lang_chip.on_click(model_listener(
             model,
             move |this, _, _, cx| {

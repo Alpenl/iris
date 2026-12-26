@@ -13,7 +13,6 @@ mod service;
 pub mod sidebar_pages;
 pub(crate) mod state_util;
 pub mod telemetry;
-pub mod text_match;
 pub mod updater;
 pub mod window_routing;
 pub mod workbench;
@@ -25,7 +24,7 @@ pub use iris_core::ownership::{
 pub use iris_core::safe_mode::{
     LaunchMode, SafeModeReason, StartupDecision, StartupHealthStore, resolve_launch_mode,
 };
-pub use text_match::{CaseInsensitiveNeedle, contains_lowercased_needle};
+pub use iris_core::text::{CaseInsensitiveNeedle, contains_lowercased_needle};
 
 pub use catalog::{
     BookmarkAction, CatalogController, CatalogCounts, CompletedFavoriteScan, DirRow,

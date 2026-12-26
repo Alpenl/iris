@@ -18,8 +18,7 @@ use iris_api::{
     ToolbarButton, UiThemeSpec, WorkbenchSpec,
 };
 use iris_core::catalog::{QueueOrder, SidebarMode};
-use iris_core::media_uri::MediaUri;
-use iris_core::player::{AspectMode, PlaybackSnapshotInput, TrackKind};
+use iris_core::player::{AspectMode, TrackKind};
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_plugin_host::{OriginSummary, OverlayFrame, ReviewSummary, ValidatedWorkbenchBundle};
@@ -665,7 +664,6 @@ impl PluginController {
 
     pub(super) fn clear_last_state_snapshot(&mut self) {
         self.last_state_snapshot = None;
-        self.last_state_media_uri = None;
     }
 
     pub(super) fn plugin_snapshot_caps(&self, plugin_id: &str) -> (bool, bool) {
@@ -710,33 +708,6 @@ impl PluginController {
             .collect()
     }
 
-    fn build_api_tracks(
-        tracks: &[iris_core::player::Track],
-        hide_external_titles: bool,
-    ) -> Vec<iris_api::v2::source::TrackSummary> {
-        use iris_api::v2::source::TrackSummary;
-
-        tracks
-            .iter()
-            .map(|t| TrackSummary {
-                id: t.id,
-                kind: match t.kind {
-                    TrackKind::Audio => "audio".into(),
-                    TrackKind::Sub => "sub".into(),
-                },
-                title: if hide_external_titles && t.external {
-                    String::new()
-                } else {
-                    t.title.clone()
-                },
-                lang: t.lang.clone(),
-                codec: t.codec.clone(),
-                selected: t.selected,
-                external: t.external,
-            })
-            .collect()
-    }
-
     pub(super) fn snapshot_for_plugin<P: SessionPort>(
         &self,
         plugin_id: &str,
@@ -754,106 +725,25 @@ impl PluginController {
                 ..PlaybackSnapshot::default()
             });
         }
-        let cur_uri = player.current_media_uri();
-        Some(
-            self.build_playback_snapshot(
-                player,
-                store,
-                cur_uri.as_ref(),
-                read_chapters,
-                self.last_state_snapshot
-                    .as_ref()
-                    .map(|p| (p, self.last_state_media_uri.as_ref())),
-            ),
-        )
+        Some(self.build_playback_snapshot(player, store, read_chapters))
     }
 
     pub(super) fn build_playback_snapshot<P: SessionPort>(
         &self,
         player: &P,
         store: &Store,
-        cur_uri: Option<&MediaUri>,
         include_chapters: bool,
-        prev: Option<(&PlaybackSnapshot, Option<&MediaUri>)>,
     ) -> PlaybackSnapshot {
+        let input = player.playback_snapshot_input();
+        let fav = input
+            .media_uri
+            .as_ref()
+            .is_some_and(|u| store.is_favorite(u));
         let st = player.state();
-        let fav = cur_uri.is_some_and(|u| store.is_favorite(u));
-        let private_identity = !player.may_share_current_identity();
-        let identity = cur_uri.filter(|u| !private_identity && u.may_share_identity());
-        let hide_external_titles = identity.is_none();
-        let expected_title = if identity.is_some() {
-            player
-                .current()
-                .and_then(std::path::Path::file_name)
-                .map(|n| n.to_string_lossy())
-                .or_else(|| player.current_title().map(std::borrow::Cow::Borrowed))
-        } else {
-            None
-        };
-        let reuse_identity = prev.is_some_and(|(p, p_uri)| match (p.uri.as_ref(), identity) {
-            (None, None) => p.title.is_none(),
-            (Some(_), Some(cur)) => {
-                p_uri == Some(cur) && p.title.as_deref() == expected_title.as_deref()
-            }
-            _ => false,
-        });
-        let reuse_tracks = prev.is_some_and(|(p, _)| {
-            super::dispatch::tracks_match_snapshot(&p.tracks, hide_external_titles, &st.tracks)
-        });
-        let reuse_chapters = include_chapters
-            && prev.is_some_and(|(p, _)| {
-                super::dispatch::chapters_match_snapshot(&p.chapters, &st.chapters)
-            });
-
-        let input = PlaybackSnapshotInput {
-            kind: player.kind(),
-            media_uri: if reuse_identity {
-                None
-            } else {
-                cur_uri.cloned()
-            },
-            local_file_name: if reuse_identity || identity.is_none() {
-                None
-            } else {
-                expected_title.map(std::borrow::Cow::into_owned)
-            },
-            current_title: None,
-            private_identity,
-            position: st.time_pos,
-            duration: st.duration,
-            paused: st.paused,
-            volume: st.volume,
-            muted: st.muted,
-            speed: st.speed,
-            current_chapter: st.current_chapter,
-            is_live: st.is_live,
-            buffering: st.buffering,
-            tracks: Vec::new(),
-            video_size: st.video_size,
-            hwdec: st.hwdec.clone(),
-            subs_visible: st.subs_visible,
-            sub_delay: st.sub_delay,
-            ab_start: st.ab_start,
-            ab_end: st.ab_end,
-        };
-
         let mut snap = self.window.playback_snapshot(&input, fav);
-        if reuse_identity && let Some((p, _)) = prev {
-            snap.uri.clone_from(&p.uri);
-            snap.title.clone_from(&p.title);
+        if include_chapters {
+            snap.chapters = Self::build_api_chapters(player);
         }
-        snap.tracks = if reuse_tracks {
-            prev.map_or_else(Vec::new, |(p, _)| p.tracks.clone())
-        } else {
-            Self::build_api_tracks(&st.tracks, hide_external_titles)
-        };
-        snap.chapters = if !include_chapters {
-            Vec::new()
-        } else if reuse_chapters {
-            prev.map_or_else(Vec::new, |(p, _)| p.chapters.clone())
-        } else {
-            Self::build_api_chapters(player)
-        };
         snap.loop_file = st.loop_file;
         snap.on_eof = Some(self.workspace_meta.on_eof.wire_name().to_owned());
         snap.aspect = Some(aspect_wire_name(st.aspect).to_owned());
@@ -885,16 +775,7 @@ impl PluginController {
     }
 
     pub fn playback_snapshot<P: SessionPort>(&self, player: &P, store: &Store) -> PlaybackSnapshot {
-        let cur_uri = player.current_media_uri();
-        self.build_playback_snapshot(
-            player,
-            store,
-            cur_uri.as_ref(),
-            true,
-            self.last_state_snapshot
-                .as_ref()
-                .map(|p| (p, self.last_state_media_uri.as_ref())),
-        )
+        self.build_playback_snapshot(player, store, true)
     }
 
     pub fn bind_current_file<P: SessionPort>(&self, player: &P, settings: &Settings) {
@@ -970,7 +851,7 @@ impl PluginController {
     }
 }
 
-pub(super) fn aspect_wire_name(aspect: AspectMode) -> &'static str {
+fn aspect_wire_name(aspect: AspectMode) -> &'static str {
     match aspect {
         AspectMode::Original => "original",
         AspectMode::Ratio16x9 => "ratio16x9",
@@ -980,14 +861,14 @@ pub(super) fn aspect_wire_name(aspect: AspectMode) -> &'static str {
     }
 }
 
-pub(super) fn sidebar_wire_name(mode: SidebarMode) -> &'static str {
+fn sidebar_wire_name(mode: SidebarMode) -> &'static str {
     match mode {
         SidebarMode::Browse => "browse",
         SidebarMode::Playlist => "playlist",
     }
 }
 
-pub(super) fn queue_order_wire_name(order: QueueOrder) -> &'static str {
+fn queue_order_wire_name(order: QueueOrder) -> &'static str {
     match order {
         QueueOrder::Sequential => "sequential",
         QueueOrder::RepeatAll => "repeat_all",

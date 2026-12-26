@@ -131,12 +131,7 @@ impl PluginController {
             .is_some_and(|r| r.selected.contains(id))
     }
 
-    pub(crate) fn select_dependency(
-        &mut self,
-        id: iris_api::v2::Id,
-        dependency: &str,
-        selected: bool,
-    ) {
+    pub fn select_dependency(&mut self, id: iris_api::v2::Id, dependency: &str, selected: bool) {
         if self.consent.is_busy(id) {
             return;
         }
@@ -160,7 +155,7 @@ impl PluginController {
         }
     }
 
-    pub(crate) fn dependency_ready(&self) -> bool {
+    pub fn dependency_ready(&self) -> bool {
         if self.safe_mode
             || self.has_host_consent()
             || self.github.active_install.is_some()
@@ -171,14 +166,14 @@ impl PluginController {
         !self.github.dependencies.is_empty()
     }
 
-    pub(crate) fn next_dependency(&mut self) -> Option<iris_api::v2::PluginDependency> {
+    pub fn next_dependency(&mut self) -> Option<iris_api::v2::PluginDependency> {
         if !self.dependency_ready() {
             return None;
         }
         self.github.dependencies.pop_front()
     }
 
-    pub(crate) fn download_dependency(
+    pub fn download_dependency(
         &mut self,
         dep: iris_api::v2::PluginDependency,
     ) -> Result<PluginBatchOutcome, String> {
@@ -290,27 +285,24 @@ impl PluginController {
             return ids;
         }
         let cur_uri = player.current_media_uri();
-        if let Some(MediaUri::Plugin { ref plugin_id, .. }) = cur_uri
-            && self.is_plugin_actively_playing_with_uri(player, plugin_id, cur_uri.as_ref())
+        let uri_pid = match cur_uri.as_ref() {
+            Some(MediaUri::Plugin { plugin_id, .. }) => Some(plugin_id.as_str()),
+            _ => None,
+        };
+        let opening_pid = self
+            .stream
+            .opening
+            .as_ref()
+            .map(|o| o.binding.installed.plugin_id.as_str());
+        for pid in [uri_pid, self.stream.stream_plugin.as_deref(), opening_pid]
+            .into_iter()
+            .flatten()
+            .chain(self.window.list().iter().map(|i| i.id.as_str()))
         {
-            ids.insert(plugin_id.clone());
-        }
-        if let Some(pid) = self.stream.stream_plugin.as_deref()
-            && self.is_plugin_actively_playing_with_uri(player, pid, cur_uri.as_ref())
-        {
-            ids.insert(pid.to_owned());
-        }
-        if let Some(opening) = self.stream.opening.as_ref() {
-            let pid = opening.binding.installed.plugin_id.as_str();
-            if self.is_plugin_actively_playing_with_uri(player, pid, cur_uri.as_ref()) {
-                ids.insert(pid.to_owned());
-            }
-        }
-        for info in self.window.list() {
-            if !ids.contains(&info.id)
-                && self.is_plugin_actively_playing_with_uri(player, &info.id, cur_uri.as_ref())
+            if !ids.contains(pid)
+                && self.is_plugin_actively_playing_with_uri(player, pid, cur_uri.as_ref())
             {
-                ids.insert(info.id.clone());
+                ids.insert(pid.to_owned());
             }
         }
         ids

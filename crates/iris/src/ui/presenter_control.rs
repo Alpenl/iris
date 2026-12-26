@@ -556,59 +556,41 @@ impl PresenterControlWindow {
         if mods.control || mods.alt || mods.platform {
             return;
         }
-        match ev.keystroke.key.as_str() {
-            "space" => {
-                self.with_parent_shell(cx, |shell, cx| {
+        if ev.keystroke.key == "escape" {
+            self.exit_parent_fullscreen(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let action: fn(&mut super::WindowShell, &mut Context<super::WindowShell>) =
+            match ev.keystroke.key.as_str() {
+                "space" => |shell, cx| {
                     let out = shell.app.playback_mut().toggle_pause();
                     shell.apply_playback_action_silent(out, cx);
-                });
-                cx.stop_propagation();
-            }
-            "left" => {
-                self.with_parent_shell(cx, |shell, cx| {
+                },
+                "left" => |shell, cx| {
                     let out = shell.app.seek_relative_step(false);
                     shell.apply_playback_action_silent(out, cx);
-                });
-                cx.stop_propagation();
-            }
-            "right" => {
-                self.with_parent_shell(cx, |shell, cx| {
+                },
+                "right" => |shell, cx| {
                     let out = shell.app.seek_relative_step(true);
                     shell.apply_playback_action_silent(out, cx);
-                });
-                cx.stop_propagation();
-            }
-            "up" => {
-                self.with_parent_shell(cx, |shell, cx| {
-                    match shell.app.adjust_volume_by(5., Instant::now()) {
-                        Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
-                        Err(err) => log::warn!("presenter volume up failed: {err:#}"),
-                    }
-                });
-                cx.stop_propagation();
-            }
-            "down" => {
-                self.with_parent_shell(cx, |shell, cx| {
-                    match shell.app.adjust_volume_by(-5., Instant::now()) {
-                        Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
-                        Err(err) => log::warn!("presenter volume down failed: {err:#}"),
-                    }
-                });
-                cx.stop_propagation();
-            }
-            "m" | "M" => {
-                self.with_parent_shell(cx, |shell, cx| {
+                },
+                "up" => |shell, cx| match shell.app.adjust_volume_by(5., Instant::now()) {
+                    Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
+                    Err(err) => log::warn!("presenter volume up failed: {err:#}"),
+                },
+                "down" => |shell, cx| match shell.app.adjust_volume_by(-5., Instant::now()) {
+                    Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
+                    Err(err) => log::warn!("presenter volume down failed: {err:#}"),
+                },
+                "m" | "M" => |shell, cx| {
                     let (out, wb) = shell.app.toggle_mute();
                     shell.apply_remembered_playback_action_silent(out, wb, cx);
-                });
-                cx.stop_propagation();
-            }
-            "escape" => {
-                self.exit_parent_fullscreen(cx);
-                cx.stop_propagation();
-            }
-            _ => {}
-        }
+                },
+                _ => return,
+            };
+        self.with_parent_shell(cx, action);
+        cx.stop_propagation();
     }
 }
 

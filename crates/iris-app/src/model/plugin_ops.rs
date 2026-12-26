@@ -15,8 +15,8 @@ use iris_api::{DecorNode, PluginModal, SourceManageAction, WorkbenchSpec};
 use iris_core::library::Kind;
 use iris_core::store::AnnotationEdit;
 use iris_plugin_host::{
-    BeginSubtitleTranslationParams, Event as PluginEvent, PluginDiagnosticsSnapshot,
-    PluginLifecycleSnapshot, RegistryKind, SubtitleTransferGrant, ValidatedWorkbenchBundle,
+    BeginSubtitleTranslationParams, PluginDiagnosticsSnapshot, PluginLifecycleSnapshot,
+    RegistryKind, SubtitleTransferGrant, ValidatedWorkbenchBundle,
 };
 
 use super::AppModel;
@@ -348,14 +348,6 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_queue_changed(ctx, now))
     }
 
-    pub fn broadcast_plugin_event(
-        &mut self,
-        event: PluginEvent,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast(ctx, event, now))
-    }
-
     pub fn announce_plugin_media_if_loaded(&mut self, now: Instant) -> PluginBatchOutcome {
         // The plugin generation advances before prepare. A late Loaded for
         // the old entry must not consume the new entry's one MediaOpened.
@@ -363,10 +355,6 @@ impl<S: SessionPort> AppModel<S> {
             return PluginBatchOutcome::default();
         }
         self.run_plugin_outcome(|ctrl, ctx| ctrl.announce_media_if_loaded(ctx, now))
-    }
-
-    pub fn reconcile_plugin_lifetimes(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, mut ctx| ctrl.reconcile_lifetimes(&mut ctx, now))
     }
 
     pub fn reconcile_plugin_enhancements(&mut self, now: Instant) -> PluginBatchOutcome {

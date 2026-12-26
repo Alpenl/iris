@@ -32,6 +32,71 @@ use widgets::{WidgetRenderCtx, WidgetSurface, render_plugin_widget};
 pub(in crate::ui) use svg_cache::InlineSvgCache;
 use svg_cache::{InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM};
 pub(in crate::ui) use widgets::ActiveSliderDrag;
+fn render_widget_list(
+    model: &Entity<WindowShell>,
+    pid: &str,
+    surface: &WidgetSurface<'_>,
+    widgets: impl IntoIterator<Item = iris_api::Widget>,
+    missing_thumbs: &mut Vec<(String, RemoteResource)>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let mut rctx = WidgetRenderCtx {
+        model,
+        pid,
+        surface,
+        missing_thumbs,
+        t,
+        cx,
+    };
+    widgets
+        .into_iter()
+        .enumerate()
+        .map(|(wi, w)| render_plugin_widget(&mut rctx, wi, w))
+        .collect()
+}
+
+fn schedule_missing_thumbs(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    missing: Vec<(String, RemoteResource)>,
+    sidebar_pid: Option<&str>,
+) {
+    if missing.is_empty() {
+        return;
+    }
+    let weak = model.downgrade();
+    let guard_pid = sidebar_pid.map(str::to_owned);
+    window.on_next_frame(move |window, cx| {
+        if guard_pid.is_some() && !window.is_visible() {
+            return;
+        }
+        let _ = weak.update(cx, |this, cx| {
+            if guard_pid
+                .as_deref()
+                .is_none_or(|pid| this.displayed_panel_provider().as_deref() == Some(pid))
+            {
+                this.request_widget_thumbnails(missing, cx);
+            }
+        });
+    });
+}
+
+fn render_widgets_with_thumbs(
+    model: &Entity<WindowShell>,
+    pid: &str,
+    surface: &WidgetSurface<'_>,
+    widgets: impl IntoIterator<Item = iris_api::Widget>,
+    window: &Window,
+    t: ThemeTokens,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let mut missing = Vec::new();
+    let nodes = render_widget_list(model, pid, surface, widgets, &mut missing, t, cx);
+    schedule_missing_thumbs(model, window, missing, None);
+    nodes
+}
+
 fn render_panel_contents(
     model: &Entity<WindowShell>,
     m: &panels::PanelMount,
@@ -40,7 +105,6 @@ fn render_panel_contents(
     cx: &App,
 ) -> AnyElement {
     let t = ThemeTokens::of(cx);
-    let mut missing = vec![];
     let primary = panels::documents::primary(model.read(cx), m.mount_id);
     let footer_group =
         primary.is_some() && matches!(&m.widgets[..], [_, iris_api::Widget::ButtonGroup { .. }]);
@@ -52,20 +116,15 @@ fn render_panel_contents(
         window,
     };
     let mut children = if let Some(pid) = m.plugin.as_deref() {
-        let mut ctx = WidgetRenderCtx {
+        render_widgets_with_thumbs(
             model,
             pid,
-            surface: &surface,
-            missing_thumbs: &mut missing,
+            &surface,
+            m.widgets.iter().cloned(),
+            window,
             t,
             cx,
-        };
-        m.widgets
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, w)| render_plugin_widget(&mut ctx, i, w))
-            .collect::<Vec<_>>()
+        )
     } else {
         panels::documents::native_contents(
             model,
@@ -76,12 +135,6 @@ fn render_panel_contents(
             cx,
         )
     };
-    if !missing.is_empty() {
-        let weak = model.downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |s, cx| s.request_widget_thumbnails(missing, cx));
-        });
-    }
     if let Some(doc) = primary {
         let extra = if footer_group { children.pop() } else { None };
         children.extend(panels::documents::footer(model, doc, extra, cx));
@@ -409,25 +462,23 @@ pub(in crate::ui) fn render_plugin_sidebar(
             let default_collapsed = section.collapsed;
             let is_collapsed = section.collapsible
                 && m.is_plugin_section_collapsed(&section_key, default_collapsed);
-            let mut widget_els: Vec<AnyElement> = Vec::new();
-            if !is_collapsed {
-                widget_els.reserve(section.widgets.len());
+            let widget_els = if is_collapsed {
+                Vec::new()
+            } else {
                 let surface = WidgetSurface::Sidebar {
                     section_ix: si,
                     window,
                 };
-                let mut rctx = WidgetRenderCtx {
+                render_widget_list(
                     model,
-                    pid: &pid,
-                    surface: &surface,
-                    missing_thumbs: &mut missing_thumbs,
+                    &pid,
+                    &surface,
+                    section.widgets,
+                    &mut missing_thumbs,
                     t,
                     cx,
-                };
-                for (wi, widget) in section.widgets.into_iter().enumerate() {
-                    widget_els.push(render_plugin_widget(&mut rctx, wi, widget));
-                }
-            }
+                )
+            };
             let heading_el = if section.collapsible {
                 let title = if section.heading.trim().is_empty() {
                     loc.pick("分区", "Section").to_string()
@@ -514,20 +565,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
         );
     }
 
-    if !missing_thumbs.is_empty() {
-        let weak = model.downgrade();
-        let pid = plugin_id.to_owned();
-        window.on_next_frame(move |window, cx| {
-            if !window.is_visible() {
-                return;
-            }
-            let _ = weak.update(cx, |this, cx| {
-                if this.displayed_panel_provider().as_deref() == Some(pid.as_str()) {
-                    this.request_widget_thumbnails(missing_thumbs, cx);
-                }
-            });
-        });
-    }
+    schedule_missing_thumbs(model, window, missing_thumbs, Some(plugin_id));
 
     div()
         .id("plugin-sidebar-scroll")
@@ -744,6 +782,108 @@ fn render_inline_form_header(
         .child(crumbs)
 }
 
+struct PreparedPluginModal {
+    title: String,
+    hide_footer: bool,
+    modal_key: String,
+    scroll_handle: gpui::ScrollHandle,
+    is_submitting: bool,
+    modal_error: Option<SharedString>,
+    submit_label: String,
+    cancel_label: String,
+    submit_cb: ModalCallback<WindowShell>,
+    secondary_buttons: Vec<AnyElement>,
+    status: Option<(SharedString, Option<Rgba>)>,
+    body_children: Vec<AnyElement>,
+}
+
+impl PreparedPluginModal {
+    fn prepare(
+        model: &Entity<WindowShell>,
+        m: &WindowShell,
+        (pid, modal): (String, PluginModal),
+        (modal_w, inline_sidebar): (f32, bool),
+        window: &Window,
+        t: ThemeTokens,
+        cx: &App,
+    ) -> Self {
+        let loc = m.ui_locale();
+        let (busy_lbl, default_submit, btn_size) = if inline_sidebar {
+            (
+                loc.pick("连接中…", "Connecting…"),
+                loc.pick("保存并连接", "Save & Connect"),
+                ButtonSize::Sm,
+            )
+        } else {
+            (
+                loc.pick("处理中…", "Working…"),
+                loc.pick("确认", "Confirm"),
+                ButtonSize::Md,
+            )
+        };
+        let modal_key = format!("{}:{pid}:{}", pid.len(), modal.id);
+        let scroll_handle = m.text_inputs.modal_scroll_for(&modal_key);
+        let is_submitting = m.plugins().modal().is_submitting(&pid, &modal.id);
+        let modal_error = m
+            .plugins()
+            .modal()
+            .error()
+            .map(|err| SharedString::from(err.to_owned()));
+        let submit_label = if is_submitting {
+            busy_lbl.into()
+        } else {
+            modal
+                .submit_label
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| default_submit.into())
+        };
+        let cancel_label = modal
+            .cancel_label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
+        let submit_cb = submit_callback(&pid, &modal.id, None);
+        let secondary_buttons = secondary_buttons(
+            model,
+            &pid,
+            &modal,
+            btn_size,
+            is_submitting.then_some(submit_label.as_str()),
+            t,
+        );
+        let status = m.plugins().modal().status(&modal).map(|st| {
+            let color = st.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+            (SharedString::from(st.text.clone()), color)
+        });
+        let widgets = m.text_inputs.filter_visible_modal_widgets(&pid, &modal);
+        let surface = WidgetSurface::Modal {
+            modal_id: &modal.id,
+            modal_w,
+            inline_sidebar,
+            on_submit: submit_cb.clone(),
+            window,
+        };
+        let widget_nodes =
+            render_widgets_with_thumbs(model, &pid, &surface, widgets, window, t, cx);
+        let body_children = modal_body_children(modal.subtitle, widget_nodes, t);
+        Self {
+            title: modal.title,
+            hide_footer: modal.hide_footer,
+            modal_key,
+            scroll_handle,
+            is_submitting,
+            modal_error,
+            submit_label,
+            cancel_label,
+            submit_cb,
+            secondary_buttons,
+            status,
+            body_children,
+        }
+    }
+}
+
 fn render_inline_form_active_body(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -754,60 +894,9 @@ fn render_inline_form_active_body(
     cx: &App,
 ) -> AnyElement {
     let loc = m.ui_locale();
-    let widgets = m.text_inputs.filter_visible_modal_widgets(&pid, &modal);
-    let is_submitting = m.plugins().modal().is_submitting(&pid, &modal.id);
-    let modal_error = m
-        .plugins()
-        .modal()
-        .error()
-        .map(|err| SharedString::from(err.to_owned()));
-    let submit_label = if is_submitting {
-        loc.pick("连接中…", "Connecting…").into()
-    } else {
-        modal
-            .submit_label
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| loc.pick("保存并连接", "Save & Connect").into())
-    };
-    let cancel_label = modal
-        .cancel_label
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
-    let submit_cb = submit_callback(&pid, &modal.id, None);
     let sb_w = m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
-    let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
-    let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(widgets.len());
-    {
-        let surface = WidgetSurface::Modal {
-            modal_id: &modal.id,
-            modal_w: sb_w,
-            inline_sidebar: true,
-            on_submit: submit_cb.clone(),
-            window,
-        };
-        let mut rctx = WidgetRenderCtx {
-            model,
-            pid: &pid,
-            surface: &surface,
-            missing_thumbs: &mut missing_thumbs,
-            t,
-            cx,
-        };
-        for (wi, widget) in widgets.into_iter().enumerate() {
-            widget_nodes.push(render_plugin_widget(&mut rctx, wi, widget));
-        }
-    }
-    if !missing_thumbs.is_empty() {
-        let weak = model.downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.request_widget_thumbnails(missing_thumbs, cx);
-            });
-        });
-    }
-    let error_banner = modal_error.as_ref().map(|err| {
+    let prep = PreparedPluginModal::prepare(model, m, (pid, modal), (sb_w, true), window, t, cx);
+    let error_banner = prep.modal_error.map(|err| {
         hstack(6.)
             .w_full()
             .items_start()
@@ -830,29 +919,17 @@ fn render_inline_form_active_body(
                     .min_w_0()
                     .text_size(t.text_xs)
                     .text_color(t.danger)
-                    .child(err.clone()),
+                    .child(err),
             )
     });
-    let status_line = m.plugins().modal().status(&modal).map(|st| {
-        let color = st
-            .color
-            .as_ref()
-            .map(|c| resolve_overlay_color(c, 1.0, t))
-            .unwrap_or(t.text_dim);
+    let status_line = prep.status.map(|(text, color)| {
         div()
             .text_size(t.text_xs)
-            .text_color(color)
-            .child(st.text.clone())
+            .text_color(color.unwrap_or(t.text_dim))
+            .child(text)
     });
-    let secondary_buttons = secondary_buttons(
-        model,
-        &pid,
-        &modal,
-        ButtonSize::Sm,
-        is_submitting.then_some(submit_label.as_str()),
-        t,
-    );
-    let footer = (!modal.hide_footer).then(|| {
+    let submit_cb = prep.submit_cb;
+    let footer = (!prep.hide_footer).then(|| {
         vstack(6.)
             .w_full()
             .pt(px(SPACE_XS))
@@ -866,12 +943,12 @@ fn render_inline_form_active_body(
                     .child(
                         Button::text(
                             "inline-form-submit",
-                            submit_label,
+                            prep.submit_label,
                             ButtonVariant::Primary,
                             ButtonSize::Sm,
                             t,
                         )
-                        .busy_with_tip(is_submitting, loc.pick("连接中…", "Connecting…"))
+                        .busy_with_tip(prep.is_submitting, loc.pick("连接中…", "Connecting…"))
                         .on_click(model_listener(
                             model,
                             move |this, _, w, cx| {
@@ -879,11 +956,11 @@ fn render_inline_form_active_body(
                             },
                         )),
                     )
-                    .children(secondary_buttons)
+                    .children(prep.secondary_buttons)
                     .child(
                         Button::text(
                             "inline-form-cancel",
-                            cancel_label,
+                            prep.cancel_label,
                             ButtonVariant::Secondary,
                             ButtonSize::Sm,
                             t,
@@ -899,22 +976,20 @@ fn render_inline_form_active_body(
             .children(status_line)
     });
 
-    let modal_key = format!("{}:{pid}:{}", pid.len(), modal.id);
-    let children = modal_body_children(modal.subtitle, widget_nodes, t);
     div()
         .id("sidebar-inline-form-scroll")
         .w_full()
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .track_scroll(&m.text_inputs.modal_scroll_for(&modal_key))
+        .track_scroll(&prep.scroll_handle)
         .flex()
         .flex_col()
         .px(px(PAD_PANEL))
         .pt(px(PAD_PANEL))
         .gap(px(SPACE_SM))
         .children(
-            children
+            prep.body_children
                 .into_iter()
                 .map(|child| div().w_full().flex_none().flex().flex_col().child(child)),
         )
@@ -998,7 +1073,6 @@ pub(in crate::ui) fn render_plugin_modal(
     if m.has_trusted_modal() || m.is_active_plugin_modal_inline() {
         return None;
     }
-    let loc = m.ui_locale();
     let (pid, modal) = m
         .plugins()
         .active_modal()
@@ -1007,110 +1081,39 @@ pub(in crate::ui) fn render_plugin_modal(
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
     let scrim_top_px = m.modal_scrim_top(t);
-    let scrim_top = f32::from(scrim_top_px);
     let (modal_w, max_h) = resolve_modal_dimensions(
         f32::from(vp.width),
         f32::from(vp.height),
-        scrim_top,
+        f32::from(scrim_top_px),
         modal.width,
         modal.max_height,
     );
-    let modal_key = format!("{}:{pid}:{}", pid.len(), modal.id);
-    let scroll_handle = m.text_inputs.modal_scroll_for(&modal_key);
-
-    let is_submitting = m.plugins().modal().is_submitting(&pid, &modal.id);
-    let modal_error = m
-        .plugins()
-        .modal()
-        .error()
-        .map(|err| SharedString::from(err.to_owned()));
-
-    let submit_label = if is_submitting {
-        loc.pick("处理中…", "Working…").into()
-    } else {
-        modal
-            .submit_label
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| loc.pick("确认", "Confirm").into())
-    };
-    let cancel_label = modal
-        .cancel_label
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
-
-    let submit_cb = submit_callback(&pid, &modal.id, None);
+    let prep =
+        PreparedPluginModal::prepare(model, m, (pid, modal), (modal_w, false), window, t, cx);
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(|this, w, cx| {
         this.cancel_active_plugin_modal(Some(w), cx);
     });
-    let secondary_buttons = secondary_buttons(
-        model,
-        &pid,
-        &modal,
-        ButtonSize::Md,
-        is_submitting.then_some(submit_label.as_str()),
-        t,
-    );
-    let status_banner = m.plugins().modal().status(&modal).map(|st| {
-        let color = st.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-        (SharedString::from(st.text.clone()), color)
-    });
-
-    let widgets = m.text_inputs.filter_visible_modal_widgets(&pid, &modal);
-    let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(widgets.len());
-    let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
-    {
-        let surface = WidgetSurface::Modal {
-            modal_id: &modal.id,
-            modal_w,
-            inline_sidebar: false,
-            on_submit: submit_cb.clone(),
-            window,
-        };
-        let mut rctx = WidgetRenderCtx {
-            model,
-            pid: &pid,
-            surface: &surface,
-            missing_thumbs: &mut missing_thumbs,
-            t,
-            cx,
-        };
-        for (wi, widget) in widgets.into_iter().enumerate() {
-            widget_nodes.push(render_plugin_widget(&mut rctx, wi, widget));
-        }
-    }
-    if !missing_thumbs.is_empty() {
-        let weak = model.downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.request_widget_thumbnails(missing_thumbs, cx);
-            });
-        });
-    }
-
-    let body_children = modal_body_children(modal.subtitle, widget_nodes, t);
 
     let mut spec = ModalShellSpec::dialog(
         "plugin-modal",
-        modal.title,
+        prep.title,
         scrim_top_px,
         modal_w,
         max_h,
-        cancel_label,
-        submit_label,
+        prep.cancel_label,
+        prep.submit_label,
         div().into_any_element(),
         cancel_cb,
-        submit_cb,
+        prep.submit_cb,
     )
-    .with_body_scroll_key(modal_key)
-    .with_body_scroll_handle(scroll_handle)
-    .with_body_children(body_children, SPACE_MD)
-    .with_error(modal_error)
-    .with_status(status_banner)
-    .with_secondary_buttons(secondary_buttons)
-    .with_submit_busy(is_submitting);
-    if modal.hide_footer {
+    .with_body_scroll_key(prep.modal_key)
+    .with_body_scroll_handle(prep.scroll_handle)
+    .with_body_children(prep.body_children, SPACE_MD)
+    .with_error(prep.modal_error)
+    .with_status(prep.status)
+    .with_secondary_buttons(prep.secondary_buttons)
+    .with_submit_busy(prep.is_submitting);
+    if prep.hide_footer {
         spec.footer = None;
     }
 

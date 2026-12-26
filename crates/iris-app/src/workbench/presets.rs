@@ -153,7 +153,7 @@ impl WorkbenchController {
         Ok(Some(WorkbenchDomainChanges::changed()))
     }
 
-    pub(crate) fn rename_custom_preset(
+    pub fn rename_custom_preset(
         &mut self,
         id: &str,
         name: &str,

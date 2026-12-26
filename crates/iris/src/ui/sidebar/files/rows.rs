@@ -267,15 +267,7 @@ fn folder_item_row(
     let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
     let archive_badge = match &item.uri {
         MediaUri::Local(path) if iris_core::archive::is_archive(path) => {
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
-            {
-                Some("CBZ".to_owned())
-            } else {
-                Some("ZIP".to_owned())
-            }
+            Some(crate::ui::archive_extension_badge(path).to_owned())
         }
         _ => None,
     };

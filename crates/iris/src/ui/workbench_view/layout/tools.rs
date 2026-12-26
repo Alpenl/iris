@@ -1,6 +1,9 @@
 //! Window-local presentation choices. Discovery and the picker use package data only.
+use super::super::resolve_localized_text;
 use super::*;
 use crate::ui::kit::ellipsis_text_lines;
+use gpui::MouseButton;
+use iris_api::TextSpec;
 use iris_api::v2::{ComponentOutcome, ComponentRejection, ComponentValue};
 use iris_plugin_host::{ComponentKey, ComponentStatus, ComponentView, ValidatedWorkbenchBundle};
 use std::collections::{BTreeMap, BTreeSet};

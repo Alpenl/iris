@@ -834,6 +834,83 @@ pub(super) fn resolve_displayed_playback(shell: &WindowShell, now: Instant) -> (
     }
 }
 
+struct PlaybackScalarSample {
+    pos: (f64, f64, f64),
+    dur: Option<f64>,
+    paused: bool,
+    buffering: bool,
+    seekable: bool,
+    vol: f64,
+    muted: bool,
+}
+
+fn format_playback_scalar_binding(
+    loc: iris_core::locale::UiLocale,
+    binding: ViewBinding,
+    format: Option<TextFormat>,
+    s: PlaybackScalarSample,
+) -> Option<String> {
+    Some(match binding {
+        ViewBinding::PlaybackPosition => {
+            let fmt = format.unwrap_or(TextFormat::Time);
+            let val = match fmt {
+                TextFormat::Time | TextFormat::Plain => s.pos.0,
+                TextFormat::Percent => s.pos.1,
+                TextFormat::Speed => s.pos.2,
+            };
+            format_workbench_numeric_binding(fmt, val)
+        }
+        ViewBinding::PlaybackDuration => {
+            format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), s.dur?)
+        }
+        ViewBinding::PlaybackPaused => loc
+            .pick(
+                if s.paused { "已暂停" } else { "播放中" },
+                if s.paused { "Paused" } else { "Playing" },
+            )
+            .to_owned(),
+        ViewBinding::PlaybackBuffering => loc
+            .pick(
+                if s.buffering {
+                    "缓冲中"
+                } else {
+                    "已就绪"
+                },
+                if s.buffering { "Buffering" } else { "Ready" },
+            )
+            .to_owned(),
+        ViewBinding::PlaybackSeekable => loc
+            .pick(
+                if s.seekable {
+                    "可定位"
+                } else {
+                    "不可定位"
+                },
+                if s.seekable {
+                    "Seekable"
+                } else {
+                    "Not seekable"
+                },
+            )
+            .to_owned(),
+        ViewBinding::PlaybackVolume => {
+            // Host volume is already in percentage points and can exceed 100.
+            if format == Some(TextFormat::Plain) {
+                format_workbench_numeric_binding(TextFormat::Plain, s.vol)
+            } else {
+                format!("{:.0}%", s.vol)
+            }
+        }
+        ViewBinding::PlaybackMuted => loc
+            .pick(
+                if s.muted { "已静音" } else { "未静音" },
+                if s.muted { "Muted" } else { "Unmuted" },
+            )
+            .to_owned(),
+        _ => return None,
+    })
+}
+
 /// Resolve only the binding declared by this node. A locale placeholder must
 /// not grant access to other values omitted from the bundle's consent scope.
 fn workbench_binding(
@@ -851,74 +928,28 @@ fn workbench_binding(
     #[cfg(feature = "devtools")]
     if let Some(mock) = shell.mock_scenario.playback.as_ref() {
         let mocked = match binding {
-            ViewBinding::PlaybackPosition => {
-                let format = format.unwrap_or(TextFormat::Time);
-                let val = match format {
-                    TextFormat::Time | TextFormat::Plain => mock.clamped_pos(),
-                    TextFormat::Percent => mock.ratio(),
-                    TextFormat::Speed => mock.speed,
-                };
-                Some(format_workbench_numeric_binding(format, val))
-            }
             ViewBinding::MediaTitle => Some(mock.title.clone()),
             ViewBinding::LyricsCurrentLine => Some(mock.subtitle_line.clone()),
-            ViewBinding::PlaybackDuration => (!mock.is_live && mock.duration > 0.0).then(|| {
-                format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), mock.duration)
-            }),
-            ViewBinding::PlaybackPaused => Some(
-                if mock.paused {
-                    loc.pick("已暂停", "Paused")
-                } else {
-                    loc.pick("播放中", "Playing")
-                }
-                .to_owned(),
+            _ => format_playback_scalar_binding(
+                loc,
+                binding,
+                format,
+                PlaybackScalarSample {
+                    pos: (mock.clamped_pos(), mock.ratio(), mock.speed),
+                    dur: (!mock.is_live && mock.duration > 0.0).then_some(mock.duration),
+                    paused: mock.paused,
+                    buffering: mock.buffering,
+                    seekable: !mock.is_live && mock.duration > 0.0,
+                    vol: mock.volume,
+                    muted: mock.muted,
+                },
             ),
-            ViewBinding::PlaybackBuffering => Some(
-                if mock.buffering {
-                    loc.pick("缓冲中", "Buffering")
-                } else {
-                    loc.pick("已就绪", "Ready")
-                }
-                .to_owned(),
-            ),
-            ViewBinding::PlaybackSeekable => Some(
-                if !mock.is_live && mock.duration > 0.0 {
-                    loc.pick("可定位", "Seekable")
-                } else {
-                    loc.pick("不可定位", "Not seekable")
-                }
-                .to_owned(),
-            ),
-            ViewBinding::PlaybackVolume => Some(if format == Some(TextFormat::Plain) {
-                format_workbench_numeric_binding(TextFormat::Plain, mock.volume)
-            } else {
-                format!("{:.0}%", mock.volume)
-            }),
-            ViewBinding::PlaybackMuted => Some(
-                if mock.muted {
-                    loc.pick("已静音", "Muted")
-                } else {
-                    loc.pick("未静音", "Unmuted")
-                }
-                .to_owned(),
-            ),
-            _ => None,
         };
         if let Some(val) = mocked {
             return Some(val);
         }
     }
     let value = match binding {
-        ViewBinding::PlaybackPosition => {
-            let (secs, ratio) = resolve_displayed_playback(shell, Instant::now());
-            let format = format.unwrap_or(TextFormat::Time);
-            let value = match format {
-                TextFormat::Time | TextFormat::Plain => secs,
-                TextFormat::Percent => ratio,
-                TextFormat::Speed => st.speed,
-            };
-            format_workbench_numeric_binding(format, value)
-        }
         ViewBinding::MediaTitle => view
             .current_title()
             .map(str::to_owned)
@@ -973,7 +1004,10 @@ fn workbench_binding(
         | ViewBinding::MediaCover
         | ViewBinding::AudioLevels
         | ViewBinding::AudioSpectrum
-        | ViewBinding::TimedText => return None,
+        | ViewBinding::TimedText
+        | ViewBinding::MediaSources
+        | ViewBinding::SourceEntries
+        | ViewBinding::ItemThumbnail => return None,
         ViewBinding::AudioCodec
         | ViewBinding::AudioSampleRate
         | ViewBinding::AudioChannels
@@ -1014,51 +1048,35 @@ fn workbench_binding(
             let meta = shell.plugins().active_stream_meta()?;
             meta.variants[meta.reported_variant_index()?].label.clone()
         }
-        ViewBinding::MediaSources | ViewBinding::SourceEntries | ViewBinding::ItemThumbnail => {
-            return None;
-        }
-        _ if !shell.workbench_media_ready() => return None,
-        ViewBinding::PlaybackDuration => {
-            if st.is_live || !st.duration.is_finite() || st.duration <= 0.0 {
+        ViewBinding::PlaybackPosition
+        | ViewBinding::PlaybackDuration
+        | ViewBinding::PlaybackPaused
+        | ViewBinding::PlaybackBuffering
+        | ViewBinding::PlaybackSeekable
+        | ViewBinding::PlaybackVolume
+        | ViewBinding::PlaybackMuted => {
+            if binding != ViewBinding::PlaybackPosition && !shell.workbench_media_ready() {
                 return None;
             }
-            format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), st.duration)
+            let (secs, ratio) = resolve_displayed_playback(shell, Instant::now());
+            return format_playback_scalar_binding(
+                loc,
+                binding,
+                format,
+                PlaybackScalarSample {
+                    pos: (secs, ratio, st.speed),
+                    dur: (!st.is_live && st.duration.is_finite() && st.duration > 0.0)
+                        .then_some(st.duration),
+                    paused: st.paused,
+                    buffering: st.buffering,
+                    seekable: shell.workbench_seekable(),
+                    vol: shell.displayed_workbench_volume(),
+                    muted: st.muted,
+                },
+            );
         }
-        ViewBinding::PlaybackPaused => if st.paused {
-            loc.pick("已暂停", "Paused")
-        } else {
-            loc.pick("播放中", "Playing")
-        }
-        .to_owned(),
-        ViewBinding::PlaybackBuffering => if st.buffering {
-            loc.pick("缓冲中", "Buffering")
-        } else {
-            loc.pick("已就绪", "Ready")
-        }
-        .to_owned(),
-        ViewBinding::PlaybackSeekable => if shell.workbench_seekable() {
-            loc.pick("可定位", "Seekable")
-        } else {
-            loc.pick("不可定位", "Not seekable")
-        }
-        .to_owned(),
-        ViewBinding::PlaybackVolume => {
-            let volume = shell.displayed_workbench_volume();
-            // Host volume is already in percentage points and can exceed 100.
-            if format == Some(TextFormat::Plain) {
-                format_workbench_numeric_binding(TextFormat::Plain, volume)
-            } else {
-                format!("{volume:.0}%")
-            }
-        }
-        ViewBinding::PlaybackMuted => if st.muted {
-            loc.pick("已静音", "Muted")
-        } else {
-            loc.pick("未静音", "Unmuted")
-        }
-        .to_owned(),
         ViewBinding::PlaybackMode => {
-            if st.is_live {
+            if !shell.workbench_media_ready() || st.is_live {
                 return None;
             }
             on_eof_label(loc, shell.app.effective_playback_mode()).to_owned()

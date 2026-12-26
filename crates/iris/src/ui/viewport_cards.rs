@@ -10,7 +10,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
-use iris_core::library::{self, Kind};
+use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::Annotations;
@@ -26,7 +26,6 @@ use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
-use std::path::Path;
 
 const MEDIA_ERROR_CARD_W: f32 = 420.;
 const CARD_PAD: f32 = 20.;
@@ -699,53 +698,12 @@ fn render_empty_recent_row(
     let uri = item.uri;
     let stored_title = item.title;
     let label = item.display_name;
-    let setup = match &uri {
-        MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
-        _ => None,
-    };
+    let disp = m.classify_media_uri(&uri, loc.pick("网络流", "Stream"));
+    let setup = disp.setup;
     let position = plain
         .then(|| m.catalog().store().resume(&uri))
         .filter(|position| *position > 0.);
     let uri_remove = uri.clone();
-    let (glyph, badge, remote) = match &uri {
-        MediaUri::Local(p) => {
-            let g = match library::kind_of(p) {
-                Some(Kind::Video) => Icon::Video,
-                Some(Kind::Photo) => Icon::Photo,
-                Some(Kind::Audio) => Icon::Music,
-                None => Icon::Folder,
-            };
-            (g, None::<SharedString>, false)
-        }
-        MediaUri::Archive { archive, entry } => {
-            let g = match library::kind_of(Path::new(entry)) {
-                Some(Kind::Video) => Icon::Video,
-                Some(Kind::Photo) => Icon::Photo,
-                Some(Kind::Audio) => Icon::Music,
-                None => Icon::Folder,
-            };
-            let ext = if archive
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
-            {
-                "CBZ"
-            } else {
-                "ZIP"
-            };
-            (g, Some(SharedString::from(ext)), false)
-        }
-        MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            ..
-        } => (
-            m.plugin_source_icon(plugin_id, source_id),
-            Some(m.plugin_source_badge(plugin_id, source_id)),
-            true,
-        ),
-        MediaUri::HttpUrl(_) => (Icon::Link, Some(loc.pick("网络流", "Stream").into()), true),
-    };
     div()
         .id(super::kit::list_row::media_row_id("recent-item", &uri))
         .h(px((f32::from(t.row_h) + 4.).max(32.)))
@@ -760,16 +718,14 @@ fn render_empty_recent_row(
         .hover(|s| s.bg(t.hover).text_color(t.text))
         .when(!plain, |row| {
             row.child(icon(
-                glyph,
+                disp.glyph,
                 IconSize::Sm,
-                if remote { t.accent } else { t.text_faint },
+                if disp.remote { t.accent } else { t.text_faint },
                 t,
             ))
         })
         .child(ellipsis_text(label).flex_1())
-        .when_some(setup.map(SharedString::from).or(badge), |r, b| {
-            r.child(badge_pill(b, false, t, cx))
-        })
+        .when_some(disp.badge, |r, b| r.child(badge_pill(b, false, t, cx)))
         .when_some(position, |row, position| {
             row.child(
                 div()

@@ -822,16 +822,7 @@ impl WindowGeometryState {
                 self.fit.open_size_applied_generation = Some(generation);
                 self.fit.snap_generation = None;
 
-                let exited_music_bounds = if self.fit.in_music_fit {
-                    self.fit.in_music_fit = false;
-                    self.fit.fitted_music = None;
-                    self.fit.music_desired_viewport_size = None;
-                    self.fit.music_last_rect = None;
-                    self.fit.pending_music_exit_restore = false;
-                    self.fit.pre_music_bounds.take()
-                } else {
-                    None
-                };
+                let exited_music_bounds = self.exit_music_fit_state();
                 let effective_current = exited_music_bounds
                     .or(self.fit.pending_bounds_target)
                     .unwrap_or(fit.actual_bounds);
@@ -845,61 +836,19 @@ impl WindowGeometryState {
                     effective_current,
                     insets,
                 );
-                let (target_cw, target_ch) = insets(target.w, target.h);
-
-                self.fit.settle_task = None;
-                self.fit.user_desired_video_size = Some((
-                    (target.w - target_cw).max(1.0),
-                    (target.h - target_ch).max(1.0),
-                ));
-                self.fit.fitted_video = Some(video.key);
-                self.fit.applied_chrome_h = target_ch;
-                self.fit.last_enabled = fit.enabled;
-
-                let desired_lock = if fit.enabled {
-                    Some(platform::WindowAspectLock {
-                        aspect: video.size.0 / video.size.1,
-                        chrome_w: target_cw,
-                        chrome_h: target_ch,
-                    })
-                } else {
-                    None
-                };
-
-                let plan = match resolve_window_bounds_apply(
+                let target_insets = insets(target.w, target.h);
+                let desired_lock = self.record_explicit_video_target(
+                    target,
+                    target_insets,
+                    fit.enabled,
+                    Some(video),
+                    true,
+                );
+                OpenWindowSizePlan::Handled(self.finish_bounds_plan(
                     fit.actual_bounds,
                     Some(target),
-                    self.fit.pending_bounds_target.is_some(),
-                ) {
-                    WindowBoundsApplyAction::Schedule(target) => {
-                        let aspect_lock = if self.fit.last_aspect_lock.is_some() {
-                            self.fit.last_aspect_lock = None;
-                            Some(None)
-                        } else {
-                            None
-                        };
-                        WindowFitPlan {
-                            aspect_lock,
-                            schedule_bounds: Some(target),
-                        }
-                    }
-                    WindowBoundsApplyAction::CancelPending => {
-                        self.cancel_pending_bounds_apply();
-                        WindowFitPlan {
-                            aspect_lock: self.take_aspect_lock_update(desired_lock),
-                            schedule_bounds: None,
-                        }
-                    }
-                    WindowBoundsApplyAction::Keep => WindowFitPlan {
-                        aspect_lock: if self.fit.pending_bounds_target.is_none() {
-                            self.take_aspect_lock_update(desired_lock)
-                        } else {
-                            None
-                        },
-                        schedule_bounds: None,
-                    },
-                };
-                OpenWindowSizePlan::Handled(plan)
+                    desired_lock,
+                ))
             }
         }
     }
@@ -1027,15 +976,7 @@ impl WindowGeometryState {
         // Exiting music cover-fit mode (switched to video/photo/coverless audio/idle, or user
         // disabled the music cover fit setting). Capture `pre_music_bounds` so we either feed
         // it directly into Fit-to-Video or restore the pre-music normal window cleanly.
-        let exited_music_bounds = if self.fit.in_music_fit {
-            self.fit.in_music_fit = false;
-            self.fit.fitted_music = None;
-            self.fit.music_desired_viewport_size = None;
-            self.fit.music_last_rect = None;
-            self.fit.pre_music_bounds.take()
-        } else {
-            None
-        };
+        let exited_music_bounds = self.exit_music_fit_state();
 
         let desired_lock = if input.enabled {
             input.active_video.map(|video| platform::WindowAspectLock {
@@ -1209,6 +1150,44 @@ impl WindowGeometryState {
         plan
     }
 
+    fn exit_music_fit_state(&mut self) -> Option<WindowRect> {
+        if self.fit.in_music_fit {
+            self.fit.in_music_fit = false;
+            self.fit.fitted_music = None;
+            self.fit.music_desired_viewport_size = None;
+            self.fit.music_last_rect = None;
+            self.fit.pending_music_exit_restore = false;
+            self.fit.pre_music_bounds.take()
+        } else {
+            None
+        }
+    }
+
+    fn record_explicit_video_target(
+        &mut self,
+        target: WindowRect,
+        (cw, ch): (f32, f32),
+        fit_enabled: bool,
+        active_video: Option<ActiveVideoFit>,
+        allow_lock: bool,
+    ) -> Option<platform::WindowAspectLock> {
+        self.fit.settle_task = None;
+        self.fit.user_desired_video_size =
+            Some(((target.w - cw).max(1.0), (target.h - ch).max(1.0)));
+        self.fit.fitted_video = active_video.map(|v| v.key);
+        self.fit.applied_chrome_h = ch;
+        self.fit.last_enabled = fit_enabled;
+        if fit_enabled && allow_lock {
+            active_video.map(|video| platform::WindowAspectLock {
+                aspect: video.size.0 / video.size.1,
+                chrome_w: cw,
+                chrome_h: ch,
+            })
+        } else {
+            None
+        }
+    }
+
     fn finish_bounds_plan(
         &mut self,
         actual_bounds: WindowRect,
@@ -1225,14 +1204,8 @@ impl WindowGeometryState {
                 // Clear aspect lock before resizing so AppKit never distorts `setFrame:` (e.g.
                 // narrowing 480×846 to 476×846 on 9:16); `schedule_set_window_bounds` re-syncs the
                 // lock immediately after `setFrame:` completes.
-                let aspect_lock = if self.fit.last_aspect_lock.is_some() {
-                    self.fit.last_aspect_lock = None;
-                    Some(None)
-                } else {
-                    None
-                };
                 WindowFitPlan {
-                    aspect_lock,
+                    aspect_lock: self.fit.last_aspect_lock.take().map(|_| None),
                     schedule_bounds: Some(target),
                 }
             }
@@ -1366,57 +1339,33 @@ impl WindowGeometryState {
             base_rect
         };
 
-        self.fit.settle_task = None;
-        self.fit.user_desired_video_size =
-            Some(((target.w - cw).max(1.0), (target.h - ch).max(1.0)));
-        self.fit.fitted_video = input.active_video.map(|v| v.key);
-        self.fit.applied_chrome_h = ch;
-        self.fit.last_enabled = input.fit_enabled;
-
-        let desired_lock = if input.fit_enabled && !input.fullscreen && !input.maximized {
-            input.active_video.map(|video| platform::WindowAspectLock {
-                aspect: video.size.0 / video.size.1,
-                chrome_w: cw,
-                chrome_h: ch,
-            })
-        } else {
-            None
-        };
+        let desired_lock = self.record_explicit_video_target(
+            target,
+            (cw, ch),
+            input.fit_enabled,
+            input.active_video,
+            !input.fullscreen && !input.maximized,
+        );
 
         if input.fullscreen {
             // `apply_window_resize_with_min` does not exit fullscreen; arming
             // `AwaitingFullscreenExit` here would permanently deadlock `Enter`
             // (`plan_window_cycle`) while fullscreen and teleport on OS exit.
-            let aspect_lock = self.take_aspect_lock_update(None);
             return WindowFitPlan {
-                aspect_lock,
+                aspect_lock: self.take_aspect_lock_update(None),
                 schedule_bounds: None,
             };
         }
 
         self.clear_pending_startup();
 
-        let needs_resize = input.maximized || !rect_approx_eq_within(input.bounds, target, 1.0);
-        if needs_resize {
-            let aspect_lock = if self.fit.last_aspect_lock.is_some() {
-                self.fit.last_aspect_lock = None;
-                Some(None)
-            } else {
-                None
-            };
+        if input.maximized {
             WindowFitPlan {
-                aspect_lock,
+                aspect_lock: self.fit.last_aspect_lock.take().map(|_| None),
                 schedule_bounds: Some(target),
             }
         } else {
-            if self.fit.pending_bounds_target.is_some() {
-                self.cancel_pending_bounds_apply();
-            }
-            let aspect_lock = self.take_aspect_lock_update(desired_lock);
-            WindowFitPlan {
-                aspect_lock,
-                schedule_bounds: None,
-            }
+            self.finish_bounds_plan(input.bounds, Some(target), desired_lock)
         }
     }
 

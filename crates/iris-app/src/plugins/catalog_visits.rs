@@ -695,10 +695,6 @@ impl CatalogVisitManager {
             .collect()
     }
 
-    pub fn visit_count(&self) -> usize {
-        self.visits.len()
-    }
-
     /// Updates selection, scroll anchor, and keyboard focus for `visit_id`.
     pub fn set_visit_focus(
         &mut self,
@@ -959,10 +955,6 @@ impl CatalogVisitManager {
             self.apply_snapshot_to_visit(visit_id, &next);
         }
         Some(next)
-    }
-
-    pub fn current_history(&self) -> Option<&CatalogHistorySnapshot> {
-        self.history.current()
     }
 
     pub fn can_go_back(&self) -> bool {

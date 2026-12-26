@@ -78,13 +78,15 @@ pub(super) fn build_overflow_nodes(
         .is_some_and(|u| m.catalog().store().is_favorite(&u));
     let mut nodes = Vec::with_capacity(overflow.len());
 
-    let push_menu = |nodes: &mut Vec<ScrollNode<MoreStatic, MoreAction>>,
-                     id: SharedString,
-                     glyph: Option<Icon>,
-                     label: SharedString,
-                     hint: Option<SharedString>,
-                     active: bool,
-                     action: PopoverAction| {
+    fn push_menu(
+        nodes: &mut Vec<ScrollNode<MoreStatic, MoreAction>>,
+        id: SharedString,
+        glyph: Option<Icon>,
+        label: SharedString,
+        hint: Option<SharedString>,
+        active: bool,
+        action: PopoverAction,
+    ) {
         nodes.push(ScrollNode::Action {
             label,
             action,
@@ -96,7 +98,7 @@ pub(super) fn build_overflow_nodes(
                 pad_x: 4.,
             }),
         });
-    };
+    }
 
     for &ctrl in overflow {
         match ctrl {
@@ -155,45 +157,47 @@ pub(super) fn build_overflow_nodes(
                 .into();
                 nodes.push(ScrollNode::Action {
                     label,
-                    action: PopoverAction::ToggleMute,
+                    action: PopoverAction::stay("toggle_mute"),
                     row: MoreAction::OverflowVolume {
                         muted: state.muted,
                         volume: state.volume,
                     },
                 });
             }
-            DockOverflowControl::Loop => {
-                if !state.is_live {
-                    let mode = m.app.effective_playback_mode();
-                    push_menu(
-                        &mut nodes,
-                        "ov-loop".into(),
-                        Some(playback_mode_icon(mode)),
-                        format!(
-                            "{} ({})…",
-                            loc.pick("播放模式", "Playback Mode"),
-                            on_eof_label(loc, mode),
-                        )
-                        .into(),
-                        m.key_hint("cycle_playback_mode"),
-                        mode != OnEof::Pause,
-                        PopoverAction::OpenPopover(PopoverKind::PlaybackMode),
-                    );
-                }
+            DockOverflowControl::Loop if !state.is_live => {
+                let mode = m.app.effective_playback_mode();
+                push_menu(
+                    &mut nodes,
+                    "ov-loop".into(),
+                    Some(playback_mode_icon(mode)),
+                    format!(
+                        "{} ({})…",
+                        loc.pick("播放模式", "Playback Mode"),
+                        on_eof_label(loc, mode)
+                    )
+                    .into(),
+                    m.key_hint("cycle_playback_mode"),
+                    mode != OnEof::Pause,
+                    PopoverAction::OpenPopover(PopoverKind::PlaybackMode),
+                );
             }
+            DockOverflowControl::Loop => {}
             DockOverflowControl::Favorite => push_menu(
                 &mut nodes,
                 "ov-fav".into(),
                 Some(if is_fav { Icon::StarFill } else { Icon::Star }),
-                if is_fav {
-                    loc.pick("取消收藏", "Remove Favorite")
-                } else {
-                    loc.pick("收藏", "Favorite")
-                }
+                loc.pick(
+                    if is_fav { "取消收藏" } else { "收藏" },
+                    if is_fav {
+                        "Remove Favorite"
+                    } else {
+                        "Favorite"
+                    },
+                )
                 .into(),
                 m.key_hint("toggle_favorite"),
                 is_fav,
-                PopoverAction::ToggleFavorite,
+                PopoverAction::stay("toggle_favorite"),
             ),
             DockOverflowControl::MediaInfo => push_menu(
                 &mut nodes,
@@ -202,7 +206,7 @@ pub(super) fn build_overflow_nodes(
                 m.info_label().into(),
                 m.key_hint("toggle_info"),
                 m.overlays.info_open,
-                PopoverAction::ToggleInfo,
+                PopoverAction::dismiss("toggle_info"),
             ),
             DockOverflowControl::PluginToolbar => {
                 for (pid, btn) in m.visible_toolbar_buttons() {
@@ -252,7 +256,7 @@ pub(super) fn build_overflow_nodes(
                 loc.pick("适应窗口", "Fit to Window").into(),
                 m.key_hint("fit_image"),
                 m.photo_fits_window(),
-                PopoverAction::FitImage,
+                PopoverAction::dismiss("fit_image"),
             ),
             DockOverflowControl::PhotoActualSize => push_menu(
                 &mut nodes,
@@ -261,7 +265,7 @@ pub(super) fn build_overflow_nodes(
                 loc.pick("原始大小 (1:1)", "Actual Size (1:1)").into(),
                 m.key_hint("toggle_image_size"),
                 m.photo_at_actual_size(f64::from(window.scale_factor())),
-                PopoverAction::ToggleImageSize,
+                PopoverAction::stay("toggle_image_size"),
             ),
             DockOverflowControl::PhotoRotateCw => push_menu(
                 &mut nodes,
@@ -270,7 +274,7 @@ pub(super) fn build_overflow_nodes(
                 crate::ui::strings::actions::action_title(loc, "rotate_cw").into(),
                 m.key_hint("rotate_cw"),
                 false,
-                PopoverAction::RotateCw,
+                PopoverAction::stay("rotate_cw"),
             ),
             DockOverflowControl::PhotoFlipH => push_menu(
                 &mut nodes,
@@ -279,28 +283,33 @@ pub(super) fn build_overflow_nodes(
                 crate::ui::strings::actions::action_title(loc, "toggle_hflip").into(),
                 m.key_hint("toggle_hflip"),
                 hflip,
-                PopoverAction::ToggleHFlip,
+                PopoverAction::stay("toggle_hflip"),
             ),
-            DockOverflowControl::PhotoFilmstrip => {
-                if !m.photo_filmstrip_available() {
-                    continue;
-                }
+            DockOverflowControl::PhotoFilmstrip if m.photo_filmstrip_available() => {
                 let on = m.settings().photo_filmstrip;
                 push_menu(
                     &mut nodes,
                     "ov-filmstrip".into(),
                     Some(Icon::Filmstrip),
-                    if on {
-                        loc.pick("隐藏缩略图条", "Hide Filmstrip")
-                    } else {
-                        loc.pick("显示缩略图条", "Show Filmstrip")
-                    }
+                    loc.pick(
+                        if on {
+                            "隐藏缩略图条"
+                        } else {
+                            "显示缩略图条"
+                        },
+                        if on {
+                            "Hide Filmstrip"
+                        } else {
+                            "Show Filmstrip"
+                        },
+                    )
                     .into(),
                     m.key_hint("toggle_filmstrip"),
                     on,
-                    PopoverAction::ToggleFilmstrip,
+                    PopoverAction::stay("toggle_filmstrip"),
                 );
             }
+            DockOverflowControl::PhotoFilmstrip => {}
         }
     }
 
@@ -371,6 +380,44 @@ pub(super) fn render_overflow_volume_row(
     ))
 }
 
+fn remembered_stepper(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    ch: EqChannel,
+    val: i64,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> gpui::Div {
+    let disp = if val == 0 {
+        "0".into()
+    } else {
+        format!("{val:+}")
+    };
+    let apply = |delta: Option<i64>| {
+        model_listener(model, move |this, _, _, cx| {
+            let (out, changes) = match delta {
+                Some(d) => this.app.step_video_eq(ch, d),
+                None => this.app.set_video_eq(ch, 0),
+            };
+            this.apply_workbench_changes(changes, None, cx);
+            this.apply_video_eq(out, cx);
+        })
+    };
+    stepper_for(
+        id,
+        disp,
+        StepAvailability::between(val, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+        val != 0,
+        loc,
+        t,
+        cx,
+        apply(Some(-5)),
+        apply(Some(5)),
+        apply(None),
+    )
+}
+
 pub(super) fn render_eq_section(
     model: &Entity<WindowShell>,
     eq_rows: [(&'static str, EqChannel, i64); 4],
@@ -430,52 +477,20 @@ pub(super) fn render_eq_section(
             }),
     );
 
-    let channels: Vec<AnyElement> = eq_rows
-        .into_iter()
-        .map(|(id, ch, val)| {
-            let disp = if val == 0 {
-                "0".into()
-            } else {
-                format!("{val:+}")
-            };
-            hbetween(SPACE_SM)
-                .w_full()
-                .flex_wrap()
-                .min_h(t.control_h_sm)
-                .child(
-                    ellipsis_text(ch.label(loc))
-                        .flex_1()
-                        .min_w(px(EQ_LABEL_MIN_W))
-                        .text_size(t.text_sm)
-                        .text_color(if val != 0 { t.text } else { t.text_muted }),
-                )
-                .child(stepper_for(
-                    id,
-                    disp,
-                    StepAvailability::between(val, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
-                    val != 0,
-                    loc,
-                    t,
-                    cx,
-                    model_listener(model, move |this, _, _, cx| {
-                        let (out, changes) = this.app.step_video_eq(ch, -5);
-                        this.apply_workbench_changes(changes, None, cx);
-                        this.apply_video_eq(out, cx);
-                    }),
-                    model_listener(model, move |this, _, _, cx| {
-                        let (out, changes) = this.app.step_video_eq(ch, 5);
-                        this.apply_workbench_changes(changes, None, cx);
-                        this.apply_video_eq(out, cx);
-                    }),
-                    model_listener(model, move |this, _, _, cx| {
-                        let (out, changes) = this.app.set_video_eq(ch, 0);
-                        this.apply_workbench_changes(changes, None, cx);
-                        this.apply_video_eq(out, cx);
-                    }),
-                ))
-                .into_any_element()
-        })
-        .collect();
+    let channels = eq_rows.into_iter().map(|(id, ch, val)| {
+        hbetween(SPACE_SM)
+            .w_full()
+            .flex_wrap()
+            .min_h(t.control_h_sm)
+            .child(
+                ellipsis_text(ch.label(loc))
+                    .flex_1()
+                    .min_w(px(EQ_LABEL_MIN_W))
+                    .text_size(t.text_sm)
+                    .text_color(if val != 0 { t.text } else { t.text_muted }),
+            )
+            .child(remembered_stepper(model, id, ch, val, loc, t, cx))
+    });
 
     vstack(5.)
         .w_full()

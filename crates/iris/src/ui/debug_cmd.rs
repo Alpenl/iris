@@ -1111,7 +1111,8 @@ impl WindowShell {
             }
             "set_window_frame" => match parse_window_frame(arg) {
                 Some(frame) => {
-                    self.set_window_frame_pref(frame, Some(window), cx);
+                    let wb = self.app.set_window_frame(frame);
+                    self.apply_workbench_changes(wb, Some(window), cx);
                     eprintln!("[iris/control] set_window_frame {arg} ok");
                 }
                 None => {
@@ -1120,7 +1121,8 @@ impl WindowShell {
             },
             "set_dock_style" => match parse_dock_style(arg) {
                 Some(style) => {
-                    self.set_dock_style_pref(style, Some(window), cx);
+                    let wb = self.app.set_dock_style(style);
+                    self.apply_workbench_changes(wb, Some(window), cx);
                     eprintln!("[iris/control] set_dock_style {arg} ok");
                 }
                 None => {

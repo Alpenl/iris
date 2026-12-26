@@ -546,11 +546,6 @@ impl MediaStats {
         format_audio_codec_label(&self.audio_codec)
     }
 
-    /// Returns a normalized photo format or fallback image encoding classification.
-    pub fn photo_format(&self) -> Option<PhotoFormat> {
-        format_photo_label(&self.file_format, &self.video_codec)
-    }
-
     /// Formats a read-only HDR / color space label from mpv `video-params/*`, or `None` if absent.
     pub fn video_color_summary_text(&self) -> Option<String> {
         VideoColorSummary::from_mpv_params(

@@ -12,12 +12,12 @@ use iris_core::catalog::{
 use iris_core::library::{self, FolderEntry, Kind, ScanResult, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::PreparedDirectory;
+use iris_core::text::CaseInsensitiveNeedle;
 use iris_plugin_host::catalog_item_from_source_entry;
 
 use super::{CatalogController, DirRow, FilteredItems, PhotoFilter, PlaySourceOrigin, StepAction};
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
-use crate::text_match::CaseInsensitiveNeedle;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CatalogItemSlot {
@@ -201,51 +201,6 @@ fn is_catalog_name_asc_sorted(items: &[CatalogItem]) -> bool {
         prev_name = Some(&item.name);
     }
     true
-}
-
-/// Reverses a `natural_cmp`-sorted slice in-place while restoring original relative order
-/// inside any adjacent `Ordering::Equal` runs so the output matches a stable opposite-order sort.
-/// Returns `true` if any equal-name tie run was encountered.
-fn reverse_name_partition_stable<T>(slice: &mut [T], mut name_of: impl FnMut(&T) -> &str) -> bool {
-    if slice.len() <= 1 {
-        return false;
-    }
-    slice.reverse();
-    let mut had_ties = false;
-    let mut i = 0;
-    while i + 1 < slice.len() {
-        if library::natural_cmp(name_of(&slice[i]), name_of(&slice[i + 1]))
-            == std::cmp::Ordering::Equal
-        {
-            had_ties = true;
-            let start = i;
-            i += 2;
-            while i < slice.len()
-                && library::natural_cmp(name_of(&slice[start]), name_of(&slice[i]))
-                    == std::cmp::Ordering::Equal
-            {
-                i += 1;
-            }
-            slice[start..i].reverse();
-        } else {
-            i += 1;
-        }
-    }
-    had_ties
-}
-
-fn rows_key_matches_except_sort(prev: &BuiltRowsKey, next: &BuiltRowsKey) -> bool {
-    prev.source_key.base == next.source_key.base
-        && prev.filter == next.filter
-        && prev.photo_filter == next.photo_filter
-        && prev.search_query == next.search_query
-        && prev.has_up_row == next.has_up_row
-        && prev.up_parent == next.up_parent
-        && prev.load_more_folder == next.load_more_folder
-        && prev.load_more_token == next.load_more_token
-        && prev.remote_search_matched == next.remote_search_matched
-        && prev.favorite_gen == next.favorite_gen
-        && prev.favorite_items_len == next.favorite_items_len
 }
 
 fn next_sort_mode(by: SortBy, order: SortOrder) -> (SortBy, SortOrder) {
@@ -544,21 +499,16 @@ impl CatalogController {
 
         if !source_unchanged {
             self.jobs.capture_sort.reset();
-            let can_resort_in_place = self.cache.built_source_base.as_ref()
-                == Some(&next_source_key.base)
-                && next_source_key.sort.is_some();
-            if can_resort_in_place {
-                if self.try_flip_name_sort_in_place(&next_source_key, effective_uri) {
-                    return;
-                }
-                if let Some((by, order)) = next_source_key.sort {
-                    sort_catalog_items_with_order(
-                        Arc::make_mut(&mut self.cache.sorted_source_items).as_mut_slice(),
-                        by,
-                        order,
-                    );
-                    self.catalog_shuffle.clear();
-                }
+            if let Some((by, order)) = next_source_key
+                .sort
+                .filter(|_| self.cache.built_source_base.as_ref() == Some(&next_source_key.base))
+            {
+                sort_catalog_items_with_order(
+                    Arc::make_mut(&mut self.cache.sorted_source_items).as_mut_slice(),
+                    by,
+                    order,
+                );
+                self.catalog_shuffle.clear();
             } else {
                 self.rebuild_sorted_source_items(plugins, next_source_key.sort);
             }
@@ -573,107 +523,6 @@ impl CatalogController {
             return;
         }
         self.filter_rows_with_key(effective_uri, Some(next_rows_key));
-    }
-
-    /// Fast O(n) in-place reversal when flipping `SortBy::Name` direction on unchanged source items.
-    /// Returns `true` when rows and photo paths were updated in place without full re-filtering.
-    fn try_flip_name_sort_in_place(
-        &mut self,
-        next_source_key: &BuiltSourceKey,
-        effective_uri: Option<&MediaUri>,
-    ) -> bool {
-        let is_name_flip = matches!(
-            (
-                self.cache.built_source_key.as_ref().and_then(|k| k.sort),
-                next_source_key.sort,
-            ),
-            (Some((SortBy::Name, old_ord)), Some((SortBy::Name, new_ord))) if old_ord != new_ord
-        );
-        if !is_name_flip {
-            return false;
-        }
-        let source = Arc::make_mut(&mut self.cache.sorted_source_items);
-        let split = source.partition_point(CatalogItem::is_folder);
-        reverse_name_partition_stable(&mut source[..split], |item| &item.name);
-        let source_media_ties =
-            reverse_name_partition_stable(&mut source[split..], |item| &item.name);
-        self.catalog_shuffle.clear();
-
-        let next_rows_key = self.current_rows_key(next_source_key.clone());
-        if self.filter == MediaFilter::FavoritesOnly
-            || !self
-                .cache
-                .built_rows_key
-                .as_ref()
-                .is_some_and(|prev| rows_key_matches_except_sort(prev, &next_rows_key))
-        {
-            return false;
-        }
-
-        let (item_split, had_media_ties) = match &mut self.cache.filtered {
-            FilteredItems::Source => (split, source_media_ties),
-            FilteredItems::Owned(items) => {
-                let s = items.partition_point(CatalogItem::is_folder);
-                reverse_name_partition_stable(&mut items[..s], |it| it.name.as_str());
-                let ties = reverse_name_partition_stable(&mut items[s..], |it| it.name.as_str());
-                (s, ties)
-            }
-        };
-
-        if let Some(rows) = self.cache.rows.get_mut() {
-            let row_start = usize::from(self.cache.up_row.is_some());
-            let row_end = rows.len() - usize::from(self.cache.load_more_row.is_some());
-            let item_rows = &mut rows[row_start..row_end];
-            fn row_item_name(row: &DirRow) -> &str {
-                match row {
-                    DirRow::Item(it) => it.name.as_str(),
-                    _ => "",
-                }
-            }
-            reverse_name_partition_stable(&mut item_rows[..item_split], row_item_name);
-            reverse_name_partition_stable(&mut item_rows[item_split..], row_item_name);
-        }
-
-        let media_items: &[CatalogItem] = match &self.cache.filtered {
-            FilteredItems::Source => &self.cache.sorted_source_items[item_split..],
-            FilteredItems::Owned(items) => &items[item_split..],
-        };
-        if self.cache.playable_indices.len() != media_items.len() {
-            self.cache.playable_indices.clear();
-            for (offset, item) in media_items.iter().enumerate() {
-                if item.is_playable() {
-                    self.cache.playable_indices.push(item_split + offset);
-                }
-            }
-            self.cache.playable_count = self.cache.playable_indices.len();
-        }
-        if !had_media_ties {
-            self.cache.photo_uris.reverse();
-        } else {
-            self.rebuild_photo_uris_from_slice(item_split);
-        }
-        self.cache.invalidate_uri_slots();
-        self.cache.built_source_base = Some(next_source_key.base.clone());
-        self.cache.built_source_key = Some(next_source_key.clone());
-        self.cache.built_rows_key = Some(next_rows_key);
-        self.sync_current_selection(effective_uri);
-        true
-    }
-
-    fn rebuild_photo_uris_from_slice(&mut self, row_split: usize) {
-        self.cache.photo_uris.clear();
-        let media_items: &[CatalogItem] = match &self.cache.filtered {
-            FilteredItems::Source => &self.cache.sorted_source_items[row_split..],
-            FilteredItems::Owned(items) => &items[row_split..],
-        };
-        for item in media_items {
-            if item.is_playable()
-                && item.media_kind() == Some(Kind::Photo)
-                && (item.uri.as_local_path().is_some() || item.uri.is_archive())
-            {
-                self.cache.photo_uris.push(item.uri.clone());
-            }
-        }
     }
 
     fn rebuild_sorted_source_items(
@@ -1288,7 +1137,7 @@ impl CatalogController {
         Some(FavoriteScanJob { generation, uris })
     }
 
-    /// Accepts a completed favorite scan if its `generation` matches `favorite_scan_generation`.
+    /// Accepts a completed favorite scan if its `generation` matches the active scan ticket.
     /// Stale results from superseded favorite sets are silently discarded (`false`).
     pub fn finish_favorite_scan(
         &mut self,

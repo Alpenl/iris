@@ -2,7 +2,7 @@
 //! output device selection popover, driven by a single [`PopoverModel`] source of truth.
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::UiLocale;
@@ -124,13 +124,9 @@ pub(super) fn build_sub_model(m: &WindowShell) -> PopoverModel<SubStatic, SubAct
             ),
         };
         scroll_nodes.push(ScrollNode::Static(SubStatic::Header { slot }));
-        let clear_action = match slot {
-            SubtitleSlot::Primary => PopoverAction::ClearSubtitleSlot(SubtitleSlot::Primary),
-            SubtitleSlot::Secondary => PopoverAction::ClearSubtitleSlot(SubtitleSlot::Secondary),
-        };
         scroll_nodes.push(ScrollNode::Action {
             label: clear_label.into(),
-            action: clear_action,
+            action: PopoverAction::ClearSubtitleSlot(slot),
             row: SubAction::Clear {
                 slot,
                 active: !visible,
@@ -317,6 +313,43 @@ fn render_sub_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn pb_track_stepper_row<T: PartialOrd + Copy>(
+    model: &Entity<WindowShell>,
+    label: &'static str,
+    id: &'static str,
+    display: String,
+    (val, min, max): (T, T, T),
+    dirty: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+    on_step: impl Fn(&mut WindowShell, isize, &mut Context<WindowShell>) + Copy + 'static,
+    on_reset: impl Fn(&mut WindowShell, &mut Context<WindowShell>) + 'static,
+) -> gpui::Div {
+    track_adjustment_row(label, t).child(stepper_for(
+        id,
+        display,
+        StepAvailability::between(val, min, max),
+        dirty,
+        loc,
+        t,
+        cx,
+        model_listener(model, move |this, _, _, cx| {
+            on_step(this, -1, cx);
+            this.notify_ui(cx);
+        }),
+        model_listener(model, move |this, _, _, cx| {
+            on_step(this, 1, cx);
+            this.notify_ui(cx);
+        }),
+        model_listener(model, move |this, _, _, cx| {
+            on_reset(this, cx);
+            this.notify_ui(cx);
+        }),
+    ))
+}
+
 fn render_sub_adjustments(
     model: &Entity<WindowShell>,
     delay: f64,
@@ -327,154 +360,64 @@ fn render_sub_adjustments(
     cx: &App,
 ) -> [gpui::Div; 3] {
     [
-        track_adjustment_row(loc.pick("时间偏移", "Delay"), t).child(stepper_for(
+        pb_track_stepper_row(
+            model,
+            loc.pick("时间偏移", "Delay"),
             "sub-delay",
             format!("{delay:+.1}s"),
-            StepAvailability::between(delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
+            (delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
             delay.abs() > 0.001,
             loc,
             t,
             cx,
-            model_listener(model, |this, _, _, cx| {
-                let out = this.app.playback_mut().adjust_sub_delay(-0.1);
+            |this, dir, cx| {
+                let out = this.app.playback_mut().adjust_sub_delay(dir as f64 * 0.1);
                 this.apply_playback_action(out, cx);
-                this.notify_ui(cx);
-            }),
-            model_listener(model, |this, _, _, cx| {
-                let out = this.app.playback_mut().adjust_sub_delay(0.1);
-                this.apply_playback_action(out, cx);
-                this.notify_ui(cx);
-            }),
-            model_listener(model, |this, _, _, cx| {
+            },
+            |this, cx| {
                 let out = this.app.playback_mut().reset_sub_delay();
                 this.apply_playback_action(out, cx);
-                this.notify_ui(cx);
-            }),
-        )),
-        track_adjustment_row(loc.pick("垂直位置", "Position"), t).child(stepper_for(
+            },
+        ),
+        pb_track_stepper_row(
+            model,
+            loc.pick("垂直位置", "Position"),
             "sub-pos",
             format!("{sub_pos}%"),
-            StepAvailability::between(sub_pos, MIN_SUB_POS, MAX_SUB_POS),
+            (sub_pos, MIN_SUB_POS, MAX_SUB_POS),
             sub_pos != DEFAULT_SUB_POS,
             loc,
             t,
             cx,
-            model_listener(model, |this, _, _, cx| {
-                let (out, wb) = this.app.step_sub_pos(-5);
-                this.apply_playback_action(out, cx);
-                this.apply_workbench_changes(wb, None, cx);
-                this.notify_ui(cx);
-            }),
-            model_listener(model, |this, _, _, cx| {
-                let (out, wb) = this.app.step_sub_pos(5);
-                this.apply_playback_action(out, cx);
-                this.apply_workbench_changes(wb, None, cx);
-                this.notify_ui(cx);
-            }),
-            model_listener(model, |this, _, _, cx| {
+            |this, dir, cx| {
+                let (out, wb) = this.app.step_sub_pos(dir as i64 * 5);
+                this.apply_remembered_playback_action(out, wb, cx);
+            },
+            |this, cx| {
                 let (out, wb) = this.app.reset_sub_pos();
-                this.apply_playback_action(out, cx);
-                this.apply_workbench_changes(wb, None, cx);
-                this.notify_ui(cx);
-            }),
-        )),
-        track_adjustment_row(loc.pick("字幕缩放", "Scale"), t).child(stepper_for(
+                this.apply_remembered_playback_action(out, wb, cx);
+            },
+        ),
+        pb_track_stepper_row(
+            model,
+            loc.pick("字幕缩放", "Scale"),
             "sub-scale",
             format!("{sub_scale:.2}×"),
-            StepAvailability::between(sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
+            (sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
             (sub_scale - DEFAULT_SUB_SCALE).abs() > 0.01,
             loc,
             t,
             cx,
-            model_listener(model, |this, _, _, cx| {
-                let wb = this.app.step_sub_scale(-0.1);
+            |this, dir, cx| {
+                let wb = this.app.step_sub_scale(dir as f64 * 0.1);
                 this.apply_workbench_changes(wb, None, cx);
-                this.notify_ui(cx);
-            }),
-            model_listener(model, |this, _, _, cx| {
-                let wb = this.app.step_sub_scale(0.1);
-                this.apply_workbench_changes(wb, None, cx);
-                this.notify_ui(cx);
-            }),
-            model_listener(model, |this, _, _, cx| {
+            },
+            |this, cx| {
                 let wb = this.app.reset_sub_scale();
                 this.apply_workbench_changes(wb, None, cx);
-                this.notify_ui(cx);
-            }),
-        )),
+            },
+        ),
     ]
-}
-
-fn secondary_sub_pos_row(
-    model: &Entity<WindowShell>,
-    value: i64,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> gpui::Div {
-    track_adjustment_row(loc.pick("副字幕位置", "Secondary Position"), t).child(stepper_for(
-        "secondary-sub-pos",
-        format!("{value}%"),
-        StepAvailability::between(value, MIN_SUB_POS, MAX_SUB_POS),
-        value != DEFAULT_SECONDARY_SUB_POS,
-        loc,
-        t,
-        cx,
-        model_listener(model, |this, _, _, cx| {
-            let (out, wb) = this.app.step_secondary_sub_pos(-5);
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, None, cx);
-            this.notify_ui(cx);
-        }),
-        model_listener(model, |this, _, _, cx| {
-            let (out, wb) = this.app.step_secondary_sub_pos(5);
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, None, cx);
-            this.notify_ui(cx);
-        }),
-        model_listener(model, |this, _, _, cx| {
-            let (out, wb) = this.app.reset_secondary_sub_pos();
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, None, cx);
-            this.notify_ui(cx);
-        }),
-    ))
-}
-
-fn secondary_sub_gap_row(
-    model: &Entity<WindowShell>,
-    value: i64,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> gpui::Div {
-    track_adjustment_row(loc.pick("副字幕间距", "Secondary Gap"), t).child(stepper_for(
-        "secondary-sub-gap",
-        format!("{value}%"),
-        StepAvailability::between(value, MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP),
-        value != DEFAULT_SECONDARY_SUB_GAP,
-        loc,
-        t,
-        cx,
-        model_listener(model, |this, _, _, cx| {
-            let (out, wb) = this.app.step_secondary_sub_gap(-1);
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, None, cx);
-            this.notify_ui(cx);
-        }),
-        model_listener(model, |this, _, _, cx| {
-            let (out, wb) = this.app.step_secondary_sub_gap(1);
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, None, cx);
-            this.notify_ui(cx);
-        }),
-        model_listener(model, |this, _, _, cx| {
-            let (out, wb) = this.app.reset_secondary_sub_gap();
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, None, cx);
-            this.notify_ui(cx);
-        }),
-    ))
 }
 
 pub(super) fn render_sub_popover(
@@ -513,11 +456,49 @@ pub(super) fn render_sub_popover(
                 .into_any_element(),
             RenderScrollNode::Static(SubStatic::SecondaryPosition) => {
                 if m.settings().secondary_sub_follow_primary {
-                    secondary_sub_gap_row(model, m.settings().secondary_sub_gap, loc, t, cx)
-                        .into_any_element()
+                    let v = m.settings().secondary_sub_gap;
+                    pb_track_stepper_row(
+                        model,
+                        loc.pick("副字幕间距", "Secondary Gap"),
+                        "secondary-sub-gap",
+                        format!("{v}%"),
+                        (v, MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP),
+                        v != DEFAULT_SECONDARY_SUB_GAP,
+                        loc,
+                        t,
+                        cx,
+                        |this, dir, cx| {
+                            let (out, wb) = this.app.step_secondary_sub_gap(dir as i64);
+                            this.apply_remembered_playback_action(out, wb, cx);
+                        },
+                        |this, cx| {
+                            let (out, wb) = this.app.reset_secondary_sub_gap();
+                            this.apply_remembered_playback_action(out, wb, cx);
+                        },
+                    )
+                    .into_any_element()
                 } else {
-                    secondary_sub_pos_row(model, m.settings().secondary_sub_pos, loc, t, cx)
-                        .into_any_element()
+                    let v = m.settings().secondary_sub_pos;
+                    pb_track_stepper_row(
+                        model,
+                        loc.pick("副字幕位置", "Secondary Position"),
+                        "secondary-sub-pos",
+                        format!("{v}%"),
+                        (v, MIN_SUB_POS, MAX_SUB_POS),
+                        v != DEFAULT_SECONDARY_SUB_POS,
+                        loc,
+                        t,
+                        cx,
+                        |this, dir, cx| {
+                            let (out, wb) = this.app.step_secondary_sub_pos(dir as i64 * 5);
+                            this.apply_remembered_playback_action(out, wb, cx);
+                        },
+                        |this, cx| {
+                            let (out, wb) = this.app.reset_secondary_sub_pos();
+                            this.apply_remembered_playback_action(out, wb, cx);
+                        },
+                    )
+                    .into_any_element()
                 }
             }
             RenderScrollNode::Action(item) => render_sub_row(model, item, t, cx),
@@ -819,32 +800,28 @@ pub(super) fn render_audio_popover(
             cx,
         ))
         .children(volume_boost_row)
-        .child(
-            track_adjustment_row(loc.pick("音画同步", "A/V Sync"), t).child(stepper_for(
-                "audio-delay",
-                format!("{audio_delay:+.2}s"),
-                StepAvailability::between(audio_delay, -MAX_AUDIO_DELAY, MAX_AUDIO_DELAY),
-                audio_delay.abs() > 0.001,
-                loc,
-                t,
-                cx,
-                model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().adjust_audio_delay(-0.05);
-                    this.apply_playback_action(out, cx);
-                    this.notify_ui(cx);
-                }),
-                model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().adjust_audio_delay(0.05);
-                    this.apply_playback_action(out, cx);
-                    this.notify_ui(cx);
-                }),
-                model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().reset_audio_delay();
-                    this.apply_playback_action(out, cx);
-                    this.notify_ui(cx);
-                }),
-            )),
-        )
+        .child(pb_track_stepper_row(
+            model,
+            loc.pick("音画同步", "A/V Sync"),
+            "audio-delay",
+            format!("{audio_delay:+.2}s"),
+            (audio_delay, -MAX_AUDIO_DELAY, MAX_AUDIO_DELAY),
+            audio_delay.abs() > 0.001,
+            loc,
+            t,
+            cx,
+            |this, dir, cx| {
+                let out = this
+                    .app
+                    .playback_mut()
+                    .adjust_audio_delay(dir as f64 * 0.05);
+                this.apply_playback_action(out, cx);
+            },
+            |this, cx| {
+                let out = this.app.playback_mut().reset_audio_delay();
+                this.apply_playback_action(out, cx);
+            },
+        ))
         .child(
             div()
                 .id("audio-popover-scroll")

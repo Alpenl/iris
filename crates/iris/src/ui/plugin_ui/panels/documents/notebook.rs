@@ -95,6 +95,15 @@ pub(super) struct Notebook {
     pub(super) revision: u64,
     message: Option<&'static str>,
 }
+impl Notebook {
+    fn reset_media(&mut self) {
+        let next_rev = self.revision.wrapping_add(1);
+        *self = Self {
+            revision: next_rev,
+            ..Self::default()
+        };
+    }
+}
 #[cfg(any(debug_assertions, feature = "devtools"))]
 impl Notebook {
     pub(super) fn diagnostics(&self) -> String {
@@ -580,7 +589,7 @@ impl WindowShell {
     }
     pub(in crate::ui) fn reset_note_media(&mut self) {
         for d in self.panels.docs.values_mut() {
-            d.notebook = Notebook::default();
+            d.notebook.reset_media();
         }
     }
     pub(super) fn insert_transcript(&mut self, id: Id, index: usize, cx: &mut Context<Self>) {
@@ -861,4 +870,42 @@ pub(super) fn tools(
         section = section.child(transcript);
     }
     Some(section.child(row).into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_media_clears_state_while_monotonically_advancing_revision() {
+        let mut nb = Notebook::default();
+        assert_eq!(nb.revision, 0);
+
+        nb.lines.push(Line {
+            ms: 1_200,
+            media: "media-a".into(),
+            text: "Media A transcript".into(),
+            summary: Some("A".into()),
+        });
+        nb.message = Some("转写完成");
+        nb.revision = nb.revision.wrapping_add(1);
+        let media_a_rev = nb.revision;
+        assert_eq!(media_a_rev, 1);
+
+        nb.reset_media();
+        assert!(nb.lines.is_empty());
+        assert!(nb.message.is_none());
+        assert!(nb.job.is_none());
+        assert!(nb.consent.is_none());
+        assert_eq!(nb.revision, 2);
+
+        // First transcript line on Media B must never collide with Media A's cached revision.
+        nb.revision = nb.revision.wrapping_add(1);
+        assert_ne!(nb.revision, media_a_rev);
+        assert_eq!(nb.revision, 3);
+
+        nb.revision = u64::MAX;
+        nb.reset_media();
+        assert_eq!(nb.revision, 0);
+    }
 }

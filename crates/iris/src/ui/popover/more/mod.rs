@@ -189,7 +189,7 @@ pub(super) fn build_more_model(
                 loc.pick("开始幻灯片", "Start Slideshow")
             }
             .into(),
-            action: PopoverAction::ToggleSlideshow,
+            action: PopoverAction::dismiss("toggle_slideshow"),
             row: MoreAction::Action(MoreActionRow {
                 id: "more-slideshow-toggle".into(),
                 icon: Some(if ss_active { Icon::Pause } else { Icon::Play }),
@@ -201,7 +201,7 @@ pub(super) fn build_more_model(
         if m.app.photo_selection_uri().is_some() {
             nodes.push(ScrollNode::Action {
                 label: loc.pick("随机播放照片", "Shuffle Photos").into(),
-                action: PopoverAction::ShuffleSlideshow,
+                action: PopoverAction::dismiss("photo_shuffle"),
                 row: MoreAction::Action(MoreActionRow {
                     id: "more-slideshow-shuffle".into(),
                     icon: Some(Icon::Shuffle),
@@ -236,53 +236,41 @@ pub(super) fn build_more_model(
             }),
         });
     };
+    let push_lower_action = |nodes: &mut Vec<ScrollNode<MoreStatic, MoreAction>>,
+                             id: &'static str,
+                             action_id: &'static str,
+                             active: bool,
+                             dismiss: bool| {
+        push_lower(
+            nodes,
+            id,
+            super::super::strings::actions::action_title(loc, action_id).into(),
+            m.key_hint(action_id),
+            active,
+            PopoverAction::Dispatch {
+                id: action_id,
+                dismiss,
+            },
+        );
+    };
 
     if layout.show_lower_rot {
-        push_lower(
-            &mut nodes,
-            "more-rot",
-            super::super::strings::actions::action_title(loc, "rotate_cw").into(),
-            m.key_hint("rotate_cw"),
-            false,
-            PopoverAction::RotateCw,
-        );
+        push_lower_action(&mut nodes, "more-rot", "rotate_cw", false, false);
     }
     if layout.show_lower_hflip {
-        push_lower(
-            &mut nodes,
-            "more-hflip",
-            super::super::strings::actions::action_title(loc, "toggle_hflip").into(),
-            m.key_hint("toggle_hflip"),
-            hflip,
-            PopoverAction::ToggleHFlip,
-        );
+        push_lower_action(&mut nodes, "more-hflip", "toggle_hflip", hflip, false);
     }
     if layout.show_lower_vflip {
-        push_lower(
-            &mut nodes,
-            "more-vflip",
-            super::super::strings::actions::action_title(loc, "toggle_vflip").into(),
-            m.key_hint("toggle_vflip"),
-            vflip,
-            PopoverAction::ToggleVFlip,
-        );
+        push_lower_action(&mut nodes, "more-vflip", "toggle_vflip", vflip, false);
     }
     if layout.can_jump_time {
-        push_lower(
-            &mut nodes,
-            "more-jump-time",
-            super::super::strings::actions::action_title(loc, "jump_to_time").into(),
-            m.key_hint("jump_to_time"),
-            false,
-            PopoverAction::JumpToTime,
-        );
-        push_lower(
+        push_lower_action(&mut nodes, "more-jump-time", "jump_to_time", false, true);
+        push_lower_action(
             &mut nodes,
             "more-add-marker",
-            super::super::strings::actions::action_title(loc, "add_time_marker").into(),
-            m.key_hint("add_time_marker"),
+            "add_time_marker",
             false,
-            PopoverAction::AddTimeMarker,
+            true,
         );
         let ab_both = ab_start.is_some() && ab_end.is_some();
         let ab_hint = if ab_both {
@@ -297,50 +285,28 @@ pub(super) fn build_more_model(
             ab_loop_primary_label(loc, ab_start, ab_end).into(),
             ab_hint,
             ab_start.is_some(),
-            if ab_both {
-                PopoverAction::ClearAbLoop
+            PopoverAction::dismiss(if ab_both {
+                "clear_ab_loop"
             } else {
-                PopoverAction::CycleAbLoop
-            },
+                "cycle_ab_loop"
+            }),
         );
         if ab_start.is_some() && ab_end.is_none() {
-            push_lower(
-                &mut nodes,
-                "more-ab-clear",
-                super::super::strings::actions::action_title(loc, "clear_ab_loop").into(),
-                m.key_hint("clear_ab_loop"),
-                false,
-                PopoverAction::ClearAbLoop,
-            );
+            push_lower_action(&mut nodes, "more-ab-clear", "clear_ab_loop", false, true);
         }
     }
     if layout.can_frame_step {
-        push_lower(
-            &mut nodes,
-            "more-frame-back",
-            super::super::strings::actions::action_title(loc, "frame_back").into(),
-            m.key_hint("frame_back"),
-            false,
-            PopoverAction::FrameBack,
-        );
-        push_lower(
+        push_lower_action(&mut nodes, "more-frame-back", "frame_back", false, true);
+        push_lower_action(
             &mut nodes,
             "more-frame-forward",
-            super::super::strings::actions::action_title(loc, "frame_forward").into(),
-            m.key_hint("frame_forward"),
+            "frame_forward",
             false,
-            PopoverAction::FrameForward,
+            true,
         );
     }
     if layout.show_lower_shot {
-        push_lower(
-            &mut nodes,
-            "more-shot",
-            super::super::strings::actions::action_title(loc, "take_screenshot").into(),
-            m.key_hint("take_screenshot"),
-            false,
-            PopoverAction::TakeScreenshot,
-        );
+        push_lower_action(&mut nodes, "more-shot", "take_screenshot", false, true);
     }
     if layout.show_lower_info {
         push_lower(
@@ -349,7 +315,7 @@ pub(super) fn build_more_model(
             m.info_label().into(),
             m.key_hint("toggle_info"),
             m.overlays.info_open,
-            PopoverAction::ToggleInfo,
+            PopoverAction::dismiss("toggle_info"),
         );
     }
 

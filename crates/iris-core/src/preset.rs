@@ -24,7 +24,7 @@ use crate::settings::{
     MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault, Settings, Side, UiSize, WindowFrame,
     sanitize_sub_font,
 };
-use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
+use crate::write_guard::{WriteGuard, save_fail_closed_json};
 
 pub use runtime::PresetRuntime;
 
@@ -175,17 +175,6 @@ impl WorkspacePreset {
 
     pub fn is_plugin(&self) -> bool {
         matches!(self.origin, PresetOrigin::Plugin { .. })
-    }
-
-    pub fn plugin_origin(&self) -> Option<(&str, &str, Option<&str>)> {
-        match &self.origin {
-            PresetOrigin::Plugin {
-                plugin_id,
-                plugin_name,
-                icon,
-            } => Some((plugin_id.as_str(), plugin_name.as_str(), icon.as_deref())),
-            _ => None,
-        }
     }
 
     /// Returns the display name for `locale`, localizing built-in presets while
@@ -905,24 +894,6 @@ impl PresetManager {
             backing_path: self.backing_path.clone(),
             write_guard: WriteGuard::default(),
         })
-    }
-
-    /// Replace the custom presets after their individual save succeeds.
-    pub fn replace_custom_presets(
-        &mut self,
-        incoming: Vec<WorkspacePreset>,
-    ) -> Result<usize, String> {
-        let count = incoming.len();
-        let candidate = commit_shadow_write(&self.write_guard, |candidate_guard| {
-            let candidate = self.with_custom_presets(incoming)?;
-            if let Err(err) = candidate.save() {
-                candidate_guard.merge_from(&candidate.write_guard);
-                return Err(err);
-            }
-            Ok(candidate)
-        })?;
-        *self = candidate;
-        Ok(count)
     }
 
     pub fn save(&self) -> Result<(), String> {

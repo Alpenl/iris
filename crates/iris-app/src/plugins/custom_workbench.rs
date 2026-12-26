@@ -971,23 +971,6 @@ impl WorkbenchRangeState {
         drag.is_some() || pending.is_some()
     }
 
-    /// Cancels an active Arc drag if layout/geometry changed discontinuously underneath the pointer.
-    pub fn on_layout_discontinuity(
-        &mut self,
-        current_target_id: Option<&str>,
-        current_arc: Option<ArcSpec>,
-    ) -> bool {
-        let should_cancel = self.dragging.as_ref().is_some_and(|drag| {
-            matches!(drag.geometry, RangeGeometry::Arc { arc, .. }
-                if current_target_id != Some(drag.target_id.as_str()) || current_arc != Some(arc))
-        });
-        if should_cancel {
-            self.cancel(DialCancelReason::LayoutDiscontinuity)
-        } else {
-            false
-        }
-    }
-
     /// Apply a keyboard or accessibility action against the last confirmed or pending position.
     /// Clamps to `[0.0, duration_secs]` and emits ZERO seeks when already at a boundary.
     #[allow(clippy::too_many_arguments)]

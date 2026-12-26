@@ -4,10 +4,8 @@
 //! caps. If an existing `queue.json` cannot be read or fails validation, `write_blocked` is
 //! set so subsequent queue mutations never overwrite the corrupt file on disk.
 
-use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 
 use iris_base::net::http_client::validate_stream_url;
@@ -81,45 +79,11 @@ struct PersistedQueue {
     items: Vec<PersistedQueueItem>,
 }
 
-struct BorrowedQueueUri<'a>(&'a MediaUri);
-
-impl Serialize for BorrowedQueueUri<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.with_uri_str(|s| serializer.serialize_str(s))
-    }
-}
-
-struct BorrowedQueueItem<'a>(&'a QueueItem);
-
-impl Serialize for BorrowedQueueItem<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("PersistedQueueItem", 3)?;
-        state.serialize_field("uri", &BorrowedQueueUri(&self.0.uri))?;
-        state.serialize_field("title", &self.0.title)?;
-        state.serialize_field("kind", &self.0.kind)?;
-        state.end()
-    }
-}
-
-struct BorrowedQueueItems<'a>(&'a [QueueItem]);
-
-impl Serialize for BorrowedQueueItems<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for item in self.0 {
-            seq.serialize_element(&BorrowedQueueItem(item))?;
-        }
-        seq.end()
-    }
-}
-
 #[derive(Serialize)]
 struct BorrowedPersistedQueue<'a> {
     version: u32,
     order: QueueOrder,
-    items: BorrowedQueueItems<'a>,
+    items: &'a [QueueItem],
 }
 
 type SavedMetadata = HashMap<MediaUri, (String, Kind)>;
@@ -397,16 +361,8 @@ fn validate_persisted_queue(
     if persisted.items.len() > MAX_QUEUE_ITEMS {
         return Err(QueueStoreError::QuotaExceeded);
     }
-    let mut items: Vec<QueueItem> = Vec::with_capacity(persisted.items.len());
-    let cap = persisted
-        .items
-        .len()
-        .saturating_mul(2)
-        .next_power_of_two()
-        .max(8);
-    let mask = cap - 1;
-    let mut seen_slots = vec![u32::MAX; cap];
-    let hasher = RandomState::new();
+    let mut items = Vec::with_capacity(persisted.items.len());
+    let mut seen = HashSet::with_capacity(persisted.items.len());
     for raw in persisted.items {
         if raw.uri.is_empty()
             || raw.uri.len() > MAX_URI_BYTES
@@ -421,21 +377,7 @@ fn validate_persisted_queue(
         if !is_persistable_uri(&uri) {
             return Err(QueueStoreError::InvalidSchema);
         }
-        let mut pos = (hasher.hash_one(&uri) as usize) & mask;
-        let mut duplicate = false;
-        loop {
-            let slot = seen_slots[pos];
-            if slot == u32::MAX {
-                seen_slots[pos] = items.len() as u32;
-                break;
-            }
-            if items[slot as usize].uri == uri {
-                duplicate = true;
-                break;
-            }
-            pos = (pos + 1) & mask;
-        }
-        if !duplicate {
+        if seen.insert(uri.clone()) {
             let title = if raw.title.trim().is_empty() {
                 uri.display_name()
             } else {
@@ -548,18 +490,12 @@ fn write_persisted_queue(
     let payload = BorrowedPersistedQueue {
         version: QUEUE_SCHEMA_VERSION,
         order,
-        items: BorrowedQueueItems(items),
+        items,
     };
-    let estimated_cap = items
-        .len()
-        .saturating_mul(140)
-        .saturating_add(64)
-        .min(MAX_QUEUE_BYTES);
-    let bytes = bounded_json::encode_with_capacity(&payload, MAX_QUEUE_BYTES, estimated_cap)
-        .map_err(|e| match e {
-            BoundedJsonError::QuotaExceeded => QueueStoreError::QuotaExceeded,
-            BoundedJsonError::Invalid => QueueStoreError::InvalidSchema,
-        })?;
+    let bytes = bounded_json::encode(&payload, MAX_QUEUE_BYTES).map_err(|e| match e {
+        BoundedJsonError::QuotaExceeded => QueueStoreError::QuotaExceeded,
+        BoundedJsonError::Invalid => QueueStoreError::InvalidSchema,
+    })?;
     crate::profile_restore::guard_store_write(path).map_err(|_| QueueStoreError::WriteBlocked)?;
     fs_util::atomic_write(path, &bytes).map_err(|_| QueueStoreError::Io)?;
     Ok(FileVersion::read_any(path))

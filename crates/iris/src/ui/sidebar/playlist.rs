@@ -2814,7 +2814,9 @@ mod tests {
             let view = shuf_rig.view(None);
             let slot_of_1 = view.queue_slot(1).unwrap();
             for q_ix in [0usize, 2, 3] {
-                let key = view.queue_key_at_slot(view.queue_slot(q_ix).unwrap()).unwrap();
+                let key = view
+                    .queue_key_at_slot(view.queue_slot(q_ix).unwrap())
+                    .unwrap();
                 shuf_sel.click(&view, key, true, false);
             }
             assert_eq!(shuf_sel.queue, BTreeSet::from([0, 2, 3]));
@@ -2823,7 +2825,8 @@ mod tests {
         assert_eq!(shuf_rig.catalog.remove_queue_at(1).unwrap().title, "q1");
         {
             let new_view = shuf_rig.view(None);
-            let _ = shuf_sel.remap_after_single_queue_remove(shuf_prior, &new_view, 1, removed_slot);
+            let _ =
+                shuf_sel.remap_after_single_queue_remove(shuf_prior, &new_view, 1, removed_slot);
             assert_eq!(shuf_sel.queue, BTreeSet::from([0, 1, 2]));
             assert!(new_view.matches_row(shuf_sel.focus().unwrap()));
         }

@@ -125,13 +125,6 @@ impl ActiveSource {
     pub fn is_plugin(&self) -> bool {
         matches!(self, Self::Plugin(_))
     }
-
-    pub fn display_badge(&self) -> Option<String> {
-        match self {
-            Self::Local | Self::Archive => None,
-            Self::Plugin(ps) => Some(format!("{} · {}", ps.plugin_name, ps.source_name)),
-        }
-    }
 }
 
 /// Metadata for a currently playing plugin stream with switchable quality variants.
@@ -456,7 +449,7 @@ impl BrowseState {
     pub fn find_entry(&self, source_id: &str, entry_id: &str) -> Option<&SourceEntry> {
         let &(page_ix, entry_ix) = self
             .entry_index
-            .get(&(source_id, entry_id) as &dyn PairKey)?;
+            .get(&(source_id.to_owned(), entry_id.to_owned()))?;
         self.pages.get(page_ix)?.page.entries.get(entry_ix)
     }
 
@@ -498,7 +491,7 @@ impl BrowseState {
 
     pub fn source_health(&self, plugin_id: &str, source_id: &str) -> Option<SourceHealth> {
         self.source_health
-            .get(&(plugin_id, source_id) as &dyn PairKey)
+            .get(&(plugin_id.to_owned(), source_id.to_owned()))
             .copied()
     }
 
@@ -576,43 +569,6 @@ impl BrowseState {
             out.effects.push(PluginSideEffect::ResetSourceThumbnails);
         }
         out
-    }
-}
-
-/// Zero-allocation composite `(&str, &str)` lookup key over `HashMap<(String, String), _>`.
-pub(super) trait PairKey {
-    fn as_pair(&self) -> (&str, &str);
-}
-
-impl PairKey for (String, String) {
-    fn as_pair(&self) -> (&str, &str) {
-        (self.0.as_str(), self.1.as_str())
-    }
-}
-
-impl PairKey for (&str, &str) {
-    fn as_pair(&self) -> (&str, &str) {
-        *self
-    }
-}
-
-impl<'a> std::borrow::Borrow<dyn PairKey + 'a> for (String, String) {
-    fn borrow(&self) -> &(dyn PairKey + 'a) {
-        self
-    }
-}
-
-impl PartialEq for dyn PairKey + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_pair() == other.as_pair()
-    }
-}
-
-impl Eq for dyn PairKey + '_ {}
-
-impl std::hash::Hash for dyn PairKey + '_ {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.as_pair().hash(state);
     }
 }
 

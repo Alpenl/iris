@@ -915,43 +915,35 @@ fn run_pinned_post(
     )?;
     let deadline = Instant::now() + SUBTITLE_HTTP_TIMEOUT;
     #[cfg(test)]
-    let (connect_url, scope) = if let Some(port) = plan.test_loopback_port {
+    let loopback = if let Some(port) = plan.test_loopback_port {
         let mut url = Url::parse(&format!("http://127.0.0.1:{port}"))
             .map_err(|_| ErrorCode::InvalidArgument)?;
         url.set_path(plan.url.path());
         url.set_query(plan.url.query());
         let scope = NetworkScope::new(url.clone());
-        (url, scope)
+        Some((url, scope))
     } else {
-        let connect_url = plan.url.clone();
-        if connect_url.scheme() != "https" {
-            return Err(ErrorCode::Denied);
-        }
-        let policy = Arc::new(PinnedPublicPolicy::for_url(
-            &connect_url,
-            plan.cancel.clone(),
-            plan.ledger.clone(),
-            plan.owner.clone(),
-        )?);
-        let scope = NetworkScope::authorized(connect_url.clone(), policy)
-            .map_err(|err| map_transport_error(&err, &plan.cancel))?;
-        (connect_url, scope)
+        None
     };
     #[cfg(not(test))]
-    let (connect_url, scope) = {
-        let connect_url = plan.url.clone();
-        if connect_url.scheme() != "https" {
-            return Err(ErrorCode::Denied);
+    let loopback: Option<(Url, NetworkScope)> = None;
+    let (connect_url, scope) = match loopback {
+        Some(pair) => pair,
+        None => {
+            let connect_url = plan.url.clone();
+            if connect_url.scheme() != "https" {
+                return Err(ErrorCode::Denied);
+            }
+            let policy = Arc::new(PinnedPublicPolicy::for_url(
+                &connect_url,
+                plan.cancel.clone(),
+                plan.ledger.clone(),
+                plan.owner.clone(),
+            )?);
+            let scope = NetworkScope::authorized(connect_url.clone(), policy)
+                .map_err(|err| map_transport_error(&err, &plan.cancel))?;
+            (connect_url, scope)
         }
-        let policy = Arc::new(PinnedPublicPolicy::for_url(
-            &connect_url,
-            plan.cancel.clone(),
-            plan.ledger.clone(),
-            plan.owner.clone(),
-        )?);
-        let scope = NetworkScope::authorized(connect_url.clone(), policy)
-            .map_err(|err| map_transport_error(&err, &plan.cancel))?;
-        (connect_url, scope)
     };
     let (mut transport, _registration, proxy_mode) =
         connect_http_transport(&connect_url, &scope, &plan.cancel, Some(deadline))
@@ -1088,30 +1080,16 @@ fn read_pinned_http_response<R: Read>(
 
     let prefix = raw.split_off(header_end);
     let reader = std::io::Cursor::new(prefix).chain(transport);
-    enum TransferBody<R: Read> {
-        Chunked(Box<ChunkedReader<R>>),
-        Fixed(std::io::Take<R>),
-        CloseDelimited(R),
-    }
-    impl<R: Read> Read for TransferBody<R> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            match self {
-                Self::Chunked(r) => r.read(buf),
-                Self::Fixed(r) => r.read(buf),
-                Self::CloseDelimited(r) => r.read(buf),
-            }
-        }
-    }
-    let mut body_stream = if is_chunked {
-        TransferBody::Chunked(Box::new(ChunkedReader::new(reader)))
+    let mut body_stream: Box<dyn Read + '_> = if is_chunked {
+        Box::new(ChunkedReader::new(reader))
     } else if let Some(len) = content_length {
         if len > SUBTITLE_TRANSFER_MAX_BYTES as u64 {
             return Err(ErrorCode::QuotaExceeded);
         }
         resp_memory.replace(&[(Resource::HostBytes, len)])?;
-        TransferBody::Fixed(reader.take(len))
+        Box::new(reader.take(len))
     } else {
-        TransferBody::CloseDelimited(reader)
+        Box::new(reader)
     };
     let mut body = Vec::new();
     let mut chunk = [0u8; 8192];

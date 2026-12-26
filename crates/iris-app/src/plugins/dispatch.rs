@@ -1,26 +1,20 @@
 //! Bounded `WindowSession::poll` draining, action/effect execution, and notice
 //! routing for [`super::PluginController`].
 
-use std::borrow::Cow;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use iris_api::v2::{
     AutoRuleStateKey, Capability, ErrorCode, Generation, HostEvent, Id,
-    enhance::{Chapter as ApiChapter, HeatRange, SkipRange},
-    source::{
-        MediaDetails, PlaybackSnapshot, PlaybackStart, PlaylistEntry, SourceDescriptor,
-        TrackSummary,
-    },
+    enhance::{HeatRange, SkipRange},
+    source::{MediaDetails, PlaybackSnapshot, PlaybackStart, PlaylistEntry, SourceDescriptor},
 };
-use iris_api::{MediaKind, SourceEntryKind, StreamVariant};
+use iris_api::{SourceEntryKind, StreamVariant};
 use iris_core::catalog::QueueItem;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
-use iris_core::player::{Chapter, Command, ScopedStart, Track, TrackKind};
-use iris_core::store::Store;
+use iris_core::player::{Command, ScopedStart};
 use iris_plugin_host::{
     AcceptedPage, ActionKind, Binding, Event as PluginEvent, Installed, Notice, Playback,
     PollReport, RequestTarget, RequestTicket, ResolvedTimelineMeta, SourceError, WindowAction,
@@ -35,10 +29,7 @@ use super::sources::{
     ActiveSource, ActiveStreamMeta, PendingResolveRequest, prefer_fresh_stream_variants,
     should_fallback_error_toast,
 };
-use super::{
-    PluginController, WorkspaceEventDigest, WorkspaceSnapshotMeta, aspect_wire_name,
-    queue_order_wire_name, sidebar_wire_name,
-};
+use super::{PluginController, WorkspaceEventDigest};
 
 impl PluginController {
     /// Monotonic `HubWorker` catalog snapshot revision last observed by the window session.
@@ -106,12 +97,10 @@ impl PluginController {
             return PluginBatchOutcome::default();
         }
         self.bind_current_file(ctx.player, ctx.settings);
-        let cur_uri = ctx.player.current_media_uri();
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let Some(report) = self.window.announce_media_opened(snap.clone()) else {
             return PluginBatchOutcome::default();
         };
-        self.last_state_media_uri = cur_uri;
         self.last_state_snapshot = Some(snap);
         self.apply_poll_report(&mut ctx, report, now)
     }
@@ -146,38 +135,15 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        if let Some(prev) = self.last_state_snapshot.as_ref()
-            && snapshot_matches_live_state(
-                prev,
-                self.last_state_media_uri.as_ref(),
-                ctx.player,
-                ctx.store,
-                self.window.generation().media,
-                &self.workspace_meta,
-            )
-        {
-            return PluginBatchOutcome::default();
-        }
-        let cur_uri = ctx.player.current_media_uri();
         let (any_read_state, any_read_chapters) = self.any_enabled_snapshot_caps();
-        let snap = self.build_playback_snapshot(
-            ctx.player,
-            ctx.store,
-            cur_uri.as_ref(),
-            true,
-            self.last_state_snapshot
-                .as_ref()
-                .map(|p| (p, self.last_state_media_uri.as_ref())),
-        );
+        let snap = self.playback_snapshot(ctx.player, ctx.store);
         if self
             .last_state_snapshot
             .as_ref()
             .is_some_and(|prev| !state_changed_meaningfully(prev, &snap))
         {
-            self.last_state_media_uri = cur_uri;
             return PluginBatchOutcome::default();
         }
-        self.last_state_media_uri = cur_uri;
         if !any_read_state && !any_read_chapters {
             self.last_state_snapshot = Some(snap);
             return PluginBatchOutcome::default();
@@ -229,30 +195,7 @@ impl PluginController {
         }
         let mut out = PluginBatchOutcome::default();
         if ctx.player.is_loaded() {
-            let mut snap = if let Some(prev) = self.last_state_snapshot.as_ref()
-                && snapshot_matches_live_state(
-                    prev,
-                    self.last_state_media_uri.as_ref(),
-                    ctx.player,
-                    ctx.store,
-                    self.window.generation().media,
-                    &self.workspace_meta,
-                ) {
-                let mut cloned = prev.clone();
-                cloned.cache_duration = ctx.player.state().cache_duration();
-                cloned
-            } else {
-                let cur_uri = ctx.player.current_media_uri();
-                self.build_playback_snapshot(
-                    ctx.player,
-                    ctx.store,
-                    cur_uri.as_ref(),
-                    any_read_chapters,
-                    self.last_state_snapshot
-                        .as_ref()
-                        .map(|p| (p, self.last_state_media_uri.as_ref())),
-                )
-            };
+            let mut snap = self.build_playback_snapshot(ctx.player, ctx.store, any_read_chapters);
             snap.position = position;
             let _ = self.window.update_snapshot(snap);
         }
@@ -1755,7 +1698,7 @@ fn approved_stream_start(
 
 /// Exhaustive diff of all meaningful [`PlaybackSnapshot`] fields (skipping only high-frequency
 /// `position` and `cache_duration`). Adding a field to `PlaybackSnapshot` fails compilation here
-/// so both [`state_changed_meaningfully`] and [`snapshot_matches_live_state`] stay in sync.
+/// so [`state_changed_meaningfully`] stays exhaustive.
 macro_rules! diff_meaningful_snapshot {
     ($prev:expr, $next:expr; $($field:ident),+ $(,)?) => {{
         let PlaybackSnapshot {
@@ -1765,158 +1708,6 @@ macro_rules! diff_meaningful_snapshot {
         } = $prev;
         $(*$field != $next.$field)||+
     }};
-}
-
-/// Compares `prev` against live playback + workspace state by reference without building a
-/// [`PlaybackSnapshot`], skipping only `position` and `cache_duration` (matching
-/// [`state_changed_meaningfully`]).
-fn snapshot_matches_live_state<P: SessionPort>(
-    prev: &PlaybackSnapshot,
-    last_media_uri: Option<&MediaUri>,
-    player: &P,
-    store: &Store,
-    media_id: Id,
-    meta: &WorkspaceSnapshotMeta,
-) -> bool {
-    let st = player.state();
-    let expected_kind = player.kind().map(|k| match k {
-        Kind::Video => MediaKind::Video,
-        Kind::Photo => MediaKind::Photo,
-        Kind::Audio => MediaKind::Audio,
-    });
-    let expected_media = expected_kind.map(|_| media_id);
-
-    // Cheap scalar checks first so mismatches bail before touching strings, tracks, or `Store`.
-    if prev.media != expected_media
-        || prev.kind != expected_kind
-        || prev.duration != st.duration
-        || prev.paused != st.paused
-        || prev.volume != st.volume
-        || prev.muted != st.muted
-        || prev.speed != st.speed
-        || prev.chapter != u32::try_from(st.current_chapter).ok()
-        || prev.is_live != st.is_live
-        || prev.buffering != st.buffering
-        || prev.video_width != u32::try_from(st.video_size.0).ok().filter(|&v| v > 0)
-        || prev.video_height != u32::try_from(st.video_size.1).ok().filter(|&v| v > 0)
-        || prev.subs_visible != st.subs_visible
-        || prev.sub_delay != st.sub_delay
-        || prev.fullscreen != meta.fullscreen
-        || prev.ab_start != st.ab_start
-        || prev.ab_end != st.ab_end
-        || prev.loop_file != st.loop_file
-        || prev.rotation != st.rotation as i32
-        || prev.hflip != st.hflip
-        || prev.vflip != st.vflip
-        || prev.audio_delay != st.audio_delay
-        || prev.sub_pos != st.sub_pos
-        || prev.secondary_subs_visible != st.secondary_subs_visible
-        || prev.secondary_sub_track != st.secondary_sub.parse::<i64>().ok()
-        || prev.ended != st.ended
-        || prev.max_volume != st.max_volume
-        || prev.video_fps != meta.video_fps
-        || prev.always_on_top != meta.always_on_top
-        || prev.sidebar_open != meta.sidebar_open
-        || prev.queue_len != meta.queue_len
-        || prev.queue_index != meta.queue_index
-        || prev.tracks.len() != st.tracks.len()
-        || prev.chapters.len() != st.chapters.len()
-    {
-        return false;
-    }
-
-    if prev.hwdec.as_deref() != (!st.hwdec.trim().is_empty()).then_some(st.hwdec.as_str())
-        || prev.aspect.as_deref() != Some(aspect_wire_name(st.aspect))
-        || prev.video_codec != meta.video_codec
-        || prev.audio_codec != meta.audio_codec
-        || prev.sidebar_mode.as_deref() != Some(sidebar_wire_name(meta.sidebar_mode))
-        || prev.locale.as_deref() != (!meta.locale.is_empty()).then_some(meta.locale.as_str())
-        || prev.theme_mode.as_deref()
-            != (!meta.theme_mode.is_empty()).then_some(meta.theme_mode.as_str())
-        || prev.queue_order.as_deref() != Some(queue_order_wire_name(meta.queue_order))
-        || prev.on_eof.as_deref() != Some(meta.on_eof.wire_name())
-    {
-        return false;
-    }
-
-    let cur_uri = player.current_media_uri();
-    let cur_fav = cur_uri.as_ref().is_some_and(|u| store.is_favorite(u));
-    if prev.favorite != cur_fav {
-        return false;
-    }
-
-    let identity = cur_uri
-        .as_ref()
-        .filter(|u| player.may_share_current_identity() && u.may_share_identity());
-    match (prev.uri.as_ref(), identity) {
-        (None, None) => {}
-        (Some(_), Some(cur)) if last_media_uri == Some(cur) => {}
-        _ => return false,
-    }
-
-    let expected_title: Option<Cow<'_, str>> = if identity.is_some() {
-        player
-            .current()
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy())
-            .or_else(|| player.current_title().map(Cow::Borrowed))
-    } else {
-        None
-    };
-    if prev.title.as_deref() != expected_title.as_deref() {
-        return false;
-    }
-
-    let hide_external_titles = identity.is_none();
-    tracks_match_snapshot(&prev.tracks, hide_external_titles, &st.tracks)
-        && chapters_match_snapshot(&prev.chapters, &st.chapters)
-}
-
-pub(super) fn tracks_match_snapshot(
-    prev_tracks: &[TrackSummary],
-    hide_external_titles: bool,
-    live_tracks: &[Track],
-) -> bool {
-    if prev_tracks.len() != live_tracks.len() {
-        return false;
-    }
-    for (pt, st_t) in prev_tracks.iter().zip(live_tracks.iter()) {
-        let kind_str = match st_t.kind {
-            TrackKind::Audio => "audio",
-            TrackKind::Sub => "sub",
-        };
-        let title_str = if hide_external_titles && st_t.external {
-            ""
-        } else {
-            st_t.title.as_str()
-        };
-        if pt.id != st_t.id
-            || pt.kind != kind_str
-            || pt.title != title_str
-            || pt.lang != st_t.lang
-            || pt.codec != st_t.codec
-            || pt.selected != st_t.selected
-            || pt.external != st_t.external
-        {
-            return false;
-        }
-    }
-    true
-}
-
-pub(super) fn chapters_match_snapshot(
-    prev_chapters: &[ApiChapter],
-    live_chapters: &[Chapter],
-) -> bool {
-    if prev_chapters.len() != live_chapters.len() {
-        return false;
-    }
-    for (pc, sc) in prev_chapters.iter().zip(live_chapters.iter()) {
-        if pc.start_ms.0 != (sc.time.max(0.) * 1000.) as u64 || pc.title != sc.title {
-            return false;
-        }
-    }
-    true
 }
 
 pub(super) fn state_changed_meaningfully(prev: &PlaybackSnapshot, next: &PlaybackSnapshot) -> bool {

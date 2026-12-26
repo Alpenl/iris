@@ -676,6 +676,38 @@ impl DialogCx<'_> {
         )
     }
 
+    fn quick_fill_chips<L: Into<SharedString>, S: Into<String>>(
+        &self,
+        id_prefix: &'static str,
+        field_key: &'static str,
+        items: impl IntoIterator<Item = (L, S, bool)>,
+    ) -> Div {
+        let t = self.t;
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (label, spec, active))| {
+                        let spec = spec.into();
+                        chip_button((id_prefix, ix), label, active, t).on_click(model_listener(
+                            self.model,
+                            move |this, _, w, cx| {
+                                this.set_form_value(field_key, spec.clone());
+                                this.overlays.dialog_error = None;
+                                this.text_inputs.active_form_key = Some(field_key.into());
+                                this.text_inputs.focus_active_form(w, cx);
+                                this.notify_ui(cx);
+                            },
+                        ))
+                    }),
+            )
+    }
+
     fn jump_to_time(&self, cur_pos: f64, duration: f64, cur_val: &str) -> DialogParts {
         let (loc, t) = (self.loc, self.t);
         let inp = self.input(
@@ -686,27 +718,19 @@ impl DialogCx<'_> {
                 "e.g. 01:30, 1:02:03, 90, 45%, +30, -15",
             ),
         );
-        let quick = [
-            ("-30s", "-30"),
-            ("+30s", "+30"),
-            ("25%", "25%"),
-            ("50%", "50%"),
-            ("75%", "75%"),
-        ];
-        let quick_row = div().w_full().flex().flex_wrap().gap(px(6.)).children(
-            quick.into_iter().enumerate().map(|(ix, (label, spec))| {
-                let active = cur_val.trim() == spec;
-                chip_button(("jump-preset", ix), label, active, t).on_click(model_listener(
-                    self.model,
-                    move |this, _, w, cx| {
-                        this.set_form_value(dialog_keys::JUMP_TIME, spec);
-                        this.overlays.dialog_error = None;
-                        this.text_inputs.active_form_key = Some(dialog_keys::JUMP_TIME.into());
-                        this.text_inputs.focus_active_form(w, cx);
-                        this.notify_ui(cx);
-                    },
-                ))
-            }),
+        let trimmed = cur_val.trim();
+        let quick_row = self.quick_fill_chips(
+            "jump-preset",
+            dialog_keys::JUMP_TIME,
+            [
+                ("-30s", "-30"),
+                ("+30s", "+30"),
+                ("25%", "25%"),
+                ("50%", "50%"),
+                ("75%", "75%"),
+            ]
+            .into_iter()
+            .map(|(label, spec)| (label, spec, trimmed == spec)),
         );
         let dur_text = if duration.is_finite() && duration > 0. {
             format_time(duration)
@@ -872,23 +896,14 @@ impl DialogCx<'_> {
                     ),
                 ],
             };
-        let quick_row = div().w_full().flex().flex_wrap().gap(px(6.)).children(
-            quick_specs
-                .into_iter()
-                .enumerate()
-                .map(|(ix, (label, spec))| {
-                    let active = cur_val.trim().eq_ignore_ascii_case(&spec);
-                    chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t).on_click(
-                        model_listener(self.model, move |this, _, w, cx| {
-                            this.set_form_value(dialog_keys::GITHUB_PLUGIN_SPEC, spec.clone());
-                            this.overlays.dialog_error = None;
-                            this.text_inputs.active_form_key =
-                                Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
-                            this.text_inputs.focus_active_form(w, cx);
-                            this.notify_ui(cx);
-                        }),
-                    )
-                }),
+        let trimmed = cur_val.trim();
+        let quick_row = self.quick_fill_chips(
+            "gh-preset",
+            dialog_keys::GITHUB_PLUGIN_SPEC,
+            quick_specs.into_iter().map(|(label, spec)| {
+                let active = trimmed.eq_ignore_ascii_case(&spec);
+                (format!("{label} ({spec})"), spec, active)
+            }),
         );
         let content = div()
             .w_full()

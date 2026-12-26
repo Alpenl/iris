@@ -991,15 +991,6 @@ impl<S: SessionPort> AppModel<S> {
         default_playlist_export_dir(self.catalog.local_dir().folder())
     }
 
-    /// Navigation can lead the displayed pixels while opening another photo,
-    /// or stay on an unreadable entry. Never use this for metadata or edits.
-    pub fn photo_selection_path(&self) -> Option<&Path> {
-        self.playback
-            .pending_path()
-            .or_else(|| self.playback.failed_photo())
-            .or_else(|| self.playback.session().current())
-    }
-
     /// Unified selection URI across local and archive photos.
     pub fn photo_selection_uri(&self) -> Option<MediaUri> {
         self.playback

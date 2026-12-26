@@ -374,12 +374,7 @@ impl Worker {
                         if let Some(removed) = self.plugins.remove(&plugin)
                             && let Ok(rec) = removed.record
                         {
-                            self.shared
-                                .assets
-                                .invalidate_installation(&rec.installation_id);
-                            self.shared
-                                .subtitle_transfers
-                                .revoke_installation(&rec.installation_id);
+                            self.revoke_installation_resources(&plugin, &rec.installation_id, true);
                         }
                         self.config.disabled.remove(&plugin);
                         self.config.runtime.resources.diagnostics.remove(&plugin);
@@ -534,13 +529,7 @@ impl Worker {
             if let Some(mut plugin) = self.plugins.remove(&id) {
                 plugin.stop_and_retire(&telemetry, &mut self.retiring);
                 if let Ok(rec) = &plugin.record {
-                    self.shared
-                        .assets
-                        .invalidate_installation(&rec.installation_id);
-                    self.shared
-                        .subtitle_transfers
-                        .revoke_installation(&rec.installation_id);
-                    self.fail_plugin_requests(&id, &rec.installation_id, ErrorCode::Cancelled);
+                    self.revoke_installation_resources(&id, &rec.installation_id, true);
                 }
             }
         }
@@ -622,14 +611,12 @@ impl Worker {
                 // Pure declarative packages apply immediately with 0 Wasm.
                 plugin.restart = enabled && is_declarative && !plugin.fault.blocks_auto_start();
                 if let Some(old_inst) = stopped_inst {
-                    let plugin_id = entry.plugin_id.clone();
-                    if plugin.manifest.is_none() || !enabled {
-                        self.shared.assets.invalidate_installation(&old_inst);
-                    }
-                    self.shared
-                        .subtitle_transfers
-                        .revoke_installation(&old_inst);
-                    self.fail_plugin_requests(&plugin_id, &old_inst, ErrorCode::Cancelled);
+                    let invalidate_assets = plugin.manifest.is_none() || !enabled;
+                    self.revoke_installation_resources(
+                        &entry.plugin_id,
+                        &old_inst,
+                        invalidate_assets,
+                    );
                 }
             } else {
                 self.plugins.insert(
@@ -970,13 +957,11 @@ impl Worker {
             );
         }
         if let Some((old_id, old_digest)) = old_identity {
-            if old_id != installed.installation_id {
-                self.shared.assets.invalidate_installation(&old_id);
-            } else if old_digest != installed.digest {
+            let same_id = old_id == installed.installation_id;
+            if same_id && old_digest != installed.digest {
                 self.shared.assets.invalidate_version(&old_id, old_digest);
             }
-            self.shared.subtitle_transfers.revoke_installation(&old_id);
-            self.fail_plugin_requests(&installed.plugin_id, &old_id, ErrorCode::Cancelled);
+            self.revoke_installation_resources(&installed.plugin_id, &old_id, !same_id);
         }
         self.dirty = true;
         true

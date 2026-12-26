@@ -14,8 +14,8 @@ use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
-    Button, ButtonSize, ButtonVariant, IconSize, badge_pill, ellipsis_text, hstack, icon, icon_px,
-    section_label, stable_element_id, tip_in, vstack,
+    ButtonSize, IconSize, badge_pill, ellipsis_text, hstack, icon, icon_px, section_label,
+    stable_element_id, tip_in, vstack,
 };
 use super::super::state::{
     RESET_ALL_SHORTCUTS, RecordingShortcut, SettingsTab, ShortcutConflictInfo, ShortcutFilter,
@@ -24,6 +24,7 @@ use super::super::state::{
 use super::super::strings::presets as p_str;
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::views::model_listener;
+use super::confirm_button;
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::{ThemeFonts, ThemeTokens};
@@ -254,34 +255,41 @@ fn scheme_header(
     t: ThemeTokens,
 ) -> impl IntoElement {
     let reset_enabled = has_any_overrides || confirm_reset_all;
-    let (label, variant) = if confirm_reset_all {
-        (s_str::confirm_again(loc), ButtonVariant::Danger)
+    let tip_label = if confirm_reset_all {
+        s_str::confirm_again(loc)
     } else {
-        (s_ws::reset_all_shortcuts_btn(loc), ButtonVariant::Secondary)
+        s_ws::reset_all_shortcuts_btn(loc)
     };
-    let reset_all_btn = Button::text(RESET_ALL_SHORTCUTS, label, variant, ButtonSize::Sm, t)
-        .disabled_with_tip(
-            !reset_enabled,
-            s_ws::shortcuts_already_default(loc),
-            crate::ui::kit::tip_in(t, label, None),
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            if !this.keymap().has_overrides() && !this.is_confirming(RESET_ALL_SHORTCUTS) {
-                return;
-            }
-            if !this.confirm_destructive(RESET_ALL_SHORTCUTS, cx) {
-                return;
-            }
-            this.stop_recording_shortcut(w, cx);
-            this.overlays.shortcut_conflict = None;
-            let Some(wb) = this.app.workbench_mut().reset_all_shortcuts() else {
-                this.shortcut_save_failed(cx);
-                return;
-            };
-            this.apply_workbench_changes(wb, Some(w), cx);
-            let cur = this.ui_locale();
-            this.show_toast(s_ws::reset_all_shortcuts_toast(cur), cx);
-        }));
+    let reset_all_btn = confirm_button(
+        RESET_ALL_SHORTCUTS,
+        s_ws::reset_all_shortcuts_btn(loc),
+        confirm_reset_all,
+        ButtonSize::Sm,
+        loc,
+        t,
+    )
+    .disabled_with_tip(
+        !reset_enabled,
+        s_ws::shortcuts_already_default(loc),
+        crate::ui::kit::tip_in(t, tip_label, None),
+    )
+    .on_click(model_listener(model, |this, _, w, cx| {
+        if !this.keymap().has_overrides() && !this.is_confirming(RESET_ALL_SHORTCUTS) {
+            return;
+        }
+        if !this.confirm_destructive(RESET_ALL_SHORTCUTS, cx) {
+            return;
+        }
+        this.stop_recording_shortcut(w, cx);
+        this.overlays.shortcut_conflict = None;
+        let Some(wb) = this.app.workbench_mut().reset_all_shortcuts() else {
+            this.shortcut_save_failed(cx);
+            return;
+        };
+        this.apply_workbench_changes(wb, Some(w), cx);
+        let cur = this.ui_locale();
+        this.show_toast(s_ws::reset_all_shortcuts_toast(cur), cx);
+    }));
 
     let title_row = div()
         .w_full()
@@ -529,7 +537,6 @@ fn conflict_banner(
                                         .find_preset(pid)
                                         .map(|p| p_str::preset_display_name(cur, &p))
                                         .unwrap_or_else(|| pid.clone()),
-                                    ConflictTarget::Other(other) => other.clone(),
                                     ConflictTarget::Reserved(_) => String::new(),
                                 };
                                 if !needle.is_empty() {
@@ -690,70 +697,49 @@ fn render_shortcut_filter_chips(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> impl IntoElement {
+    let mut chips: Vec<(gpui::ElementId, SharedString, ShortcutFilter)> = vec![
+        (
+            "sc-filter-all".into(),
+            s_ws::shortcut_filter_all(loc).into(),
+            ShortcutFilter::All,
+        ),
+        (
+            "sc-filter-modified".into(),
+            s_ws::shortcut_filter_modified(loc, counts.modified).into(),
+            ShortcutFilter::Modified,
+        ),
+    ];
+    chips.extend(all_groups.iter().enumerate().map(|(ci, (cat, _))| {
+        (
+            ("sc-filter-cat", ci).into(),
+            super::super::strings::actions::action_category_label(loc, *cat).into(),
+            ShortcutFilter::Category(*cat),
+        )
+    }));
+    if counts.has_presets {
+        chips.push((
+            "sc-filter-presets".into(),
+            p_str::preset_shortcut_filter_chip(loc).into(),
+            ShortcutFilter::Presets,
+        ));
+    }
+    if counts.has_plugins {
+        chips.push((
+            "sc-filter-plugins".into(),
+            s_ws::plugin_badge(loc).into(),
+            ShortcutFilter::Plugins,
+        ));
+    }
     hstack(4.)
         .w_full()
         .flex_wrap()
         .gap_y(px(crate::theme::SPACE_XS))
-        .child(
-            chip_button(
-                "sc-filter-all",
-                s_ws::shortcut_filter_all(loc),
-                cur_filter == ShortcutFilter::All,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.select_shortcut_filter(ShortcutFilter::All, w, cx);
-            })),
-        )
-        .child(
-            chip_button(
-                "sc-filter-modified",
-                s_ws::shortcut_filter_modified(loc, counts.modified),
-                cur_filter == ShortcutFilter::Modified,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.select_shortcut_filter(ShortcutFilter::Modified, w, cx);
-            })),
-        )
-        .children(all_groups.iter().enumerate().map(|(ci, (cat, _))| {
-            let cat = *cat;
-            chip_button(
-                ("sc-filter-cat", ci),
-                super::super::strings::actions::action_category_label(loc, cat),
-                cur_filter == ShortcutFilter::Category(cat),
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.select_shortcut_filter(ShortcutFilter::Category(cat), w, cx);
-            }))
+        .children(chips.into_iter().map(|(id, label, filter)| {
+            chip_button(id, label, cur_filter == filter, t)
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.select_shortcut_filter(filter, w, cx)
+                }))
         }))
-        .when(counts.has_presets, |d| {
-            d.child(
-                chip_button(
-                    "sc-filter-presets",
-                    p_str::preset_shortcut_filter_chip(loc),
-                    cur_filter == ShortcutFilter::Presets,
-                    t,
-                )
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.select_shortcut_filter(ShortcutFilter::Presets, w, cx);
-                })),
-            )
-        })
-        .when(counts.has_plugins, |d| {
-            d.child(
-                chip_button(
-                    "sc-filter-plugins",
-                    s_ws::plugin_badge(loc),
-                    cur_filter == ShortcutFilter::Plugins,
-                    t,
-                )
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.select_shortcut_filter(ShortcutFilter::Plugins, w, cx);
-                })),
-            )
-        })
 }
 
 fn render_shortcut_filter_bar(
@@ -848,14 +834,13 @@ fn build_category_sections(
                     render_shortcut_recorder_row(
                         model,
                         m,
-                        ShortcutRowSpec {
-                            target_id: entry.id.to_string(),
-                            title: super::super::strings::actions::action_title(fctx.loc, entry.id)
-                                .to_string(),
-                            scope_tag: Some(scope_short_label(entry, fctx.loc)),
-                            context_pred: entry.context.to_string(),
-                            active_recording: fctx.recording,
-                        },
+                        ShortcutRowSpec::new(
+                            entry.id,
+                            super::super::strings::actions::action_title(fctx.loc, entry.id),
+                            Some(scope_short_label(entry, fctx.loc)),
+                            entry.context,
+                            fctx.recording,
+                        ),
                         t,
                         cx,
                     )
@@ -948,13 +933,7 @@ pub(super) fn settings_shortcuts(
             render_shortcut_recorder_row(
                 model,
                 m,
-                ShortcutRowSpec {
-                    target_id,
-                    title,
-                    scope_tag: Some(badge),
-                    context_pred: "Workspace".into(),
-                    active_recording: rec_ref,
-                },
+                ShortcutRowSpec::new(target_id, title, Some(badge), "Workspace", rec_ref),
                 t,
                 cx,
             )
@@ -1049,6 +1028,82 @@ struct ShortcutRowSpec<'a> {
     scope_tag: Option<&'static str>,
     context_pred: String,
     active_recording: Option<&'a RecordingShortcut>,
+}
+
+impl<'a> ShortcutRowSpec<'a> {
+    fn new(
+        target_id: impl Into<String>,
+        title: impl Into<String>,
+        scope_tag: Option<&'static str>,
+        context_pred: impl Into<String>,
+        active_recording: Option<&'a RecordingShortcut>,
+    ) -> Self {
+        Self {
+            target_id: target_id.into(),
+            title: title.into(),
+            scope_tag,
+            context_pred: context_pred.into(),
+            active_recording,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_record_add_pill(
+    model: &Entity<WindowShell>,
+    btn_id: SharedString,
+    target_id: String,
+    context_pred: String,
+    recording: bool,
+    overridden: bool,
+    loc: UiLocale,
+    ui_font: SharedString,
+    t: ThemeTokens,
+) -> gpui::Stateful<Div> {
+    let label = if recording {
+        s_ws::press_combo_placeholder(loc)
+    } else {
+        s_ws::unbound_label(loc)
+    };
+    div()
+        .id(btn_id)
+        .h(t.control_h_sm)
+        .min_w(px(SC_KEY_BTN_MIN_W))
+        .px(px(crate::theme::SPACE_SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .font_family(ui_font)
+        .text_size(t.text_sm)
+        .bg(if recording { t.selected } else { t.window_bg })
+        .border_1()
+        .border_color(if recording || overridden {
+            t.accent
+        } else {
+            t.line_strong
+        })
+        .text_color(if recording { t.accent } else { t.text_faint })
+        .hover(|s| {
+            if recording {
+                s.bg(t.hover)
+            } else {
+                s.bg(t.hover).border_color(t.accent)
+            }
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.toggle_shortcut_recording(
+                target_id.clone(),
+                context_pred.clone(),
+                ShortcutRecordMode::Add,
+                w,
+                cx,
+            );
+        }))
+        .child(label)
 }
 
 struct KeyPillSpec<'a> {
@@ -1317,85 +1372,31 @@ fn render_shortcut_recorder_row(
                 })
                 .children(key_pills)
                 .when(effective_keys.is_empty(), |d| {
-                    let is_rec_empty = is_recording_row;
-                    let label = if is_rec_empty {
-                        s_ws::press_combo_placeholder(loc)
-                    } else {
-                        s_ws::unbound_label(loc)
-                    };
-                    d.child(
-                        div()
-                            .id(unbound_btn_id)
-                            .h(t.control_h_sm)
-                            .min_w(px(SC_KEY_BTN_MIN_W))
-                            .px(px(crate::theme::SPACE_SM))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(t.radius_sm)
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .font_family(fonts.ui.clone())
-                            .text_size(t.text_sm)
-                            .bg(if is_rec_empty {
-                                t.selected
-                            } else {
-                                t.window_bg
-                            })
-                            .border_1()
-                            .border_color(if is_rec_empty || is_overridden {
-                                t.accent
-                            } else {
-                                t.line_strong
-                            })
-                            .text_color(if is_rec_empty { t.accent } else { t.text_faint })
-                            .hover(|s| s.bg(t.hover).border_color(t.accent))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(model_listener(model, move |this, _, w, cx| {
-                                this.toggle_shortcut_recording(
-                                    id_unbound.clone(),
-                                    ctx_unbound.clone(),
-                                    ShortcutRecordMode::Add,
-                                    w,
-                                    cx,
-                                );
-                            }))
-                            .child(label),
-                    )
+                    d.child(render_record_add_pill(
+                        model,
+                        unbound_btn_id,
+                        id_unbound,
+                        ctx_unbound,
+                        is_recording_row,
+                        is_overridden,
+                        loc,
+                        fonts.ui.clone(),
+                        t,
+                    ))
                 })
                 .when(can_add_more, |d| {
                     if is_recording_add {
-                        d.child(
-                            div()
-                                .id(add_btn_id)
-                                .h(t.control_h_sm)
-                                .min_w(px(SC_KEY_BTN_MIN_W))
-                                .px(px(crate::theme::SPACE_SM))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(t.radius_sm)
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .font_family(fonts.ui.clone())
-                                .text_size(t.text_sm)
-                                .bg(t.selected)
-                                .border_1()
-                                .border_color(t.accent)
-                                .text_color(t.accent)
-                                .hover(|s| s.bg(t.hover))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(model_listener(model, move |this, _, w, cx| {
-                                    this.toggle_shortcut_recording(
-                                        id_add.clone(),
-                                        ctx_add.clone(),
-                                        ShortcutRecordMode::Add,
-                                        w,
-                                        cx,
-                                    );
-                                }))
-                                .child(s_ws::press_combo_placeholder(loc)),
-                        )
+                        d.child(render_record_add_pill(
+                            model,
+                            add_btn_id,
+                            id_add,
+                            ctx_add,
+                            true,
+                            true,
+                            loc,
+                            fonts.ui.clone(),
+                            t,
+                        ))
                     } else {
                         d.child(
                             div()

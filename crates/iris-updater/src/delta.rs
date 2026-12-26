@@ -1069,15 +1069,7 @@ fn apply_unix_mode(path: &Path, mode: Option<u32>) {
     let _ = (path, mode);
 }
 
-pub(super) fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize]);
-        out.push(HEX[(b & 0x0f) as usize]);
-    }
-    String::from_utf8(out).expect("ASCII hex")
-}
+pub(super) use iris_base::text::hex_encode;
 
 /// Validates a path inside a `StagedUpdate` delete list before passing it to the OS swap helper.
 pub(super) fn sanitize_delete_rel_path(raw: &str) -> Option<PathBuf> {

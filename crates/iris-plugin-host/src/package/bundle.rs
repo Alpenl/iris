@@ -1,7 +1,7 @@
 //! Validated declarative workbench view bundles, locale catalogs, and SVG asset tables.
 use iris_api::{
     DerivedWorkbenchScope, LocaleCatalog, ViewNode, WorkbenchDiagnostic,
-    WorkbenchValidationContext, WorkbenchViewDoc, format_message_with_fallback, resolve_locale_tag,
+    WorkbenchValidationContext, WorkbenchViewDoc, resolve_locale_tag,
     v2::{MESSAGE_LIMIT, Manifest},
 };
 use std::{
@@ -40,22 +40,6 @@ impl ValidatedWorkbenchBundle {
             &available,
             default,
         ))
-    }
-
-    /// Resolves and formats a localized message with whole-message fallback to
-    /// the package's `default_locale` catalog.
-    pub fn resolve_message(
-        &self,
-        explicit_user_locale: Option<&str>,
-        system_locales: &[&str],
-        key: &str,
-        params: &BTreeMap<String, String>,
-    ) -> Option<String> {
-        let default_tag = self.default_locale.as_deref()?;
-        let default_catalog = self.locales.get(default_tag)?;
-        let active_tag = self.resolve_locale_tag(explicit_user_locale, system_locales)?;
-        let active_catalog = self.locales.get(&active_tag).unwrap_or(default_catalog);
-        format_message_with_fallback(active_catalog, default_catalog, key, params)
     }
 
     /// Returns `true` if `region_id` is declared in this workbench bundle's views.

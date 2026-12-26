@@ -96,7 +96,6 @@ pub use thumbnails::{
 use consent::HostConsentState;
 use enhance::AnnotationJobState;
 use github::GithubPluginOrchestrator;
-use queries::{aspect_wire_name, queue_order_wire_name, sidebar_wire_name};
 use sources::{BrowseState, StreamPlaybackState};
 
 const TICK_MIN_INTERVAL: Duration = Duration::from_millis(200);
@@ -205,7 +204,6 @@ pub struct PluginController {
     )>,
     cached_state_listener_bindings: Vec<Arc<iris_plugin_host::Binding>>,
     last_state_snapshot: Option<PlaybackSnapshot>,
-    last_state_media_uri: Option<iris_core::media_uri::MediaUri>,
     last_workspace_event: Option<WorkspaceEventDigest>,
     last_queue_event: Option<QueueEventDigest>,
     locale: UiLocale,
@@ -281,9 +279,12 @@ impl PluginController {
         } else {
             cfg.theme_id
         };
-        let (window, wake_rx) = cfg
-            .host
-            .open_window(cfg.disabled_plugins, effective_theme_id);
+        let (window, wake_rx) = if cfg.safe_mode {
+            PluginHost::disconnected_window()
+        } else {
+            cfg.host
+                .open_window(cfg.disabled_plugins, effective_theme_id)
+        };
         let mut modal = PluginModalState::default();
         if !cfg.safe_mode && window.active_modal().is_some() {
             modal.mark_focus_pending();
@@ -332,7 +333,6 @@ impl PluginController {
             cached_theme_summary: None,
             cached_state_listener_bindings: Vec::new(),
             last_state_snapshot: None,
-            last_state_media_uri: None,
             last_workspace_event: None,
             last_queue_event: None,
             locale: UiLocale::default(),

@@ -14,9 +14,7 @@ use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::preset::PresetCaptureScope;
-use iris_core::settings::{
-    AlwaysOnTopMode, DockStyle, FitWindowToVideoPreference, TimelineVisibility, WindowFrame,
-};
+use iris_core::settings::WindowFrame;
 
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
@@ -170,30 +168,32 @@ impl WindowShell {
         if preserve_peer_plugin_theme {
             return;
         }
-        let mut scoped_ui = None;
-        let mut scoped_mono = None;
-        if let Some(active) = &active_plugin_theme {
-            for (slot, asset_path) in &active.spec.fonts {
-                if let Some(bytes) = self.app.load_plugin_asset(
-                    &active.installation_id,
-                    active.content_digest,
-                    asset_path,
-                ) && let Some(family) = crate::theme::register_scoped_font(
-                    cx,
-                    &active.plugin_id,
-                    active.content_digest,
-                    active.generation,
-                    slot,
-                    &bytes,
-                ) {
-                    match slot.as_str() {
-                        "ui" => scoped_ui = Some(family),
-                        "mono" => scoped_mono = Some(family),
-                        _ => {}
-                    }
-                }
-            }
-        }
+        let (scoped_ui, scoped_mono) = if let Some(active) = &active_plugin_theme {
+            let loaded: Vec<(&str, std::sync::Arc<[u8]>)> = active
+                .spec
+                .fonts
+                .iter()
+                .filter_map(|(slot, asset_path)| {
+                    Some((
+                        slot.as_str(),
+                        self.app.load_plugin_asset(
+                            &active.installation_id,
+                            active.content_digest,
+                            asset_path,
+                        )?,
+                    ))
+                })
+                .collect();
+            super::register_scoped_font_slots(
+                cx,
+                &active.plugin_id,
+                active.content_digest,
+                active.generation,
+                loaded,
+            )
+        } else {
+            (None, None)
+        };
         let _ = crate::assets::set_theme_icon_overrides(plugin_theme.map(|p| &p.icons));
         let tokens = ThemeTokens::resolve_scaled(&theme_id, plugin_theme, scale);
         // Per-window scoped fonts stay strictly on `WindowShell` so sibling windows
@@ -528,16 +528,6 @@ impl WindowShell {
         }
     }
 
-    pub(in crate::ui) fn set_window_frame_pref(
-        &mut self,
-        frame: WindowFrame,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.set_window_frame(frame);
-        self.apply_workbench_changes(wb, window, cx);
-    }
-
     /// Flips between the standard titlebar and frameless window (palette, shortcut, context menu).
     pub(in crate::ui) fn toggle_window_frame(
         &mut self,
@@ -548,76 +538,7 @@ impl WindowShell {
             WindowFrame::Standard => WindowFrame::Frameless,
             WindowFrame::Frameless => WindowFrame::Standard,
         };
-        self.set_window_frame_pref(next, window, cx);
-    }
-
-    pub(in crate::ui) fn set_dock_style_pref(
-        &mut self,
-        style: DockStyle,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.set_dock_style(style);
-        self.apply_workbench_changes(wb, window, cx);
-    }
-
-    pub(in crate::ui) fn set_timeline_visibility_pref(
-        &mut self,
-        visibility: TimelineVisibility,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.set_timeline_visibility(visibility);
-        self.apply_workbench_changes(wb, window, cx);
-    }
-
-    pub(in crate::ui) fn set_timeline_curve_pref(
-        &mut self,
-        enabled: bool,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.set_timeline_curve(enabled);
-        self.apply_workbench_changes(wb, window, cx);
-    }
-
-    pub(in crate::ui) fn set_always_on_top_mode_pref(
-        &mut self,
-        mode: AlwaysOnTopMode,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.workbench_mut().set_always_on_top_mode(mode);
-        self.apply_workbench_changes(wb, window, cx);
-    }
-
-    pub(in crate::ui) fn set_dock_precision_controls_pref(
-        &mut self,
-        enabled: bool,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.set_dock_precision_controls(enabled);
-        self.apply_workbench_changes(wb, window, cx);
-    }
-
-    pub(in crate::ui) fn set_fit_window_to_video_pref(
-        &mut self,
-        pref: FitWindowToVideoPreference,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.set_fit_window_to_video(pref);
-        self.apply_workbench_changes(wb, window, cx);
-    }
-
-    pub(in crate::ui) fn set_music_fit_window_pref(
-        &mut self,
-        enabled: bool,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = self.app.set_music_fit_window(enabled);
+        let wb = self.app.set_window_frame(next);
         self.apply_workbench_changes(wb, window, cx);
     }
 

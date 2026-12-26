@@ -30,10 +30,15 @@ use iris_core::locale::UiLocale;
 use iris_core::settings::path as settings_path;
 
 use super::WindowShell;
-use super::kit::form::chip_button;
+use super::kit::form::{
+    StepAvailability, chip_button, segmented, setting_row, stepper_for, toggle,
+};
 use super::kit::list_row::select_row;
-use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{badge_pill, hbetween, hstack, surface_card, tab_strip_item, vstack};
+use super::kit::text_field::{FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field};
+use super::kit::{
+    Button, ButtonSize, ButtonVariant, badge_pill, hbetween, hstack, surface_card, tab_strip_item,
+    vstack,
+};
 use super::nav::ListCursor;
 use super::state::{SettingsSubView, SettingsTab, ShortcutFilter, settings_keys};
 use super::strings::settings::{self as s_str, SettingsSearchEntry};
@@ -135,10 +140,331 @@ pub(super) fn wb_listener<E: 'static>(
     model: &Entity<WindowShell>,
     mutate: impl Fn(&mut WindowShell) -> iris_app::WorkbenchDomainChanges + 'static,
 ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-    model_listener(model, move |this, _, _, cx| {
+    model_listener(model, move |this, _, w, cx| {
         let wb = mutate(this);
-        this.apply_workbench_changes(wb, None, cx);
+        this.apply_workbench_changes(wb, Some(w), cx);
     })
+}
+
+/// Two-click destructive button: the first click arms it, the second confirms.
+pub(super) fn confirm_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    confirming: bool,
+    size: ButtonSize,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> Button {
+    let (text, variant) = if confirming {
+        (s_str::confirm_again(loc), ButtonVariant::Danger)
+    } else {
+        (label, ButtonVariant::Secondary)
+    };
+    Button::text(id, text, variant, size, t)
+}
+
+pub(super) fn wb_toggle_row(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    (title, hint): (&'static str, &'static str),
+    checked: bool,
+    disabled_reason: Option<SharedString>,
+    t: ThemeTokens,
+    mutate: impl Fn(&mut WindowShell, bool) -> iris_app::WorkbenchDomainChanges + 'static,
+) -> gpui::Div {
+    setting_row(
+        title,
+        hint,
+        toggle(
+            id,
+            checked,
+            t,
+            disabled_reason,
+            model_listener(model, move |this, &next, w, cx| {
+                let wb = mutate(this, next);
+                this.apply_workbench_changes(wb, Some(w), cx);
+            }),
+        ),
+        t,
+    )
+}
+
+pub(super) fn wb_segmented_row<T: Copy + PartialEq + 'static>(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    (title, hint): (&'static str, &'static str),
+    options: &[(&'static str, T)],
+    current: T,
+    t: ThemeTokens,
+    mutate: impl Fn(&mut WindowShell, T) -> iris_app::WorkbenchDomainChanges + Copy + 'static,
+) -> gpui::Div {
+    setting_row(
+        title,
+        hint,
+        segmented(id, options, current, t, model, move |this, val, w, cx| {
+            let wb = mutate(this, val);
+            this.apply_workbench_changes(wb, Some(w), cx);
+        }),
+        t,
+    )
+}
+
+pub(super) fn pb_toggle_row(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    (title, hint): (&'static str, &'static str),
+    checked: bool,
+    t: ThemeTokens,
+    mutate: impl Fn(
+        &mut WindowShell,
+    ) -> (
+        iris_app::PlaybackActionOutcome,
+        iris_app::WorkbenchDomainChanges,
+    ) + 'static,
+) -> gpui::Div {
+    setting_row(
+        title,
+        hint,
+        toggle(
+            id,
+            checked,
+            t,
+            None,
+            model_listener(model, move |this, _, w, cx| {
+                let (out, wb) = mutate(this);
+                this.apply_playback_action(out, cx);
+                this.apply_workbench_changes(wb, Some(w), cx);
+            }),
+        ),
+        t,
+    )
+}
+
+pub(super) fn pb_segmented_row<T: Copy + PartialEq + 'static>(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    (title, hint): (&'static str, &'static str),
+    options: &[(&'static str, T)],
+    current: T,
+    t: ThemeTokens,
+    mutate: impl Fn(
+        &mut WindowShell,
+        T,
+    ) -> (
+        iris_app::PlaybackActionOutcome,
+        iris_app::WorkbenchDomainChanges,
+    ) + Copy
+    + 'static,
+) -> gpui::Div {
+    setting_row(
+        title,
+        hint,
+        segmented(id, options, current, t, model, move |this, val, w, cx| {
+            let (out, wb) = mutate(this, val);
+            this.apply_playback_action(out, cx);
+            this.apply_workbench_changes(wb, Some(w), cx);
+        }),
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stepper_row<T: PartialOrd + Copy>(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    (title, hint): (&'static str, &'static str),
+    display: String,
+    (val, min, max): (T, T, T),
+    dirty: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+    on_step: impl Fn(&mut WindowShell, isize, &mut Window, &mut Context<WindowShell>) + Copy + 'static,
+    on_reset: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
+) -> gpui::Div {
+    setting_row(
+        title,
+        hint,
+        stepper_for(
+            id,
+            display,
+            StepAvailability::between(val, min, max),
+            dirty,
+            loc,
+            t,
+            cx,
+            model_listener(model, move |this, _, w, cx| on_step(this, -1, w, cx)),
+            model_listener(model, move |this, _, w, cx| on_step(this, 1, w, cx)),
+            model_listener(model, move |this, _, w, cx| on_reset(this, w, cx)),
+        ),
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wb_stepper_row<T: PartialOrd + Copy>(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    copy: (&'static str, &'static str),
+    display: String,
+    bounds: (T, T, T),
+    dirty: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+    step: impl Fn(&mut WindowShell, isize) -> iris_app::WorkbenchDomainChanges + Copy + 'static,
+    reset: impl Fn(&mut WindowShell) -> iris_app::WorkbenchDomainChanges + 'static,
+) -> gpui::Div {
+    stepper_row(
+        model,
+        id,
+        copy,
+        display,
+        bounds,
+        dirty,
+        loc,
+        t,
+        cx,
+        move |this, dir, w, cx| {
+            let wb = step(this, dir);
+            this.apply_workbench_changes(wb, Some(w), cx);
+        },
+        move |this, w, cx| {
+            let wb = reset(this);
+            this.apply_workbench_changes(wb, Some(w), cx);
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pb_stepper_row<T: PartialOrd + Copy>(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    copy: (&'static str, &'static str),
+    display: String,
+    bounds: (T, T, T),
+    dirty: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+    step: impl Fn(
+        &mut WindowShell,
+        isize,
+    ) -> (
+        iris_app::PlaybackActionOutcome,
+        iris_app::WorkbenchDomainChanges,
+    ) + Copy
+    + 'static,
+    reset: impl Fn(
+        &mut WindowShell,
+    ) -> (
+        iris_app::PlaybackActionOutcome,
+        iris_app::WorkbenchDomainChanges,
+    ) + 'static,
+) -> gpui::Div {
+    stepper_row(
+        model,
+        id,
+        copy,
+        display,
+        bounds,
+        dirty,
+        loc,
+        t,
+        cx,
+        move |this, dir, w, cx| {
+            let (out, wb) = step(this, dir);
+            this.apply_playback_action(out, cx);
+            this.apply_workbench_changes(wb, Some(w), cx);
+        },
+        move |this, w, cx| {
+            let (out, wb) = reset(this);
+            this.apply_playback_action(out, cx);
+            this.apply_workbench_changes(wb, Some(w), cx);
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn font_section_header(
+    model: &Entity<WindowShell>,
+    (title, hint): (&'static str, &'static str),
+    apply_id: &'static str,
+    apply_label: &'static str,
+    dirty: bool,
+    reset_id: &'static str,
+    has_custom: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+    on_apply: impl Fn(&mut WindowShell, &mut Context<WindowShell>) + 'static,
+    on_reset: impl Fn(&mut WindowShell, &mut Context<WindowShell>) + 'static,
+) -> gpui::Div {
+    hbetween(8.)
+        .w_full()
+        .flex_wrap()
+        .gap_y(px(6.))
+        .child(
+            vstack(2.)
+                .flex_1()
+                .min_w(px(160.))
+                .child(div().text_size(t.text_md).text_color(t.text).child(title))
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_faint)
+                        .child(hint),
+                ),
+        )
+        .child(
+            hstack(6.)
+                .flex_shrink_0()
+                .max_w_full()
+                .flex_wrap()
+                .child(
+                    chip_button(apply_id, apply_label, dirty, t)
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            on_apply(this, cx)
+                        })),
+                )
+                .when(has_custom, |d| {
+                    d.child(
+                        chip_button(reset_id, s_str::reset_default(loc), false, t).on_click(
+                            model_listener(model, move |this, _, _, cx| on_reset(this, cx)),
+                        ),
+                    )
+                }),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn font_text_field(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    key: &'static str,
+    seed: String,
+    placeholder: &'static str,
+    on_enter: FormEnterCallback,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    render_text_field(
+        model,
+        TextFieldSpec {
+            id: id.into(),
+            kind: TextFieldKind::Form {
+                key: key.into(),
+                seed: Some(seed),
+                secret: false,
+                on_enter: Some(on_enter),
+            },
+            placeholder: placeholder.into(),
+            height: px(28.),
+            leading_icon: None,
+            borderless: false,
+        },
+        Some(window),
+        cx,
+    )
 }
 
 fn settings_entry_matches(entry: &SettingsSearchEntry, tokens: &[String]) -> bool {
@@ -418,6 +744,12 @@ fn settings_search_entry_element_id(entry: &SettingsSearchEntry) -> SharedString
 }
 
 impl WindowShell {
+    pub(super) fn switch_settings_sub_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.blur_modal_form_focus(window, cx);
+        self.overlays.reset_settings_scroll();
+        self.notify_ui(cx);
+    }
+
     fn clear_settings_transient_fields(&mut self) {
         settings_keys::clear_transient(&mut self.text_inputs);
     }

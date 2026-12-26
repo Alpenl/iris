@@ -22,80 +22,7 @@ const REF_VIEWPORT_W: f32 = 960.0;
 const REF_VIEWPORT_H: f32 = 540.0;
 
 /// Zero-copy reference-counted UTF-8 string slice shared across active [`PaintCue`] frames.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SharedStr(Arc<str>);
-
-impl SharedStr {
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for SharedStr {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for SharedStr {
-    #[inline]
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::borrow::Borrow<str> for SharedStr {
-    #[inline]
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for SharedStr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<&str> for SharedStr {
-    fn from(s: &str) -> Self {
-        Self(Arc::from(s))
-    }
-}
-
-impl From<String> for SharedStr {
-    fn from(s: String) -> Self {
-        Self(Arc::from(s))
-    }
-}
-
-impl From<Arc<str>> for SharedStr {
-    fn from(s: Arc<str>) -> Self {
-        Self(s)
-    }
-}
-
-impl PartialEq<str> for SharedStr {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl PartialEq<&str> for SharedStr {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl PartialEq<String> for SharedStr {
-    fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
+pub type SharedStr = Arc<str>;
 
 struct Cue {
     value: Arc<TimedCue>,
@@ -178,7 +105,7 @@ impl OverlayBank {
     pub(crate) fn active_owners(&self) -> BTreeSet<String> {
         self.tracks
             .keys()
-            .map(|(owner, _)| owner.as_str().to_owned())
+            .map(|(owner, _)| owner.as_ref().to_owned())
             .collect()
     }
     /// A changed media/seek clears old submissions. Clock motion moves the
@@ -322,7 +249,12 @@ impl OverlayBank {
             old.bytes = total;
         } else {
             if self.tracks.len() >= 64
-                || self.tracks.keys().filter(|(id, _)| id == owner).count() >= 8
+                || self
+                    .tracks
+                    .keys()
+                    .filter(|(id, _)| id.as_ref() == owner)
+                    .count()
+                    >= 8
             {
                 return Err(ErrorCode::QuotaExceeded);
             }
@@ -359,7 +291,7 @@ impl OverlayBank {
         Ok(())
     }
     pub(crate) fn revoke(&mut self, owner: &str) {
-        self.tracks.retain(|(id, _), _| id.as_str() != owner);
+        self.tracks.retain(|(id, _), _| id.as_ref() != owner);
     }
     pub(crate) fn owner_has_opaque_cover(
         &self,
@@ -370,7 +302,7 @@ impl OverlayBank {
     ) -> bool {
         let mut owner_cues: Vec<&Cue> = Vec::new();
         for ((track_owner, _), track) in &self.tracks {
-            if track_owner.as_str() != owner {
+            if track_owner.as_ref() != owner {
                 continue;
             }
             for cue in track.cues.values() {
@@ -489,8 +421,8 @@ impl OverlayBank {
         let mut selected = Vec::new();
 
         for ((owner, name), track) in &mut self.tracks {
-            if last_owner != Some(owner.as_str()) {
-                last_owner = Some(owner.as_str());
+            if last_owner != Some(owner.as_ref()) {
+                last_owner = Some(owner.as_ref());
                 owner_count = 0;
             }
             let end_bound = match &upper {

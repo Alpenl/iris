@@ -48,12 +48,7 @@ l10n! {
     }
 }
 
-pub(in crate::ui) fn update_active_action(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("↻ 更新「{name}」"),
-        UiLocale::En => format!("↻ Update \"{name}\""),
-    }
-}
+l10n_fmt!(update_active_action(name: &str) => ("↻ 更新「{name}」", "↻ Update \"{name}\""));
 
 l10n! {
     pub(in crate::ui), {
@@ -123,12 +118,7 @@ l10n! {
     }
 }
 
-pub(in crate::ui) fn duplicate_copy_name(loc: UiLocale, source_name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("{source_name}（副本）"),
-        UiLocale::En => format!("{source_name} (Copy)"),
-    }
-}
+l10n_fmt!(duplicate_copy_name(source_name: &str) => ("{source_name}（副本）", "{source_name} (Copy)"));
 
 pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset) -> Vec<String> {
     let mut tags = Vec::new();
@@ -260,53 +250,18 @@ pub(in crate::ui) fn plugin_contrib_presets_desc(
 
 // ── Toasts ────────────────────────────────────────────────────────────────────
 
-pub(in crate::ui) fn switched_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已切换预设：{name}"),
-        UiLocale::En => format!("Switched preset: {name}"),
-    }
-}
-
-pub(in crate::ui) fn reapplied_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已还原预设：{name}"),
-        UiLocale::En => format!("Reapplied preset: {name}"),
-    }
-}
-
-pub(in crate::ui) fn saved_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已保存新预设：{name}"),
-        UiLocale::En => format!("Saved preset: {name}"),
-    }
-}
-
-pub(in crate::ui) fn updated_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已更新预设：{name}"),
-        UiLocale::En => format!("Updated preset: {name}"),
-    }
-}
-
-pub(in crate::ui) fn renamed_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已更新预设信息：{name}"),
-        UiLocale::En => format!("Updated preset details: {name}"),
-    }
-}
-
-pub(in crate::ui) fn duplicated_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已复制为自定义预设：{name}"),
-        UiLocale::En => format!("Duplicated as custom preset: {name}"),
-    }
-}
-
-pub(in crate::ui) fn deleted_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已删除预设：{name}"),
-        UiLocale::En => format!("Deleted preset: {name}"),
-    }
+l10n_fmt! {
+    switched_toast(name: &str) => ("已切换预设：{name}", "Switched preset: {name}"),
+    reapplied_toast(name: &str) => ("已还原预设：{name}", "Reapplied preset: {name}"),
+    saved_toast(name: &str) => ("已保存新预设：{name}", "Saved preset: {name}"),
+    updated_toast(name: &str) => ("已更新预设：{name}", "Updated preset: {name}"),
+    renamed_toast(name: &str) => ("已更新预设信息：{name}", "Updated preset details: {name}"),
+    duplicated_toast(name: &str) => ("已复制为自定义预设：{name}", "Duplicated as custom preset: {name}"),
+    deleted_toast(name: &str) => ("已删除预设：{name}", "Deleted preset: {name}"),
+    stream_guard_desc(preset_name: &str, affected_count: usize) => (
+        "切换到「{preset_name}」会停用正在为其他窗口供流的 {affected_count} 个插件。继续切换将立即中断这些窗口的远程播放。",
+        "Switching to \"{preset_name}\" will disable {affected_count} plugin(s) currently streaming media in other windows. Continuing will interrupt those streams."
+    ),
 }
 
 l10n! {
@@ -315,26 +270,6 @@ l10n! {
 
         // ── Preset active-stream conflict guard ───────────────────────────────────────
         stream_guard_title => ("Iris · 切换预设将中断其他窗口的播放流", "Iris · Switching Preset Will Interrupt Active Streams");
-    }
-}
-
-pub(in crate::ui) fn stream_guard_desc(
-    loc: UiLocale,
-    preset_name: &str,
-    affected_count: usize,
-) -> String {
-    match loc {
-        UiLocale::ZhHans => format!(
-            "切换到「{preset_name}」会停用正在为其他窗口供流的 {affected_count} 个插件。继续切换将立即中断这些窗口的远程播放。"
-        ),
-        UiLocale::En => format!(
-            "Switching to \"{preset_name}\" will disable {affected_count} plugin(s) currently streaming media in other windows. Continuing will interrupt those streams."
-        ),
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
         stream_guard_plugins_heading => ("受影响的供流插件", "Affected Streaming Plugins");
         stream_guard_confirm_btn => ("仍然切换预设", "Switch Anyway");
         stream_guard_cancel_btn => ("取消切换", "Cancel");

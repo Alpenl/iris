@@ -855,75 +855,25 @@ pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
     limit: usize,
 ) -> Result<T, BoundedJsonError> {
-    if bytes.len() > limit {
-        return Err(BoundedJsonError::QuotaExceeded);
-    }
-    if !bytes.contains(&b'{') && !bytes.contains(&b'[') {
-        let value: T = decode(bytes, limit)?;
-        value
-            .serialize(exact_check::ShapeCheckSerializer::sink())
-            .map_err(|_| BoundedJsonError::Invalid)?;
-        return Ok(value);
-    }
-    let mut arena = exact_check::ShapeArena::with_capacity_for(bytes.len());
-    let mut root = exact_check::SCALAR;
-    let mut d = serde_json::Deserializer::from_slice(bytes);
-    let value = T::deserialize(ValidatingDeserializer {
-        inner: exact_check::ShapeRecordingDeserializer {
-            inner: &mut d,
-            arena: &mut arena,
-            out_node: &mut root,
-        },
-        depth: 0,
-    })
-    .map_err(|_| BoundedJsonError::Invalid)?;
-    d.end().map_err(|_| BoundedJsonError::Invalid)?;
-    value
-        .serialize(exact_check::ShapeCheckSerializer::new(&arena, root))
-        .map_err(|_| BoundedJsonError::Invalid)?;
-    Ok(value)
-}
-
-/// Bounds the serialized representation while pre-sizing the output buffer up to `limit`.
-pub fn encode_with_capacity<T: serde::Serialize>(
-    value: &T,
-    limit: usize,
-    initial_capacity: usize,
-) -> Result<Vec<u8>, BoundedJsonError> {
-    struct Writer {
-        bytes: Vec<u8>,
-        limit: usize,
-        exceeded: bool,
-    }
-    impl std::io::Write for Writer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-                self.exceeded = true;
-                return Err(std::io::ErrorKind::OutOfMemory.into());
+    let wire: serde_json::Value = decode(bytes, limit)?;
+    let value: T = decode(bytes, limit)?;
+    let normalized = serde_json::to_value(&value).map_err(|_| BoundedJsonError::Invalid)?;
+    fn known(input: &serde_json::Value, normalized: &serde_json::Value) -> bool {
+        match (input, normalized) {
+            (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a
+                .iter()
+                .all(|(k, v)| b.get(k).is_some_and(|other| known(v, other))),
+            (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| known(x, y))
             }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+            (serde_json::Value::Object(_) | serde_json::Value::Array(_), _) => false,
+            _ => true,
         }
     }
-    let mut writer = Writer {
-        bytes: Vec::with_capacity(initial_capacity.min(limit)),
-        limit,
-        exceeded: false,
-    };
-    if serde_json::to_writer(&mut writer, value).is_err() {
-        return Err(if writer.exceeded {
-            BoundedJsonError::QuotaExceeded
-        } else {
-            BoundedJsonError::Invalid
-        });
-    }
-    Ok(writer.bytes)
+    known(&wire, &normalized)
+        .then_some(value)
+        .ok_or(BoundedJsonError::Invalid)
 }
-
-mod exact_check;
 
 #[cfg(test)]
 mod tests {

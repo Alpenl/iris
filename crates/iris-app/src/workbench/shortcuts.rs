@@ -124,16 +124,6 @@ impl WorkbenchController {
         }
     }
 
-    pub fn add_shortcut_binding(
-        &mut self,
-        target_id: &str,
-        canonical: &str,
-    ) -> Option<WorkbenchDomainChanges> {
-        self.keymap
-            .add_binding(target_id, canonical.to_string())
-            .then(Self::keymap_domain_changes)
-    }
-
     pub fn remove_shortcut_binding(
         &mut self,
         target_id: &str,

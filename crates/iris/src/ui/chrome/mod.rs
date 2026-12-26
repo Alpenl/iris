@@ -2333,6 +2333,24 @@ impl WindowShell {
         self.chrome.feedback.toast_for_media = true;
     }
 
+    fn arm_feedback_clear_timer(
+        &mut self,
+        duration: Duration,
+        clear: impl FnOnce(&mut Self) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |this, cx| {
+                if clear(this) {
+                    this.notify_ui(cx);
+                }
+            });
+        })
+        .detach();
+        self.notify_ui(cx);
+    }
+
     fn push_toast(
         &mut self,
         msg: SharedString,
@@ -2341,16 +2359,11 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let seq = self.chrome.feedback.set_toast(msg, is_error);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.chrome.feedback.clear_toast_if_seq(seq) {
-                    this.notify_ui(cx);
-                }
-            });
-        })
-        .detach();
-        self.notify_ui(cx);
+        self.arm_feedback_clear_timer(
+            duration,
+            move |this| this.chrome.feedback.clear_toast_if_seq(seq),
+            cx,
+        );
     }
 
     pub(super) fn show_osd(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -2364,16 +2377,11 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let seq = self.chrome.feedback.set_osd(msg.into());
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.chrome.feedback.clear_osd_if_seq(seq) {
-                    this.notify_ui(cx);
-                }
-            });
-        })
-        .detach();
-        self.notify_ui(cx);
+        self.arm_feedback_clear_timer(
+            duration,
+            move |this| this.chrome.feedback.clear_osd_if_seq(seq),
+            cx,
+        );
     }
 
     pub(super) fn set_directory_side(&mut self, side: Side, cx: &mut Context<Self>) {

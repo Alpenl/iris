@@ -173,7 +173,7 @@ pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
     Ok(parsed)
 }
 
-fn contains_forbidden_url_char(raw: &str) -> bool {
+pub fn contains_forbidden_url_char(raw: &str) -> bool {
     has_malformed_percent_escape(raw)
         || has_control_or_bidi(raw)
         || percent_decode_str(raw)
@@ -181,7 +181,7 @@ fn contains_forbidden_url_char(raw: &str) -> bool {
             .is_ok_and(|decoded| has_control_or_bidi(&decoded))
 }
 
-fn has_malformed_percent_escape(raw: &str) -> bool {
+pub fn has_malformed_percent_escape(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.iter().enumerate().any(|(index, &byte)| {
         byte == b'%'

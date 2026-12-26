@@ -1415,7 +1415,7 @@ impl CatalogController {
         }
     }
 
-    pub(crate) fn select_manual_queue(&mut self) {
+    pub fn select_manual_queue(&mut self) {
         if self
             .queue_return
             .take()

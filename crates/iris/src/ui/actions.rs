@@ -15,93 +15,140 @@ use super::WindowShell;
 use super::views::model_listener;
 use crate::platform;
 
+macro_rules! unit_keymap_actions {
+    ($( $id:literal => $action:ident : |$this:ident, $w:pat_param, $cx:ident| $body:expr ),+ $(,)?) => {
+        actions!(iris, [ $( $action ),+ ]);
+
+        fn unit_action_for_id(action_id: &str) -> Option<Box<dyn Action>> {
+            Some(match action_id {
+                $( $id => Box::new($action), )+
+                _ => return None,
+            })
+        }
+
+        fn dispatch_unit_action_id(
+            shell: &mut WindowShell,
+            action_id: &str,
+            window: &mut Window,
+            cx: &mut Context<WindowShell>,
+        ) -> bool {
+            match action_id {
+                $( $id => {
+                    let $this = shell;
+                    let $w = window;
+                    let $cx = cx;
+                    let _ = $body;
+                    true
+                } )+
+                _ => false,
+            }
+        }
+
+        fn bind_unit_window_actions(
+            root: Stateful<Div>,
+            model: &Entity<WindowShell>,
+        ) -> Stateful<Div> {
+            root
+                $( .on_action(model_listener(
+                    model,
+                    |$this, _: &$action, $w, $cx| {
+                        let _ = $body;
+                    },
+                )) )+
+        }
+    };
+}
+
+unit_keymap_actions! {
+    "toggle_pause" => TogglePause: |this, w, cx| this.toggle_pause(&TogglePause, w, cx),
+    "seek_back" => SeekBackwardExact: |this, w, cx| this.seek_back(&SeekBackwardExact, w, cx),
+    "seek_back_large" => SeekBackwardLarge: |this, w, cx| this.seek_back_large(&SeekBackwardLarge, w, cx),
+    "seek_forward_large" => SeekForwardLarge: |this, w, cx| this.seek_forward_large(&SeekForwardLarge, w, cx),
+    "frame_back" => FrameBack: |this, w, cx| this.frame_back(&FrameBack, w, cx),
+    "frame_forward" => FrameForward: |this, w, cx| this.frame_forward(&FrameForward, w, cx),
+    "volume_up" => VolumeUp: |this, w, cx| this.volume_up(&VolumeUp, w, cx),
+    "volume_down" => VolumeDown: |this, w, cx| this.volume_down(&VolumeDown, w, cx),
+    "toggle_mute" => ToggleMute: |this, w, cx| this.toggle_mute(&ToggleMute, w, cx),
+    "reset_speed" => ResetSpeed: |this, w, cx| this.reset_speed(&ResetSpeed, w, cx),
+    "toggle_loop" => ToggleLoop: |this, w, cx| this.toggle_loop(&ToggleLoop, w, cx),
+    "cycle_playback_mode" => CyclePlaybackMode: |this, w, cx| this.cycle_playback_mode(&CyclePlaybackMode, w, cx),
+    "cycle_ab_loop" => CycleAbLoop: |this, w, cx| this.cycle_ab_loop(&CycleAbLoop, w, cx),
+    "clear_ab_loop" => ClearAbLoop: |this, w, cx| this.clear_ab_loop(&ClearAbLoop, w, cx),
+    "toggle_directory" => ToggleDirectory: |this, w, cx| this.toggle_directory(&ToggleDirectory, w, cx),
+    "toggle_search" => ToggleSearch: |this, w, cx| this.toggle_search(&ToggleSearch, w, cx),
+    "refresh_directory" => RefreshDirectory: |this, w, cx| this.refresh_directory(&RefreshDirectory, w, cx),
+    "toggle_fullscreen" => ToggleFullscreen: |this, w, cx| this.toggle_fullscreen(&ToggleFullscreen, w, cx),
+    "fullscreen_display_1" => FullscreenDisplay1: |this, w, cx| this.fullscreen_display_1(&FullscreenDisplay1, w, cx),
+    "fullscreen_display_2" => FullscreenDisplay2: |this, w, cx| this.fullscreen_display_2(&FullscreenDisplay2, w, cx),
+    "cycle_window_size" => CycleWindowSize: |this, w, cx| this.perform_window_size_cycle(w, cx),
+    "exit_fullscreen" => ExitFullscreen: |this, w, cx| this.handle_escape(w, cx),
+    "open_settings" => OpenSettings: |this, w, cx| this.open_settings(&OpenSettings, w, cx),
+    "open_palette" => OpenCommandPalette: |this, w, cx| this.open_command_palette(&OpenCommandPalette, w, cx),
+    "toggle_always_on_top" => ToggleAlwaysOnTop: |this, w, cx| this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx),
+    "toggle_window_frame" => ToggleWindowFrame: |this, w, cx| this.toggle_window_frame_action(&ToggleWindowFrame, w, cx),
+    "toggle_info" => ToggleInfo: |this, w, cx| this.toggle_info(&ToggleInfo, w, cx),
+    "toggle_stats_hud" => ToggleStatsHud: |this, w, cx| this.toggle_stats_hud(&ToggleStatsHud, w, cx),
+    "cycle_preset" => CyclePreset: |this, w, cx| this.cycle_preset_action(&CyclePreset, w, cx),
+    "toggle_privacy_mode" => TogglePrivacyMode: |this, w, cx| this.toggle_privacy_mode(&TogglePrivacyMode, w, cx),
+    "take_screenshot" => TakeScreenshot: |this, w, cx| this.take_screenshot(&TakeScreenshot, w, cx),
+    "cycle_aspect" => CycleAspect: |this, w, cx| this.cycle_aspect(&CycleAspect, w, cx),
+    "toggle_subs" => ToggleSubs: |this, w, cx| this.toggle_subs(&ToggleSubs, w, cx),
+    "cycle_sub" => CycleSub: |this, w, cx| this.cycle_sub(&CycleSub, w, cx),
+    "sub_seek_prev" => SubSeekPrev: |this, w, cx| this.sub_seek_prev(&SubSeekPrev, w, cx),
+    "sub_seek_next" => SubSeekNext: |this, w, cx| this.sub_seek_next(&SubSeekNext, w, cx),
+    "sub_delay_back" => SubDelayBack: |this, w, cx| this.sub_delay_back(&SubDelayBack, w, cx),
+    "sub_delay_forward" => SubDelayForward: |this, w, cx| this.sub_delay_forward(&SubDelayForward, w, cx),
+    "sub_delay_reset" => SubDelayReset: |this, w, cx| this.sub_delay_reset(&SubDelayReset, w, cx),
+    "cycle_audio" => CycleAudio: |this, w, cx| this.cycle_audio(&CycleAudio, w, cx),
+    "audio_delay_back" => AudioDelayBack: |this, w, cx| this.audio_delay_back(&AudioDelayBack, w, cx),
+    "audio_delay_forward" => AudioDelayForward: |this, w, cx| this.audio_delay_forward(&AudioDelayForward, w, cx),
+    "audio_delay_reset" => AudioDelayReset: |this, w, cx| this.audio_delay_reset(&AudioDelayReset, w, cx),
+    "load_subtitle" => LoadSubtitle: |this, w, cx| this.load_subtitle(&LoadSubtitle, w, cx),
+    "prev_chapter" => PrevChapter: |this, w, cx| this.prev_chapter(&PrevChapter, w, cx),
+    "next_chapter" => NextChapter: |this, w, cx| this.next_chapter(&NextChapter, w, cx),
+    "jump_to_time" => JumpToTime: |this, w, cx| this.jump_to_time(&JumpToTime, w, cx),
+    "add_time_marker" => AddTimeMarker: |this, w, cx| this.add_time_marker(&AddTimeMarker, w, cx),
+    "prev_time_marker" => PrevTimeMarker: |this, _, cx| this.step_time_marker(false, cx),
+    "next_time_marker" => NextTimeMarker: |this, _, cx| this.step_time_marker(true, cx),
+    "toggle_image_size" => ToggleImageSize: |this, w, cx| this.toggle_image_size_at(None, w, cx),
+    "photo_advance" => AdvancePhoto: |this, w, cx| this.advance_photo(&AdvancePhoto, w, cx),
+    "fit_image" => FitImage: |this, w, cx| this.fit_image(&FitImage, w, cx),
+    "zoom_in" => ZoomIn: |this, w, cx| this.zoom_by_key(0.25, w, cx),
+    "zoom_out" => ZoomOut: |this, w, cx| this.zoom_by_key(-0.25, w, cx),
+    "rotate_cw" => RotateCw: |this, _, cx| this.rotate_media(true, cx),
+    "rotate_ccw" => RotateCcw: |this, _, cx| this.rotate_media(false, cx),
+    "toggle_hflip" => ToggleHFlip: |this, _, cx| this.flip_display_axis(true, cx),
+    "toggle_vflip" => ToggleVFlip: |this, _, cx| this.flip_display_axis(false, cx),
+    "toggle_filmstrip" => ToggleFilmstrip: |this, w, cx| this.toggle_filmstrip(&ToggleFilmstrip, w, cx),
+    "toggle_slideshow" => ToggleSlideshow: |this, w, cx| this.toggle_slideshow(&ToggleSlideshow, w, cx),
+    "open_next" => OpenNextMedia: |this, w, cx| this.next_item(&OpenNextMedia, w, cx),
+    "open_prev" => OpenPreviousMedia: |this, w, cx| this.prev_item(&OpenPreviousMedia, w, cx),
+    "photo_next" => NextPhoto: |this, _, cx| this.step_photo(1, cx),
+    "photo_prev" => PreviousPhoto: |this, _, cx| this.step_photo(-1, cx),
+    "photo_compare" => ComparePhotos: |this, _, cx| this.toggle_photo_compare(cx),
+    "photo_gallery" => PhotoGallery: |this, _, cx| this.toggle_gallery(cx),
+    "photo_shuffle" => ShuffleSlideshow: |this, _, cx| this.toggle_slideshow_shuffle(cx),
+    "photo_keep_view" => KeepPhotoView: |this, _, cx| this.toggle_keep_photo_view(cx),
+    "photo_undo" => UndoPhotoMark: |this, _, cx| this.replay_photo_edit(PhotoHistoryAction::Undo, cx),
+    "photo_redo" => RedoPhotoMark: |this, _, cx| this.replay_photo_edit(PhotoHistoryAction::Redo, cx),
+    "photo_reject" => TogglePhotoRejection: |this, _, cx| this.toggle_photo_rejection(None, cx),
+    "new_window" => NewWindow: |this, w, cx| this.new_window(&NewWindow, w, cx),
+    "open_file" => OpenFile: |this, w, cx| this.open_file(&OpenFile, w, cx),
+    "open_folder" => OpenFolder: |this, w, cx| this.open_folder(&OpenFolder, w, cx),
+    "open_url" => OpenStreamUrl: |this, w, cx| this.open_stream_url_action(&OpenStreamUrl, w, cx),
+    "reset_appearance" => ResetAppearance: |this, w, cx| this.reset_appearance(w, cx),
+    "ui_size_up" => UiSizeUp: |this, w, cx| this.ui_size_up(&UiSizeUp, w, cx),
+    "ui_size_down" => UiSizeDown: |this, w, cx| this.ui_size_down(&UiSizeDown, w, cx),
+    "ui_size_reset" => UiSizeReset: |this, w, cx| this.ui_size_reset(&UiSizeReset, w, cx),
+    "toggle_favorite" => ToggleFavorite: |this, w, cx| this.toggle_favorite(&ToggleFavorite, w, cx),
+}
+
 actions!(
     iris,
     [
-        TogglePause,
-        SeekBackwardExact,
-        SeekBackwardLarge,
-        SeekForwardLarge,
-        FrameBack,
-        FrameForward,
-        VolumeUp,
-        VolumeDown,
-        ToggleMute,
         SpeedDown,
         SpeedUp,
-        ResetSpeed,
-        ToggleLoop,
-        CyclePlaybackMode,
-        CycleAbLoop,
-        ClearAbLoop,
-        ToggleDirectory,
-        ToggleSearch,
-        RefreshDirectory,
-        ToggleFullscreen,
-        FullscreenDisplay1,
-        FullscreenDisplay2,
-        CycleWindowSize,
-        ExitFullscreen,
-        OpenSettings,
-        OpenCommandPalette,
-        ToggleAlwaysOnTop,
-        ToggleWindowFrame,
-        ToggleInfo,
-        ToggleStatsHud,
-        CyclePreset,
-        TogglePrivacyMode,
-        TakeScreenshot,
-        CycleAspect,
-        ToggleSubs,
-        CycleSub,
-        SubSeekPrev,
-        SubSeekNext,
-        SubDelayBack,
-        SubDelayForward,
-        SubDelayReset,
-        CycleAudio,
-        AudioDelayBack,
-        AudioDelayForward,
-        AudioDelayReset,
-        LoadSubtitle,
-        PrevChapter,
-        NextChapter,
-        JumpToTime,
-        AddTimeMarker,
-        PrevTimeMarker,
-        NextTimeMarker,
-        ToggleImageSize,
-        AdvancePhoto,
-        FitImage,
-        ZoomIn,
-        ZoomOut,
-        RotateCw,
-        RotateCcw,
-        ToggleHFlip,
-        ToggleVFlip,
-        ToggleFilmstrip,
-        ToggleSlideshow,
-        OpenNextMedia,
-        OpenPreviousMedia,
-        NextPhoto,
-        PreviousPhoto,
-        ComparePhotos,
-        PhotoGallery,
-        ShuffleSlideshow,
-        KeepPhotoView,
-        UndoPhotoMark,
-        RedoPhotoMark,
-        TogglePhotoRejection,
         TrashPhoto,
-        NewWindow,
-        OpenFile,
-        OpenFolder,
-        OpenStreamUrl,
-        ResetAppearance,
-        UiSizeUp,
-        UiSizeDown,
-        UiSizeReset,
-        ToggleFavorite,
         HideApp,
         CloseWindow,
         MinimizeWindow,
@@ -198,101 +245,23 @@ fn action_for_id(action_id: &str, canonical_key: &str) -> Option<Box<dyn Action>
     if let Some(size) = video_window_size(action_id) {
         return Some(Box::new(size));
     }
+    if let Some(unit) = unit_action_for_id(action_id) {
+        return Some(unit);
+    }
     Some(match action_id {
-        "toggle_pause" => Box::new(TogglePause),
-        "seek_back" => Box::new(SeekBackwardExact),
         "seek_forward" => Box::new(SeekForwardExact {
             key: canonical_key.to_owned(),
         }),
-        "seek_back_large" => Box::new(SeekBackwardLarge),
-        "seek_forward_large" => Box::new(SeekForwardLarge),
-        "frame_back" => Box::new(FrameBack),
-        "frame_forward" => Box::new(FrameForward),
-        "volume_up" => Box::new(VolumeUp),
-        "volume_down" => Box::new(VolumeDown),
-        "toggle_mute" => Box::new(ToggleMute),
         "speed_down" => Box::new(SpeedDown),
         "speed_up" => Box::new(SpeedUp),
-        "reset_speed" => Box::new(ResetSpeed),
         "hold_speed_boost" => Box::new(HoldSpeedBoost {
             key: canonical_key.to_owned(),
         }),
-        "toggle_loop" => Box::new(ToggleLoop),
-        "cycle_playback_mode" => Box::new(CyclePlaybackMode),
-        "cycle_ab_loop" => Box::new(CycleAbLoop),
-        "clear_ab_loop" => Box::new(ClearAbLoop),
-        "toggle_directory" => Box::new(ToggleDirectory),
-        "toggle_search" => Box::new(ToggleSearch),
-        "refresh_directory" => Box::new(RefreshDirectory),
-        "toggle_fullscreen" => Box::new(ToggleFullscreen),
-        "fullscreen_display_1" => Box::new(FullscreenDisplay1),
-        "fullscreen_display_2" => Box::new(FullscreenDisplay2),
-        "cycle_window_size" => Box::new(CycleWindowSize),
-        "open_settings" => Box::new(OpenSettings),
-        "open_palette" => Box::new(OpenCommandPalette),
-        "toggle_always_on_top" => Box::new(ToggleAlwaysOnTop),
-        "toggle_window_frame" => Box::new(ToggleWindowFrame),
-        "toggle_info" => Box::new(ToggleInfo),
-        "toggle_stats_hud" => Box::new(ToggleStatsHud),
-        "cycle_preset" => Box::new(CyclePreset),
-        "toggle_privacy_mode" => Box::new(TogglePrivacyMode),
-        "take_screenshot" => Box::new(TakeScreenshot),
-        "cycle_aspect" => Box::new(CycleAspect),
-        "toggle_subs" => Box::new(ToggleSubs),
-        "cycle_sub" => Box::new(CycleSub),
-        "sub_seek_prev" => Box::new(SubSeekPrev),
-        "sub_seek_next" => Box::new(SubSeekNext),
-        "sub_delay_back" => Box::new(SubDelayBack),
-        "sub_delay_forward" => Box::new(SubDelayForward),
-        "sub_delay_reset" => Box::new(SubDelayReset),
-        "cycle_audio" => Box::new(CycleAudio),
-        "audio_delay_back" => Box::new(AudioDelayBack),
-        "audio_delay_forward" => Box::new(AudioDelayForward),
-        "audio_delay_reset" => Box::new(AudioDelayReset),
-        "load_subtitle" => Box::new(LoadSubtitle),
-        "prev_chapter" => Box::new(PrevChapter),
-        "next_chapter" => Box::new(NextChapter),
-        "jump_to_time" => Box::new(JumpToTime),
-        "add_time_marker" => Box::new(AddTimeMarker),
-        "prev_time_marker" => Box::new(PrevTimeMarker),
-        "next_time_marker" => Box::new(NextTimeMarker),
-        "photo_prev" => Box::new(PreviousPhoto),
-        "photo_next" => Box::new(NextPhoto),
-        "photo_shuffle" => Box::new(ShuffleSlideshow),
-        "photo_gallery" => Box::new(PhotoGallery),
-        "photo_compare" => Box::new(ComparePhotos),
-        "photo_keep_view" => Box::new(KeepPhotoView),
         "photo_peek" => Box::new(PeekPhoto {
             key: canonical_key.to_owned(),
         }),
-        "photo_undo" => Box::new(UndoPhotoMark),
-        "photo_redo" => Box::new(RedoPhotoMark),
-        "photo_reject" => Box::new(TogglePhotoRejection),
         "photo_trash" => Box::new(TrashPhoto),
-        "open_prev" => Box::new(OpenPreviousMedia),
-        "open_next" => Box::new(OpenNextMedia),
-        "photo_advance" => Box::new(AdvancePhoto),
-        "toggle_image_size" => Box::new(ToggleImageSize),
-        "fit_image" => Box::new(FitImage),
-        "zoom_in" => Box::new(ZoomIn),
-        "zoom_out" => Box::new(ZoomOut),
-        "rotate_cw" => Box::new(RotateCw),
-        "rotate_ccw" => Box::new(RotateCcw),
-        "toggle_hflip" => Box::new(ToggleHFlip),
-        "toggle_vflip" => Box::new(ToggleVFlip),
-        "toggle_filmstrip" => Box::new(ToggleFilmstrip),
-        "toggle_slideshow" => Box::new(ToggleSlideshow),
-        "open_file" => Box::new(OpenFile),
-        "open_folder" => Box::new(OpenFolder),
-        "open_url" => Box::new(OpenStreamUrl),
-        "new_window" => Box::new(NewWindow),
-        "toggle_favorite" => Box::new(ToggleFavorite),
         "quit" => Box::new(Quit),
-        "exit_fullscreen" => Box::new(ExitFullscreen),
-        "ui_size_up" => Box::new(UiSizeUp),
-        "ui_size_down" => Box::new(UiSizeDown),
-        "ui_size_reset" => Box::new(UiSizeReset),
-        "reset_appearance" => Box::new(ResetAppearance),
         _ => Box::new(RatePhoto::from_id(action_id)?),
     })
 }
@@ -528,7 +497,7 @@ impl WindowShell {
         } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo)
             || self.photo_open_failed()
         {
-            self.next_photo(&NextPhoto, window, cx);
+            self.step_photo(1, cx);
         }
     }
 
@@ -557,15 +526,6 @@ impl WindowShell {
         self.show_toast(message, cx);
     }
 
-    pub(super) fn reset_appearance_action(
-        &mut self,
-        _: &ResetAppearance,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reset_appearance(window, cx);
-    }
-
     /// Dispatches a canonical keymap `action_id` directly on `WindowShell`.
     /// Shared by Command Palette, custom toolbar `ActionButton`s, and mouse action bindings.
     pub(in crate::ui) fn dispatch_action_id(
@@ -578,105 +538,25 @@ impl WindowShell {
             self.resize_video_window(size.scale, window, cx);
             return true;
         }
+        if dispatch_unit_action_id(self, action_id, window, cx) {
+            return true;
+        }
         match action_id {
-            "toggle_pause" => self.toggle_pause(&TogglePause, window, cx),
-            "seek_back" => self.seek_back(&SeekBackwardExact, window, cx),
             "seek_forward" => self.seek_forward_immediate(cx),
-            "seek_back_large" => self.seek_back_large(&SeekBackwardLarge, window, cx),
-            "seek_forward_large" => self.seek_forward_large(&SeekForwardLarge, window, cx),
-            "frame_back" => self.frame_back(&FrameBack, window, cx),
-            "frame_forward" => self.frame_forward(&FrameForward, window, cx),
-            "volume_up" => self.volume_up(&VolumeUp, window, cx),
-            "volume_down" => self.volume_down(&VolumeDown, window, cx),
-            "toggle_mute" => self.toggle_mute(&ToggleMute, window, cx),
             "speed_down" => self.step_speed_fine(-1, cx),
             "speed_up" => self.step_speed_fine(1, cx),
-            "reset_speed" => self.reset_speed(&ResetSpeed, window, cx),
-            "toggle_loop" => self.toggle_loop(&ToggleLoop, window, cx),
-            "cycle_playback_mode" => self.cycle_playback_mode(&CyclePlaybackMode, window, cx),
-            "cycle_ab_loop" => self.cycle_ab_loop(&CycleAbLoop, window, cx),
-            "clear_ab_loop" => self.clear_ab_loop(&ClearAbLoop, window, cx),
-            "toggle_directory" => self.toggle_directory(&ToggleDirectory, window, cx),
-            "toggle_search" => self.toggle_search(&ToggleSearch, window, cx),
-            "refresh_directory" => self.refresh_directory(&RefreshDirectory, window, cx),
-            "open_settings" => self.open_settings(&OpenSettings, window, cx),
-            "open_palette" => self.open_command_palette(&OpenCommandPalette, window, cx),
-            "toggle_always_on_top" => self.toggle_always_on_top(&ToggleAlwaysOnTop, window, cx),
-            "toggle_window_frame" => {
-                self.toggle_window_frame_action(&ToggleWindowFrame, window, cx)
-            }
-            "toggle_info" => self.toggle_info(&ToggleInfo, window, cx),
-            "toggle_stats_hud" => self.toggle_stats_hud(&ToggleStatsHud, window, cx),
-            "cycle_preset" => self.cycle_preset_action(&CyclePreset, window, cx),
-            "toggle_privacy_mode" => self.toggle_privacy_mode(&TogglePrivacyMode, window, cx),
-            "take_screenshot" => self.take_screenshot(&TakeScreenshot, window, cx),
-            "cycle_aspect" => self.cycle_aspect(&CycleAspect, window, cx),
-            "toggle_fullscreen" => self.toggle_fullscreen(&ToggleFullscreen, window, cx),
-            "fullscreen_display_1" => self.fullscreen_display_1(&FullscreenDisplay1, window, cx),
-            "fullscreen_display_2" => self.fullscreen_display_2(&FullscreenDisplay2, window, cx),
-            "cycle_window_size" => self.cycle_window_size(&CycleWindowSize, window, cx),
-            "exit_fullscreen" => self.exit_fullscreen(&ExitFullscreen, window, cx),
-            "toggle_subs" => self.toggle_subs(&ToggleSubs, window, cx),
-            "cycle_sub" => self.cycle_sub(&CycleSub, window, cx),
-            "sub_seek_prev" => self.sub_seek_prev(&SubSeekPrev, window, cx),
-            "sub_seek_next" => self.sub_seek_next(&SubSeekNext, window, cx),
-            "sub_delay_back" => self.sub_delay_back(&SubDelayBack, window, cx),
-            "sub_delay_forward" => self.sub_delay_forward(&SubDelayForward, window, cx),
-            "sub_delay_reset" => self.sub_delay_reset(&SubDelayReset, window, cx),
-            "cycle_audio" => self.cycle_audio(&CycleAudio, window, cx),
-            "audio_delay_back" => self.audio_delay_back(&AudioDelayBack, window, cx),
-            "audio_delay_forward" => self.audio_delay_forward(&AudioDelayForward, window, cx),
-            "audio_delay_reset" => self.audio_delay_reset(&AudioDelayReset, window, cx),
-            "load_subtitle" => self.load_subtitle(&LoadSubtitle, window, cx),
-            "prev_chapter" => self.prev_chapter(&PrevChapter, window, cx),
-            "next_chapter" => self.next_chapter(&NextChapter, window, cx),
-            "jump_to_time" => self.jump_to_time(&JumpToTime, window, cx),
-            "add_time_marker" => self.add_time_marker(&AddTimeMarker, window, cx),
-            "prev_time_marker" => self.prev_time_marker(&PrevTimeMarker, window, cx),
-            "next_time_marker" => self.next_time_marker(&NextTimeMarker, window, cx),
-            "photo_advance" => self.advance_photo(&AdvancePhoto, window, cx),
-            "toggle_image_size" => self.toggle_image_size(&ToggleImageSize, window, cx),
-            "fit_image" => self.fit_image(&FitImage, window, cx),
-            "zoom_in" => self.zoom_in(&ZoomIn, window, cx),
-            "zoom_out" => self.zoom_out(&ZoomOut, window, cx),
-            "rotate_cw" => self.rotate_cw(&RotateCw, window, cx),
-            "rotate_ccw" => self.rotate_ccw(&RotateCcw, window, cx),
-            "toggle_hflip" => self.toggle_hflip(&ToggleHFlip, window, cx),
-            "toggle_vflip" => self.toggle_vflip(&ToggleVFlip, window, cx),
-            "toggle_filmstrip" => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
-            "toggle_slideshow" => self.toggle_slideshow(&ToggleSlideshow, window, cx),
-            "photo_prev" => self.prev_photo(&PreviousPhoto, window, cx),
-            "photo_next" => self.next_photo(&NextPhoto, window, cx),
-            "photo_compare" => self.toggle_photo_compare(cx),
-            "photo_gallery" => self.toggle_gallery(cx),
-            "photo_shuffle" => self.toggle_slideshow_shuffle(cx),
-            "photo_keep_view" => self.toggle_keep_photo_view(cx),
-            "photo_peek" => self.toggle_image_size(&ToggleImageSize, window, cx),
-            "photo_undo" => self.replay_photo_edit(PhotoHistoryAction::Undo, cx),
-            "photo_redo" => self.replay_photo_edit(PhotoHistoryAction::Redo, cx),
-            "photo_reject" => self.toggle_photo_rejection(None, cx),
+            "photo_peek" => self.toggle_image_size_at(None, window, cx),
             "photo_trash" => self.trash_current_photo(window, cx),
-            "open_prev" => self.prev_item(&OpenPreviousMedia, window, cx),
-            "open_next" => self.next_item(&OpenNextMedia, window, cx),
-            "open_file" => self.open_file(&OpenFile, window, cx),
-            "open_folder" => self.open_folder(&OpenFolder, window, cx),
-            "open_url" => self.open_stream_url_action(&OpenStreamUrl, window, cx),
-            "new_window" => self.new_window(&NewWindow, window, cx),
             "import_playlist" => self.prompt_import_playlist(window, cx),
             "export_playlist" => self.prompt_export_playlist(window, cx),
             "copy_markers_markdown" => self.copy_markers_markdown(cx),
             "copy_markers_ffmetadata" => self.copy_markers_ffmetadata(cx),
-            "ui_size_up" => self.ui_size_up(&UiSizeUp, window, cx),
-            "ui_size_down" => self.ui_size_down(&UiSizeDown, window, cx),
-            "ui_size_reset" => self.ui_size_reset(&UiSizeReset, window, cx),
-            "reset_appearance" => self.reset_appearance(window, cx),
             "exit_custom_workbench" => self.exit_custom_workbench_from_ui(
                 iris_app::WorkbenchExitReason::UserExit,
                 window,
                 cx,
             ),
             "relaunch_normal_mode" => self.relaunch_normal_action(cx),
-            "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
             "quit" => crate::ui::WindowManager::request_quit(cx),
             _ => {
                 if let Some(rating) = RatePhoto::from_id(action_id) {
@@ -721,132 +601,30 @@ pub(super) fn bind_window_actions(
     root: Stateful<Div>,
     model: &Entity<WindowShell>,
 ) -> Stateful<Div> {
-    root.on_action(model_listener(model, WindowShell::toggle_pause))
-        .on_action(model_listener(model, WindowShell::seek_back))
+    bind_unit_window_actions(root, model)
         .on_action(model_listener(model, WindowShell::seek_forward))
-        .on_action(model_listener(model, WindowShell::seek_back_large))
-        .on_action(model_listener(model, WindowShell::seek_forward_large))
-        .on_action(model_listener(model, WindowShell::frame_back))
-        .on_action(model_listener(model, WindowShell::frame_forward))
-        .on_action(model_listener(model, WindowShell::volume_up))
-        .on_action(model_listener(model, WindowShell::volume_down))
-        .on_action(model_listener(model, WindowShell::toggle_mute))
         .on_action(model_listener(model, WindowShell::speed_down))
         .on_action(model_listener(model, WindowShell::speed_up))
-        .on_action(model_listener(model, WindowShell::reset_speed))
         .on_action(model_listener(model, WindowShell::hold_speed_boost))
-        .on_action(model_listener(model, WindowShell::toggle_loop))
-        .on_action(model_listener(model, WindowShell::cycle_playback_mode))
-        .on_action(model_listener(model, WindowShell::cycle_ab_loop))
-        .on_action(model_listener(model, WindowShell::clear_ab_loop))
-        .on_action(model_listener(model, WindowShell::toggle_directory))
-        .on_action(model_listener(model, WindowShell::toggle_search))
-        .on_action(model_listener(model, WindowShell::refresh_directory))
-        .on_action(model_listener(model, WindowShell::open_settings))
-        .on_action(model_listener(model, WindowShell::open_command_palette))
-        .on_action(model_listener(model, WindowShell::toggle_always_on_top))
-        .on_action(model_listener(
-            model,
-            WindowShell::toggle_window_frame_action,
-        ))
-        .on_action(model_listener(model, WindowShell::toggle_info))
-        .on_action(model_listener(model, WindowShell::toggle_stats_hud))
-        .on_action(model_listener(model, WindowShell::cycle_preset_action))
-        .on_action(model_listener(model, WindowShell::toggle_privacy_mode))
         .on_action(model_listener(model, WindowShell::activate_preset_action))
-        .on_action(model_listener(model, WindowShell::take_screenshot))
-        .on_action(model_listener(model, WindowShell::cycle_aspect))
-        .on_action(model_listener(model, WindowShell::toggle_fullscreen))
-        .on_action(model_listener(model, WindowShell::fullscreen_display_1))
-        .on_action(model_listener(model, WindowShell::fullscreen_display_2))
         .on_action(model_listener(
             model,
             |this, size: &VideoWindowSize, w, cx| this.resize_video_window(size.scale, w, cx),
         ))
-        .on_action(model_listener(model, WindowShell::cycle_window_size))
-        .on_action(model_listener(model, WindowShell::exit_fullscreen))
-        .on_action(model_listener(model, WindowShell::toggle_subs))
-        .on_action(model_listener(model, WindowShell::cycle_sub))
-        .on_action(model_listener(model, WindowShell::sub_seek_prev))
-        .on_action(model_listener(model, WindowShell::sub_seek_next))
-        .on_action(model_listener(model, WindowShell::sub_delay_back))
-        .on_action(model_listener(model, WindowShell::sub_delay_forward))
-        .on_action(model_listener(model, WindowShell::sub_delay_reset))
-        .on_action(model_listener(model, WindowShell::cycle_audio))
-        .on_action(model_listener(model, WindowShell::audio_delay_back))
-        .on_action(model_listener(model, WindowShell::audio_delay_forward))
-        .on_action(model_listener(model, WindowShell::audio_delay_reset))
-        .on_action(model_listener(model, WindowShell::load_subtitle))
-        .on_action(model_listener(model, WindowShell::prev_chapter))
-        .on_action(model_listener(model, WindowShell::next_chapter))
-        .on_action(model_listener(model, WindowShell::jump_to_time))
-        .on_action(model_listener(model, WindowShell::add_time_marker))
-        .on_action(model_listener(model, WindowShell::prev_time_marker))
-        .on_action(model_listener(model, WindowShell::next_time_marker))
-        .on_action(model_listener(model, WindowShell::toggle_image_size))
-        .on_action(model_listener(model, WindowShell::advance_photo))
-        .on_action(model_listener(model, WindowShell::fit_image))
-        .on_action(model_listener(model, WindowShell::zoom_in))
-        .on_action(model_listener(model, WindowShell::zoom_out))
-        .on_action(model_listener(model, WindowShell::rotate_cw))
-        .on_action(model_listener(model, WindowShell::rotate_ccw))
-        .on_action(model_listener(model, WindowShell::toggle_hflip))
-        .on_action(model_listener(model, WindowShell::toggle_vflip))
-        .on_action(model_listener(model, WindowShell::toggle_filmstrip))
-        .on_action(model_listener(model, WindowShell::toggle_slideshow))
-        .on_action(model_listener(model, WindowShell::next_item))
-        .on_action(model_listener(model, WindowShell::prev_item))
-        .on_action(model_listener(model, WindowShell::next_photo))
-        .on_action(model_listener(model, WindowShell::prev_photo))
         .on_action(model_listener(model, WindowShell::rate_photo))
-        .on_action(model_listener(
-            model,
-            |this, _: &ShuffleSlideshow, _, cx| {
-                this.toggle_slideshow_shuffle(cx);
-            },
-        ))
-        .on_action(model_listener(model, |this, _: &PhotoGallery, _, cx| {
-            this.toggle_gallery(cx);
-        }))
-        .on_action(model_listener(model, |this, _: &ComparePhotos, _, cx| {
-            this.toggle_photo_compare(cx);
-        }))
-        .on_action(model_listener(model, |this, _: &KeepPhotoView, _, cx| {
-            this.toggle_keep_photo_view(cx);
-        }))
         .on_action(model_listener(
             model,
             |this, act: &PeekPhoto, window, cx| {
                 this.begin_photo_peek(&act.key, window, cx);
             },
         ))
-        .on_action(model_listener(model, |this, _: &UndoPhotoMark, _, cx| {
-            this.replay_photo_edit(PhotoHistoryAction::Undo, cx);
-        }))
-        .on_action(model_listener(model, |this, _: &RedoPhotoMark, _, cx| {
-            this.replay_photo_edit(PhotoHistoryAction::Redo, cx);
-        }))
-        .on_action(model_listener(
-            model,
-            |this, _: &TogglePhotoRejection, _, cx| {
-                this.toggle_photo_rejection(None, cx);
-            },
-        ))
         .on_action(model_listener(model, |this, _: &TrashPhoto, window, cx| {
             this.trash_photo_key_action(window, cx);
         }))
-        .on_action(model_listener(model, WindowShell::new_window))
-        .on_action(model_listener(model, WindowShell::open_file))
-        .on_action(model_listener(model, WindowShell::open_folder))
-        .on_action(model_listener(model, WindowShell::open_stream_url_action))
         .on_action(model_listener(
             model,
             WindowShell::trigger_plugin_command_action,
         ))
-        .on_action(model_listener(model, WindowShell::ui_size_up))
-        .on_action(model_listener(model, WindowShell::ui_size_down))
-        .on_action(model_listener(model, WindowShell::ui_size_reset))
-        .on_action(model_listener(model, WindowShell::reset_appearance_action))
         .on_action(model_listener(
             model,
             |this, act: &SelectCustomWorkbench, window, cx| {
@@ -872,7 +650,6 @@ pub(super) fn bind_window_actions(
                 this.relaunch_normal_action(cx);
             },
         ))
-        .on_action(model_listener(model, WindowShell::toggle_favorite))
         .on_action(model_listener(
             model,
             |this, _: &CloseWindow, window, cx| {

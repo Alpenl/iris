@@ -43,38 +43,36 @@ const MAX_TOTAL_AUXILIARY_WINDOWS: usize = WORKBENCH_MAX_AUXILIARY_WINDOWS;
 pub(super) type AuxWindowKey = (u64, WorkbenchId, String);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AuxiliaryWindowSlot<H> {
-    Pending { attempt_id: u64 },
-    Open { attempt_id: u64, handle: H },
+enum FencedSlot<M, H> {
+    Pending { attempt_id: u64, meta: M },
+    Open { attempt_id: u64, meta: M, handle: H },
 }
 
-impl<H> AuxiliaryWindowSlot<H> {
+impl<M, H> FencedSlot<M, H> {
     fn attempt_id(&self) -> u64 {
         match self {
-            Self::Pending { attempt_id } | Self::Open { attempt_id, .. } => *attempt_id,
+            Self::Pending { attempt_id, .. } | Self::Open { attempt_id, .. } => *attempt_id,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AuxiliaryOpenReserve<H> {
+enum FencedReserve<H> {
     AlreadyOpen(H),
     AlreadyPending,
     AtCapacity,
-    Reserved(u64),
+    Reserved {
+        attempt_id: u64,
+        replaced: Option<H>,
+    },
 }
 
-/// Generation-fenced registry for pending and live auxiliary workbench windows.
-///
-/// Every open attempt allocates a monotonic `attempt_id` so close+reopen races
-/// cannot steal a newer attempt's slot in the window builder or remove a live
-/// replacement handle on a stale open failure.
-pub(super) struct AuxiliaryWindowRegistry<H = AnyWindowHandle> {
+struct FencedWindowRegistry<K, M, H = AnyWindowHandle> {
     next_attempt_id: u64,
-    slots: BTreeMap<AuxWindowKey, AuxiliaryWindowSlot<H>>,
+    slots: BTreeMap<K, FencedSlot<M, H>>,
 }
 
-impl<H> Default for AuxiliaryWindowRegistry<H> {
+impl<K, M, H> Default for FencedWindowRegistry<K, M, H> {
     fn default() -> Self {
         Self {
             next_attempt_id: 1,
@@ -83,57 +81,71 @@ impl<H> Default for AuxiliaryWindowRegistry<H> {
     }
 }
 
-impl<H: Copy + PartialEq> AuxiliaryWindowRegistry<H> {
-    fn begin_open(&mut self, key: AuxWindowKey, max_total: usize) -> AuxiliaryOpenReserve<H> {
+impl<K: Ord + Clone, M: Copy + PartialEq, H: Copy + PartialEq> FencedWindowRegistry<K, M, H> {
+    fn begin_open(&mut self, key: K, meta: M, max_total: Option<usize>) -> FencedReserve<H> {
+        let mut replaced = None;
         if let Some(existing) = self.slots.get(&key) {
-            return match *existing {
-                AuxiliaryWindowSlot::Open { handle, .. } => {
-                    AuxiliaryOpenReserve::AlreadyOpen(handle)
+            match *existing {
+                FencedSlot::Open {
+                    meta: cur, handle, ..
+                } if cur == meta => return FencedReserve::AlreadyOpen(handle),
+                FencedSlot::Pending { meta: cur, .. } if cur == meta => {
+                    return FencedReserve::AlreadyPending;
                 }
-                AuxiliaryWindowSlot::Pending { .. } => AuxiliaryOpenReserve::AlreadyPending,
-            };
-        }
-        if self.slots.len() >= max_total {
-            return AuxiliaryOpenReserve::AtCapacity;
+                FencedSlot::Open { handle, .. } => replaced = Some(handle),
+                FencedSlot::Pending { .. } => {}
+            }
+        } else if max_total.is_some_and(|cap| self.slots.len() >= cap) {
+            return FencedReserve::AtCapacity;
         }
         let attempt_id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
         self.slots
-            .insert(key, AuxiliaryWindowSlot::Pending { attempt_id });
-        AuxiliaryOpenReserve::Reserved(attempt_id)
+            .insert(key, FencedSlot::Pending { attempt_id, meta });
+        FencedReserve::Reserved {
+            attempt_id,
+            replaced,
+        }
     }
 
-    fn attach_in_builder(&mut self, key: &AuxWindowKey, attempt_id: u64, handle: H) -> bool {
+    fn attach_in_builder(&mut self, key: &K, attempt_id: u64, handle: H) -> bool {
         let Some(slot) = self.slots.get_mut(key) else {
             return false;
         };
-        if matches!(slot, AuxiliaryWindowSlot::Pending { attempt_id: cur } if *cur == attempt_id) {
-            *slot = AuxiliaryWindowSlot::Open { attempt_id, handle };
+        if let FencedSlot::Pending {
+            attempt_id: cur,
+            meta,
+        } = *slot
+            && cur == attempt_id
+        {
+            *slot = FencedSlot::Open {
+                attempt_id,
+                meta,
+                handle,
+            };
             true
         } else {
             false
         }
     }
 
-    fn finish_open_ok(
-        &mut self,
-        key: &AuxWindowKey,
-        attempt_id: u64,
-        handle: H,
-        still_matching: bool,
-    ) -> bool {
-        let registered =
-            self.slots.get(key) == Some(&AuxiliaryWindowSlot::Open { attempt_id, handle });
-        if registered && !still_matching {
+    fn finish_open_ok(&mut self, key: &K, attempt_id: u64, handle: H, still_valid: bool) -> bool {
+        let registered = matches!(
+            self.slots.get(key),
+            Some(FencedSlot::Open {
+                attempt_id: cur,
+                handle: cur_handle,
+                ..
+            }) if *cur == attempt_id && *cur_handle == handle
+        );
+        if registered && !still_valid {
             self.slots.remove(key);
             return false;
         }
-        registered && still_matching
+        registered && still_valid
     }
 
-    /// Removes the slot ONLY if it still belongs to `attempt_id`.
-    /// Returns `true` iff this failed attempt owned and cleared the slot.
-    fn finish_open_err(&mut self, key: &AuxWindowKey, attempt_id: u64) -> bool {
+    fn finish_open_err(&mut self, key: &K, attempt_id: u64) -> bool {
         if self
             .slots
             .get(key)
@@ -146,48 +158,48 @@ impl<H: Copy + PartialEq> AuxiliaryWindowRegistry<H> {
         }
     }
 
-    fn remove_key(&mut self, key: &AuxWindowKey) -> Option<H> {
+    fn remove_key(&mut self, key: &K) -> Option<H> {
         match self.slots.remove(key) {
-            Some(AuxiliaryWindowSlot::Open { handle, .. }) => Some(handle),
-            Some(AuxiliaryWindowSlot::Pending { .. }) | None => None,
+            Some(FencedSlot::Open { handle, .. }) => Some(handle),
+            Some(FencedSlot::Pending { .. }) | None => None,
         }
     }
 
-    fn remove_by_handle(&mut self, mut matches: impl FnMut(&H) -> bool) -> Option<AuxWindowKey> {
+    fn open_handle(&self, key: &K) -> Option<H> {
+        match self.slots.get(key)? {
+            FencedSlot::Open { handle, .. } => Some(*handle),
+            FencedSlot::Pending { .. } => None,
+        }
+    }
+
+    fn remove_by_handle(&mut self, mut matches: impl FnMut(&H) -> bool) -> Option<K> {
         let key = self.slots.iter().find_map(|(k, slot)| match slot {
-            AuxiliaryWindowSlot::Open { handle, .. } if matches(handle) => Some(k.clone()),
+            FencedSlot::Open { handle, .. } if matches(handle) => Some(k.clone()),
             _ => None,
         })?;
         self.slots.remove(&key);
         Some(key)
     }
 
-    fn contains_key(&self, key: &AuxWindowKey) -> bool {
+    fn contains_key(&self, key: &K) -> bool {
         self.slots.contains_key(key)
     }
 
-    fn for_parent(&self, parent_window_id: u64) -> Vec<H> {
+    fn open_matching(&self, pred: impl Fn(&K) -> bool) -> Vec<H> {
         self.slots
             .iter()
-            .filter_map(|((pid, _, _), slot)| match slot {
-                AuxiliaryWindowSlot::Open { handle, .. } if *pid == parent_window_id => {
-                    Some(*handle)
-                }
+            .filter_map(|(k, slot)| match slot {
+                FencedSlot::Open { handle, .. } if pred(k) => Some(*handle),
                 _ => None,
             })
             .collect()
     }
 
-    fn take_for_parent(&mut self, parent_window_id: u64) -> Vec<H> {
-        let keys: Vec<_> = self
-            .slots
-            .keys()
-            .filter(|(pid, _, _)| *pid == parent_window_id)
-            .cloned()
-            .collect();
+    fn take_matching(&mut self, pred: impl Fn(&K) -> bool) -> Vec<H> {
+        let keys: Vec<_> = self.slots.keys().filter(|k| pred(k)).cloned().collect();
         let mut handles = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some(AuxiliaryWindowSlot::Open { handle, .. }) = self.slots.remove(&key) {
+            if let Some(FencedSlot::Open { handle, .. }) = self.slots.remove(&key) {
                 handles.push(handle);
             }
         }
@@ -198,31 +210,85 @@ impl<H: Copy + PartialEq> AuxiliaryWindowRegistry<H> {
         std::mem::take(&mut self.slots)
             .into_values()
             .filter_map(|slot| match slot {
-                AuxiliaryWindowSlot::Open { handle, .. } => Some(handle),
-                AuxiliaryWindowSlot::Pending { .. } => None,
+                FencedSlot::Open { handle, .. } => Some(handle),
+                FencedSlot::Pending { .. } => None,
             })
             .collect()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PresenterWindowSlot<H> {
-    Pending {
-        attempt_id: u64,
-        display_id: DisplayId,
-    },
-    Open {
-        attempt_id: u64,
-        display_id: DisplayId,
-        handle: H,
-    },
+enum AuxiliaryOpenReserve<H> {
+    AlreadyOpen(H),
+    AlreadyPending,
+    AtCapacity,
+    Reserved(u64),
 }
 
-impl<H> PresenterWindowSlot<H> {
-    fn attempt_id(&self) -> u64 {
-        match self {
-            Self::Pending { attempt_id, .. } | Self::Open { attempt_id, .. } => *attempt_id,
+/// Generation-fenced registry for pending and live auxiliary workbench windows.
+pub(super) struct AuxiliaryWindowRegistry<H = AnyWindowHandle>(
+    FencedWindowRegistry<AuxWindowKey, (), H>,
+);
+
+impl<H> Default for AuxiliaryWindowRegistry<H> {
+    fn default() -> Self {
+        Self(FencedWindowRegistry::default())
+    }
+}
+
+impl<H: Copy + PartialEq> AuxiliaryWindowRegistry<H> {
+    fn begin_open(&mut self, key: AuxWindowKey, max_total: usize) -> AuxiliaryOpenReserve<H> {
+        match self.0.begin_open(key, (), Some(max_total)) {
+            FencedReserve::AlreadyOpen(h) => AuxiliaryOpenReserve::AlreadyOpen(h),
+            FencedReserve::AlreadyPending => AuxiliaryOpenReserve::AlreadyPending,
+            FencedReserve::AtCapacity => AuxiliaryOpenReserve::AtCapacity,
+            FencedReserve::Reserved { attempt_id, .. } => {
+                AuxiliaryOpenReserve::Reserved(attempt_id)
+            }
         }
+    }
+
+    fn attach_in_builder(&mut self, key: &AuxWindowKey, attempt_id: u64, handle: H) -> bool {
+        self.0.attach_in_builder(key, attempt_id, handle)
+    }
+
+    fn finish_open_ok(
+        &mut self,
+        key: &AuxWindowKey,
+        attempt_id: u64,
+        handle: H,
+        still_matching: bool,
+    ) -> bool {
+        self.0
+            .finish_open_ok(key, attempt_id, handle, still_matching)
+    }
+
+    fn finish_open_err(&mut self, key: &AuxWindowKey, attempt_id: u64) -> bool {
+        self.0.finish_open_err(key, attempt_id)
+    }
+
+    fn remove_key(&mut self, key: &AuxWindowKey) -> Option<H> {
+        self.0.remove_key(key)
+    }
+
+    fn remove_by_handle(&mut self, matches: impl FnMut(&H) -> bool) -> Option<AuxWindowKey> {
+        self.0.remove_by_handle(matches)
+    }
+
+    fn contains_key(&self, key: &AuxWindowKey) -> bool {
+        self.0.contains_key(key)
+    }
+
+    fn for_parent(&self, parent_window_id: u64) -> Vec<H> {
+        self.0.open_matching(|(pid, _, _)| *pid == parent_window_id)
+    }
+
+    fn take_for_parent(&mut self, parent_window_id: u64) -> Vec<H> {
+        self.0.take_matching(|(pid, _, _)| *pid == parent_window_id)
+    }
+
+    fn take_all(&mut self) -> Vec<H> {
+        self.0.take_all()
     }
 }
 
@@ -238,17 +304,13 @@ enum PresenterOpenReserve<H> {
 
 /// Generation-fenced registry for companion dual-screen Presenter Control Windows (#324),
 /// keyed by parent player `window_id` (at most one console per presenting parent window).
-pub(super) struct PresenterWindowRegistry<H = AnyWindowHandle> {
-    next_attempt_id: u64,
-    slots: BTreeMap<u64, PresenterWindowSlot<H>>,
-}
+pub(super) struct PresenterWindowRegistry<H = AnyWindowHandle>(
+    FencedWindowRegistry<u64, DisplayId, H>,
+);
 
 impl<H> Default for PresenterWindowRegistry<H> {
     fn default() -> Self {
-        Self {
-            next_attempt_id: 1,
-            slots: BTreeMap::new(),
-        }
+        Self(FencedWindowRegistry::default())
     }
 }
 
@@ -258,61 +320,23 @@ impl<H: Copy + PartialEq> PresenterWindowRegistry<H> {
         parent_window_id: u64,
         display_id: DisplayId,
     ) -> PresenterOpenReserve<H> {
-        let mut replaced_handle = None;
-        if let Some(existing) = self.slots.get(&parent_window_id) {
-            match *existing {
-                PresenterWindowSlot::Open {
-                    display_id: cur,
-                    handle,
-                    ..
-                } if cur == display_id => {
-                    return PresenterOpenReserve::AlreadyOpenSameDisplay(handle);
-                }
-                PresenterWindowSlot::Pending {
-                    display_id: cur, ..
-                } if cur == display_id => {
-                    return PresenterOpenReserve::AlreadyPendingSameDisplay;
-                }
-                PresenterWindowSlot::Open { handle, .. } => {
-                    replaced_handle = Some(handle);
-                }
-                PresenterWindowSlot::Pending { .. } => {}
-            }
-        }
-        let attempt_id = self.next_attempt_id;
-        self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
-        self.slots.insert(
-            parent_window_id,
-            PresenterWindowSlot::Pending {
+        match self.0.begin_open(parent_window_id, display_id, None) {
+            FencedReserve::AlreadyOpen(h) => PresenterOpenReserve::AlreadyOpenSameDisplay(h),
+            FencedReserve::AlreadyPending => PresenterOpenReserve::AlreadyPendingSameDisplay,
+            FencedReserve::AtCapacity => unreachable!("unbounded presenter registry"),
+            FencedReserve::Reserved {
                 attempt_id,
-                display_id,
+                replaced,
+            } => PresenterOpenReserve::Reserved {
+                attempt_id,
+                replaced_handle: replaced,
             },
-        );
-        PresenterOpenReserve::Reserved {
-            attempt_id,
-            replaced_handle,
         }
     }
 
     fn attach_in_builder(&mut self, parent_window_id: u64, attempt_id: u64, handle: H) -> bool {
-        let Some(slot) = self.slots.get_mut(&parent_window_id) else {
-            return false;
-        };
-        if let PresenterWindowSlot::Pending {
-            attempt_id: cur,
-            display_id,
-        } = *slot
-            && cur == attempt_id
-        {
-            *slot = PresenterWindowSlot::Open {
-                attempt_id,
-                display_id,
-                handle,
-            };
-            true
-        } else {
-            false
-        }
+        self.0
+            .attach_in_builder(&parent_window_id, attempt_id, handle)
     }
 
     fn finish_open_ok(
@@ -322,65 +346,28 @@ impl<H: Copy + PartialEq> PresenterWindowRegistry<H> {
         handle: H,
         still_presenting: bool,
     ) -> bool {
-        let registered = matches!(
-            self.slots.get(&parent_window_id),
-            Some(PresenterWindowSlot::Open {
-                attempt_id: cur,
-                handle: cur_handle,
-                ..
-            }) if *cur == attempt_id && *cur_handle == handle
-        );
-        if registered && !still_presenting {
-            self.slots.remove(&parent_window_id);
-            return false;
-        }
-        registered && still_presenting
+        self.0
+            .finish_open_ok(&parent_window_id, attempt_id, handle, still_presenting)
     }
 
     fn finish_open_err(&mut self, parent_window_id: u64, attempt_id: u64) -> bool {
-        if self
-            .slots
-            .get(&parent_window_id)
-            .is_some_and(|slot| slot.attempt_id() == attempt_id)
-        {
-            self.slots.remove(&parent_window_id);
-            true
-        } else {
-            false
-        }
+        self.0.finish_open_err(&parent_window_id, attempt_id)
     }
 
     fn remove_for_parent(&mut self, parent_window_id: u64) -> Option<H> {
-        match self.slots.remove(&parent_window_id) {
-            Some(PresenterWindowSlot::Open { handle, .. }) => Some(handle),
-            Some(PresenterWindowSlot::Pending { .. }) | None => None,
-        }
+        self.0.remove_key(&parent_window_id)
     }
 
     fn open_for_parent(&self, parent_window_id: u64) -> Option<H> {
-        match self.slots.get(&parent_window_id)? {
-            PresenterWindowSlot::Open { handle, .. } => Some(*handle),
-            PresenterWindowSlot::Pending { .. } => None,
-        }
+        self.0.open_handle(&parent_window_id)
     }
 
-    fn remove_by_handle(&mut self, mut matches: impl FnMut(&H) -> bool) -> Option<u64> {
-        let key = self.slots.iter().find_map(|(&pid, slot)| match slot {
-            PresenterWindowSlot::Open { handle, .. } if matches(handle) => Some(pid),
-            _ => None,
-        })?;
-        self.slots.remove(&key);
-        Some(key)
+    fn remove_by_handle(&mut self, matches: impl FnMut(&H) -> bool) -> Option<u64> {
+        self.0.remove_by_handle(matches)
     }
 
     fn take_all(&mut self) -> Vec<H> {
-        std::mem::take(&mut self.slots)
-            .into_values()
-            .filter_map(|slot| match slot {
-                PresenterWindowSlot::Open { handle, .. } => Some(handle),
-                PresenterWindowSlot::Pending { .. } => None,
-            })
-            .collect()
+        self.0.take_all()
     }
 }
 
@@ -787,6 +774,41 @@ impl WindowManager {
         }
     }
 
+    fn finish_fenced_window_open<V: 'static>(
+        label: &'static str,
+        opened: anyhow::Result<WindowHandle<V>>,
+        activate_app: bool,
+        finish_ok: impl FnOnce(&mut Self, AnyWindowHandle) -> bool,
+        finish_err: impl FnOnce(&mut App),
+        cx: &mut App,
+    ) {
+        if !cx.has_global::<Self>() {
+            if let Ok(handle) = opened {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            return;
+        }
+        match opened {
+            Ok(handle) => {
+                let keep_open = finish_ok(cx.global_mut::<Self>(), handle.into());
+                let _ = handle.update(cx, |_, window, cx| {
+                    if keep_open {
+                        window.activate_window();
+                        if activate_app {
+                            cx.activate(true);
+                        }
+                    } else {
+                        window.remove_window();
+                    }
+                });
+            }
+            Err(err) => {
+                log::warn!("opening {label} window failed: {err:#}");
+                finish_err(cx);
+            }
+        }
+    }
+
     fn finish_open_auxiliary_window(
         parent: ManagedWindow,
         workbench_id: WorkbenchId,
@@ -804,45 +826,32 @@ impl WindowManager {
                     wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&key.2)
                 })
         });
-        if !cx.has_global::<Self>() {
-            if let Ok(handle) = opened {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-            return;
-        }
-        match opened {
-            Ok(handle) => {
-                let keep_open = cx.global_mut::<Self>().auxiliary_windows.finish_open_ok(
-                    &key,
-                    attempt_id,
-                    handle.into(),
-                    still_matching,
-                );
-                let _ = handle.update(cx, |_, window, _| {
-                    if keep_open {
-                        window.activate_window();
-                    } else {
-                        window.remove_window();
-                    }
-                });
-            }
-            Err(err) => {
-                log::warn!("opening auxiliary workbench window failed: {err:#}");
+        let err_key = key.clone();
+        Self::finish_fenced_window_open(
+            "auxiliary workbench",
+            opened,
+            false,
+            move |mgr, raw| {
+                mgr.auxiliary_windows
+                    .finish_open_ok(&key, attempt_id, raw, still_matching)
+            },
+            move |cx| {
                 let owned_slot = cx
                     .global_mut::<Self>()
                     .auxiliary_windows
-                    .finish_open_err(&key, attempt_id);
+                    .finish_open_err(&err_key, attempt_id);
                 if owned_slot
                     && still_matching
                     && let Some(shell) = parent.shell.upgrade()
                 {
                     shell.update(cx, |shell, cx| {
-                        shell.app.close_auxiliary_window(&key.2);
+                        shell.app.close_auxiliary_window(&err_key.2);
                         shell.notify_ui(cx);
                     });
                 }
-            }
-        }
+            },
+            cx,
+        );
     }
 
     /// Closes a single auxiliary workbench window belonging to `parent_window_id`.
@@ -1011,37 +1020,23 @@ impl WindowManager {
             .shell
             .upgrade()
             .is_some_and(|shell| shell.read(cx).chrome.presenter_origin_display.is_some());
-        if !cx.has_global::<Self>() {
-            if let Ok(handle) = opened {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-            return;
-        }
-        match opened {
-            Ok(handle) => {
-                let keep_open = cx.global_mut::<Self>().presenter_windows.finish_open_ok(
-                    parent.id,
-                    attempt_id,
-                    handle.into(),
-                    still_presenting,
-                );
-                let _ = handle.update(cx, |_, window, cx| {
-                    if keep_open {
-                        window.activate_window();
-                        cx.activate(true);
-                    } else {
-                        window.remove_window();
-                    }
-                });
-            }
-            Err(err) => {
-                log::warn!("opening presenter control window failed: {err:#}");
+        let pid = parent.id;
+        Self::finish_fenced_window_open(
+            "presenter control",
+            opened,
+            true,
+            move |mgr, raw| {
+                mgr.presenter_windows
+                    .finish_open_ok(pid, attempt_id, raw, still_presenting)
+            },
+            move |cx| {
                 let _ = cx
                     .global_mut::<Self>()
                     .presenter_windows
-                    .finish_open_err(parent.id, attempt_id);
-            }
-        }
+                    .finish_open_err(pid, attempt_id);
+            },
+            cx,
+        );
     }
 
     /// Returns all currently open auxiliary workbench window handles belonging to `parent_window_id`.
@@ -1538,13 +1533,11 @@ impl WindowManager {
         Task::ready(opened)
     }
 
-    /// Routes an explicit `MediaUri` open (e.g. Sidebar Recent / Command Palette Recent)
-    /// from `source_id`: opens in a new cascaded window when `source_id` is protected.
-    pub(in crate::ui) fn route_open_media_uri_from_window(
+    fn route_media_action_from_window(
         source_id: u64,
         origin: OpenOrigin,
-        uri: MediaUri,
-        title: Option<String>,
+        launch_action: WindowLaunchAction,
+        apply_in_shell: impl FnOnce(&mut WindowShell, &mut gpui::Context<WindowShell>),
         cx: &mut App,
     ) {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
@@ -1567,33 +1560,52 @@ impl WindowManager {
                     .and_then(|ix| windows.get(ix))
                     .and_then(|win| win.shell.upgrade())
                 {
-                    shell.update(cx, |m, cx| {
-                        m.open_media_uri(&uri, title, cx);
-                        m.notify_ui(cx);
-                    });
+                    shell.update(cx, apply_in_shell);
                 }
             }
             OpenRouteDecision::ReuseWindow(ix) => {
                 if let Some(win) = windows.get(ix) {
                     let _ = win.handle.update(cx, |iris, window, cx| {
                         window.activate_window();
-                        iris.shell_entity().update(cx, |m, cx| {
-                            m.open_media_uri(&uri, title, cx);
-                            m.notify_ui(cx);
-                        });
+                        iris.shell_entity().update(cx, apply_in_shell);
                     });
                     cx.activate(true);
                 }
             }
             OpenRouteDecision::OpenNewWindow => {
-                Self::spawn_window_with_action(
-                    Some(source_id),
-                    WindowLaunchAction::MediaUri { uri, title },
-                    cx,
-                );
+                Self::spawn_window_with_action(Some(source_id), launch_action, cx);
             }
-            _ => {}
+            OpenRouteDecision::ActivateOnly => {
+                Self::activate_or_reopen(cx);
+            }
+            OpenRouteDecision::AttachSubtitles(_) | OpenRouteDecision::ReviewPluginPackage(_) => {}
         }
+    }
+
+    /// Routes an explicit `MediaUri` open (e.g. Sidebar Recent / Command Palette Recent)
+    /// from `source_id`: opens in a new cascaded window when `source_id` is protected.
+    pub(in crate::ui) fn route_open_media_uri_from_window(
+        source_id: u64,
+        origin: OpenOrigin,
+        uri: MediaUri,
+        title: Option<String>,
+        cx: &mut App,
+    ) {
+        let launch_uri = uri.clone();
+        let launch_title = title.clone();
+        Self::route_media_action_from_window(
+            source_id,
+            origin,
+            WindowLaunchAction::MediaUri {
+                uri: launch_uri,
+                title: launch_title,
+            },
+            move |m, cx| {
+                m.open_media_uri(&uri, title, cx);
+                m.notify_ui(cx);
+            },
+            cx,
+        );
     }
 
     /// Routes a user-submitted Open URL dialog request (`OpenUrl` -> `OpenOrigin::InAppExplicit`).
@@ -1604,54 +1616,20 @@ impl WindowManager {
         resolver: String,
         cx: &mut App,
     ) {
-        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
-            return;
-        }
-        let windows = Self::live_windows(cx);
-        let current_ix = windows.iter().position(|w| w.id == source_id);
-        let occupancies = Self::collect_occupancies(&windows, cx);
-        let single_window = Self::single_window_enabled(&windows, Some(source_id), cx);
-        let decision = route_open_request(
+        let launch_url = url.clone();
+        let launch_resolver = resolver.clone();
+        Self::route_media_action_from_window(
+            source_id,
             origin,
-            OpenBatchTarget::Media,
-            current_ix,
-            &occupancies,
-            single_window,
+            WindowLaunchAction::UserUrl {
+                url: launch_url,
+                resolver: launch_resolver,
+            },
+            move |m, cx| {
+                let _ = m.open_user_url(&url, &resolver, cx);
+            },
+            cx,
         );
-        match decision {
-            OpenRouteDecision::UseCurrentWindow => {
-                if let Some(shell) = current_ix
-                    .and_then(|ix| windows.get(ix))
-                    .and_then(|w| w.shell.upgrade())
-                {
-                    shell.update(cx, |m, cx| {
-                        let _ = m.open_user_url(&url, &resolver, cx);
-                    });
-                }
-            }
-            OpenRouteDecision::ReuseWindow(ix) => {
-                if let Some(win) = windows.get(ix) {
-                    let _ = win.handle.update(cx, |iris, window, cx| {
-                        window.activate_window();
-                        iris.shell_entity().update(cx, |m, cx| {
-                            let _ = m.open_user_url(&url, &resolver, cx);
-                        });
-                    });
-                    cx.activate(true);
-                }
-            }
-            OpenRouteDecision::OpenNewWindow => {
-                Self::spawn_window_with_action(
-                    Some(source_id),
-                    WindowLaunchAction::UserUrl { url, resolver },
-                    cx,
-                );
-            }
-            OpenRouteDecision::ActivateOnly => {
-                Self::activate_or_reopen(cx);
-            }
-            OpenRouteDecision::AttachSubtitles(_) | OpenRouteDecision::ReviewPluginPackage(_) => {}
-        }
     }
 
     /// Updates MRU ordering when a window becomes active (and refreshes macOS Now Playing).

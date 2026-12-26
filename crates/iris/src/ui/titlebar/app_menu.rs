@@ -4,14 +4,9 @@ use gpui::{
     AnyElement, App, Context, ElementId, Entity, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, px,
 };
-use iris_app::WorkbenchExitReason;
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
-use super::super::actions::{
-    NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
-    TogglePrivacyMode,
-};
 use super::super::kit::list_row::with_kb_focus_ring;
 use super::super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
 use super::super::kit::stable_element_id;
@@ -25,20 +20,9 @@ use crate::theme::ThemeTokens;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AppMenuAction {
-    NewWindow,
-    OpenFile,
-    OpenFolder,
-    OpenUrl,
-    ManagePlugins,
-    RelaunchNormal,
+    Dispatch(&'static str),
+    SettingsTab(SettingsTab),
     SelectWorkbench { plugin_id: String, name: String },
-    ExitWorkbench,
-    Palette,
-    PrivacyMode,
-    Shortcuts,
-    ResetAppearance,
-    Settings,
-    Quit,
 }
 
 struct AppMenuRowSpec {
@@ -49,18 +33,33 @@ struct AppMenuRowSpec {
     active_accent: bool,
 }
 
+const LEADING_MENU_ITEMS: &[Option<AppMenuAction>] = &[
+    Some(AppMenuAction::Dispatch("new_window")),
+    None,
+    Some(AppMenuAction::Dispatch("open_file")),
+    Some(AppMenuAction::Dispatch("open_folder")),
+    Some(AppMenuAction::Dispatch("open_url")),
+];
+
+const TRAILING_MENU_ITEMS: &[Option<AppMenuAction>] = &[
+    None,
+    Some(AppMenuAction::Dispatch("open_palette")),
+    Some(AppMenuAction::Dispatch("toggle_privacy_mode")),
+    Some(AppMenuAction::SettingsTab(SettingsTab::Shortcuts)),
+    Some(AppMenuAction::Dispatch("reset_appearance")),
+    None,
+    Some(AppMenuAction::Dispatch("open_settings")),
+    Some(AppMenuAction::Dispatch("quit")),
+];
+
 fn app_menu_layout(m: &WindowShell) -> Vec<Option<AppMenuAction>> {
-    let mut items = vec![
-        Some(AppMenuAction::NewWindow),
-        None,
-        Some(AppMenuAction::OpenFile),
-        Some(AppMenuAction::OpenFolder),
-        Some(AppMenuAction::OpenUrl),
-    ];
+    let mut items = LEADING_MENU_ITEMS.to_vec();
     if m.app.is_safe_mode() {
-        items.push(None);
-        items.push(Some(AppMenuAction::ManagePlugins));
-        items.push(Some(AppMenuAction::RelaunchNormal));
+        items.extend([
+            None,
+            Some(AppMenuAction::SettingsTab(SettingsTab::Plugins)),
+            Some(AppMenuAction::Dispatch("relaunch_normal_mode")),
+        ]);
     } else {
         let workbenches = m.app.workbenches();
         let active_workbench = m.app.active_custom_workbench().is_some();
@@ -73,44 +72,20 @@ fn app_menu_layout(m: &WindowShell) -> Vec<Option<AppMenuAction>> {
                 }));
             }
             if active_workbench {
-                items.push(Some(AppMenuAction::ExitWorkbench));
+                items.push(Some(AppMenuAction::Dispatch("exit_custom_workbench")));
             }
         }
     }
-    items.extend([
-        None,
-        Some(AppMenuAction::Palette),
-        Some(AppMenuAction::PrivacyMode),
-        Some(AppMenuAction::Shortcuts),
-        Some(AppMenuAction::ResetAppearance),
-        None,
-        Some(AppMenuAction::Settings),
-        Some(AppMenuAction::Quit),
-    ]);
+    items.extend_from_slice(TRAILING_MENU_ITEMS);
     items
 }
 
 /// Stable identity for a menu action across dynamic layout rebuilds.
-///
-/// Workbench entries can be inserted or removed while the menu is open as
-/// plugins finish loading. Keeping the selected action by row index would then
-/// move the keyboard selection onto a different command.
 fn app_menu_action_id(action: &AppMenuAction) -> String {
     match action {
-        AppMenuAction::NewWindow => "new-window".into(),
-        AppMenuAction::OpenFile => "open-file".into(),
-        AppMenuAction::OpenFolder => "open-folder".into(),
-        AppMenuAction::OpenUrl => "open-url".into(),
-        AppMenuAction::ManagePlugins => "manage-plugins".into(),
-        AppMenuAction::RelaunchNormal => "relaunch-normal".into(),
+        AppMenuAction::Dispatch(id) => (*id).to_owned(),
+        AppMenuAction::SettingsTab(tab) => format!("settings:{tab:?}"),
         AppMenuAction::SelectWorkbench { plugin_id, .. } => format!("workbench:{plugin_id}"),
-        AppMenuAction::ExitWorkbench => "exit-workbench".into(),
-        AppMenuAction::Palette => "palette".into(),
-        AppMenuAction::PrivacyMode => "privacy-mode".into(),
-        AppMenuAction::Shortcuts => "shortcuts".into(),
-        AppMenuAction::ResetAppearance => "reset-appearance".into(),
-        AppMenuAction::Settings => "settings".into(),
-        AppMenuAction::Quit => "quit".into(),
     }
 }
 
@@ -165,59 +140,18 @@ impl WindowShell {
     ) {
         self.overlays.close_app_menu();
         self.reconcile_dock_hover(window, cx);
+        self.wake_cursor(cx);
+        self.notify_ui(cx);
         match action {
-            AppMenuAction::NewWindow => {
-                self.new_window(&NewWindow, window, cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
+            AppMenuAction::Dispatch(id) => {
+                self.dispatch_action_id(id, window, cx);
             }
-            AppMenuAction::OpenFile => {
-                self.open_file(&OpenFile, window, cx);
-                self.wake_cursor(cx);
+            AppMenuAction::SettingsTab(tab) => {
+                self.open_settings_tab(Some(tab), Some(window), cx);
                 self.notify_ui(cx);
-            }
-            AppMenuAction::OpenFolder => {
-                self.open_folder(&OpenFolder, window, cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            AppMenuAction::OpenUrl => {
-                self.open_stream_url_action(&OpenStreamUrl, window, cx);
-                self.notify_ui(cx);
-            }
-            AppMenuAction::ManagePlugins => {
-                self.open_settings_tab(Some(SettingsTab::Plugins), Some(window), cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            AppMenuAction::RelaunchNormal => {
-                self.relaunch_normal_action(cx);
             }
             AppMenuAction::SelectWorkbench { plugin_id, .. } => {
                 self.open_custom_workbench_from_ui(&plugin_id, window, cx);
-            }
-            AppMenuAction::ExitWorkbench => {
-                self.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, window, cx);
-            }
-            AppMenuAction::Palette => {
-                self.open_command_palette(&OpenCommandPalette, window, cx);
-            }
-            AppMenuAction::PrivacyMode => {
-                self.toggle_privacy_mode(&TogglePrivacyMode, window, cx);
-            }
-            AppMenuAction::Shortcuts => {
-                self.open_settings_tab(Some(SettingsTab::Shortcuts), Some(window), cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            AppMenuAction::ResetAppearance => {
-                self.reset_appearance(window, cx);
-            }
-            AppMenuAction::Settings => {
-                self.open_settings(&OpenSettings, window, cx);
-            }
-            AppMenuAction::Quit => {
-                crate::ui::WindowManager::request_quit(cx);
             }
         }
         self.reconcile_input_focus(window, cx);
@@ -271,49 +205,119 @@ fn app_menu_row_spec(
     active_wb_plugin: Option<&str>,
     loc: UiLocale,
 ) -> AppMenuRowSpec {
+    let row = |id: &'static str, glyph, label: &'static str, hint: Option<&str>, active_accent| {
+        AppMenuRowSpec {
+            id: id.into(),
+            glyph,
+            label: label.into(),
+            shortcut: hint.and_then(|h| m.key_hint(h)),
+            active_accent,
+        }
+    };
     match action {
-        AppMenuAction::NewWindow => AppMenuRowSpec {
-            id: "app-menu-new-window".into(),
-            glyph: Icon::Plus,
-            label: action_title(loc, "new_window").into(),
-            shortcut: m.key_hint("new_window"),
-            active_accent: false,
-        },
-        AppMenuAction::OpenFile => AppMenuRowSpec {
-            id: "app-menu-open-file".into(),
-            glyph: Icon::FolderOpen,
-            label: action_title(loc, "open_file").into(),
-            shortcut: m.key_hint("open_file"),
-            active_accent: false,
-        },
-        AppMenuAction::OpenFolder => AppMenuRowSpec {
-            id: "app-menu-open-folder".into(),
-            glyph: Icon::Folder,
-            label: action_title(loc, "open_folder").into(),
-            shortcut: m.key_hint("open_folder"),
-            active_accent: false,
-        },
-        AppMenuAction::OpenUrl => AppMenuRowSpec {
-            id: "app-menu-open-url".into(),
-            glyph: Icon::Globe,
-            label: chrome::open_stream_label(loc).into(),
-            shortcut: m.key_hint("open_url"),
-            active_accent: false,
-        },
-        AppMenuAction::ManagePlugins => AppMenuRowSpec {
-            id: "app-menu-manage-plugins".into(),
-            glyph: Icon::Puzzle,
-            label: s_ws::safe_mode_manage_plugins_btn(loc).into(),
-            shortcut: None,
-            active_accent: false,
-        },
-        AppMenuAction::RelaunchNormal => AppMenuRowSpec {
-            id: "app-menu-relaunch-normal".into(),
-            glyph: Icon::Refresh,
-            label: s_ws::safe_mode_relaunch_normal_btn(loc).into(),
-            shortcut: None,
-            active_accent: true,
-        },
+        AppMenuAction::Dispatch("toggle_privacy_mode") => {
+            let on = m.settings().privacy_mode;
+            row(
+                "app-menu-privacy-mode",
+                if on { Icon::Check } else { Icon::Info },
+                if on {
+                    loc.pick("隐私模式（已开启）", "Privacy Mode (On)")
+                } else {
+                    loc.pick("隐私模式", "Privacy Mode")
+                },
+                Some("toggle_privacy_mode"),
+                on,
+            )
+        }
+        AppMenuAction::Dispatch(id) => {
+            let (elem_id, glyph, label, show_hint, accent) = match *id {
+                "new_window" => (
+                    "app-menu-new-window",
+                    Icon::Plus,
+                    action_title(loc, id),
+                    true,
+                    false,
+                ),
+                "open_file" => (
+                    "app-menu-open-file",
+                    Icon::FolderOpen,
+                    action_title(loc, id),
+                    true,
+                    false,
+                ),
+                "open_folder" => (
+                    "app-menu-open-folder",
+                    Icon::Folder,
+                    action_title(loc, id),
+                    true,
+                    false,
+                ),
+                "open_url" => (
+                    "app-menu-open-url",
+                    Icon::Globe,
+                    chrome::open_stream_label(loc),
+                    true,
+                    false,
+                ),
+                "relaunch_normal_mode" => (
+                    "app-menu-relaunch-normal",
+                    Icon::Refresh,
+                    s_ws::safe_mode_relaunch_normal_btn(loc),
+                    false,
+                    true,
+                ),
+                "exit_custom_workbench" => (
+                    "app-menu-exit-workbench",
+                    Icon::Close,
+                    loc.pick("退出工作台", "Exit Workbench"),
+                    false,
+                    true,
+                ),
+                "open_palette" => (
+                    "app-menu-palette",
+                    Icon::Command,
+                    action_title(loc, id),
+                    true,
+                    false,
+                ),
+                "reset_appearance" => (
+                    "app-menu-reset-appearance",
+                    Icon::Refresh,
+                    chrome::reset_appearance_label(loc),
+                    true,
+                    false,
+                ),
+                "open_settings" => (
+                    "app-menu-settings",
+                    Icon::Settings,
+                    action_title(loc, id),
+                    true,
+                    false,
+                ),
+                _ => (
+                    "app-menu-quit",
+                    Icon::Close,
+                    action_title(loc, "quit"),
+                    true,
+                    false,
+                ),
+            };
+            row(elem_id, glyph, label, show_hint.then_some(*id), accent)
+        }
+        AppMenuAction::SettingsTab(SettingsTab::Plugins) => row(
+            "app-menu-manage-plugins",
+            Icon::Puzzle,
+            s_ws::safe_mode_manage_plugins_btn(loc),
+            None,
+            false,
+        ),
+        AppMenuAction::SettingsTab(_) => row(
+            "app-menu-shortcuts",
+            Icon::Sliders,
+            loc.pick("快捷键设置…", "Keyboard Shortcuts…"),
+            None,
+            false,
+        ),
         AppMenuAction::SelectWorkbench { plugin_id, name } => {
             let is_active = active_wb_plugin == Some(plugin_id.as_str());
             let label = match loc {
@@ -328,63 +332,6 @@ fn app_menu_row_spec(
                 active_accent: is_active,
             }
         }
-        AppMenuAction::ExitWorkbench => AppMenuRowSpec {
-            id: "app-menu-exit-workbench".into(),
-            glyph: Icon::Close,
-            label: loc.pick("退出工作台", "Exit Workbench").into(),
-            shortcut: None,
-            active_accent: true,
-        },
-        AppMenuAction::Palette => AppMenuRowSpec {
-            id: "app-menu-palette".into(),
-            glyph: Icon::Command,
-            label: action_title(loc, "open_palette").into(),
-            shortcut: m.key_hint("open_palette"),
-            active_accent: false,
-        },
-        AppMenuAction::PrivacyMode => {
-            let on = m.settings().privacy_mode;
-            AppMenuRowSpec {
-                id: "app-menu-privacy-mode".into(),
-                glyph: if on { Icon::Check } else { Icon::Info },
-                label: if on {
-                    loc.pick("隐私模式（已开启）", "Privacy Mode (On)")
-                } else {
-                    loc.pick("隐私模式", "Privacy Mode")
-                }
-                .into(),
-                shortcut: m.key_hint("toggle_privacy_mode"),
-                active_accent: on,
-            }
-        }
-        AppMenuAction::Shortcuts => AppMenuRowSpec {
-            id: "app-menu-shortcuts".into(),
-            glyph: Icon::Sliders,
-            label: loc.pick("快捷键设置…", "Keyboard Shortcuts…").into(),
-            shortcut: None,
-            active_accent: false,
-        },
-        AppMenuAction::ResetAppearance => AppMenuRowSpec {
-            id: "app-menu-reset-appearance".into(),
-            glyph: Icon::Refresh,
-            label: chrome::reset_appearance_label(loc).into(),
-            shortcut: m.key_hint("reset_appearance"),
-            active_accent: false,
-        },
-        AppMenuAction::Settings => AppMenuRowSpec {
-            id: "app-menu-settings".into(),
-            glyph: Icon::Settings,
-            label: action_title(loc, "open_settings").into(),
-            shortcut: m.key_hint("open_settings"),
-            active_accent: false,
-        },
-        AppMenuAction::Quit => AppMenuRowSpec {
-            id: "app-menu-quit".into(),
-            glyph: Icon::Close,
-            label: action_title(loc, "quit").into(),
-            shortcut: m.key_hint("quit"),
-            active_accent: false,
-        },
     }
 }
 
@@ -455,7 +402,29 @@ pub(in crate::ui) fn render_app_menu(
 
 #[cfg(test)]
 mod tests {
-    use super::{AppMenuAction, AppMenuState, app_menu_action_id, app_menu_selected_index};
+    use std::collections::BTreeSet;
+
+    use super::{
+        AppMenuAction, AppMenuState, LEADING_MENU_ITEMS, TRAILING_MENU_ITEMS, app_menu_action_id,
+        app_menu_selected_index,
+    };
+
+    #[test]
+    fn app_menu_static_slices_carry_distinct_non_empty_action_ids() {
+        let mut seen = BTreeSet::new();
+        for action in LEADING_MENU_ITEMS
+            .iter()
+            .chain(TRAILING_MENU_ITEMS)
+            .flatten()
+        {
+            let id = app_menu_action_id(action);
+            assert!(!id.is_empty());
+            assert!(
+                seen.insert(id.clone()),
+                "duplicate app menu action id: {id}"
+            );
+        }
+    }
 
     #[test]
     fn app_menu_selection_tracks_action_when_workbench_rows_shift() {
@@ -467,18 +436,22 @@ mod tests {
             index: Some(2),
             action_id: Some(app_menu_action_id(&selected)),
         };
-        let before = vec![Some(AppMenuAction::NewWindow), None, Some(selected.clone())];
+        let before = vec![
+            Some(AppMenuAction::Dispatch("new_window")),
+            None,
+            Some(selected.clone()),
+        ];
         assert_eq!(app_menu_selected_index(&before, &menu), Some(2));
 
         let after_insert = vec![
-            Some(AppMenuAction::NewWindow),
-            Some(AppMenuAction::OpenFile),
+            Some(AppMenuAction::Dispatch("new_window")),
+            Some(AppMenuAction::Dispatch("open_file")),
             None,
             Some(selected.clone()),
         ];
         assert_eq!(app_menu_selected_index(&after_insert, &menu), Some(3));
 
-        let after_remove = vec![Some(AppMenuAction::NewWindow), None];
+        let after_remove = vec![Some(AppMenuAction::Dispatch("new_window")), None];
         assert_eq!(app_menu_selected_index(&after_remove, &menu), None);
     }
 }

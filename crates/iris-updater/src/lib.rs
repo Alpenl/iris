@@ -50,11 +50,14 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))
 }
 
-/// Creates a new regular file and refuses an existing destination. `create`
-/// would follow a symlink planted between preflight and extraction.
-pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> {
+fn open_write_regular_nofollow(path: &Path, create_new: bool) -> io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true);
+    if create_new {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -77,32 +80,17 @@ pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> 
     Ok(file)
 }
 
+/// Creates a new regular file and refuses an existing destination. `create`
+/// would follow a symlink planted between preflight and extraction.
+pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    open_write_regular_nofollow(path, true)
+}
+
 /// Opens a regular file for truncating writes without following a final
 /// symlink or reparse point. Used for the helper log, which is intentionally
 /// replaced on each handoff.
 pub(crate) fn create_truncated_regular_file(path: &Path) -> io::Result<std::fs::File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    Ok(file)
+    open_write_regular_nofollow(path, false)
 }
 
 /// Returns `true` when `name` refers to a protected Inno Setup uninstaller file that must

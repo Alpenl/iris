@@ -348,13 +348,7 @@ impl Worker {
                     keep_data,
                     record: Some(record.clone()),
                 });
-                self.shared
-                    .assets
-                    .invalidate_installation(&record.installation_id);
-                self.shared
-                    .subtitle_transfers
-                    .revoke_installation(&record.installation_id);
-                self.fail_plugin_requests(&plugin, &record.installation_id, ErrorCode::Cancelled);
+                self.revoke_installation_resources(&plugin, &record.installation_id, true);
                 self.dirty = true;
             }
             Command::Reload { disabled } => {
@@ -379,8 +373,7 @@ impl Worker {
                     }
                 }
                 for (id, inst_id) in stopped_targets {
-                    self.shared.subtitle_transfers.revoke_installation(&inst_id);
-                    self.fail_plugin_requests(&id, &inst_id, ErrorCode::Cancelled);
+                    self.revoke_installation_resources(&id, &inst_id, false);
                 }
                 self.scan_state.request_rescan();
                 self.dirty = true;
@@ -509,8 +502,7 @@ impl Worker {
             self.shared.assets.allow_version(&inst_id, digest);
         }
         if let Some((plugin_id, inst_id)) = disabled_target {
-            self.shared.subtitle_transfers.revoke_installation(&inst_id);
-            self.fail_plugin_requests(&plugin_id, &inst_id, ErrorCode::Cancelled);
+            self.revoke_installation_resources(&plugin_id, &inst_id, false);
         }
         true
     }

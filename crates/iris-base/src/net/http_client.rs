@@ -14,8 +14,9 @@ pub use connection::proxy;
 use connection::remaining_timeout;
 pub use connection::{
     ConnectionPolicy, HttpCancel, HttpClientError, HttpProxyMode, NetworkScope, SocketRegistration,
-    Transport, connect_http_transport, connect_transport, http_request_target,
-    validate_parsed_stream_url, validate_stream_url,
+    Transport, connect_http_transport, connect_transport, contains_forbidden_url_char,
+    has_malformed_percent_escape, http_request_target, validate_parsed_stream_url,
+    validate_stream_url,
 };
 use std::time::{Duration, Instant};
 

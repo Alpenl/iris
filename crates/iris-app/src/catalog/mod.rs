@@ -544,10 +544,6 @@ impl CatalogController {
         self.jobs.local_refresh.generation()
     }
 
-    pub fn favorite_scan_generation(&self) -> u64 {
-        self.jobs.favorite_scan.generation()
-    }
-
     pub fn is_favorite_scan_in_flight(&self) -> bool {
         self.jobs.favorite_scan.is_active()
     }
@@ -618,12 +614,6 @@ impl CatalogController {
 
     pub fn remote_work_slot(&self) -> &Arc<futures::lock::Mutex<()>> {
         &self.jobs.remote_work_slot
-    }
-
-    /// Splits mutable borrows of [`Store`] and [`ActiveSource`] for [`crate::PluginContext`],
-    /// caller-paired with [`Self::reconcile_plugin_store_edits`] afterwards.
-    pub fn plugin_context_parts_mut(&mut self) -> (&mut Store, &mut ActiveSource) {
-        (&mut self.store, &mut self.active_source)
     }
 
     /// Executes `op` against [`PluginController`] with borrowed `store` and `active_source`,

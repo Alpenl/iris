@@ -347,15 +347,6 @@ impl<S> AppModel<S> {
         self.refresh_custom_workbench_locale();
     }
 
-    pub fn set_updater_controller(&mut self, mut updater: UpdaterController) {
-        updater.set_locale(self.active_locale);
-        self.updater = updater;
-    }
-
-    pub fn take_updater_receiver(&mut self) -> Option<UnboundedReceiver<UpdaterEvent>> {
-        self.updater.take_receiver()
-    }
-
     pub fn updater_state(&self) -> &UpdaterState {
         self.updater.state()
     }
@@ -363,10 +354,6 @@ impl<S> AppModel<S> {
     pub fn check_for_updates(&mut self, manual: bool, now: Instant) -> bool {
         let mode = self.workbench.settings.auto_update;
         self.updater.check_for_updates(manual, mode, now)
-    }
-
-    pub fn download_available_update(&mut self) -> bool {
-        self.updater.download_available()
     }
 
     pub fn on_updater_event(&mut self, event: UpdaterEvent) -> UpdaterTransition {
@@ -465,8 +452,16 @@ impl<S> AppModel<S> {
         &self.catalog
     }
 
+    pub fn catalog_mut(&mut self) -> &mut CatalogController {
+        &mut self.catalog
+    }
+
     pub fn plugins(&self) -> &PluginController {
         &self.plugins
+    }
+
+    pub fn plugins_mut(&mut self) -> &mut PluginController {
+        &mut self.plugins
     }
 
     pub fn workbench(&self) -> &WorkbenchController {

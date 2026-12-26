@@ -91,7 +91,7 @@ fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture(
     app.playback
         .remember_failed_photo(MediaUri::Local(b.clone()));
 
-    assert_eq!(app.photo_selection_path(), Some(b.as_path()));
+    assert_eq!(app.photo_selection_uri(), Some(MediaUri::from(b.as_path())));
     assert_eq!(app.selected_photo_index(), Some(1));
     assert_eq!(app.playback.view().current(), Some(a.as_path()));
     assert_eq!(
@@ -115,7 +115,7 @@ fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture(
     assert_eq!(app.selected_photo_index(), Some(1));
     app.playback.commit_media_open_generation();
     assert!(app.playback.failed_photo().is_none());
-    assert_eq!(app.photo_selection_path(), Some(a.as_path()));
+    assert_eq!(app.photo_selection_uri(), Some(MediaUri::from(a.as_path())));
     assert!(app.can_access_photo_annotations());
 }
 

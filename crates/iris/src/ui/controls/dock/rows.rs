@@ -9,8 +9,8 @@ use iris_core::player::{TrackKind, format_time};
 
 use super::super::super::WindowShell;
 use super::super::super::actions::{
-    ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, RotateCw, ToggleFilmstrip,
-    ToggleHFlip, ToggleImageSize, TogglePause, ToggleSlideshow, ZoomIn, ZoomOut,
+    ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, ToggleFilmstrip, TogglePause,
+    ToggleSlideshow,
 };
 use super::super::super::kit::{Button, hstack, icon_on_ghost, text_button, tip};
 use super::super::super::plugin_ui::render_plugin_status_slot;
@@ -421,7 +421,7 @@ fn build_photo_tokens(
             if this.playback_view().kind() == Some(Kind::Photo)
                 && !this.photo_zoom_edges(f64::from(w.scale_factor())).0
             {
-                this.zoom_out(&ZoomOut, w, cx);
+                this.zoom_by_key(-0.25, w, cx);
             }
         }));
     let zoom_in_btn = Button::icon(("zoom-in", usize::from(at_max_zoom)), Icon::Plus, t)
@@ -434,7 +434,7 @@ fn build_photo_tokens(
             if this.playback_view().kind() == Some(Kind::Photo)
                 && !this.photo_zoom_edges(f64::from(w.scale_factor())).1
             {
-                this.zoom_in(&ZoomIn, w, cx);
+                this.zoom_by_key(0.25, w, cx);
             }
         }));
     let zoom_pct_min_w = (f32::from(t.text_sm) * 3.8 + 4.).ceil().max(44.);
@@ -506,7 +506,7 @@ fn build_photo_tokens(
                     "toggle_image_size",
                 ))
                 .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_image_size(&ToggleImageSize, w, cx);
+                    this.toggle_image_size_at(None, w, cx);
                 })),
         ));
     }
@@ -515,8 +515,8 @@ fn build_photo_tokens(
         toks.push(DockToken::Item(
             Button::icon("rotate", Icon::Rotate, t)
                 .tooltip(m.act_tip(loc.pick("顺时针旋转 90°", "Rotate 90° CW"), "rotate_cw"))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.rotate_cw(&RotateCw, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.rotate_media(true, cx);
                 })),
         ));
     }
@@ -530,8 +530,8 @@ fn build_photo_tokens(
                     loc.pick("水平镜像翻转", "Flip Horizontally"),
                     "toggle_hflip",
                 ))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_hflip(&ToggleHFlip, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.flip_display_axis(true, cx);
                 })),
         ));
     }

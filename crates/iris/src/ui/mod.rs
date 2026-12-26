@@ -109,6 +109,64 @@ use views::model_listener;
 use crate::platform::{self, MediaKey, MediaKeyBridge, SleepPreventer};
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
+pub(in crate::ui) struct MediaUriDisplay {
+    pub(in crate::ui) glyph: crate::assets::Icon,
+    pub(in crate::ui) kind: Option<Kind>,
+    pub(in crate::ui) badge: Option<gpui::SharedString>,
+    pub(in crate::ui) setup: Option<&'static str>,
+    pub(in crate::ui) remote: bool,
+}
+
+pub(in crate::ui) fn archive_extension_badge(path: &Path) -> &'static str {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+    {
+        "CBZ"
+    } else {
+        "ZIP"
+    }
+}
+
+fn media_kind_icon(kind: Option<Kind>) -> crate::assets::Icon {
+    use crate::assets::Icon;
+    match kind {
+        Some(Kind::Video) => Icon::Video,
+        Some(Kind::Photo) => Icon::Photo,
+        Some(Kind::Audio) => Icon::Music,
+        None => Icon::Folder,
+    }
+}
+
+pub(in crate::ui) fn register_scoped_font_slots<'a, B: AsRef<[u8]>>(
+    cx: &mut App,
+    plugin_id: &str,
+    content_digest: [u8; 32],
+    generation: u64,
+    slots: impl IntoIterator<Item = (&'a str, B)>,
+) -> (Option<gpui::SharedString>, Option<gpui::SharedString>) {
+    let mut scoped_ui = None;
+    let mut scoped_mono = None;
+    for (slot, bytes) in slots {
+        if let Some(family) = crate::theme::register_scoped_font(
+            cx,
+            plugin_id,
+            content_digest,
+            generation,
+            slot,
+            bytes.as_ref(),
+        ) {
+            match slot {
+                "ui" => scoped_ui = Some(family),
+                "mono" => scoped_mono = Some(family),
+                _ => {}
+            }
+        }
+    }
+    (scoped_ui, scoped_mono)
+}
+
 impl LiveImageSet for plugin_ui::InlineSvgCache {
     fn live_image_revision(&self) -> u64 {
         self.image_revision()
@@ -1263,6 +1321,60 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn classify_media_uri(
+        &self,
+        uri: &MediaUri,
+        http_badge: &'static str,
+    ) -> MediaUriDisplay {
+        use crate::assets::Icon;
+        match uri {
+            MediaUri::Local(p) => {
+                let kind = library::kind_of(p);
+                MediaUriDisplay {
+                    glyph: media_kind_icon(kind),
+                    kind,
+                    badge: None,
+                    setup: None,
+                    remote: false,
+                }
+            }
+            MediaUri::Archive { archive, entry } => {
+                let kind = library::kind_of(Path::new(entry));
+                MediaUriDisplay {
+                    glyph: media_kind_icon(kind),
+                    kind,
+                    badge: Some(archive_extension_badge(archive).into()),
+                    setup: None,
+                    remote: false,
+                }
+            }
+            MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                ..
+            } => {
+                let setup = self.plugins().source_setup_action(plugin_id);
+                let badge = setup
+                    .map(gpui::SharedString::from)
+                    .unwrap_or_else(|| self.plugin_source_badge(plugin_id, source_id));
+                MediaUriDisplay {
+                    glyph: self.plugin_source_icon(plugin_id, source_id),
+                    kind: Some(Kind::Video),
+                    badge: Some(badge),
+                    setup,
+                    remote: true,
+                }
+            }
+            MediaUri::HttpUrl(_) => MediaUriDisplay {
+                glyph: Icon::Link,
+                kind: Some(Kind::Video),
+                badge: (!http_badge.is_empty()).then(|| http_badge.into()),
+                setup: None,
+                remote: true,
+            },
+        }
+    }
+
     /// Returns this window's resolved UI and monospace font families (including any
     /// per-window isolated scoped plugin theme font, never leaking to sibling windows).
     pub(in crate::ui) fn window_theme_fonts(&self) -> ThemeFonts {
@@ -1296,24 +1408,13 @@ impl WindowShell {
         else {
             return;
         };
-        let mut scoped_ui = None;
-        let mut scoped_mono = None;
-        for (slot, bytes) in &font_assets {
-            if let Some(family) = crate::theme::register_scoped_font(
-                cx,
-                &plugin_id,
-                content_digest,
-                instance_id,
-                slot,
-                bytes,
-            ) {
-                match slot.as_str() {
-                    "ui" => scoped_ui = Some(family),
-                    "mono" => scoped_mono = Some(family),
-                    _ => {}
-                }
-            }
-        }
+        let (scoped_ui, scoped_mono) = register_scoped_font_slots(
+            cx,
+            &plugin_id,
+            content_digest,
+            instance_id,
+            font_assets.iter().map(|(s, b)| (s.as_str(), b)),
+        );
         if scoped_ui.is_some() || scoped_mono.is_some() {
             let user_ui = self.settings().ui_font.clone();
             let user_mono = self.settings().mono_font.clone();
@@ -1930,6 +2031,23 @@ impl WindowShell {
         }
     }
 
+    fn with_video_preview_service<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&iris_core::player::VideoPreviewService) -> T,
+    ) -> Option<T> {
+        let (svc, wake_rx) = self.video_preview.ensure_service()?;
+        let out = f(svc);
+        self.install_preview_wake_task(wake_rx, cx);
+        Some(out)
+    }
+
+    fn decoded_frame_to_render_image(
+        frame: Option<Arc<iris_core::player::PreviewFrame>>,
+    ) -> Option<Arc<RenderImage>> {
+        frame.and_then(state::preview_frame_to_render_image)
+    }
+
     pub(in crate::ui) fn cached_timeline_preview(
         &self,
         path: &Path,
@@ -1971,18 +2089,16 @@ impl WindowShell {
         {
             return;
         }
-        let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+        let Some(immediate) =
+            self.with_video_preview_service(cx, |svc| svc.request_hover(path, bucket))
+        else {
             return;
         };
-        let immediate = svc.request_hover(path, bucket);
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.timeline_activity.previews += 1;
         }
-        self.install_preview_wake_task(wake_rx, cx);
-        if let Some(frame) = immediate
-            && let Some(img) = state::preview_frame_to_render_image(frame)
-        {
+        if let Some(img) = Self::decoded_frame_to_render_image(immediate) {
             self.video_preview.insert_hover_image(bucket, img);
             self.notify_ui(cx);
         }
@@ -2019,14 +2135,12 @@ impl WindowShell {
                 {
                     return;
                 }
-                let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+                let Some(immediate) = self
+                    .with_video_preview_service(cx, |svc| svc.request_first_frame(path.clone()))
+                else {
                     return;
                 };
-                let immediate = svc.request_first_frame(path.clone());
-                self.install_preview_wake_task(wake_rx, cx);
-                if let Some(frame) = immediate
-                    && let Some(img) = state::preview_frame_to_render_image(frame)
-                {
+                if let Some(img) = Self::decoded_frame_to_render_image(immediate) {
                     self.video_preview
                         .insert_first_frame_image(path.clone(), img);
                     self.notify_ui(cx);
@@ -2082,21 +2196,22 @@ impl WindowShell {
         if paths.is_empty() {
             return;
         }
-        let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+        let Some(ready_now) = self.with_video_preview_service(cx, |svc| {
+            let mut ready = Vec::new();
+            for path in paths {
+                if let Some(frame) = svc.cached_thumbnail(&path) {
+                    ready.push((path, frame));
+                } else {
+                    svc.request_thumbnail(path);
+                }
+            }
+            ready
+        }) else {
             return;
         };
-        let mut ready_now = Vec::new();
-        for path in paths {
-            if let Some(frame) = svc.cached_thumbnail(&path) {
-                ready_now.push((path, frame));
-            } else {
-                svc.request_thumbnail(path);
-            }
-        }
-        self.install_preview_wake_task(wake_rx, cx);
         let mut updated = false;
         for (path, frame) in ready_now {
-            if let Some(img) = state::preview_frame_to_render_image(frame) {
+            if let Some(img) = Self::decoded_frame_to_render_image(Some(frame)) {
                 self.video_preview.insert_thumb_image(path, img);
                 updated = true;
             }

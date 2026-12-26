@@ -339,8 +339,8 @@ fn frame_shares_arc_cue_and_shared_str_zero_copy_and_detects_opaque_text_tracks(
     assert_eq!(f2.cues.len(), 256);
     for (c1, c2) in f1.cues.iter().zip(&f2.cues) {
         assert!(Arc::ptr_eq(&c1.cue, &c2.cue));
-        assert_eq!(c1.owner.as_str().as_ptr(), c2.owner.as_str().as_ptr());
-        assert_eq!(c1.track.as_str().as_ptr(), c2.track.as_str().as_ptr());
+        assert_eq!(c1.owner.as_ptr(), c2.owner.as_ptr());
+        assert_eq!(c1.track.as_ptr(), c2.track.as_ptr());
     }
     // Dense 256-cue `bg: None` scrolling danmaku must NOT be flagged as an opaque cover!
     assert!(!bank.owner_has_opaque_cover(

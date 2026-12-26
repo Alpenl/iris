@@ -82,11 +82,6 @@ impl PluginRegistry {
             _ => UiLocale::En,
         }
     }
-
-    /// Validates and parses a read-only community registry JSON document with errors localized for `locale`.
-    pub fn parse_json_for(bytes: &[u8], locale: UiLocale) -> Result<Self, String> {
-        parse_registry_json_for(bytes, locale)
-    }
 }
 
 pub(crate) fn error_locale() -> UiLocale {

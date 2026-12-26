@@ -15,7 +15,7 @@ use iris_core::player::format_time;
 use iris_core::store::{AnnotationEdit, TimeMarker};
 
 use super::super::WindowShell;
-use super::super::actions::{AddTimeMarker, NextTimeMarker, PrevTimeMarker};
+use super::super::actions::AddTimeMarker;
 use super::super::kit::ellipsis_text;
 use super::super::timeline_curve::{CURVE_MAX_H, CurveSprites};
 use super::super::views::model_listener;
@@ -247,61 +247,12 @@ impl WindowShell {
                 color: None,
             },
         };
-        let iris_app::PendingHostAnnotation {
-            job_id,
-            target,
-            uri,
-            edit,
-            cancel,
-            host_job,
-        } = match self.app.begin_host_annotation(Some(edit)) {
-            Ok(Some(args)) => args,
-            Ok(None) => return,
-            Err(outcome) => {
-                self.apply_plugin_outcome(outcome, None, cx);
-                return;
-            }
-        };
-        let job = cx
-            .background_executor()
-            .spawn(async move { host_job.run(&target, &uri, edit.as_ref(), &cancel) });
-        cx.spawn(async move |this, cx| {
-            let (result, _lease) = job.await;
-            let ok = result.is_ok();
-            let _ = this.update(cx, |this, cx| {
-                let completed = this.app.finish_host_annotation(job_id, true, result);
-                this.apply_plugin_outcome(completed.outcome, None, cx);
-                if ok {
-                    let prefix = this.ui_locale().pick("已添加标记", "Marker Added");
-                    this.show_osd(format!("{prefix} · {label}"), cx);
-                }
-                if completed.refresh {
-                    this.refresh_annotations(cx);
-                }
-            });
-        })
-        .detach();
+        let osd = format!("{} · {label}", loc.pick("已添加标记", "Marker Added"));
+        let job = self.app.begin_host_annotation(Some(edit));
+        self.run_host_annotation(job, Some(osd), cx);
     }
 
-    pub(in crate::ui) fn prev_time_marker(
-        &mut self,
-        _: &PrevTimeMarker,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.step_time_marker(false, cx);
-    }
-
-    pub(in crate::ui) fn next_time_marker(
-        &mut self,
-        _: &NextTimeMarker,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.step_time_marker(true, cx);
-    }
-
-    fn step_time_marker(&mut self, next: bool, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn step_time_marker(&mut self, next: bool, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
         }

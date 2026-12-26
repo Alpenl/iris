@@ -1594,32 +1594,39 @@ impl WindowShell {
         self.apply_plugin_outcome(out, None, cx);
     }
 
-    pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
-        let (enabled_ids, out) = self.app.reload_plugins(Instant::now());
+    fn prune_removed_plugin_ui_state(&mut self, enabled_ids: &[String]) {
+        let is_enabled = |pid: &str| enabled_ids.iter().any(|id| id == pid);
         self.clear_plugin_slider_drag();
         self.plugin_ui.inline_svgs.clear_all();
-        self.plugin_ui
-            .retain_plugins(|pid| enabled_ids.iter().any(|id| id == pid));
-        if matches!(&self.catalog_ui.browse_page, BrowsePage::PluginPanel(pid) if !enabled_ids.iter().any(|id| id == pid))
+        self.plugin_ui.retain_plugins(is_enabled);
+        if matches!(&self.catalog_ui.browse_page, BrowsePage::PluginPanel(pid) if !is_enabled(pid))
         {
             self.catalog_ui.browse_page = BrowsePage::Home;
             self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
         }
-        self.apply_plugin_outcome(out, None, cx);
-        self.reconcile_plugin_presets(None, cx);
-        self.reconcile_custom_workbench_ui(None, cx);
-        self.reconcile_plugin_workbench_pending(Some(&enabled_ids));
-        self.text_inputs
-            .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
-        let detail_missing = self
+        self.reconcile_plugin_workbench_pending(Some(enabled_ids));
+        self.text_inputs.retain_enabled_sidebar_fields(is_enabled);
+    }
+
+    fn clear_missing_plugin_detail(&mut self) {
+        if self
             .overlays
             .plugin_detail
             .as_deref()
-            .is_some_and(|id| !self.app.plugins().list().iter().any(|info| info.id == id));
-        if detail_missing {
+            .is_some_and(|id| !self.app.plugins().list().iter().any(|info| info.id == id))
+        {
             self.overlays.plugin_detail = None;
             self.overlays.reset_settings_scroll();
         }
+    }
+
+    pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
+        let (enabled_ids, out) = self.app.reload_plugins(Instant::now());
+        self.apply_plugin_outcome(out, None, cx);
+        self.prune_removed_plugin_ui_state(&enabled_ids);
+        self.reconcile_plugin_presets(None, cx);
+        self.reconcile_custom_workbench_ui(None, cx);
+        self.clear_missing_plugin_detail();
         let wid = self.window_id;
         cx.defer(move |cx| {
             WindowManager::broadcast_plugin_lifecycle(
@@ -1654,18 +1661,7 @@ impl WindowShell {
                 }
             }
             PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
-                self.clear_plugin_slider_drag();
-                self.plugin_ui.inline_svgs.clear_all();
-                self.plugin_ui
-                    .retain_plugins(|pid| enabled_ids.iter().any(|id| id == pid));
-                if matches!(&self.catalog_ui.browse_page, BrowsePage::PluginPanel(pid) if !enabled_ids.iter().any(|id| id == pid))
-                {
-                    self.catalog_ui.browse_page = BrowsePage::Home;
-                    self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
-                }
-                self.reconcile_plugin_workbench_pending(Some(enabled_ids));
-                self.text_inputs
-                    .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
+                self.prune_removed_plugin_ui_state(enabled_ids);
             }
             PluginLifecycleBroadcast::ResetAppearance(cleared_ids) => {
                 for pid in cleared_ids {
@@ -1675,15 +1671,7 @@ impl WindowShell {
                 self.clear_plugin_slider_drag();
             }
         }
-        let detail_missing = self
-            .overlays
-            .plugin_detail
-            .as_deref()
-            .is_some_and(|id| !self.app.plugins().list().iter().any(|info| info.id == id));
-        if detail_missing {
-            self.overlays.plugin_detail = None;
-            self.overlays.reset_settings_scroll();
-        }
+        self.clear_missing_plugin_detail();
         self.reconcile_plugin_presets(Some(window), cx);
         self.reconcile_custom_workbench_ui(Some(window), cx);
         self.sync_theme_tokens(cx);

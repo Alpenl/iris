@@ -237,11 +237,11 @@ impl WindowSession {
             !self
                 .enhance
                 .pending_overlay_revocations
-                .contains(cue.owner.as_str())
+                .contains(cue.owner.as_ref())
                 && self
                     .enhance
                     .bindings
-                    .get(cue.owner.as_str())
+                    .get(cue.owner.as_ref())
                     .is_some_and(|b| b.is_live())
         });
         OverlayStep::Updated {

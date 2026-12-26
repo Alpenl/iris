@@ -211,16 +211,7 @@ pub(crate) fn json_len<T: serde::Serialize + ?Sized>(
     Ok(writer.len)
 }
 
-/// Encodes `bytes` as lowercase hexadecimal in a single allocation.
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(LUT[(b >> 4) as usize] as char);
-        out.push(LUT[(b & 0x0f) as usize] as char);
-    }
-    out
-}
+pub(crate) use iris_base::text::hex_encode;
 
 /// Decodes a strict 64-character lowercase hexadecimal SHA-256 digest.
 pub(crate) fn decode_sha256_hex(value: &str) -> Result<[u8; 32], iris_api::v2::ErrorCode> {

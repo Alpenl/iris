@@ -99,7 +99,7 @@ pub(super) fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStati
     let width = m.active().image.fits_width();
     let mut nodes = vec![ScrollNode::Action {
         label: m.ui_locale().pick("适应窗口", "Fit to Window").into(),
-        action: PopoverAction::FitImage,
+        action: PopoverAction::dismiss("fit_image"),
         row: ValueRow {
             index: 0,
             active: fit,
@@ -135,19 +135,19 @@ pub(super) fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStati
         ),
         (
             loc.pick("照片图库", "Photo Gallery"),
-            PopoverAction::Gallery,
+            PopoverAction::dismiss("photo_gallery"),
             m.gallery_open(),
             m.can_open_gallery(),
         ),
         (
             loc.pick("保持缩放和位置", "Keep Zoom & Pan"),
-            PopoverAction::KeepPhotoView,
+            PopoverAction::dismiss("photo_keep_view"),
             m.photos.keep_view,
             true,
         ),
         (
             loc.pick("并排比较", "Compare Photos"),
-            PopoverAction::ComparePhotos,
+            PopoverAction::dismiss("photo_compare"),
             m.photos.comparing(),
             m.photos.comparing() || m.can_compare_photos(),
         ),

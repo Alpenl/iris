@@ -1051,16 +1051,10 @@ fn preflight_zip_archive(
                 })?;
             // Symlinks inside `Iris.app/...` must stay strictly within `Iris.app` (not merely
             // within `extract_dir` above `Iris.app`) because `Iris.app` is moved out of staging.
-            let scope_rel = match rel.strip_prefix("Iris.app") {
-                Ok(inner) if !inner.as_os_str().is_empty() => Some(inner),
-                Ok(_) => {
-                    return Err(StageError::InvalidArchive(
-                        "top-level Iris.app entry must not be a symlink".into(),
-                    )
-                    .into());
-                }
-                Err(_) => None,
-            };
+            let scope_rel = rel
+                .strip_prefix("Iris.app")
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty());
             let target_rel =
                 validate_relative_symlink_target(scope_rel.unwrap_or(&rel), &link_target)?;
             if let Some(inner) = scope_rel {
@@ -1363,7 +1357,7 @@ fn stage_windows_portable_zip(
     extract_dir: &Path,
     cancel: &CancelToken,
 ) -> Result<String> {
-    extract_zip_pure_rust_cancel(archive_path, extract_dir, cancel)?;
+    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, false, cancel)?;
     let nested_exe = extract_dir.join("Iris").join("iris.exe");
     if fs::symlink_metadata(&nested_exe).is_ok_and(|meta| meta.file_type().is_file()) {
         verify_pe_executable_magic(&nested_exe)?;
@@ -1392,14 +1386,6 @@ fn extract_zip_pure_rust_with_root(
         require_mac_app_root,
         &CancelToken::new(),
     )
-}
-
-fn extract_zip_pure_rust_cancel(
-    archive_path: &Path,
-    extract_dir: &Path,
-    cancel: &CancelToken,
-) -> Result<()> {
-    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, false, cancel)
 }
 
 fn extract_zip_pure_rust_with_root_cancel(
@@ -1538,19 +1524,14 @@ fn load_valid_ready_marker(
             // The marker records the original download. Recheck the files we would actually install.
             verify_cached_macos_bundle(stage_dir, &existing_payload).ok()?;
         }
-        TargetAssetKind::WindowsSetupExe | TargetAssetKind::WindowsDirDelta => {
-            if marker.payload_sha256 != expected_sha {
+        TargetAssetKind::WindowsSetupExe
+        | TargetAssetKind::WindowsDirDelta
+        | TargetAssetKind::WindowsPortableZip => {
+            if expected_kind != TargetAssetKind::WindowsPortableZip
+                && marker.payload_sha256 != expected_sha
+            {
                 return None;
             }
-            verify_cached_windows_payload(
-                expected_kind,
-                stage_dir,
-                &existing_payload,
-                &marker.payload_sha256,
-            )
-            .ok()?;
-        }
-        TargetAssetKind::WindowsPortableZip => {
             verify_cached_windows_payload(
                 expected_kind,
                 stage_dir,
@@ -1875,9 +1856,10 @@ mod tests {
     fn extraction_stops_when_cancelled_after_download() {
         let cancel = CancelToken::new();
         cancel.cancel();
-        let err = super::extract_zip_pure_rust_cancel(
+        let err = super::extract_zip_pure_rust_with_root_cancel(
             Path::new("missing-update.zip"),
             Path::new("missing-update-extract"),
+            false,
             &cancel,
         )
         .expect_err("cancelled extraction must stop before opening the archive");

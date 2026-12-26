@@ -452,7 +452,7 @@ impl CatalogController {
         self.store.clear_recent()
     }
 
-    pub(crate) fn observe_recent_clear(&mut self) {
+    pub fn observe_recent_clear(&mut self) {
         self.store.observe_recent_clear();
     }
 
@@ -534,7 +534,7 @@ impl CatalogController {
 
     /// Called synchronously under records.lock. No disk I/O or view refresh
     /// until the importer releases the lock and broadcasts the store sync.
-    pub(crate) fn retire_imported_edits(&mut self, files: &[PortableProfileFile]) {
+    pub fn retire_imported_edits(&mut self, files: &[PortableProfileFile]) {
         if files.contains(&PortableProfileFile::Records) {
             self.store.retire_replaced_records();
             self.jobs.flush.slot.clear();

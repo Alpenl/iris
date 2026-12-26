@@ -1307,6 +1307,19 @@ impl Worker {
         }
     }
 
+    pub(crate) fn revoke_installation_resources(
+        &self,
+        plugin_id: &str,
+        inst_id: &str,
+        invalidate_assets: bool,
+    ) {
+        if invalidate_assets {
+            self.shared.assets.invalidate_installation(inst_id);
+        }
+        self.shared.subtitle_transfers.revoke_installation(inst_id);
+        self.fail_plugin_requests(plugin_id, inst_id, ErrorCode::Cancelled);
+    }
+
     pub(crate) fn fail_plugin_requests(&self, id: &str, installation_id: &str, error: ErrorCode) {
         for (&window_id, window) in &self.windows {
             let ids = {

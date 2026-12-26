@@ -473,63 +473,22 @@ impl Package {
 
 const MAX_DEV_DIR_DEPTH: usize = 16;
 
-pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
+pub(crate) use iris_core::fs_util::is_symlink_or_reparse;
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, ErrorCode> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|err| {
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    ErrorCode::Unsupported
-                } else {
-                    ErrorCode::IoError
-                }
-            })?
-    };
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|_| ErrorCode::IoError)?;
-        let meta = file.metadata().map_err(|_| ErrorCode::IoError)?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(ErrorCode::Unsupported);
+    match iris_core::fs_util::open_regular_file(path) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err(ErrorCode::IoError),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            Err(ErrorCode::Unsupported)
         }
-        file
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file = {
-        let meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::IoError)?;
-        if meta.file_type().is_symlink() {
-            return Err(ErrorCode::Unsupported);
-        }
-        std::fs::File::open(path).map_err(|_| ErrorCode::IoError)?
-    };
-    let meta = file.metadata().map_err(|_| ErrorCode::IoError)?;
-    if !meta.is_file() {
-        return Err(ErrorCode::Unsupported);
+        Err(_) => Err(ErrorCode::IoError),
     }
-    Ok(file)
 }
 
 fn collect_dev_dir(

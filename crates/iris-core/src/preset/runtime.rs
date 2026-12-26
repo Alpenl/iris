@@ -396,10 +396,6 @@ impl PresetRuntime {
         !self.write_guard.is_blocked() && !self.save_pending
     }
 
-    pub fn has_active_preset(&self) -> bool {
-        self.active.is_some()
-    }
-
     /// Returns `true` while the active preset still owns `theme_id` (not yet overridden by user).
     pub fn owns_theme(&self, active_settings: &Settings) -> bool {
         self.active.as_ref().is_some_and(|active| {
@@ -413,13 +409,6 @@ impl PresetRuntime {
         self.active
             .as_ref()
             .is_some_and(|active| (active.active_mask & mask::WIN_SIZE) != 0)
-    }
-
-    /// Returns `true` while the active preset still owns playback `speed`.
-    pub fn owns_speed(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| (active.active_mask & mask::SPEED) != 0)
     }
 
     /// Replaces the personal baseline once all selected backup sections were saved.

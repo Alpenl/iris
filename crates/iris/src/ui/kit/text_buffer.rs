@@ -63,6 +63,7 @@ pub(in crate::ui) struct AreaState {
     pub read_only: bool,
     pub limit: usize,
     pub overflow: bool,
+    pub instance_id: u64,
     pub revision: u64,
     pub scroll: Rc<AreaScroll>,
 }
@@ -324,6 +325,7 @@ impl TextInputState {
                 slash_index: 0,
                 read_only,
                 limit,
+                instance_id: fresh_revision(),
                 revision: 0,
                 overflow: false,
                 scroll: Default::default(),
@@ -1054,7 +1056,8 @@ impl TextInputState {
         if !self.accept_edit(range.clone(), &clean) {
             return;
         }
-        if !was_marked && self.content[range.clone()] != clean {
+        let content_changed = !was_marked && self.content[range.clone()] != clean;
+        if content_changed {
             self.push_undo();
         }
         let start = range.start;
@@ -1066,13 +1069,17 @@ impl TextInputState {
             (start + filtered_offset(r.start))..(start + filtered_offset(r.end.max(r.start)))
         });
         self.selection_reversed = false;
-        if self.marked_range.is_none()
-            && self
-                .undo_stack
-                .last()
-                .is_some_and(|s| s.content == self.content)
-        {
-            self.undo_stack.pop();
+        if self.marked_range.is_none() {
+            if was_marked
+                && self
+                    .undo_stack
+                    .last()
+                    .is_some_and(|s| s.content == self.content)
+            {
+                self.undo_stack.pop();
+            } else if was_marked || content_changed {
+                self.document_changed();
+            }
         }
     }
 
@@ -3061,5 +3068,55 @@ mod area_tests {
         assert!(doc.redo());
         assert_eq!(doc.text(), edited);
         assert_eq!(doc.ascii_prefix_len, mid);
+    }
+
+    #[test]
+    fn replace_and_mark_utf16_empty_deletion_and_ime_cancel_revisions() {
+        // (a) Deleting a non-empty selection via `replace_and_mark_utf16(..., "", ...)` bumps revision.
+        let mut sel_del = TextInputState::document("hello world".into(), false, 1024);
+        assert_eq!(sel_del.area.as_ref().unwrap().revision, 0);
+        sel_del.selected_range = 6..11;
+        sel_del.replace_and_mark_utf16(None, "", None);
+        assert_eq!(sel_del.text(), "hello ");
+        assert_eq!(sel_del.marked_range, None);
+        assert_eq!(sel_del.area.as_ref().unwrap().revision, 1);
+        assert!(sel_del.undo());
+        assert_eq!(sel_del.text(), "hello world");
+
+        // (b) Starting IME composition over a non-empty selection and clearing preedit with `""`
+        // bumps revision and keeps a single undo step back to the pre-selection text.
+        let mut ime_over_sel = TextInputState::document("hello world".into(), false, 1024);
+        ime_over_sel.selected_range = 6..11;
+        ime_over_sel.replace_and_mark_utf16(None, "ni", Some(2..2));
+        assert_eq!(ime_over_sel.text(), "hello ni");
+        assert_eq!(ime_over_sel.marked_range, Some(6..8));
+        assert_eq!(ime_over_sel.area.as_ref().unwrap().revision, 0);
+        ime_over_sel.replace_and_mark_utf16(None, "", None);
+        assert_eq!(ime_over_sel.text(), "hello ");
+        assert_eq!(ime_over_sel.marked_range, None);
+        assert_eq!(ime_over_sel.area.as_ref().unwrap().revision, 1);
+        assert!(ime_over_sel.undo());
+        assert_eq!(ime_over_sel.text(), "hello world");
+
+        // (c) Starting IME over an empty cursor and cancelling with `""` pops undo and leaves
+        // `area.revision == 0` (clean document).
+        let mut cancel_empty = TextInputState::document("hello".into(), false, 1024);
+        let second_doc = TextInputState::document("hello".into(), false, 1024);
+        assert_ne!(
+            cancel_empty.area.as_ref().unwrap().instance_id,
+            second_doc.area.as_ref().unwrap().instance_id
+        );
+        assert_eq!(cancel_empty.area.as_ref().unwrap().revision, 0);
+        cancel_empty.replace_and_mark_utf16(None, "ni", Some(2..2));
+        assert_eq!(cancel_empty.marked_range, Some(5..7));
+        cancel_empty.replace_and_mark_utf16(None, "", None);
+        assert_eq!(cancel_empty.text(), "hello");
+        assert_eq!(cancel_empty.marked_range, None);
+        assert_eq!(cancel_empty.area.as_ref().unwrap().revision, 0);
+        assert!(!cancel_empty.undo());
+
+        // Direct empty no-op with no prior marked range also leaves revision and undo stack intact.
+        cancel_empty.replace_and_mark_utf16(None, "", None);
+        assert_eq!(cancel_empty.area.as_ref().unwrap().revision, 0);
     }
 }

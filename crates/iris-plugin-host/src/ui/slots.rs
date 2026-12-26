@@ -522,23 +522,6 @@ fn clamp01(v: f32) -> f32 {
     }
 }
 
-fn clamped_polygon_area(points: &[(f32, f32)]) -> f32 {
-    if points.len() < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0_f64;
-    for i in 0..points.len() {
-        let (x1, y1) = points[i];
-        let (x2, y2) = points[(i + 1) % points.len()];
-        let x1 = f64::from(clamp01(x1));
-        let y1 = f64::from(clamp01(y1));
-        let x2 = f64::from(clamp01(x2));
-        let y2 = f64::from(clamp01(y2));
-        sum += x1 * y2 - x2 * y1;
-    }
-    (sum.abs() * 0.5) as f32
-}
-
 fn point_in_polygon(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
     let n = pts.len();
     if n < 3 {
@@ -772,45 +755,24 @@ fn composite_box_border(
     border_width: f32,
     alpha: f32,
 ) {
-    let bw = if border_width.is_finite() {
+    let bw_px = if border_width.is_finite() {
         border_width.clamp(0.0, 16.0)
     } else {
         1.0
     };
-    if alpha <= 0.0 || bw <= 0.0 || x1 <= x0 || y1 <= y0 {
+    let (w, h) = (x1 - x0, y1 - y0);
+    if alpha <= 0.0 || bw_px <= 0.0 || w <= 0.0 || h <= 0.0 {
         return;
     }
-    let ox0 = x0 * REF_VIEWPORT_W;
-    let oy0 = y0 * REF_VIEWPORT_H;
-    let ox1 = x1 * REF_VIEWPORT_W;
-    let oy1 = y1 * REF_VIEWPORT_H;
-    let ix0 = ox0 + bw;
-    let iy0 = oy0 + bw;
-    let ix1 = ox1 - bw;
-    let iy1 = oy1 - bw;
-    let keep = 1.0 - alpha;
-    let n = OPAQUE_COVER_GRID_N as f32;
-    let r_start = ((y0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let r_end = ((y1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let c_start = ((x0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let c_end = ((x1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    for row in r_start..r_end {
-        let cy_px = ((row as f32 + 0.5) / n) * REF_VIEWPORT_H;
-        if cy_px < oy0 || cy_px > oy1 {
-            continue;
-        }
-        let base = row * OPAQUE_COVER_GRID_N;
-        for col in c_start..c_end {
-            let cx_px = ((col as f32 + 0.5) / n) * REF_VIEWPORT_W;
-            if cx_px < ox0 || cx_px > ox1 {
-                continue;
-            }
-            let in_hole =
-                ix1 > ix0 && iy1 > iy0 && cx_px > ix0 && cx_px < ix1 && cy_px > iy0 && cy_px < iy1;
-            if !in_hole {
-                transmittance[base + col] *= keep;
-            }
-        }
+    let (bw, bh) = (bw_px / REF_VIEWPORT_W, bw_px / REF_VIEWPORT_H);
+    if bw * 2.0 >= w || bh * 2.0 >= h {
+        composite_rect(transmittance, x0, y0, x1, y1, alpha);
+    } else {
+        composite_rect(transmittance, x0, y0, x1, y0 + bh, alpha);
+        composite_rect(transmittance, x0, y1 - bh, x1, y1, alpha);
+        let (iy0, iy1) = ((y0 + bh).next_up(), (y1 - bh).next_down());
+        composite_rect(transmittance, x0, iy0, x0 + bw, iy1, alpha);
+        composite_rect(transmittance, x1 - bw, iy0, x1, iy1, alpha);
     }
 }
 
@@ -855,75 +817,6 @@ fn composite_circle_border(
                 transmittance[base + col] *= keep;
             }
         }
-    }
-}
-
-/// Detects a single opaque viewport-covering overlay primitive (`area > 0.65 && opacity > 0.75`).
-pub(crate) fn is_opaque_cover_node(node: &OverlayNode) -> bool {
-    match node {
-        OverlayNode::Box {
-            x,
-            y,
-            w,
-            h,
-            fill: Some(fill),
-            opacity,
-            ..
-        } => {
-            let x0 = clamp01(*x);
-            let y0 = clamp01(*y);
-            let x1 = clamp01(x0 + clamp01(*w));
-            let y1 = clamp01(y0 + clamp01(*h));
-            let area = (x1 - x0) * (y1 - y0);
-            area > OPAQUE_COVER_AREA_THRESHOLD
-                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
-        }
-        OverlayNode::Circle {
-            x,
-            y,
-            r,
-            fill: Some(fill),
-            opacity,
-            ..
-        } => {
-            let cx = clamp01(*x);
-            let cy = clamp01(*y);
-            let rn = clamp01(*r);
-            cx - rn >= 0.0
-                && cx + rn <= 1.0
-                && cy - rn >= 0.0
-                && cy + rn <= 1.0
-                && (std::f32::consts::PI * rn * rn) > OPAQUE_COVER_AREA_THRESHOLD
-                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
-        }
-        OverlayNode::Polyline {
-            points,
-            fill: Some(fill),
-            opacity,
-            ..
-        } => {
-            points.len() >= 3
-                && clamped_polygon_area(points) > OPAQUE_COVER_AREA_THRESHOLD
-                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
-        }
-        OverlayNode::Text {
-            x,
-            y,
-            text,
-            size,
-            bg: Some(bg),
-            align,
-            opacity,
-            padding,
-            max_width,
-            ..
-        } => {
-            let (x0, y0, x1, y1) =
-                text_chip_bounds(*x, *y, text, *size, *align, *padding, *max_width);
-            (x1 - x0) * (y1 - y0) > OPAQUE_COVER_AREA_THRESHOLD
-                && effective_fill_alpha(bg, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
-        }
-        _ => false,
     }
 }
 
@@ -1049,22 +942,16 @@ fn composite_bars(
 }
 
 fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clone) -> bool {
-    let mut has_candidate = false;
-    for node in nodes.clone() {
-        if is_opaque_cover_node(node) {
-            return true;
-        }
-        has_candidate |= match node {
-            OverlayNode::Box { fill, border, .. } => fill.is_some() || border.is_some(),
-            OverlayNode::Circle { fill, border, .. } => fill.is_some() || border.is_some(),
-            OverlayNode::Bars { .. }
-            | OverlayNode::Line { .. }
-            | OverlayNode::Text { bg: Some(_), .. }
-            | OverlayNode::Button { .. } => true,
-            OverlayNode::Polyline { points, .. } => points.len() >= 2,
-            _ => false,
-        };
-    }
+    let has_candidate = nodes.clone().any(|node| match node {
+        OverlayNode::Box { fill, border, .. } => fill.is_some() || border.is_some(),
+        OverlayNode::Circle { fill, border, .. } => fill.is_some() || border.is_some(),
+        OverlayNode::Bars { .. }
+        | OverlayNode::Line { .. }
+        | OverlayNode::Text { bg: Some(_), .. }
+        | OverlayNode::Button { .. } => true,
+        OverlayNode::Polyline { points, .. } => points.len() >= 2,
+        _ => false,
+    });
     if !has_candidate {
         return false;
     }

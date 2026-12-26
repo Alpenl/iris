@@ -455,10 +455,6 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
-    pub fn step_directory_width(&mut self, delta: f32) -> WorkbenchDomainChanges {
-        self.step_directory_width_from(self.settings.directory_width, delta)
-    }
-
     /// Steps `directory_width` by `delta` starting from `base_width` (e.g. live responsive width),
     /// disables automatic width, and persists.
     pub fn step_directory_width_from(
@@ -507,10 +503,6 @@ impl WorkbenchController {
             open,
             WorkbenchDomainChanges::layout(),
         )
-    }
-
-    pub fn toggle_remember_window_size(&mut self) -> WorkbenchDomainChanges {
-        self.set_remember_window_size(!self.settings.remember_window_size)
     }
 
     pub fn toggle_privacy_mode(&mut self) -> (bool, WorkbenchDomainChanges) {

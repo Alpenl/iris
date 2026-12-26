@@ -149,14 +149,15 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
     // A finishes after the plugin generation has advanced for B.
     app.playback_mut().session_mut().loaded = true;
     app.announce_plugin_media_if_loaded(now);
-    assert!(app.plugins().last_state_media_uri.is_none());
+    assert!(app.plugins().last_state_snapshot.is_none());
 
     assert!(app.playback_mut().accept_prepared_load(generation));
     let target = MediaUri::Local(b);
-    app.playback_mut().session_mut().uri = Some(target.clone());
+    let target_uri = target.to_uri_string();
+    app.playback_mut().session_mut().uri = Some(target);
     app.announce_plugin_media_if_loaded(now);
-    assert_eq!(app.plugins().last_state_media_uri.as_ref(), Some(&target));
     let opened = app.plugins().last_state_snapshot.clone().unwrap();
+    assert_eq!(opened.uri.as_deref(), Some(target_uri.as_str()));
     app.playback_mut().session_mut().state.paused = !opened.paused;
     app.announce_plugin_media_if_loaded(now);
     assert_eq!(app.plugins().last_state_snapshot.as_ref(), Some(&opened));
@@ -166,11 +167,17 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
     assert!(app.advance_plugin_media().0);
     let failed = app.begin_local_open(Some(dir.0.join("missing.jpg")));
     app.announce_plugin_media_if_loaded(now);
-    assert!(app.plugins().last_state_media_uri.is_none());
+    assert!(app.plugins().last_state_snapshot.is_none());
     assert!(app.playback_mut().accept_prepared_load(failed));
     app.playback_mut().on_media_open_failed(now);
     app.announce_plugin_media_if_loaded(now);
-    assert_eq!(app.plugins().last_state_media_uri.as_ref(), Some(&target));
+    assert_eq!(
+        app.plugins()
+            .last_state_snapshot
+            .as_ref()
+            .and_then(|s| s.uri.as_deref()),
+        Some(target_uri.as_str())
+    );
     app.shutdown_plugins();
 }
 
@@ -1490,9 +1497,9 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         now,
     );
     let seeded = rig.ctrl.last_state_snapshot.clone().unwrap();
-    assert!(rig.ctrl.last_state_media_uri.is_some());
+    assert!(seeded.uri.is_some());
 
-    // Position and cache_duration jitter must hit the zero-alloc fast path (snapshot unchanged).
+    // Position and cache_duration jitter must keep `last_state_snapshot` unchanged.
     rig.player.state.time_pos = 123.45;
     rig.player.state.cache_end = Some(222.45);
     let _ = rig.ctrl.broadcast_state_changed(
@@ -1565,7 +1572,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         r.ctrl.workspace_meta_mut().on_eof = iris_core::settings::OnEof::RepeatAll;
     });
 
-    // Clearing via broadcast_media_closed clears both snapshot and cached media URI.
+    // Clearing via broadcast_media_closed clears cached `last_state_snapshot`.
     let _ = rig.ctrl.broadcast_media_closed(
         PluginContext {
             player: &mut rig.player,
@@ -1577,7 +1584,6 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         now,
     );
     assert!(rig.ctrl.last_state_snapshot.is_none());
-    assert!(rig.ctrl.last_state_media_uri.is_none());
 
     // Notice::Uninstalled marks presets_changed = true and respects English locale toast.
     rig.ctrl.set_locale(iris_core::locale::UiLocale::En);
