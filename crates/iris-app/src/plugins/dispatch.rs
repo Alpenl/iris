@@ -728,10 +728,7 @@ impl PluginController {
                     if review.manifest.id != dep.id
                         || version.is_none()
                         || version < iris_api::ApiVersion::parse(&dep.min_version)
-                        || dep
-                            .contract
-                            .as_ref()
-                            .is_some_and(|c| !review.manifest.delivery_contracts.contains(c))
+                        || !super::directory::supports_dependency_contract(dep, &review.manifest)
                         || !review.github.as_ref().is_some_and(|source| {
                             dep.github_spec.as_deref().is_some_and(|spec| {
                                 spec.eq_ignore_ascii_case(&format!(

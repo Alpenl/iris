@@ -163,3 +163,18 @@ fn only_selected_dependencies_are_queued_after_the_main_package_is_installed() {
         );
     }
 }
+
+#[test]
+fn upgrading_the_main_package_never_queues_new_dependencies() {
+    let mut rig = AppRig::new("dependency-upgrade");
+    let mut manifest = json!({
+        "id":"test.main", "name":"Main", "version":"0.1.0", "api_version":iris_api::PLUGIN_API_VERSION,
+        "protocol":2, "abi":2, "entry":"plugin.wasm", "permissions":[]
+    });
+    let guest = build_routed_wat(&[], &reply(vec![]));
+    rig.install_zip_dormant("test.main", &wasm_zip(manifest.clone(), &guest));
+    manifest["version"] = json!("0.2.0");
+    manifest["dependencies"] = json!([{"id":"test.notes","github_spec":"test/notes","min_version":"0.1.0","feature":"Notes"}]);
+    rig.install_zip_dormant("test.main", &wasm_zip(manifest, &guest));
+    assert!(rig.ctrl.next_dependency().is_none());
+}

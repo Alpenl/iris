@@ -427,7 +427,7 @@ fn render_package_review_body(
         .child(identity_card)
         .child(caps_box);
 
-    if !review.manifest.dependencies.is_empty() {
+    if review.previous.is_none() && !review.manifest.dependencies.is_empty() {
         let mut optional = surface_card(6., t).child(consent_line(
             loc.pick(
                 "可选功能需另装配套插件并单独审核",

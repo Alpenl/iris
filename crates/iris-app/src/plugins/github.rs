@@ -114,7 +114,11 @@ impl PluginController {
         if self.consent.is_busy(id) {
             return;
         }
-        if let Some(review) = self.consent.review.as_mut().filter(|r| r.summary.id == id)
+        if let Some(review) = self
+            .consent
+            .review
+            .as_mut()
+            .filter(|r| r.summary.id == id && r.summary.previous.is_none())
             && review
                 .summary
                 .manifest
@@ -323,7 +327,10 @@ impl PluginController {
                 )
                 .to_owned());
         }
-        if self.github.active_install.is_some() {
+        if self.github.active_install.is_some()
+            || self.github.fetching.is_some()
+            || self.github.reviewing.is_some()
+        {
             return Err(self
                 .locale
                 .pick(

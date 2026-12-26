@@ -53,6 +53,21 @@ pub enum DependencyStatus {
     Available,
 }
 
+pub(super) fn supports_dependency_contract(
+    dep: &iris_api::v2::PluginDependency,
+    manifest: &Manifest,
+) -> bool {
+    dep.contract.as_ref().is_none_or(|required| {
+        manifest.delivery_contracts.contains(required)
+            && manifest.entry.is_some()
+            && manifest
+                .api_version
+                .as_deref()
+                .and_then(iris_api::ApiVersion::parse)
+                .is_some_and(|v| v >= iris_api::CATALOG_API)
+    })
+}
+
 pub fn dependency_status(
     dep: &iris_api::v2::PluginDependency,
     info: Option<&PluginInfo>,
@@ -111,15 +126,7 @@ pub fn dependency_status(
     {
         return Status::Suspended;
     }
-    if dep.contract.as_ref().is_some_and(|required| {
-        !manifest.delivery_contracts.contains(required)
-            || manifest.entry.is_none()
-            || manifest
-                .api_version
-                .as_deref()
-                .and_then(iris_api::ApiVersion::parse)
-                .is_none_or(|v| v < iris_api::CATALOG_API)
-    }) {
+    if !supports_dependency_contract(dep, manifest) {
         return Status::UnsupportedContract;
     }
     Status::Available

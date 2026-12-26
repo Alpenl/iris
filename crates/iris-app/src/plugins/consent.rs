@@ -144,6 +144,8 @@ impl HostConsentState {
             .manifest
             .dependencies
             .iter()
+            // Upgrading a main plugin must not opt in to newly introduced dependencies.
+            .filter(|_| review.previous.is_none())
             .filter(|dep| {
                 let info = window.list().iter().find(|i| i.id == dep.id);
                 let state = super::dependency_status(dep, info);
