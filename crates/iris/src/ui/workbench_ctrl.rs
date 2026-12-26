@@ -656,7 +656,7 @@ impl WindowShell {
         self.video_preview.clear_caches();
         self.timeline_curve.clear();
         self.sync_timeline_curve(cx);
-        self.catalog_ui.playlist_focus = None;
+        self.catalog_ui.playlist_selection.reset(None);
         self.catalog_ui.gallery.reset();
         self.catalog_ui.thumbs.clear();
         self.ensure_filmstrip_thumbnails(cx);

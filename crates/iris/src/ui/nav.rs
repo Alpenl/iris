@@ -610,9 +610,10 @@ impl WindowShell {
                 let upcoming = self.playlist_expansion(&view).upcoming;
                 let prior = self.focused_playlist_target(&view);
                 let next = initial_playlist_focus(&view, prior, upcoming);
-                if self.catalog_ui.playlist_focus.is_none() || prior.is_none() {
-                    self.catalog_ui.playlist_focus =
-                        next.and_then(|target| target.initial_key(&view));
+                if self.catalog_ui.playlist_selection.focus().is_none() || prior.is_none() {
+                    self.catalog_ui
+                        .playlist_selection
+                        .reset(next.and_then(|target| target.initial_key(&view)));
                 }
                 if let Some(target) = next {
                     self.scroll_playlist_to_target(target, ScrollStrategy::Center);
@@ -694,10 +695,12 @@ impl WindowShell {
                 upcoming,
             )
         }) else {
-            self.catalog_ui.playlist_focus = None;
+            self.catalog_ui.playlist_selection.reset(None);
             return;
         };
-        self.catalog_ui.playlist_focus = next.key(&self.app.playlist_view());
+        self.catalog_ui
+            .playlist_selection
+            .reset(next.key(&self.app.playlist_view()));
         self.scroll_playlist_to_target(next, ScrollStrategy::Nearest);
         self.request_playlist_preview_for_focus(cx);
         self.notify_ui(cx);
@@ -805,7 +808,7 @@ impl WindowShell {
                         true
                     }
                     "backspace" | "delete" => {
-                        if let Some(row) = self.catalog_ui.playlist_focus.clone() {
+                        if let Some(row) = self.catalog_ui.playlist_selection.focus().cloned() {
                             self.remove_playlist_queue_row(&row, true, Some(window), cx);
                         }
                         true

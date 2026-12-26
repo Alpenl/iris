@@ -100,6 +100,12 @@ def native_panels(s, movie):
         drag(name, (10, 320) if name == "files" else (1192, 320), "float")
         frame(name, edge="left" if name == "files" else "right")
     assert all(p["active"] for p in panels().values())
+    # Local auto-continue rows start collapsed. Expose both fixture videos
+    # before using End in the detached window with an empty manual queue.
+    x, y, w, h = frame("playlist")
+    click(x + w / 2, y + h + 196)
+    wait(lambda: driver["interaction"](s), lambda u: u["playlist_upcoming_expanded"],
+         "visible playlist source rows")
     detach("files")
     # The group toggle controls the player only, even when a sibling is detached.
     driver["key"](s, "tab")
@@ -162,7 +168,9 @@ def exercise(s, examples, movie):
         time.sleep(0.06)
 
     def open_notes():
-        for k in [f"{mod}-p", *"notes", "enter"]:
+        # Both native notes and the example panel match "notes". Include
+        # the plugin namespace while exercising the real palette shortcut.
+        for k in [f"{mod}-p", *"example", "space", *"notes", "enter"]:
             key(k)
         fresh = wait(state, lambda a: any(p["panel"] == "notes" for p in a["panels"]), "open notes")
         return next(p["id"] for p in fresh["panels"] if p["panel"] == "notes")
