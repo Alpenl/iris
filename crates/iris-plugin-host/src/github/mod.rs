@@ -1,11 +1,13 @@
 //! npm-style GitHub plugin installation specifiers, dual-channel GitHub Release
 //! resolution (`SHA256SUMS` CDN + REST API fallback), and background update checks.
 
+mod private;
 mod registry;
 mod remote;
 mod spec;
 mod updater;
 
+pub use private::{PrivatePlugin, PrivatePluginError, list_private_plugins};
 pub use registry::{
     DEFAULT_PLUGIN_REGISTRY_URL, MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PluginRegistry,
     RegistryEntry, RegistryKind, parse_registry_json,
@@ -14,8 +16,8 @@ pub use spec::{
     GithubPluginSpec, GithubPluginTarget, GithubSourceRecord, parse_github_plugin_spec,
 };
 pub use updater::{
-    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, GithubCheckTarget, PluginUpdaterConfig,
-    PluginUpdaterEvent, PluginUpdaterHandle,
+    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, GithubCheckTarget, GithubDownload,
+    GithubInstall, PluginUpdaterConfig, PluginUpdaterEvent, PluginUpdaterHandle,
 };
 
 pub(crate) use registry::error_locale;

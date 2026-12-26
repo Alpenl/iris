@@ -151,8 +151,13 @@ impl Installer {
             // the upgrade (manual=true). Background checks emit lightweight metadata and
             // re-download + verify SHA-256 on demand so unopened upgrades hold zero bytes.
             let review = if manual {
-                let mut review =
-                    Review::from_github_detailed(bytes, updated_github, self, resources, cancel)?;
+                let mut review = Review::from_github_detailed(
+                    bytes,
+                    Some(updated_github),
+                    self,
+                    resources,
+                    cancel,
+                )?;
                 // Bind the synthesized policy to the same snapshot checked at commit.
                 review.bind_upgrade_previous(prior);
                 Some(Box::new(review))

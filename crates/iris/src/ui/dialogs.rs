@@ -453,7 +453,6 @@ impl WindowShell {
                     .trim()
                     .to_string();
                 let wid = self.window_id;
-                WindowManager::set_plugin_updater_target(wid, cx);
                 match self.app.install_plugin_from_github(&spec) {
                     Ok(out) => {
                         self.close_builtin_dialog(w, cx);

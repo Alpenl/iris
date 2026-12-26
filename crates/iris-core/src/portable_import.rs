@@ -436,6 +436,50 @@ struct TargetBackup {
     payload: Vec<u8>,
 }
 
+/// Retain explicit choices from the locked portable profile. A fresh profile
+/// inherits the source's choices, including any opt-outs. Both files have
+/// passed settings validation. Keep unrelated source lines byte-for-byte.
+fn retain_telemetry_preferences(payload: &mut Vec<u8>, original: &[u8]) -> Result<(), String> {
+    fn preference<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+        text.lines().rev().find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim() == key).then(|| value.trim())
+        })
+    }
+
+    let local = std::str::from_utf8(original).map_err(|err| err.to_string())?;
+    let source = std::str::from_utf8(payload).map_err(|err| err.to_string())?;
+    let mut replacements = Vec::new();
+    for key in ["telemetry_enabled", "telemetry_errors"] {
+        if let Some(value) = preference(local, key)
+            && preference(source, key) != Some(value)
+        {
+            replacements.push((key, value));
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(());
+    }
+    let mut merged = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        if let Some((name, _)) = line.split_once('=')
+            && replacements.iter().any(|(key, _)| *key == name.trim())
+        {
+            continue;
+        }
+        merged.push_str(line);
+    }
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    for (key, value) in replacements {
+        merged.push_str(&format!("{key} = {value}\n"));
+    }
+    Settings::validate_persisted_bytes(merged.as_bytes())?;
+    *payload = merged.into_bytes();
+    Ok(())
+}
+
 /// Copies only the files shown in the confirmed candidate, leaving the source untouched.
 /// A new file or an unconfirmed overwrite requires a new confirmation before installation.
 ///
@@ -564,7 +608,7 @@ pub fn copy_portable_profile_in(
     // Phase 4: Verify destination paths are safe and snapshot any existing originals for rollback.
     // Fail closed if an existing destination file is unreadable, non-regular, or corrupt on disk.
     let mut plan = Vec::with_capacity(staged.len());
-    for (file, payload) in staged {
+    for (file, mut payload) in staged {
         let name = file.file_name();
         let dst_path = safe_child_path(target_dir, name)?;
         let original = fs_util::read_regular_file_bounded(&dst_path, file.max_bytes()).map_err(
@@ -575,10 +619,14 @@ pub fn copy_portable_profile_in(
                 _ => PortableImportError::TargetWriteBlocked(vec![name]),
             },
         )?;
-        if let Some(bytes) = original.as_deref()
-            && file.validate_bytes(bytes).is_err()
-        {
-            return Err(PortableImportError::TargetWriteBlocked(vec![name]));
+        if let Some(bytes) = original.as_deref() {
+            file.validate_bytes(bytes)
+                .map_err(|_| PortableImportError::TargetWriteBlocked(vec![name]))?;
+            if file == PortableProfileFile::Settings {
+                retain_telemetry_preferences(&mut payload, bytes).map_err(|reason| {
+                    PortableImportError::InvalidSourceFile { file: name, reason }
+                })?;
+            }
         }
         plan.push(TargetBackup {
             file,
@@ -1204,6 +1252,89 @@ mod tests {
 
         // Subsequent startup detection must not prompt again.
         assert_eq!(detect_startup_import_in(&standard, &portable), None);
+    }
+
+    #[test]
+    fn portable_import_retains_local_telemetry_choices_and_inherits_unset_ones() {
+        let root = TestDir::new("portable-telemetry");
+        let standard = root.join("standard");
+        let portable = root.join("portable_data");
+        fs::create_dir(&standard).unwrap();
+        fs::create_dir(&portable).unwrap();
+        let source = standard.join("settings.conf");
+        let target = portable.join("settings.conf");
+        let text = "telemetry_enabled = false\ntelemetry_errors = false\n";
+        fs::write(&source, text).unwrap();
+        copy_without_peers(&standard, &portable, &[]).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), text);
+
+        // The standard profile enables telemetry twice and omits diagnostics.
+        // Neither should override the portable profile's existing opt-outs.
+        let text = "telemetry_enabled = true\n# keep\r\ntelemetry_enabled=true\r\n\
+                    theme_id = daylight\r\nfuture = a=b";
+        fs::write(&source, text).unwrap();
+        copy_without_peers(&standard, &portable, &[]).unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), text);
+        let merged = fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            merged,
+            "# keep\r\ntheme_id = daylight\r\nfuture = a=b\n\
+             telemetry_enabled = false\ntelemetry_errors = false\n"
+        );
+        let settings = Settings::load_from(&target);
+        assert_eq!(settings.theme_id, "daylight");
+        assert!(!settings.telemetry_enabled && !settings.telemetry_errors);
+
+        fs::write(
+            &target,
+            "telemetry_enabled = false\ntelemetry_enabled = true",
+        )
+        .unwrap();
+        fs::write(&source, "telemetry_enabled=false\ntelemetry_errors=false").unwrap();
+        copy_without_peers(&standard, &portable, &[]).unwrap();
+        let settings = Settings::load_from(&target);
+        assert!(settings.telemetry_enabled && !settings.telemetry_errors);
+    }
+
+    #[test]
+    fn portable_import_blocks_invalid_telemetry_choices_before_install() {
+        let root = TestDir::new("portable-telemetry-invalid");
+        let standard = root.join("standard");
+        let portable = root.join("portable_data");
+        fs::create_dir(&standard).unwrap();
+        fs::create_dir(&portable).unwrap();
+        let source = standard.join("settings.conf");
+        let target = portable.join("settings.conf");
+        fs::write(&source, "telemetry_enabled = true").unwrap();
+        fs::write(&target, "telemetry_errors = invalid").unwrap();
+        assert!(matches!(
+            copy_without_peers(&standard, &portable, &[]),
+            Err(PortableImportError::TargetWriteBlocked(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "telemetry_errors = invalid"
+        );
+
+        fs::write(&target, "telemetry_enabled = false").unwrap();
+        for text in [
+            "telemetry_enabled = invalid".to_owned(),
+            "#".repeat(super::MAX_SETTINGS_FILE_BYTES),
+        ] {
+            fs::write(&source, text).unwrap();
+            assert!(matches!(
+                copy_without_peers(&standard, &portable, &[]),
+                Err(PortableImportError::InvalidSourceFile {
+                    file: "settings.conf",
+                    ..
+                })
+            ));
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                "telemetry_enabled = false"
+            );
+        }
+        assert!(!portable.join(PORTABLE_IMPORT_STATE_FILE).exists());
     }
 
     #[test]

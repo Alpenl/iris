@@ -2,12 +2,13 @@
 //! installation fetches and multi-plugin automatic update checks.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use crate::package::{Package, Provenance};
 use iris_api::v2::ErrorCode;
-use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
+use iris_base::rt::{CancelCallbackRegistration, CancelToken, ThreadRole, spawn_thread};
 
+use super::PrivatePlugin;
 use super::registry::{DEFAULT_PLUGIN_REGISTRY_URL, PluginRegistry, fetch_plugin_registry};
 use super::remote::{download_verified_plugin_bytes, resolve_github_plugin_release};
 use super::spec::{
@@ -51,13 +52,6 @@ pub struct GithubCheckTarget {
 /// Asynchronous events emitted by [`PluginUpdaterHandle`] back to `PluginController`.
 #[derive(Clone, Debug)]
 pub enum PluginUpdaterEvent {
-    InstallStarted {
-        spec_label: String,
-    },
-    InstallFetched {
-        spec_label: String,
-        result: Result<(Vec<u8>, GithubSourceRecord), String>,
-    },
     CheckBatchStarted {
         manual: bool,
         count: usize,
@@ -69,10 +63,6 @@ pub enum PluginUpdaterEvent {
         bytes: Vec<u8>,
         source: GithubSourceRecord,
         manual: bool,
-    },
-    ReviewFetchFailed {
-        plugin_id: String,
-        error: String,
     },
     PluginCheckFailed {
         plugin_id: String,
@@ -91,8 +81,108 @@ pub enum PluginUpdaterEvent {
     },
 }
 
+/// Credentials never enter the display spec, event queue, review or installation record.
+pub enum GithubInstall {
+    Public(GithubPluginSpec),
+    Private {
+        plugin: PrivatePlugin,
+        token: String,
+        session_cancel: CancelToken,
+    },
+}
+
+impl GithubInstall {
+    pub fn spec(&self) -> GithubPluginSpec {
+        match self {
+            Self::Public(spec) => spec.clone(),
+            Self::Private { plugin, .. } => plugin.spec(),
+        }
+    }
+}
+
+// Only public GitHub packages have a persistent, automatically updatable origin.
+// A private download is reviewed and installed like a manually selected local package.
+type DownloadResult = Result<(Vec<u8>, Option<GithubSourceRecord>), String>;
+
+/// A single request owns a private reply channel. A different window draining
+/// registry/check events can neither receive the package nor initiate its review.
+#[must_use = "dropping the receipt cancels this download"]
+pub struct GithubDownload {
+    result: mpsc::Receiver<DownloadResult>,
+    cancel: CancelToken,
+}
+
+struct Reply {
+    result: mpsc::Sender<DownloadResult>,
+    cancel: CancelToken,
+    _queued_cancel: CancelCallbackRegistration,
+}
+
+impl GithubDownload {
+    fn new(updater: &PluginUpdaterHandle) -> Result<(Self, Reply), String> {
+        let cancel = updater.cancel.child().map_err(|err| err.to_string())?;
+        // Cancelled receipts must free their queue slot, credentials and UI
+        // immediately, even while an unrelated update check occupies the worker.
+        // Active downloads interrupt the socket and wake on worker return.
+        let queue = Arc::downgrade(&updater.queue);
+        let wake = updater.waker.clone();
+        let remove_cancelled = Arc::new(move || {
+            let Some(queue) = queue.upgrade() else { return };
+            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = q.jobs.len();
+            q.jobs.retain(|job| match job {
+                PendingJob::Install(_, reply) | PendingJob::ReviewFetch { reply, .. } => {
+                    !reply.cancel.is_cancelled()
+                }
+                PendingJob::Check { .. } | PendingJob::FetchRegistry => true,
+            });
+            let removed = before != q.jobs.len();
+            drop(q);
+            if removed && let Some(wake) = &wake {
+                wake();
+            }
+        });
+        let queued_cancel = cancel
+            .register_callback(remove_cancelled)
+            .map_err(|err| err.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        Ok((
+            Self {
+                result: rx,
+                cancel: cancel.clone(),
+            },
+            Reply {
+                result: tx,
+                cancel,
+                _queued_cancel: queued_cancel,
+            },
+        ))
+    }
+
+    pub fn take_result(&self) -> Option<DownloadResult> {
+        if self.cancel.is_cancelled() {
+            return Some(Err("Download cancelled".into()));
+        }
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Download interrupted".into())),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for GithubDownload {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 enum PendingJob {
-    Install(GithubPluginSpec),
+    Install(GithubInstall, Reply),
     Check {
         manual: bool,
         targets: Vec<GithubCheckTarget>,
@@ -102,6 +192,7 @@ enum PendingJob {
         version: String,
         download_url: String,
         source: GithubSourceRecord,
+        reply: Reply,
     },
     FetchRegistry,
 }
@@ -176,8 +267,20 @@ impl PluginUpdaterHandle {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         matches!(&q.active_job, Some(ActiveJob::Install(active)) if active.matches_same_package(spec))
             || q.jobs.iter().any(|job| {
-                matches!(job, PendingJob::Install(queued) if queued.matches_same_package(spec))
+                matches!(job, PendingJob::Install(queued, _) if queued.spec().matches_same_package(spec))
             })
+    }
+
+    /// The display mirror contains no review authority.
+    pub fn installing_spec(&self) -> Option<GithubPluginSpec> {
+        let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ActiveJob::Install(spec)) = &q.active_job {
+            return Some(spec.clone());
+        }
+        q.jobs.iter().find_map(|job| match job {
+            PendingJob::Install(install, _) => Some(install.spec()),
+            _ => None,
+        })
     }
 
     /// Drains up to `limit` queued events without blocking.
@@ -193,16 +296,26 @@ impl PluginUpdaterHandle {
         out
     }
 
-    /// Enqueues an npm-style GitHub plugin fetch + SHA-256 verification job.
-    pub fn start_install(&self, spec: GithubPluginSpec) -> Result<(), String> {
+    /// Enqueues a GitHub plugin fetch + SHA-256 verification job.
+    pub fn start_install(&self, install: GithubInstall) -> Result<GithubDownload, String> {
         if !self.is_enabled() {
             return Err("Plugin updater is currently disabled".into());
         }
+        let (download, reply) = GithubDownload::new(self)?;
+        if let GithubInstall::Private { session_cancel, .. } = &install {
+            session_cancel
+                .link(&download.cancel)
+                .map_err(|_| "GitHub session ended")?;
+        }
+        let spec = install.spec();
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if download.cancel.is_cancelled() {
+                return Err("Download cancelled".into());
+            }
             let already_in_flight = matches!(&q.active_job, Some(ActiveJob::Install(active)) if active.matches_same_package(&spec))
                 || q.jobs.iter().any(|job| {
-                    matches!(job, PendingJob::Install(queued) if queued.matches_same_package(&spec))
+                    matches!(job, PendingJob::Install(queued, _) if queued.spec().matches_same_package(&spec))
                 });
             if already_in_flight {
                 return Err("This plugin is already being fetched; please wait...".into());
@@ -212,9 +325,10 @@ impl PluginUpdaterHandle {
                     "Background plugin install queue is busy; please try again later".into(),
                 );
             }
-            q.jobs.push_back(PendingJob::Install(spec));
+            q.jobs.push_back(PendingJob::Install(install, reply));
         }
-        self.ensure_worker_spawned()
+        self.ensure_worker_spawned()?;
+        Ok(download)
     }
 
     /// Enqueues a batch update check for installed GitHub plugins.
@@ -274,7 +388,7 @@ impl PluginUpdaterHandle {
         version: String,
         download_url: String,
         source: GithubSourceRecord,
-    ) -> Result<(), String> {
+    ) -> Result<GithubDownload, String> {
         if !self.is_enabled() {
             return Err("Plugin updater is currently disabled".into());
         }
@@ -283,8 +397,12 @@ impl PluginUpdaterHandle {
                 "Missing plugin package SHA-256 digest; please check for updates again".into(),
             );
         }
+        let (download, reply) = GithubDownload::new(self)?;
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if download.cancel.is_cancelled() {
+                return Err("Download cancelled".into());
+            }
             let already_in_flight = matches!(
                 &q.active_job,
                 Some(ActiveJob::ReviewFetch {
@@ -316,9 +434,11 @@ impl PluginUpdaterHandle {
                 version,
                 download_url,
                 source,
+                reply,
             });
         }
-        self.ensure_worker_spawned()
+        self.ensure_worker_spawned()?;
+        Ok(download)
     }
 
     /// Enqueues a read-only community plugin & theme directory (`registry.json`) fetch on the
@@ -392,13 +512,44 @@ impl Drop for PluginUpdaterHandle {
     }
 }
 
-struct WorkerRunningGuard<'a>(&'a Mutex<SharedUpdaterQueue>);
+/// Owns the running slot until the queue drains or the worker unwinds.
+struct WorkerRunningGuard<'a>(Option<&'a Mutex<SharedUpdaterQueue>>);
 
 impl Drop for WorkerRunningGuard<'_> {
     fn drop(&mut self) {
-        let mut q = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(queue) = self.0 else { return };
+        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.active_job = None;
         q.worker_running = false;
+    }
+}
+
+impl WorkerRunningGuard<'_> {
+    fn pop_next_job(&mut self, cancel: &CancelToken) -> Option<PendingJob> {
+        let mut q = self.0?.lock().unwrap_or_else(PoisonError::into_inner);
+        if cancel.is_cancelled() {
+            q.jobs.clear();
+        }
+        let Some(job) = q.jobs.pop_front() else {
+            // Relinquish ownership under the same lock that allows another
+            // worker to start. Drop must never clear its successor's job.
+            q.active_job = None;
+            q.worker_running = false;
+            self.0 = None;
+            return None;
+        };
+        q.active_job = Some(match &job {
+            PendingJob::Install(install, _) => ActiveJob::Install(install.spec()),
+            PendingJob::Check { manual, .. } => ActiveJob::Check { manual: *manual },
+            PendingJob::ReviewFetch {
+                plugin_id, version, ..
+            } => ActiveJob::ReviewFetch {
+                plugin_id: plugin_id.clone(),
+                version: version.clone(),
+            },
+            PendingJob::FetchRegistry => ActiveJob::FetchRegistry,
+        });
+        Some(job)
     }
 }
 
@@ -426,59 +577,40 @@ impl UpdaterWorker {
         }
     }
 
-    fn pop_next_job(&self) -> Option<PendingJob> {
-        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_stopped() {
-            q.jobs.clear();
-            q.active_job = None;
-            q.worker_running = false;
-            return None;
-        }
-        match q.jobs.pop_front() {
-            Some(job) => {
-                q.active_job = Some(match &job {
-                    PendingJob::Install(spec) => ActiveJob::Install(spec.clone()),
-                    PendingJob::Check { manual, .. } => ActiveJob::Check { manual: *manual },
-                    PendingJob::ReviewFetch {
-                        plugin_id, version, ..
-                    } => ActiveJob::ReviewFetch {
-                        plugin_id: plugin_id.clone(),
-                        version: version.clone(),
-                    },
-                    PendingJob::FetchRegistry => ActiveJob::FetchRegistry,
-                });
-                Some(job)
-            }
-            None => {
-                q.active_job = None;
-                q.worker_running = false;
-                None
-            }
-        }
-    }
-
     fn clear_active_job(&self) {
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.active_job = None;
     }
 
     fn run(self) {
-        let _guard = WorkerRunningGuard(&self.queue);
-        while let Some(job) = self.pop_next_job() {
+        let mut guard = WorkerRunningGuard(Some(&self.queue));
+        while let Some(job) = guard.pop_next_job(&self.cancel) {
             match job {
-                PendingJob::Install(spec) => self.run_install(spec),
+                PendingJob::Install(install, reply) => {
+                    self.download(reply, |cancel| match install {
+                        GithubInstall::Public(spec) => {
+                            execute_install_fetch(&spec, &self.config, cancel)
+                        }
+                        GithubInstall::Private { plugin, token, .. } => {
+                            let bytes = plugin.download(&token, cancel)?;
+                            validate_install(&bytes)?;
+                            Ok((bytes, None))
+                        }
+                    });
+                }
                 PendingJob::Check { manual, targets } => {
                     self.run_check_batch(manual, targets);
                     self.clear_active_job();
                 }
                 PendingJob::ReviewFetch {
-                    plugin_id,
-                    version,
                     download_url,
                     source,
+                    reply,
+                    ..
                 } => {
-                    self.run_review_fetch(plugin_id, version, download_url, source);
-                    self.clear_active_job();
+                    self.download(reply, |cancel| {
+                        execute_review_fetch(&download_url, source, &self.config, cancel)
+                    });
                 }
                 PendingJob::FetchRegistry => {
                     self.run_registry_fetch();
@@ -488,22 +620,17 @@ impl UpdaterWorker {
         }
     }
 
-    fn run_install(&self, spec: GithubPluginSpec) {
-        let spec_label = spec.display_spec();
-        self.push_event(PluginUpdaterEvent::InstallStarted {
-            spec_label: spec_label.clone(),
-        });
-        let result = execute_install_fetch(&spec, &self.config, &self.cancel);
-        let should_emit = !self.is_stopped();
-        {
-            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.active_job = None;
-            if should_emit && q.events.len() < 128 {
-                q.events
-                    .push_back(PluginUpdaterEvent::InstallFetched { spec_label, result });
+    fn download(&self, reply: Reply, fetch: impl FnOnce(&CancelToken) -> DownloadResult) {
+        if !reply.cancel.is_cancelled() {
+            let result = fetch(&reply.cancel);
+            if !reply.cancel.is_cancelled() {
+                let _ = reply.result.send(result);
             }
         }
-        if should_emit && let Some(wake) = &self.waker {
+        self.clear_active_job();
+        if !self.is_stopped()
+            && let Some(wake) = &self.waker
+        {
             wake();
         }
     }
@@ -566,33 +693,6 @@ impl UpdaterWorker {
         }
     }
 
-    fn run_review_fetch(
-        &self,
-        plugin_id: String,
-        version: String,
-        download_url: String,
-        source: GithubSourceRecord,
-    ) {
-        let result = execute_review_fetch(&download_url, source, &self.config, &self.cancel);
-        if self.is_stopped() {
-            return;
-        }
-        // All verified upgrades enter the same playback-idle gate,
-        // including a user-requested download of a pending review.
-        let event = match result {
-            Ok((bytes, source)) => PluginUpdaterEvent::PluginUpdateFetched {
-                plugin_id,
-                new_version: version,
-                download_url,
-                bytes,
-                source,
-                manual: true,
-            },
-            Err(error) => PluginUpdaterEvent::ReviewFetchFailed { plugin_id, error },
-        };
-        self.push_event(event);
-    }
-
     fn run_registry_fetch(&self) {
         let result = fetch_plugin_registry(
             &self.config.registry_url,
@@ -610,7 +710,7 @@ fn execute_review_fetch(
     source: GithubSourceRecord,
     config: &PluginUpdaterConfig,
     cancel: &CancelToken,
-) -> Result<(Vec<u8>, GithubSourceRecord), String> {
+) -> DownloadResult {
     let expected_sha256 = source
         .archive_sha256
         .as_deref()
@@ -621,14 +721,27 @@ fn execute_review_fetch(
         config.allow_loopback_http,
         cancel,
     )?;
-    Ok((bytes, source))
+    Ok((bytes, Some(source)))
+}
+
+fn validate_install(bytes: &[u8]) -> Result<iris_api::v2::Manifest, String> {
+    let manifest = Package::from_zip(bytes, Provenance::User)
+        .map_err(package_error)?
+        .manifest;
+    let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
+    if !compat.is_compatible()
+        && let Some(msg) = crate::format_api_incompatibility(&compat, crate::github::error_locale())
+    {
+        return Err(msg);
+    }
+    Ok(manifest)
 }
 
 fn execute_install_fetch(
     spec: &GithubPluginSpec,
     config: &PluginUpdaterConfig,
     cancel: &CancelToken,
-) -> Result<(Vec<u8>, GithubSourceRecord), String> {
+) -> DownloadResult {
     let resolved = resolve_github_plugin_release(
         spec,
         None,
@@ -643,15 +756,7 @@ fn execute_install_fetch(
         config.allow_loopback_http,
         cancel,
     )?;
-    let manifest = Package::from_zip(&bytes, Provenance::User)
-        .map_err(package_error)?
-        .manifest;
-    let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
-    if !compat.is_compatible()
-        && let Some(msg) = crate::format_api_incompatibility(&compat, crate::github::error_locale())
-    {
-        return Err(msg);
-    }
+    let manifest = validate_install(&bytes)?;
     let pinned_tag = match &spec.target {
         GithubPluginTarget::Latest => None,
         GithubPluginTarget::Tag(tag) => Some(tag.clone()),
@@ -668,7 +773,7 @@ fn execute_install_fetch(
         archive_sha256: Some(resolved.sha256),
         auto_update,
     };
-    Ok((bytes, record))
+    Ok((bytes, Some(record)))
 }
 
 #[derive(Debug)]

@@ -376,6 +376,9 @@ impl PluginController {
     /// and `PluginUpdaterHandle` only when exclusively owned by this controller.
     pub fn shutdown(&self) {
         self.cancel_host_annotations();
+        for download in self.github.downloads() {
+            download.cancel();
+        }
         if self.owns_github_updater
             && let Some(handle) = self.github.handle.as_ref()
         {
