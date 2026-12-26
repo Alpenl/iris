@@ -1146,6 +1146,34 @@ double playing_audio_pts(struct MPContext *mpctx);""")
                 build_media.prepare_mpv_track_switch(mpv)
 
 
+class WindowsWasapiSourceTests(unittest.TestCase):
+    def test_shared_priming_keeps_media_until_render_event_and_accounts_for_clock(self):
+        source = """    INT64 diff = sample_count - sample_position;
+    *delay_ns = diff * 1e9 / state->format.Format.nSamplesPerSec;
+    if (sample_count > 0 && *delay_ns <= 0) {
+        MP_WARN(state, "Under-run");
+    }
+    thread_reset(ao);
+    thread_feed(ao);
+    thread_unpause(ao);"""
+        result = build_media.windows_wasapi_source(source)
+        self.assertEqual(build_media.windows_wasapi_source(result), result)
+        clock, start = result.split("thread_reset(ao);")
+        self.assertIn("if (state->share_mode == AUDCLNT_SHAREMODE_SHARED)\n"
+                      "        diff += state->bufferFrameCount;", clock)
+        self.assertIn("if (sample_count > 0 && *delay_ns <= 0)", clock)
+        shared, exclusive = start.split("} else {")
+        self.assertIn("if (state->share_mode == AUDCLNT_SHAREMODE_SHARED)", shared)
+        self.assertIn("AUDCLNT_BUFFERFLAGS_SILENT", shared)
+        self.assertNotIn("thread_feed", shared)
+        self.assertIn("thread_feed(ao);", exclusive)
+        self.assertEqual(start.count("thread_unpause(ao);"), 1)
+        for changed in (source * 2, source.replace("thread_feed(ao);", ""),
+                        source.replace("sample_count - sample_position", "0")):
+            with self.assertRaisesRegex(RuntimeError, "WASAPI"):
+                build_media.windows_wasapi_source(changed)
+
+
 class MacLibmpvSourceTests(unittest.TestCase):
     meson = """if posix and not features['cocoa']
     sources += files('osdep/language-posix.c')
