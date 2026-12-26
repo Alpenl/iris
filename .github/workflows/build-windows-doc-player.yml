@@ -82,7 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           python -c "import pathlib; pathlib.Path('iris-document-player.patch.xz').write_bytes(b''.join(pathlib.Path(f'iris-document-player.patch.part-{i:02d}').read_bytes() for i in range(6)))"
-          python -c "import lzma,pathlib,subprocess; subprocess.run(['git','apply','-p2','-'], input=lzma.decompress(pathlib.Path('iris-document-player.patch.xz').read_bytes()), check=True)"
+          python -c "import lzma,pathlib,subprocess; subprocess.run(['patch','--batch','--forward','--fuzz=3','-p2'], input=lzma.decompress(pathlib.Path('iris-document-player.patch.xz').read_bytes()), check=True)"
 
       - name: Add PDF and PPTX to the Windows installer file associations
         shell: pwsh
