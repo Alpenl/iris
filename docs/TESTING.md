@@ -18,6 +18,13 @@ Windows 将二进制路径改为对应的 iris.exe，并让配套的 mpv DLL 可
 | macOS Apple 芯片 | 3 / 3 | 3 / 3 | 9 / 9 通过（首次表盘悬停超时，单独及整套复测均通过） |
 | Windows 10 x64 | 3 / 3 | 3 / 3 | 9 / 9 通过（一次表盘方向键计数不符，单项三次及整套复测通过） |
 
+用同一段 100 秒纯红视频复核 `--workbench-suite` 时，macOS 曾在表盘、组件和字幕等场景间歇失败。实窗脚本现在检查暂停后的计时器修订、曲目切换后的宿主时间线与绘制、字幕槽的可用状态，并在副窗关闭后激活主窗。测试不重发点击、按键或拖动。macOS 本地应用包与 Windows 10 实窗均重新通过 9 个场景。模拟 IPC 的安装和主题故障每次只注入一个主题，另行断言其他主题完成矩阵检查。可用以下命令复验，省略 `--movie` 时脚本自行生成红色视频。
+
+```sh
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workbench-suite target/plugin-v2/examples --output-report target/workbench.json
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_plugin_ui_harness.py
+```
+
 另测了第 3–7 季的 1、30、31、100 和 101 集目录，均可选集播放。0 和 399 提示缺集，空输入和字母不触发播放。开启播完下一集时，两端原先均在第 100 集结束后暂停。为不可变的示例目录声明修订，并让号码格在有修订时使用已有的整组播放。两端用 --advance workbench 在第 7 季从 100 自动切换至 101，脚本核对已提交的媒体代次增加，截图核对分段与当前集同时切换。
 
 使用 --advance sidebar 播放第 30 集后退出工作台，展开播放列表。两端初次测试均出现标题为第 31 集而号码格仍停在 1–30 段的问题。用播放位置计算默认焦点后，两端均自动切换至 31–60 段并高亮 31。另测在连播前手动切到 61–90 段，播放第 31 集时浏览位置仍保留在 61–90 段。

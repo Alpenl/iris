@@ -1083,11 +1083,14 @@ state = {{
 }}
 plugins_v2_dir = Path(os.environ["IRIS_PLUGINS_V2"])
 
+# Inject one broken artifact per run. The rest of the matrix must still work.
+FAULT_THEME = "example.cinema-ui"
+
 def active_plugin_theme_loaded():
     tid = state["theme_id"]
     if tid in BUILTINS:
         return False
-    if state["echo_unloaded_theme"]:
+    if tid == FAULT_THEME and state["echo_unloaded_theme"]:
         return False
     return tid in state["installed"]
 
@@ -1184,16 +1187,16 @@ while True:
             emit(f"[iris/control] workbench {{state['workbench']}} {{pending}} {{1 + len(state['aux'])}}")
         elif cmd == "plugin_dev_open":
             pid = load_plugin_id(arg)
-            if not state["no_consent"]:
+            if pid != FAULT_THEME or not state["no_consent"]:
                 state["pending_review"] = pid
             emit(f"[iris/control] plugin_dev_open {{arg}} ok review=1")
         elif cmd == "key":
             if arg == "enter" and state["pending_review"]:
                 pid = state["pending_review"]
                 state["pending_review"] = None
-                if not state["consent_no_catalog"]:
+                if pid != FAULT_THEME or not state["consent_no_catalog"]:
                     state["installed"].add(pid)
-                if not state["consent_no_disk"]:
+                if pid != FAULT_THEME or not state["consent_no_disk"]:
                     inst_dir = plugins_v2_dir / "installed"
                     inst_dir.mkdir(parents=True, exist_ok=True)
                     (inst_dir / f"{{pid}}.json").write_text(
@@ -1231,7 +1234,7 @@ while True:
             else:
                 emit(f"[iris/control] key {{arg}} handled=false")
         elif cmd == "set_theme":
-            if arg in BUILTINS or arg in state["installed"] or state["echo_unloaded_theme"]:
+            if arg in BUILTINS or arg in state["installed"]:
                 state["theme_id"] = arg
                 state["renders"] += 1
                 emit(f"[iris/control] set_theme {{arg}} ok")
@@ -1288,7 +1291,7 @@ while True:
             loaded = active_plugin_theme_loaded()
             if state["theme_id"] in BUILTINS:
                 colors = THEMES[state["theme_id"]]
-            elif loaded and not state["mismatch_colors"]:
+            elif loaded and (state["theme_id"] != FAULT_THEME or not state["mismatch_colors"]):
                 colors = THEMES[state["theme_id"]]
             else:
                 colors = THEMES["graphite"]
@@ -1422,7 +1425,6 @@ class EndToEndMockIpcTests(unittest.TestCase):
                     plugins_dir,
                     root / "report-leak.json",
                     {"MOCK_IRIS_LEAK_OVERLAY": "1"},
-                    timeout="5.0",
                 )
                 storm_fut = pool.submit(
                     self._run_mock_subprocess_with_env,
@@ -1430,7 +1432,6 @@ class EndToEndMockIpcTests(unittest.TestCase):
                     plugins_dir,
                     root / "report-storm.json",
                     {"MOCK_IRIS_STORM": "1"},
-                    timeout="5.0",
                 )
                 leak_code, leak_data = leak_fut.result()
                 storm_code, storm_data = storm_fut.result()
@@ -1455,8 +1456,6 @@ class EndToEndMockIpcTests(unittest.TestCase):
         plugins_dir: Path,
         report_path: Path,
         env_overrides: dict[str, str],
-        *,
-        timeout: str = "1.0",
     ) -> tuple[int, dict]:
         env = dict(os.environ)
         env.update(env_overrides)
@@ -1476,8 +1475,9 @@ class EndToEndMockIpcTests(unittest.TestCase):
                 "0",
                 "--settle-ms",
                 "0",
+                # Use the full sweep IPC budget even when a single consent or theme times out.
                 "--timeout",
-                timeout,
+                "10",
             ],
             env=env,
             stdout=subprocess.PIPE,
@@ -1502,30 +1502,27 @@ class EndToEndMockIpcTests(unittest.TestCase):
             fake_bin, plugins_dir = self._write_mock_iris_and_watch_stats(root)
             cases = [
                 # 1. Consent never opens (even though workspace Enter reports handled=true) -> fail closed!
-                ("no-consent.json", {"MOCK_IRIS_NO_CONSENT": "1"}, "0.8", ("never opened",)),
+                ("no-consent.json", {"MOCK_IRIS_NO_CONSENT": "1"}, ("never opened",)),
                 # 2. Consent closes without writing plugins-v2/installed/<id>.json on disk -> fail closed!
-                ("no-disk.json", {"MOCK_IRIS_CONSENT_NO_DISK": "1"}, "0.8", ("disk record check failed",)),
+                ("no-disk.json", {"MOCK_IRIS_CONSENT_NO_DISK": "1"}, ("disk record check failed",)),
                 # 3. Consent closes & writes disk record, but host never reports <id> in installed_plugins -> fail closed!
                 (
                     "no-catalog.json",
                     {"MOCK_IRIS_CONSENT_NO_CATALOG": "1"},
-                    "0.8",
                     ("missing from ui_json.installed_plugins",),
                 ),
                 # 4. Theme ID echoed while active_plugin_theme_loaded stays False -> fail closed!
                 (
                     "unloaded-theme.json",
                     {"MOCK_IRIS_ECHO_UNLOADED_THEME": "1"},
-                    "0.8",
                     ("active_plugin_theme_loaded=False",),
                 ),
                 # 5. Theme ID echoed & active_plugin_theme_loaded=True, but colors still graphite -> fail closed!
-                ("mismatch-colors.json", {"MOCK_IRIS_MISMATCH_COLORS": "1"}, "0.8", ("colors.window_bg",)),
+                ("mismatch-colors.json", {"MOCK_IRIS_MISMATCH_COLORS": "1"}, ("colors.window_bg",)),
                 # 6. Issue #153 regression: more_menu shifted below dock -> fail closed!
                 (
                     "shifted-more.json",
                     {"MOCK_IRIS_SHIFT_MORE_MENU": "1"},
-                    "5.0",
                     ("bounds.more_menu", "bounds.dock"),
                 ),
             ]
@@ -1533,22 +1530,27 @@ class EndToEndMockIpcTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=min(3, len(cases))) as pool:
                 futures = [
                     (
-                        expected_tokens,
+                        env_overrides, expected_tokens,
                         pool.submit(
                             self._run_mock_subprocess_with_env,
                             fake_bin,
                             plugins_dir,
                             root / report_name,
                             env_overrides,
-                            timeout=timeout,
                         ),
                     )
-                    for report_name, env_overrides, timeout, expected_tokens in cases
+                    for report_name, env_overrides, expected_tokens in cases
                 ]
-                for expected_tokens, fut in futures:
+                for fault, expected_tokens, fut in futures:
                     code, data = fut.result()
                     self.assertEqual(code, 1)
                     self.assertFalse(data["ok"])
+                    self.assertIn("stages", data, msg=data["failures"])
+                    if "MOCK_IRIS_SHIFT_MORE_MENU" not in fault:
+                        themes = data["stages"]["plugin_loading"]["example_themes"]
+                        self.assertEqual([tid for tid, result in themes.items() if not result["ok"]],
+                                         ["example.cinema-ui"], msg=data["failures"])
+                        self.assertTrue(data["stages"]["matrix_sweep"]["ok"], msg=data["failures"])
                     self.assertTrue(
                         any(all(tok in msg for tok in expected_tokens) for msg in data["failures"]),
                         msg=data["failures"],

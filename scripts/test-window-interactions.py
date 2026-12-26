@@ -510,7 +510,7 @@ def click(session, bounds, *, target=""):
     check(bounds and min(bounds["w"], bounds["h"]) > 0, f"missing hit target {bounds}")
     x = bounds["x"] + bounds["w"] / 2
     y = bounds["y"] + bounds["h"] / 2
-    reply(session, f"{target}click {x:.1f} {y:.1f}")
+    check(reply(session, f"{target}click {x:.1f} {y:.1f}") != "failed", f"click rejected at {x}, {y}")
 
 
 def wait_frameless_rect(session):
@@ -1341,11 +1341,19 @@ def dial_volume(session):
     return float(re.search(r"\bvol=(\S+)", reply(session, "state"))[1])
 
 
+def workbench_document(session):
+    # Rows are collected during prepaint. AppKit can occlude the test window
+    # after a media fit or installation, leaving rows from the previous page.
+    if sys.platform == "darwin" and reply(session, "window-visibility") == "occluded":
+        focus_test_window(session)
+    return json.loads(reply(session, "workbench-subtitle"))
+
+
 def check_dial_transport(session, movie):
     """Use the main workbench's painted buttons and slider against a real player."""
     def button(action):
         def read():
-            rows = json.loads(reply(session, "workbench-subtitle"))["buttons"]
+            rows = workbench_document(session)["buttons"]
             return next((b["bounds"] for b in rows if b["action"] == action
                          and not b["in_slot"] and not b["disabled"] and b["bounds"]), None)
         return wait(read, bool, f"active {action} button")
@@ -1368,7 +1376,7 @@ def check_dial_transport(session, movie):
         wait(lambda: reply(session, "state"), lambda s: f" on_eof={mode} " in s, f"mode {mode}")
 
     def drag(command, ratio):
-        bar, = wait(lambda: json.loads(reply(session, "workbench-subtitle"))["volume_bars"],
+        bar, = wait(lambda: workbench_document(session)["volume_bars"],
                     lambda bars: len(bars) == 1 and bars[0] and bars[0]["w"] > 0, "volume bar")
         x, y = bar["x"] + bar["w"] * ratio, bar["y"] + bar["h"] / 2
         check(reply(session, f"{command} {x:.3f} {y:.3f}") != "failed", command)
@@ -1391,10 +1399,17 @@ def check_dial_transport(session, movie):
     # The harness exercises GPUI dispatch here. The OS media bridge needs separate testing.
     shortcuts = []
     for stroke, name in (("pagedown", "c.mp4"), ("pageup", "b.mp4")):
+        rendered = session.query_ui_json()["renders"]
         key(session, stroke)
         wait(lambda: session.media_is_ready(clips / name), bool, f"{stroke} to {name}")
         check(session.pause_playback(), f"pause {name}")
         wait(lambda: session.get_prop("pause"), lambda p: p == "yes", f"paused on {name}")
+        # A decoder can be ready while the canvas still holds handlers for
+        # the previous media generation. Wait for the host and its controls.
+        wait(lambda: reply(session, "state"), lambda s: f" dur={DURATION:.2f} paused=true " in s,
+             f"paused host timeline for {name}")
+        wait(session.query_ui_json, lambda s: s["renders"] > rendered, f"repaint after {stroke}")
+        button("toggle_mute")
         position = number(session, "time-pos")
         current = dial_volume(session)
         check(abs(current - stepped) < 0.1, f"{stroke} changed volume to {current}")
@@ -1452,10 +1467,12 @@ def check_workbench_dial(session, package, movie):
     check(reply(session, "close-window") == "ok", "close secondary window")
     wait(lambda: json.loads(reply(session, "windows")),
          lambda ws: len(ws) == 1 and ws[0]["id"] == primary, "primary survives")
-    focus_window(session, primary)
+    # MRU order changes on close before AppKit activates the surviving window.
+    show_test_window(session)
     if plugin == "example.amber-dial":
         volume, shortcuts = check_dial_transport(session, movie)
         check(dial()[:2] == (seeks, -1), "transport controls dispatched a seek")
+    _, _, cx, cy, r, start, sweep = dial()
     before = position()
     # Use the same ordered input path for both gestures. A Win32 click only
     # acknowledges posting, so its move/up could arrive during the next drag.
@@ -1463,6 +1480,7 @@ def check_workbench_dial(session, package, movie):
     check(dial()[:2] == (seeks, -1), "miss outside ring started a seek")
     mouse("drag-end", 0.5, 0.60)
     check(dial()[:2] == (seeks, -1), "miss outside ring committed a seek")
+    rendered = session.query_ui_json()["renders"]
     mouse("drag-start", 0.20)
     wait(dial, lambda d: abs(d[1] - 0.20) < 0.01, "arc press")
     mouse("drag-move", 0.50)
@@ -1474,6 +1492,7 @@ def check_workbench_dial(session, package, movie):
     landed = wait(position, lambda p: abs(p - DURATION * 0.75) < 0.4, "actual mpv landing")
     # A focused slider must consume the arrow exactly once. Moving focus
     # away and back must not turn this into a global playback shortcut.
+    wait(session.query_ui_json, lambda s: s["renders"] > rendered, "dial focus in keyboard dispatch tree")
     key(session, "right")
     wait(position, lambda p: abs(p - (landed + 5)) < 0.4, "one keyboard step")
     dispatched = dial()[0] - seeks
@@ -1495,8 +1514,13 @@ def check_workbench_dial(session, package, movie):
         wait(position, lambda p: abs(p - target) < 0.4, "UI Automation seek")
         dispatched += 1
         check(dial()[0] == dispatched, "SetValue did not dispatch exactly once")
+    # Enter from inside the canvas so the hover transition is independent
+    # of the physical pointer location when AppKit activated this window.
+    session.move_mouse(320, 200)
+    rendered = session.query_ui_json()["renders"]
     session.move_mouse(320, 8)
-    wait(session.query_ui_json, lambda s: s["shell"]["titlebar_visible"] and s["bounds"]["presets"],
+    wait(session.query_ui_json, lambda s: s["renders"] > rendered
+         and s["shell"]["titlebar_visible"] and s["bounds"]["presets"],
          "exit controls reachable without a video viewport")
     session.move_mouse(320, 200)
     wait(session.query_ui_json, lambda s: not s["shell"]["titlebar_visible"],
@@ -1714,7 +1738,7 @@ def check_workbench_subtitle(session, examples, movie):
     secret_line = "IRIS-E2E-SUBTITLE-PLAINTEXT-SENTINEL-90731"
 
     def state():
-        return json.loads(reply(session, "workbench-subtitle"))
+        return workbench_document(session)
 
     def find_button(snap, *, plugin_id, node_id, in_slot):
         for btn in snap["buttons"]:
@@ -1794,7 +1818,8 @@ def check_workbench_subtitle(session, examples, movie):
         and any(t["external"] and t["is_text_codec"] and t["readable"] and t["selected"]
                 for t in s["subtitle_tracks"])
         and find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False) is not None
-        and find_button(s, plugin_id=slot_id, node_id="transport", in_slot=True) is not None
+        and (transport := find_button(s, plugin_id=slot_id, node_id="transport", in_slot=True)) is not None
+        and not transport["disabled"]
         and find_button(s, plugin_id=slot_id, node_id="slot-translate", in_slot=True) is not None
     ), "deep-cinema player with SRT track and mounted media.tools component slot")
     source_track = next(
@@ -1808,7 +1833,6 @@ def check_workbench_subtitle(session, examples, movie):
     check(cinema_transport is not None, "deep-cinema transport button missing")
     check(translate_btn["disabled"] and slot_translate["disabled"],
           "translate buttons must be disabled before installing any translator")
-    check(not slot_transport["disabled"], "slot transport button should be enabled")
     # Inline component slot must stay compact beside deep-cinema controls (not w_full).
     check(slot_transport["bounds"]["w"] < 300
           and slot_transport["bounds"]["x"] >= translate_btn["bounds"]["x"] + translate_btn["bounds"]["w"] - 1,
@@ -2052,7 +2076,7 @@ def check_workbench_components(session, examples, movie):
     show_test_window(session)
 
     def buttons():
-        return json.loads(reply(session, "workbench-subtitle"))["buttons"]
+        return workbench_document(session)["buttons"]
 
     def button(name):
         def read():
@@ -2097,9 +2121,15 @@ def check_workbench_components(session, examples, movie):
             check(visible["x"] > 500, "header should align to the right")
         check(reply(session, "mpv set pause no").endswith("ok"), "resume playback")
         wait(lambda: session.get_prop("pause"), lambda v: v == "no", "resume timer fixture")
-        wait(component, lambda v: v and int(v["values"]["watched_ms"]) >= 1000, "timer accumulation")
+        running = wait(component, lambda v: v and int(v["values"]["watched_ms"]) >= 1000, "timer accumulation")
+        rendered = session.query_ui_json()["renders"]
         check(session.pause_playback(), "pause before reset")
-        previous = component()
+        # mpv acknowledges the command before Watch Stats projects the pause.
+        # The previous frame can still point at a running timer.
+        wait(lambda: reply(session, "state"), lambda s: " paused=true " in s, "host paused before reset")
+        previous = wait(component, lambda v: v and int(v["revision"]) > int(running["revision"]),
+                        "timer projection after pause")
+        wait(session.query_ui_json, lambda s: s["renders"] > rendered, "timer controls after pause")
         click(session, button("reset_timer"))
         reset = confirmed(previous)
         check(reset["values"]["watched_ms"] == "0", reset)
@@ -2257,7 +2287,7 @@ def check_playback_desk(binary, examples):
             wait(lambda: reply(session, "workbench"), lambda v: v == f"{layout} false 1", "playback desk")
 
             def document():
-                return json.loads(reply(session, "workbench-subtitle"))
+                return workbench_document(session)
 
             def view(page):
                 marker = {"sources": "source", "catalog": "select", "selection": "play-group",
