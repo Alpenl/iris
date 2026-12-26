@@ -455,13 +455,23 @@ impl Row {
 
     /// Lays out one line of the source, starting on this empty row.
     fn flow(&mut self, rows: &mut Vec<Self>, line: Vec<Piece>, full: Pixels, height: Pixels) {
-        let mut breaks = breaks(&atoms(&line), full).into_iter().peekable();
+        // The shaping engine already measured each span. Only inspect
+        // graphemes if the line actually needs a break.
+        let width = line.iter().fold(px(0.), |w, piece| w + piece.width);
+        let mut breaks = if width > full {
+            breaks(&atoms(&line), full)
+        } else {
+            Vec::new()
+        }
+        .into_iter()
+        .peekable();
         for (index, piece) in line.into_iter().enumerate() {
             let mut start = piece.source.start;
             if breaks.next_if_eq(&(index, start)).is_some() {
                 self.wrap(rows, start, height);
             }
-            if piece.image {
+            // GPUI's cursor copies glyphs even when taking an entire span.
+            if breaks.peek().is_none_or(|(i, _)| *i != index) {
                 self.height = self.height.max(piece.height);
                 let x = self.x();
                 self.pieces.push(Piece { x, ..piece });
@@ -506,7 +516,16 @@ impl Layout {
         let mut actions = Vec::new();
         let mut offset = 0;
         let mut y = px(0.);
-        for (ix, block) in reader.document.blocks.iter().enumerate() {
+        let limit = reader.max_lines.map_or(usize::MAX, usize::from);
+        let collapsed = !reader.expanded.get();
+        // Once a hard break or another block proves the fold is needed,
+        // shaping the hidden remainder cannot change the visible lines.
+        let mut clipped = false;
+        'blocks: for (ix, block) in reader.document.blocks.iter().enumerate() {
+            if collapsed && rows.len() >= limit {
+                clipped = true;
+                break;
+            }
             let kind = block.kind;
             if ix > 0 {
                 offset += 1;
@@ -572,6 +591,10 @@ impl Layout {
                         row.flow(&mut rows, std::mem::take(&mut line), width - left, height);
                         offset += 1;
                         row.wrap(&mut rows, offset, height);
+                        if collapsed && rows.len() >= limit {
+                            clipped = true;
+                            break 'blocks;
+                        }
                     }
                     if text.is_empty() {
                         continue;
@@ -593,9 +616,8 @@ impl Layout {
             y = row.y + row.height;
             rows.push(row);
         }
-        let limit = reader.max_lines.map_or(usize::MAX, usize::from);
-        let fold = reader.expandable && rows.len() > limit;
-        if !reader.expanded.get() {
+        let fold = reader.expandable && (clipped || rows.len() > limit);
+        if collapsed {
             rows.truncate(limit);
         }
         let height = rows.last().map_or(t.text_md, |row| row.y + row.height)
@@ -1396,6 +1418,50 @@ mod tests {
         }
         rows.push(text[start..].to_owned());
         rows
+    }
+
+    #[test]
+    fn intact_spans_keep_their_shaping_and_offsets_at_a_wrap_boundary() {
+        for (width, wrapped) in [(20., false), (19., true)] {
+            let mut row = Row {
+                y: px(0.),
+                height: px(12.),
+                left: px(3.),
+                start: 0,
+                pieces: Vec::new(),
+                prefix: None,
+                kind: BlockKind::Paragraph,
+            };
+            let pieces = ["一", "二"]
+                .into_iter()
+                .enumerate()
+                .map(|(span, text)| {
+                    let mut line = ShapedLine::default();
+                    line.text = text.into();
+                    let layout = Arc::get_mut(&mut line).unwrap();
+                    layout.len = text.len();
+                    layout.width = px(10.);
+                    Piece {
+                        span,
+                        source: span * 3..span * 3 + 3,
+                        line,
+                        image: false,
+                        x: px(0.),
+                        width: px(10.),
+                        height: px(12.),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let second = pieces[1].line.clone();
+            let mut rows = Vec::new();
+            row.flow(&mut rows, pieces, px(width), px(12.));
+            assert_eq!(rows.len(), usize::from(wrapped));
+            let last = row.pieces.last().unwrap();
+            assert!(Arc::ptr_eq(&second, &last.line));
+            assert_eq!(last.source, 3..6);
+            assert_eq!(last.x, px(if wrapped { 3. } else { 13. }));
+            assert_eq!(row.start, if wrapped { 3 } else { 0 });
+        }
     }
 
     #[test]
