@@ -2727,6 +2727,79 @@ fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanl
 }
 
 #[test]
+fn unpinned_info_card_dismisses_on_video_press_but_pinned_card_keeps_video_gestures() {
+    use iris_core::input::{InputContext, PointerCommand, PointerInput, resolve_pointer_input};
+    use iris_core::library::Kind;
+    use iris_core::settings::{MouseAction, SideButtonsMode, VideoWheel, WheelAction};
+
+    let video_context = |overlay: bool| InputContext {
+        media: Some(Kind::Video),
+        zoomed: false,
+        overlay,
+        video_wheel: VideoWheel::Volume,
+        ctrl_wheel: WheelAction::Zoom,
+        shift_wheel: WheelAction::Seek,
+        middle_click: MouseAction::ToggleFullscreen,
+        video_double_click: MouseAction::ToggleFullscreen,
+        side_buttons: SideButtonsMode::MediaPrevNext,
+        single_click_pause: true,
+        photo_double_click_actual: true,
+    };
+
+    let mut ov = OverlayState::default();
+    assert!(!ov.info_dismissible_on_viewport_press());
+
+    // An unpinned card is a pointer overlay: a viewport press dismisses it and
+    // must not also pause, zoom, seek, or open a menu.
+    assert!(ov.toggle_info_card());
+    assert!(ov.info_dismissible_on_viewport_press());
+    for input in [
+        PointerInput::SingleClick,
+        PointerInput::DoubleClick,
+        PointerInput::MiddleClick,
+        PointerInput::BeginDrag,
+    ] {
+        assert_eq!(
+            resolve_pointer_input(
+                input,
+                video_context(ov.info_dismissible_on_viewport_press())
+            ),
+            Some(PointerCommand::CloseOverlay),
+            "an unpinned Media Info card must consume {input:?}"
+        );
+    }
+    assert!(
+        resolve_pointer_input(
+            PointerInput::Wheel {
+                delta: 1.0,
+                ctrl: false,
+                shift: false
+            },
+            video_context(true)
+        )
+        .is_none()
+    );
+
+    // Pinning exempts the card from that dismissal, leaving normal video
+    // gestures untouched (matching Esc).
+    ov.info_pinned = true;
+    assert!(!ov.info_dismissible_on_viewport_press());
+    assert_eq!(
+        resolve_pointer_input(
+            PointerInput::SingleClick,
+            video_context(ov.info_dismissible_on_viewport_press())
+        ),
+        Some(PointerCommand::TogglePlayback)
+    );
+
+    // Unpinning restores dismissal, and closing the card clears the rule.
+    ov.info_pinned = false;
+    assert!(ov.info_dismissible_on_viewport_press());
+    ov.close_stats_overlays();
+    assert!(!ov.info_dismissible_on_viewport_press());
+}
+
+#[test]
 fn drop_overlay_label_tracks_window_routing_and_never_claims_new_window() {
     use iris_app::WindowOccupancy;
     use iris_core::locale::UiLocale;
