@@ -7,7 +7,7 @@ use crate::logging;
 use crate::settings::{DEFAULT_MAX_VOLUME, MAX_SPEED, MIN_SPEED};
 
 use super::machine::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp};
-use super::model::{ScreenshotCompletion, SeekStatus, SessionEvent};
+use super::model::{PlayerActionError, ScreenshotCompletion, SeekStatus, SessionEvent};
 use super::{Session, backend, scoped};
 
 // Property-change notifications can still describe the previous file at FILE_LOADED.
@@ -227,7 +227,9 @@ impl Session {
                     if result.is_err() {
                         self.machine.rollback_pending_external_subtitle(&path);
                     }
-                    result.map_err(Into::into)
+                    result.map_err(|error| {
+                        anyhow::Error::new(PlayerActionError::SubtitleLoadFailed).context(error)
+                    })
                 }
                 MpvOp::SetPropertyString { name, value } => self
                     .mpv
