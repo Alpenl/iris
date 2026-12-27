@@ -1910,6 +1910,9 @@ impl WindowShell {
             }
             return;
         }
+        if self.document_viewer.is_open() {
+            self.document_viewer.controls_hidden = fs;
+        }
         self.app.plugins_mut().set_window_fullscreen(fs);
         let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
         self.apply_plugin_outcome(fs_out, Some(window), cx);

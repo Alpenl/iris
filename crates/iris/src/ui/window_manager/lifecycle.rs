@@ -475,8 +475,6 @@ impl LaunchPaths {
 pub(crate) enum WindowLaunchAction {
     /// Local files/folders/subtitles/packages (or empty for `Cmd/Ctrl+N`).
     Paths(Box<LaunchPaths>),
-    /// Open a PDF/PPTX directly in the native document viewer.
-    Document { path: PathBuf, ignored_count: usize },
     /// Open a local, HTTP, or plugin media URI with optional display title.
     MediaUri {
         uri: MediaUri,
@@ -492,16 +490,7 @@ pub(crate) enum WindowLaunchAction {
 }
 
 impl WindowLaunchAction {
-    pub(crate) fn paths(mut paths: Vec<PathBuf>) -> Self {
-        if let Some(index) = paths.iter().position(|path| {
-            super::super::document_viewer::is_document_path(path) && !path.is_dir()
-        }) {
-            let path = paths.remove(index);
-            return Self::Document {
-                path,
-                ignored_count: paths.len(),
-            };
-        }
+    pub(crate) fn paths(paths: Vec<PathBuf>) -> Self {
         Self::Paths(Box::new(LaunchPaths::new(paths)))
     }
 

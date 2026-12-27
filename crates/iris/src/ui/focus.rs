@@ -322,6 +322,9 @@ impl WindowShell {
                         .as_ref()
                         .is_some_and(|dialog| dialog.has_input(key))
             }
+            FormKeyScope::DocumentPage => {
+                !self.has_blocking_overlay() && self.document_viewer.page_field_visible()
+            }
             FormKeyScope::PlaylistEpisode => {
                 !self.has_blocking_overlay()
                     && self.native_panel_visible(SidebarMode::Playlist)
@@ -730,6 +733,11 @@ impl WindowShell {
     ) {
         self.overlays.recording_shortcut = None;
         self.overlays.shortcut_conflict = None;
+        // A timed turn would replace the in-progress page number.
+        if key == super::state::DOCUMENT_PAGE_FIELD {
+            self.document_viewer.pause();
+            self.catalog_ui.sidebar_kb_active = false;
+        }
         let ti = &mut self.text_inputs;
         let state = ti
             .form_fields

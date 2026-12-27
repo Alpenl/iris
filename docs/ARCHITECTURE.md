@@ -470,11 +470,10 @@ Windows 目录增量与便携更新交接时，由与 `iris.exe` 同目录分发
 | `ui/` 拆成 workspace / titlebar / toolbar / sidebar / osd | `ui/` 下按区域与共用 `ui/kit/` 原语拆分 | `ui/kit/` 提供无宿主耦合原语，`check-project.py` 统一守卫分层依赖与模块零环棘轮 |
 | `control.rs`（原 `debug.rs`） | 仍叫 `debug.rs` | 只在 debug / `devtools` 构建启用 |
 
+## 本地 PDF 与 PPTX
 
-## 内置 PDF / PPTX 演示查看器
+单文件、拖放和新窗口启动参数都由 `iris-app::catalog::plan_open_paths` 分流。插件包按原有流程审核。其余路径中，第一个非字幕文件决定打开方式。文档优先时只打开这一份，媒体优先时保留媒体顺序和配套字幕。界面提示跳过的数量。文件夹即使以 `.pdf` 或 `.pptx` 结尾也按文件夹处理。
 
-PDF 和 PPTX 由 `iris/src/ui/document_viewer.rs` 中独立的文档查看器处理，不扩展 `iris-core::library::Kind`，也不进入视频、音频或照片的播放状态机。文档通过本地文件打开入口进入查看器；新窗口启动参数也会保留文档路径。页面图像加入窗口既有的 RenderImage 生命周期跟踪。
+`iris-core::document` 校验输入并持有本次 PPTX 转换的临时目录。转换调用本机 LibreOffice 的 `soffice --headless`，可用 `IRIS_LIBREOFFICE_PATH` 指定可执行文件的绝对路径。关闭、替换文档或退出应用会触发 `CancelToken` 的回调，回收本次启动的转换进程和临时目录。转换成功后由最后一个使用临时 PDF 的渲染任务或窗口释放目录。
 
-PDF 页面栅格化由系统原生框架提供：Windows 使用 Windows.Data.Pdf，macOS 使用 PDFKit。PPTX 通过本机 LibreOffice 的 `soffice --headless` 转成临时 PDF，再复用同一页面查看器。LibreOffice 是可选外部依赖，不会由 Iris 静默下载；可以通过 `IRIS_LIBREOFFICE_PATH` 指定可执行文件。
-
-首期支持 PDF 与 PPTX。当前功能包括首页/末页、上一页/下一页、页码跳转、自动翻页（3/5/10/15/30 秒）、点击翻页、滚轮翻页、全屏和控制栏显隐。最近文档列表与上次页码持久化恢复尚未实现，完成前不得宣称与完整产品规格全部一致。
+`iris/src/ui/document_viewer.rs` 用独立的窗口占用状态表示文档，沿用窗口的 `RenderImage` 生命周期。后台渲染成功后才一起更新图像、页码和页数。翻页失败保留当前页，旧文档的结果不再提交。播放键沿用用户绑定，页码编辑和侧栏导航优先。切换媒体成功或失败时都退出查看器。

@@ -10,6 +10,7 @@ pub mod audio_cover;
 pub mod backup;
 pub mod bookmarks;
 pub mod catalog;
+pub mod document;
 mod export;
 pub mod geometry;
 pub mod input;

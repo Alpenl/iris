@@ -1605,22 +1605,6 @@ impl WindowShell {
     ) {
         match action {
             WindowLaunchAction::Paths(paths) => self.open_launch_paths(*paths, window, cx),
-            WindowLaunchAction::Document {
-                path,
-                ignored_count,
-            } => {
-                self.open_document(path, cx);
-                if ignored_count > 0 {
-                    let loc = self.ui_locale();
-                    self.show_toast(
-                        loc.pick(
-                            "一次只能打开一个文档，已打开第一个文档",
-                            "Only one document can be opened at a time; opened the first document",
-                        ),
-                        cx,
-                    );
-                }
-            }
             WindowLaunchAction::MediaUri { uri, title } => {
                 self.open_media_uri(&uri, title, cx);
             }
@@ -2272,6 +2256,7 @@ impl WindowShell {
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();
         }
+        self.document_viewer.reset();
         self.catalog_ui.store_flush.take();
         self.photos.clear_viewer();
         self.photo_transfer.clear();
@@ -2533,7 +2518,7 @@ impl Render for IrisWindow {
             [
                 shell.theme_illustration.as_ref(),
                 shell.theme_home_art.as_ref(),
-                shell.document_viewer.image.as_ref(),
+                shell.document_viewer.image(),
             ],
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]

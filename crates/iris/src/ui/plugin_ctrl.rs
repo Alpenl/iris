@@ -886,14 +886,9 @@ impl WindowShell {
                 flags.dirty = true;
             }
             PluginSideEffect::PlaybackStopped => {
-                self.plugin_ui.reset_marker_page();
-                if self.reset_ui_for_media_stop_or_change(true, cx) {
+                if self.on_playback_stopped_ui(cx) {
                     flags.focus_reconcile = true;
                 }
-                self.sync_viewport_effects(cx);
-                self.sleep_preventer
-                    .set_active(self.app.playback().should_prevent_sleep());
-                self.sync_now_playing(true, cx);
                 cx.defer(WindowManager::maybe_flush_deferred_github_updates);
                 flags.dirty = true;
             }

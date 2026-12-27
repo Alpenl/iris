@@ -16,6 +16,7 @@ All notable changes to Iris are documented in this file.
 - Keep the playlist stable when switching files and show a draggable scrollbar in the presenter playlist (#461).
 
 - Open local PDFs and present static PPTX slides with manual or timed page turns. PPTX conversion requires a local LibreOffice installation (#458).
+- Jump to a document page with Enter or Go, use the configured Play shortcut for timed turns, and keep fullscreen controls clear of the clock. Sidebar navigation and media errors now take precedence over the document (#471).
 
 - Load legacy local SSA/ASS subtitles that lack the `[Script Info]` section by handing mpv a repaired temporary copy. The original subtitle file is left untouched.
 - Report a subtitle file that the player cannot read as an unsupported or damaged subtitle instead of a generic unavailable action.

@@ -325,6 +325,16 @@ impl WindowShell {
         modal_dismissed
     }
 
+    pub(super) fn on_playback_stopped_ui(&mut self, cx: &mut Context<Self>) -> bool {
+        self.plugin_ui.reset_marker_page();
+        let dismissed_modal = self.reset_ui_for_media_stop_or_change(true, cx);
+        self.sync_viewport_effects(cx);
+        self.sleep_preventer
+            .set_active(self.app.playback().should_prevent_sleep());
+        self.sync_now_playing(true, cx);
+        dismissed_modal
+    }
+
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
@@ -395,6 +405,7 @@ impl WindowShell {
     }
 
     pub(super) fn on_media_open_failed_ui(&mut self, cx: &mut Context<Self>) {
+        self.close_document(cx);
         self.photos.discard_peek();
         self.photos.clear_pending_compare();
         let session = self.playback_view();
@@ -545,10 +556,23 @@ impl WindowShell {
         }
         match plan.media_action {
             OpenMediaBatchAction::None => {}
+            OpenMediaBatchAction::Document(path) => self.open_document(path, cx),
             OpenMediaBatchAction::SinglePath(path) => {
                 self.start_local_open(&path, LocalOpenIntent::Select, opening, cx)
             }
             OpenMediaBatchAction::MultiQueue(paths) => self.open_multi_queue(paths, cx),
+        }
+        if plan.ignored_paths > 0 {
+            let count = plan.ignored_paths;
+            let message = match self.ui_locale() {
+                iris_core::locale::UiLocale::ZhHans => {
+                    format!("已按首个文件类型打开，跳过 {count} 项")
+                }
+                iris_core::locale::UiLocale::En => {
+                    format!("Used the first file type and skipped {count} item(s)")
+                }
+            };
+            self.show_toast(message, cx);
         }
         let pending = self.media_load_pending();
         let subtitles = plan
@@ -653,7 +677,7 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.start_local_open(path, LocalOpenIntent::Select, None, cx);
+        self.open_paths(vec![path.to_owned()], cx);
     }
 
     pub(in crate::ui) fn open_archive_entry(

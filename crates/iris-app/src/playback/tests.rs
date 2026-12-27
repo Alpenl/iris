@@ -1462,6 +1462,7 @@ fn load_generation_fencing_pending_subtitles_and_gpu_reset_predicates_reject_sta
         plan,
         OpenBatchPlan {
             package_to_review: None,
+            ignored_paths: 0,
             media_action: OpenMediaBatchAction::MultiQueue(vec![
                 first_mkv.clone(),
                 second_mp4.clone(),

@@ -761,6 +761,19 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
     assert!(matches_ctx(&OpenFile, &layer4));
     assert!(matches_ctx(&OpenCommandPalette, &layer4));
 
+    // Only the unobstructed document surface accepts Play. It must not enable seeking.
+    let mut document = [
+        build_root_key_context(false, false, false),
+        build_viewport_key_context(false, false, false, None, false),
+    ];
+    assert!(!matches_ctx(&TogglePause, &document));
+    document[1].add("Document");
+    assert!(matches_ctx(&TogglePause, &document));
+    assert!(!matches_ctx(&super::actions::SeekBackwardExact, &document));
+    document[1] = build_viewport_key_context(false, false, true, None, false);
+    document[1].add("Document");
+    assert!(!matches_ctx(&TogglePause, &document));
+
     // Layer 5: Fullscreen `Esc` exit fires ONLY after layers 1–3 have zero active recorders,
     // modals, popovers, sidebar form fields, or search inputs.
     let mut ov = OverlayState {

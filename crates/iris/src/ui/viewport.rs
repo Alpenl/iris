@@ -473,10 +473,12 @@ impl WindowShell {
     /// The surface focus handle carries the same bindings with or without a video slot.
     pub(in crate::ui) fn surface_key_context(&self, window: &Window) -> KeyContext {
         let gallery = self.gallery_open();
+        let document = self.document_viewer.is_open();
+        let sidebar = self.sidebar_kb_nav_active();
         let mut context = build_viewport_key_context_with_sidebar_modes(
             self.has_blocking_overlay(),
-            self.overlays.dir_popup.is_open() || gallery,
-            self.sidebar_kb_nav_active(),
+            self.overlays.dir_popup.is_open() || gallery || (document && sidebar),
+            sidebar,
             self.sidebar_grid_nav_active(),
             self.text_inputs.is_any_focused(window),
             if self.photo_open_failed() && !self.media_load_pending() {
@@ -486,6 +488,9 @@ impl WindowShell {
             },
             self.active().image.zoomed(),
         );
+        if document {
+            context.add("Document");
+        }
         if gallery {
             context.add("PhotoGallery");
         }
@@ -1223,15 +1228,8 @@ pub(in crate::ui) fn render_viewport(
     let focus = m.focus.clone();
 
     let document = m.document_viewer.is_open().then(|| {
-        super::document_viewer::render_overlay(
-            model,
-            &m.document_viewer,
-            t,
-            m.ui_locale(),
-            window,
-            cx,
-        )
-        .into_any_element()
+        let top = pres.document_controls_top(fullscreen, &t);
+        super::document_viewer::render_overlay(model, m, t, top, window, cx).into_any_element()
     });
     let fs_chip_data = m
         .fullscreen_name_chip_visible()
