@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iris_core::keymap::{
-    ConflictTarget, Keymap, KeymapScheme, SCOPE_ALL, SCOPE_AUDIO, SCOPE_IMAGE, SCOPE_VIDEO,
+    BindingSource, ConflictTarget, Keymap, KeymapScheme, SCOPE_ALL, SCOPE_AUDIO, SCOPE_DOCUMENT,
+    SCOPE_IMAGE, SCOPE_VIDEO, ShortcutConflict,
 };
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
@@ -436,6 +437,13 @@ fn corrupt_settings_conf_enforces_fail_closed_write_blocking() {
     );
 }
 
+fn pending_shortcut(result: ShortcutRecordOutcome) -> ShortcutConflict {
+    let ShortcutRecordOutcome::Conflict(pending) = result else {
+        panic!("expected a shortcut conflict, got {result:?}");
+    };
+    pending
+}
+
 #[test]
 fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset() {
     use super::ShortcutRecordMode;
@@ -448,20 +456,20 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     assert_eq!(
         wb.record_normalized_shortcut(
             "toggle_pause",
-            "Viewport",
             &replace_primary,
             "escape",
-            false
+            false,
+            &Default::default()
         ),
         ShortcutRecordOutcome::Cancelled
     );
     assert_eq!(
         wb.record_normalized_shortcut(
             "toggle_pause",
-            "Viewport",
             &replace_primary,
             "ctrl--a",
-            false
+            false,
+            &Default::default()
         ),
         ShortcutRecordOutcome::Ignored
     );
@@ -470,59 +478,74 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     assert_eq!(
         wb.record_normalized_shortcut(
             "toggle_pause",
-            "Viewport",
             &replace_primary,
             "secondary-alt-shift-r",
-            true
+            true,
+            &Default::default()
         ),
         ShortcutRecordOutcome::PassThroughReserved("reset_appearance")
     );
 
-    // 3. Overlapping scope conflicts are rejected with structured `ConflictTarget`.
+    // 3. The destination scope comes from the action, including both video and photo.
+    let photo = pending_shortcut(wb.record_normalized_shortcut(
+        "toggle_filmstrip",
+        &replace_primary,
+        "left",
+        false,
+        &Default::default(),
+    ));
+    assert_eq!(photo.display(), "←");
+    assert_eq!(photo.key(), "left");
+    assert_eq!(photo.affected().len(), 1);
     assert_eq!(
-        wb.record_normalized_shortcut(
-            "toggle_filmstrip",
-            "Viewport && media == image",
-            &replace_primary,
-            "left",
-            false
-        ),
-        ShortcutRecordOutcome::Conflict {
-            display: "←".into(),
-            canonical: "left".into(),
-            target: ConflictTarget::Action("photo_prev"),
-        }
+        photo.affected()[0].target,
+        ConflictTarget::Action("photo_prev")
     );
+    let zoom = pending_shortcut(wb.record_normalized_shortcut(
+        "zoom_in",
+        &replace_primary,
+        "left",
+        false,
+        &Default::default(),
+    ));
+    assert_eq!(zoom.affected().len(), 2);
     assert_eq!(
-        wb.record_normalized_shortcut(
-            "zoom_in",
-            "Viewport && media == image",
-            &replace_primary,
-            "left",
-            false
-        ),
-        ShortcutRecordOutcome::Conflict {
-            display: "←".into(),
-            canonical: "left".into(),
-            target: ConflictTarget::Action("seek_back"),
-        }
+        zoom.affected()[0].target,
+        ConflictTarget::Action("seek_back")
     );
+    assert_eq!(zoom.affected()[0].lost_scope, SCOPE_VIDEO);
+    assert_eq!(zoom.affected()[0].retained_scope, SCOPE_AUDIO);
     assert_eq!(
-        wb.record_normalized_shortcut("zoom_in", "Viewport", &replace_primary, "secondary-i", true),
-        ShortcutRecordOutcome::Conflict {
-            display: "⌘I".into(),
-            canonical: "secondary-i".into(),
-            target: ConflictTarget::Reserved("toggle_info"),
-        }
+        zoom.affected()[1].target,
+        ConflictTarget::Action("photo_prev")
     );
+    assert_eq!(zoom.affected()[1].lost_scope, SCOPE_IMAGE);
+    let reserved = pending_shortcut(wb.record_normalized_shortcut(
+        "zoom_in",
+        &replace_primary,
+        "secondary-i",
+        true,
+        &Default::default(),
+    ));
+    assert_eq!(reserved.display(), "⌘I");
+    assert_eq!(
+        reserved.affected()[0].target,
+        ConflictTarget::Reserved("toggle_info")
+    );
+    assert!(!reserved.can_override());
+    assert_eq!(
+        wb.confirm_shortcut(&reserved, &Default::default()),
+        ShortcutRecordOutcome::Conflict(reserved)
+    );
+    assert!(!keymap_file.exists());
 
     // 4. Valid custom binding persists to `keymap.json` and updates formatted key hints.
     let bound = wb.record_normalized_shortcut(
         "plugin:iris.guides:thirds",
-        "Workspace",
         &replace_primary,
         "alt-g",
         true,
+        &Default::default(),
     );
     assert!(matches!(
         bound,
@@ -538,11 +561,15 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
 
     // 5. Scheme switch & reset update effective keys across macOS and Windows display formats.
     assert_eq!(
-        wb.key_hint_string("open_url", SCOPE_ALL, true).as_deref(),
+        wb.keymap()
+            .key_hint_string("open_url", SCOPE_ALL, true)
+            .as_deref(),
         Some("⌘U")
     );
     assert_eq!(
-        wb.key_hint_string("open_url", SCOPE_ALL, false).as_deref(),
+        wb.keymap()
+            .key_hint_string("open_url", SCOPE_ALL, false)
+            .as_deref(),
         Some("Ctrl+U")
     );
     let scheme_changes = wb.set_keymap_scheme(KeymapScheme::MpvClassic);
@@ -552,7 +579,13 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     wb.reset_shortcut_binding("plugin:iris.guides:thirds");
     assert!(wb.keymap().plugin_bindings().is_empty());
 
-    wb.record_normalized_shortcut("toggle_mute", "Viewport", &replace_primary, "alt-m", false);
+    wb.record_normalized_shortcut(
+        "toggle_mute",
+        &replace_primary,
+        "alt-m",
+        false,
+        &Default::default(),
+    );
     assert!(!wb.keymap().overrides.is_empty());
     wb.reset_all_shortcuts();
     assert!(wb.keymap().overrides.is_empty());
@@ -562,14 +595,14 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         assert!(matches!(
             wb.record_shortcut_keystroke(
                 "toggle_pause",
-                "Viewport",
                 &replace_primary,
                 key,
                 true,
                 false,
                 false,
                 false,
-                true
+                true,
+                &Default::default()
             ),
             ShortcutRecordOutcome::PassThroughReserved(_)
         ));
@@ -577,14 +610,14 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     assert_eq!(
         wb.record_shortcut_keystroke(
             "toggle_pause",
-            "Viewport",
             &replace_primary,
             "f4",
             false,
             false,
             true,
             false,
-            false
+            false,
+            &Default::default()
         ),
         ShortcutRecordOutcome::PassThroughReserved("os_close_window")
     );
@@ -592,14 +625,14 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     assert!(matches!(
         wb.record_shortcut_keystroke(
             "toggle_favorite",
-            "Viewport",
             &replace_primary,
             "w",
             false,
             true,
             false,
             false,
-            false
+            false,
+            &Default::default()
         ),
         ShortcutRecordOutcome::Bound { .. }
     ));
@@ -684,10 +717,10 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     assert_eq!(
         io_wb.record_normalized_shortcut(
             "plugin:iris.guides:thirds",
-            "Workspace",
             &replace_primary,
             "alt-g",
-            true
+            true,
+            &Default::default()
         ),
         ShortcutRecordOutcome::SaveFailed
     );
@@ -697,18 +730,214 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
 }
 
 #[test]
+fn shortcut_confirmation_rechecks_all_space_owners_after_a_sibling_reset() {
+    use super::ShortcutRecordMode::Add;
+    let dir = TempWorkbenchDir::new("shortcut-confirm");
+    let file = dir.join("keymap.json");
+    let open = || WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
+    let mut a = open();
+    a.import_keymap_json(
+        r#"{
+        "scheme":"iris_default",
+        "overrides":{"photo_advance":""},
+        "extra_bindings":{"toggle_pause":["alt-7"]}
+    }"#,
+    )
+    .unwrap();
+    let mut b = open();
+    let before = std::fs::read(&file).unwrap();
+    let first = pending_shortcut(a.record_normalized_shortcut(
+        "open_settings",
+        &Add,
+        "space",
+        false,
+        &Default::default(),
+    ));
+    assert_eq!(first.affected().len(), 1);
+    assert_eq!(
+        first.affected()[0].target,
+        ConflictTarget::Action("toggle_pause")
+    );
+    assert_eq!(first.affected()[0].other_keys, ["alt-7"]);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(a.keymap(), b.keymap());
+
+    // The image shortcut became available while the warning was visible.
+    b.reset_shortcut_binding("photo_advance").unwrap();
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    let restored = std::fs::read(&file).unwrap();
+    let revised = pending_shortcut(a.confirm_shortcut(&first, &Default::default()));
+    assert_eq!(revised.affected().len(), 2);
+    let [av, photo] = revised.affected() else {
+        unreachable!()
+    };
+    assert_eq!(av.target, ConflictTarget::Action("toggle_pause"));
+    assert_eq!(av.lost_scope, SCOPE_VIDEO | SCOPE_AUDIO | SCOPE_DOCUMENT);
+    assert_eq!(photo.target, ConflictTarget::Action("photo_advance"));
+    assert_eq!(photo.lost_scope, SCOPE_IMAGE);
+    assert_eq!(std::fs::read(&file).unwrap(), restored);
+    assert_eq!(a.keymap(), b.keymap());
+    assert_eq!(
+        a.record_normalized_shortcut("open_settings", &Add, "escape", false, &Default::default()),
+        ShortcutRecordOutcome::Cancelled
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), restored);
+
+    let accepted = pending_shortcut(a.record_normalized_shortcut(
+        "open_settings",
+        &Add,
+        "space",
+        false,
+        &Default::default(),
+    ));
+    assert!(matches!(
+        a.confirm_shortcut(&accepted, &Default::default()),
+        ShortcutRecordOutcome::Bound { .. }
+    ));
+    assert_eq!(
+        a.confirm_shortcut(&accepted, &Default::default()),
+        ShortcutRecordOutcome::Cancelled
+    );
+    let mut restarted = open();
+    assert_eq!(
+        restarted.keymap().effective_keys("open_settings"),
+        ["secondary-,", "space"]
+    );
+    assert_eq!(restarted.keymap().effective_keys("toggle_pause"), ["alt-7"]);
+    assert!(
+        restarted
+            .keymap()
+            .effective_keys("photo_advance")
+            .is_empty()
+    );
+    restarted.reset_shortcut_binding("open_settings").unwrap();
+    assert_eq!(
+        open().keymap().effective_keys("toggle_pause"),
+        ["space", "alt-7"]
+    );
+    assert_eq!(open().keymap().effective_keys("photo_advance"), ["space"]);
+}
+
+#[test]
+fn shortcut_confirmation_distinguishes_a_stored_slot_from_a_shadowed_default() {
+    use super::ShortcutRecordMode::Add;
+    let mut wb = WorkbenchController::new(Settings::default(), Keymap::default());
+    let before = pending_shortcut(wb.record_normalized_shortcut(
+        "preset:cinema",
+        &Add,
+        "space",
+        false,
+        &Default::default(),
+    ));
+    assert_eq!(before.affected().len(), 2);
+    wb.import_keymap_json(
+        r#"{
+        "scheme":"iris_default",
+        "overrides":{"toggle_pause":"space"},
+        "extra_bindings":{"photo_advance":["alt-8"]}
+    }"#,
+    )
+    .unwrap();
+    let revised = pending_shortcut(wb.confirm_shortcut(&before, &Default::default()));
+    assert_eq!(revised.affected()[0].source, BindingSource::Primary);
+    assert!(revised.affected()[0].removed);
+    assert_eq!(revised.affected()[1].other_keys, ["alt-8"]);
+    assert!(wb.keymap().preset_bindings().is_empty());
+    assert!(matches!(
+        wb.confirm_shortcut(&revised, &Default::default()),
+        ShortcutRecordOutcome::Bound { .. }
+    ));
+    assert_eq!(wb.keymap().preset_bindings(), [("cinema", "space")]);
+    assert_eq!(wb.keymap().effective_keys("photo_advance"), ["alt-8"]);
+
+    let plugin = pending_shortcut(wb.record_normalized_shortcut(
+        "plugin:demo:play",
+        &Add,
+        "space",
+        false,
+        &Default::default(),
+    ));
+    assert_eq!(plugin.affected().len(), 1);
+    assert_eq!(
+        plugin.affected()[0].target,
+        ConflictTarget::Preset("cinema".into())
+    );
+    assert!(matches!(
+        wb.confirm_shortcut(&plugin, &Default::default()),
+        ShortcutRecordOutcome::Bound { .. }
+    ));
+    assert!(wb.keymap().preset_bindings().is_empty());
+    assert_eq!(wb.keymap().plugin_bindings(), [("demo", "play", "space")]);
+    let back = pending_shortcut(wb.record_normalized_shortcut(
+        "open_settings",
+        &Add,
+        "space",
+        false,
+        &Default::default(),
+    ));
+    assert_eq!(
+        back.affected()[0].target,
+        ConflictTarget::Plugin("demo:play".into())
+    );
+    wb.reset_shortcut_binding("plugin:demo:play").unwrap();
+    assert_eq!(
+        wb.keymap().effective_keys("photo_advance"),
+        ["space", "alt-8"]
+    );
+    assert!(wb.keymap().effective_keys("toggle_pause").is_empty());
+}
+
+#[test]
+fn shortcut_confirmation_does_not_commit_a_stale_slot_or_overwrite_unreadable_disk() {
+    use super::ShortcutRecordMode::Replace;
+    let dir = TempWorkbenchDir::new("shortcut-stale");
+    let file = dir.join("keymap.json");
+    let mut wb = WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
+    let old = pending_shortcut(wb.record_normalized_shortcut(
+        "frame_forward",
+        &Replace(Some(".".into())),
+        "space",
+        false,
+        &Default::default(),
+    ));
+    wb.import_keymap_json(r#"{"scheme":"iris_default","overrides":{"frame_forward":"alt-8"}}"#)
+        .unwrap();
+    assert_eq!(
+        wb.confirm_shortcut(&old, &Default::default()),
+        ShortcutRecordOutcome::Cancelled
+    );
+    assert_eq!(
+        Keymap::load_from(&file).effective_keys("frame_forward"),
+        ["alt-8"]
+    );
+    let latest = pending_shortcut(wb.record_normalized_shortcut(
+        "frame_forward",
+        &Replace(Some("alt-8".into())),
+        "space",
+        false,
+        &Default::default(),
+    ));
+    std::fs::write(&file, b"{broken").unwrap();
+    assert_eq!(
+        wb.confirm_shortcut(&latest, &Default::default()),
+        ShortcutRecordOutcome::SaveFailed
+    );
+    assert_eq!(wb.keymap().effective_keys("frame_forward"), ["alt-8"]);
+    assert_eq!(wb.keymap().effective_keys("toggle_pause"), ["space"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"{broken");
+    assert!(wb.keymap().is_write_blocked());
+}
+
+#[test]
 fn frame_forward_space_recorder_and_import_preserve_audio_through_reset() {
     use super::ShortcutRecordMode;
     let dir = TempWorkbenchDir::new("frame-forward-space");
     let file = dir.join("keymap.json");
     let open = || WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
-    let video = "Viewport && media == video";
-    let audio = "Viewport && media == audio";
     let mode = ShortcutRecordMode::Replace(Some(".".into()));
     let mut wb = open();
     let result = wb.record_shortcut_keystroke(
         "frame_forward",
-        video,
         &mode,
         " ",
         false,
@@ -716,16 +945,21 @@ fn frame_forward_space_recorder_and_import_preserve_audio_through_reset() {
         false,
         false,
         cfg!(target_os = "macos"),
+        &Default::default(),
     );
-    assert!(matches!(result, ShortcutRecordOutcome::Conflict {
-        target: ConflictTarget::Action("toggle_pause"), ref canonical, ..
-    } if canonical == "space"));
+    let pending = pending_shortcut(result);
+    assert_eq!(pending.affected().len(), 1);
+    assert_eq!(pending.key(), "space");
+    let owner = &pending.affected()[0];
+    assert_eq!(owner.target, ConflictTarget::Action("toggle_pause"));
+    assert_eq!(owner.lost_scope, SCOPE_VIDEO);
+    assert_eq!(owner.retained_scope, SCOPE_AUDIO | SCOPE_DOCUMENT);
+    assert_eq!(owner.source, BindingSource::Scheme);
+    assert!(!owner.removed);
     assert!(!file.exists());
     assert_eq!(wb.keymap().effective_key("frame_forward"), ".");
     assert!(
-        wb.force_override_shortcut("frame_forward", video, &mode, "space")
-            .unwrap()
-            .keymap_changed
+        matches!(wb.confirm_shortcut(&pending, &Default::default()), ShortcutRecordOutcome::Bound { changes, .. } if changes.keymap_changed)
     );
 
     for import in [false, true] {
@@ -735,22 +969,28 @@ fn frame_forward_space_recorder_and_import_preserve_audio_through_reset() {
             )
             .unwrap();
         }
-        assert_eq!(wb.key_hint_string("toggle_pause", SCOPE_VIDEO, false), None);
         assert_eq!(
-            wb.key_hint_string("toggle_pause", SCOPE_AUDIO, false)
+            wb.keymap()
+                .key_hint_string("toggle_pause", SCOPE_VIDEO, false),
+            None
+        );
+        assert_eq!(
+            wb.keymap()
+                .key_hint_string("toggle_pause", SCOPE_AUDIO, false)
                 .as_deref(),
             Some("Space")
         );
         assert_eq!(
-            wb.key_hint_string("photo_advance", SCOPE_IMAGE, false)
+            wb.keymap()
+                .key_hint_string("photo_advance", SCOPE_IMAGE, false)
                 .as_deref(),
             Some("Space")
         );
         for km in [wb.keymap(), &Keymap::load_from(&file)] {
             assert_eq!(km.effective_keys("frame_forward"), ["space"]);
             assert_eq!(
-                km.find_conflict(audio, "space", ""),
-                Some(ConflictTarget::Action("toggle_pause"))
+                km.effective_keys_in_scope("toggle_pause", SCOPE_AUDIO),
+                ["space"]
             );
             assert_eq!(km.effective_keys("photo_advance"), ["space"]);
             assert!(!km.is_overridden("toggle_pause"));
@@ -763,8 +1003,10 @@ fn frame_forward_space_recorder_and_import_preserve_audio_through_reset() {
         let restarted = open();
         assert_eq!(restarted.keymap().effective_key("frame_forward"), ".");
         assert_eq!(
-            restarted.keymap().find_conflict(video, "space", ""),
-            Some(ConflictTarget::Action("toggle_pause"))
+            restarted
+                .keymap()
+                .effective_keys_in_scope("toggle_pause", SCOPE_VIDEO),
+            ["space"]
         );
         assert!(!restarted.keymap().has_overrides());
     }
@@ -776,41 +1018,51 @@ fn custom_chord_wins_when_switching_schemes_without_masking_other_media() {
     let dir = TempWorkbenchDir::new("switch-shortcut-scheme");
     let file = dir.join("keymap.json");
     let mut wb = WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
-    let image = "Viewport && media == image";
     let mac = cfg!(target_os = "macos");
     let replace_primary = ShortcutRecordMode::Replace(None);
     assert!(matches!(
         wb.record_normalized_shortcut(
             "toggle_pause",
-            "Viewport && media == video",
             &replace_primary,
             "2",
-            mac
+            mac,
+            &Default::default()
         ),
         ShortcutRecordOutcome::Bound { .. }
     ));
     assert_eq!(wb.keymap().effective_key("rate_photo_2"), "2");
     wb.set_keymap_scheme(KeymapScheme::MpvClassic);
     assert!(matches!(
-        wb.record_normalized_shortcut("photo_next", image, &replace_primary, "2", mac),
+        wb.record_normalized_shortcut(
+            "photo_next",
+            &replace_primary,
+            "2",
+            mac,
+            &Default::default()
+        ),
         ShortcutRecordOutcome::Bound { .. }
     ));
     wb.set_keymap_scheme(KeymapScheme::IrisDefault);
     assert_eq!(
-        wb.key_hint_string("photo_next", SCOPE_IMAGE, mac)
+        wb.keymap()
+            .key_hint_string("photo_next", SCOPE_IMAGE, mac)
             .as_deref(),
         Some("2")
     );
-    assert_eq!(wb.key_hint_string("rate_photo_2", SCOPE_IMAGE, mac), None);
+    assert_eq!(
+        wb.keymap()
+            .key_hint_string("rate_photo_2", SCOPE_IMAGE, mac),
+        None
+    );
     for km in [wb.keymap(), &Keymap::load_from(&file)] {
         assert_eq!(km.effective_key("photo_next"), "2");
         assert_eq!(km.effective_key("toggle_pause"), "2");
         assert_eq!(km.effective_key("rate_photo_2"), "");
-        assert_eq!(km.find_conflict(image, "2", "photo_next"), None);
         assert_eq!(
-            km.find_conflict(image, "2", "rate_photo_2"),
-            Some(ConflictTarget::Action("photo_next")),
+            km.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO),
+            ["2"]
         );
+        assert_eq!(km.effective_keys_in_scope("photo_next", SCOPE_IMAGE), ["2"]);
         assert!(!km.is_overridden("rate_photo_2"));
     }
     wb.reset_shortcut_binding("photo_next");
@@ -824,11 +1076,15 @@ fn workbench_multi_binding_recording_conflict_override_and_sibling_sync() {
     let file = dir.join("keymap.json");
     let mut wb1 = WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
     let mut wb2 = WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
-    let video = "Viewport && media == video";
 
     // Add `d` to `seek_forward` -> `[right, d]`, primary display stays `→`.
-    let out =
-        wb1.record_normalized_shortcut("seek_forward", video, &ShortcutRecordMode::Add, "d", false);
+    let out = wb1.record_normalized_shortcut(
+        "seek_forward",
+        &ShortcutRecordMode::Add,
+        "d",
+        false,
+        &Default::default(),
+    );
     assert!(matches!(
         out,
         ShortcutRecordOutcome::Bound {
@@ -841,7 +1097,8 @@ fn workbench_multi_binding_recording_conflict_override_and_sibling_sync() {
         vec!["right", "d"]
     );
     assert_eq!(
-        wb1.key_hint_string("seek_forward", SCOPE_VIDEO, false)
+        wb1.keymap()
+            .key_hint_string("seek_forward", SCOPE_VIDEO, false)
             .as_deref(),
         Some("→")
     );
@@ -855,20 +1112,23 @@ fn workbench_multi_binding_recording_conflict_override_and_sibling_sync() {
         vec!["right", "d"]
     );
 
-    // Adding a conflicting key (`a`, default `cycle_audio`) to `seek_back` triggers conflict,
-    // then `force_override_shortcut` in `Add` mode steals `a` cleanly.
+    // A confirmed additional key shadows only the scheme default.
+    let pending = pending_shortcut(wb1.record_normalized_shortcut(
+        "seek_back",
+        &ShortcutRecordMode::Add,
+        "a",
+        false,
+        &Default::default(),
+    ));
+    assert_eq!(pending.affected().len(), 1);
     assert_eq!(
-        wb1.record_normalized_shortcut("seek_back", video, &ShortcutRecordMode::Add, "a", false),
-        ShortcutRecordOutcome::Conflict {
-            display: "A".into(),
-            canonical: "a".into(),
-            target: ConflictTarget::Action("cycle_audio"),
-        }
+        pending.affected()[0].target,
+        ConflictTarget::Action("cycle_audio")
     );
-    let override_changes = wb1
-        .force_override_shortcut("seek_back", video, &ShortcutRecordMode::Add, "a")
-        .expect("force add binding");
-    assert!(override_changes.keymap_changed);
+    assert!(matches!(
+        wb1.confirm_shortcut(&pending, &Default::default()), ShortcutRecordOutcome::Bound { changes, .. }
+            if changes.keymap_changed
+    ));
     assert_eq!(wb1.keymap().effective_keys("seek_back"), vec!["left", "a"]);
     assert!(wb1.keymap().effective_keys("cycle_audio").is_empty());
 
@@ -876,10 +1136,10 @@ fn workbench_multi_binding_recording_conflict_override_and_sibling_sync() {
     assert!(matches!(
         wb1.record_normalized_shortcut(
             "seek_forward",
-            video,
             &ShortcutRecordMode::Replace(Some("d".into())),
             "k",
             false,
+            &Default::default()
         ),
         ShortcutRecordOutcome::Bound { .. }
     ));

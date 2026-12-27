@@ -5,6 +5,7 @@ import argparse
 import json
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -14,60 +15,149 @@ reply, wait, mod = driver["reply"], driver["wait"], driver["MOD"]
 
 
 def constrained_panels(binary, movie):
-    """Lose focus while resizing the constrained side, then enlarge the same window."""
-    profile = tempfile.TemporaryDirectory(prefix="iris-splitter-")
-    with profile as root:
-        layout = Path(root) / "panel-layout"
-        layout.mkdir()
-        saved = {"files": b"left\t342\t248\n", "playlist": b"right\t342\t248\n"}
-        for name, data in saved.items():
-            (layout / f"{name}.tsv").write_bytes(data)
-        (Path(root) / "settings.conf").write_text("auto_update=off\n", encoding="utf-8")
-        with Session(binary, profile=profile) as s:
-            driver["focus_test_window"](s)
-            s.open_and_wait(movie)
-            assert s.pause_playback()
-            owner = driver["interaction"](s)["window_id"]
+    """Keep cancelled preferences, but commit the visible size of a real move."""
+    for side, priority, dx, before, during, committed in [
+        ("files", "playlist", -1, (258, 300, 342), (257, 301, 342), (257, 601, 342)),
+        ("playlist", "browse", 1, (342, 300, 258), (342, 301, 257), (342, 601, 257)),
+    ]:
+        profile = tempfile.TemporaryDirectory(prefix="iris-splitter-")
+        with profile as root:
+            layout = Path(root) / "panel-layout"
+            layout.mkdir()
+            saved = {"files": b"left\t342\t248\n", "playlist": b"right\t342\t248\n"}
+            for name, data in saved.items():
+                (layout / f"{name}.tsv").write_bytes(data)
+            (Path(root) / "settings.conf").write_text("auto_update=off\n", encoding="utf-8")
 
-            def widths(expected):
-                # Read the painted picture, independently of the panel preference and tab order.
-                def measured():
-                    rect = driver["video_rect"](s)
-                    if not rect:
-                        return None
-                    window = s.query_ui_json()["window"]
-                    return (rect[0], rect[2], window["w"] - rect[0] - rect[2])
+            def disk():
+                return {name: (layout / f"{name}.tsv").read_bytes() for name in saved}
 
-                return wait(measured, lambda got: got and all(
-                    abs(actual - want) < 0.6 for actual, want in zip(got, expected)
-                ), f"painted left / center / right {expected}")
+            with Session(binary, profile=profile) as s:
+                driver["focus_test_window"](s)
+                s.open_and_wait(movie)
+                assert s.pause_playback()
+                owner = driver["interaction"](s)["window_id"]
 
-            for side, priority, dx, before, during in [
-                ("files", "playlist", -1, (258, 300, 342), (257, 301, 342)),
-                ("playlist", "browse", 1, (342, 300, 258), (342, 301, 257)),
-            ]:
-                s.resize(900, 640)
+                def resize(width):
+                    s.resize(width, 640)
+                    bounds = driver["interaction"](s)["window_bounds"]
+                    assert bounds and bounds["w"] > 0 and bounds["h"] > 0, bounds
+                    return bounds
+
+                def widths(expected):
+                    # Measure painted widths independently of preference and tab order.
+                    def measured():
+                        rect = driver["video_rect"](s)
+                        if rect:
+                            window = s.query_ui_json()["window"]
+                            return (rect[0], rect[2], window["w"] - rect[0] - rect[2])
+                    observed = wait(measured, lambda got: got and all(
+                        abs(actual - want) < 0.6 for actual, want in zip(got, expected)
+                    ), f"painted left / center / right {expected}")
+                    state = driver["interaction"](s)
+                    assert state["window_id"] == owner and state["viewport_focus"]
+                    assert state["window_bounds"] == outer, (outer, state["window_bounds"])
+                    return observed
+
+                outer = resize(900)
                 reply(s, f"sidebar {priority}")
                 initial = widths(before)
+                start_bounds = outer
                 panels = json.loads(reply(s, "panel-state"))["native"]
                 x, y, w, h = next(p["header"] for p in panels if p["panel"] == side)
                 grip = x + w - 2 if dx < 0 else x + 2
-                assert reply(s, f"drag-start {grip} {y+h+20}") == "ok"
-                assert reply(s, f"drag-move {grip+dx} {y+h+20}") == "ok"
+
+                def drag(step, delta=0):
+                    assert reply(s, f"drag-{step} {grip+delta} {y+h+20}") == "ok"
+
+                drag("start")
+                drag("move", dx)
                 preview = widths(during)
-                assert preview[0 if dx < 0 else 2] < initial[0 if dx < 0 else 2]
-                assert reply(s, "new-window") == "ok"
-                wait(lambda: driver["interaction"](s), lambda i: i["window_id"] != owner,
-                     "second player takes focus and cancels the original drag")
+                assert disk() == saved
+                other = driver["new_player"](s)
+                driver["close_player"](s, other)
                 driver["focus_window"](s, owner)
                 cancelled = widths(before)
-                s.resize(1200, 640)
+                drag("start")
+                drag("move", dx)
+                widths(during)
+                driver["key"](s, "escape")
+                widths(before)
+                drag("end", dx)
+                outer = resize(1200)
+                widths((342, 516, 342))
+                assert disk() == saved
+                outer = resize(900)
+                widths(before)
+                # Release at the origin, both with and without a preview.
+                for travel in (0, dx):
+                    drag("start")
+                    if travel:
+                        drag("move", travel)
+                        widths(during)
+                    drag("end")
+                    widths(before)
+                    assert disk() == saved
+                drag("start")
+                drag("move", dx)
+                widths(during)
+                outer = resize(1200)
+                drag("end", dx)
                 wide = widths((342, 516, 342))
+                assert disk() == saved
+                outer = resize(900)
+                widths(before)
+                # Returning to the original window size cannot revive a stale drag.
+                drag("start")
+                drag("move", dx)
+                widths(during)
+                outer = resize(1200)
+                widths((342, 516, 342))
+                outer = resize(900)
+                widths(before)
+                drag("end", dx)
+                widths(before)
+                assert disk() == saved
+                drag("start")
+                drag("move", dx)
+                widths(during)
+                drag("end", dx)
+                widths(during)
+                outer = resize(1200)
+                actual = widths(committed)
                 assert s.get_prop("pause") == "yes" and s.media_is_ready(movie)
-                assert driver["interaction"](s)["viewport_focus"]
-                for name, data in saved.items():
-                    assert (layout / f"{name}.tsv").read_bytes() == data
-                print(f"PASS: {side} start={initial} drag={preview} cancel={cancelled} wide={wide}")
+                expected = {**saved, side: saved[side].replace(b"342", b"257")}
+                assert disk() == expected, disk()
+                if side == "files":
+                    # Fullscreen hides the panels without reassigning the
+                    # space reserved for each edge in the normal window.
+                    normal = s.query_ui_json()["window"]
+                    driver["key"](s, "f")
+                    wait(lambda: reply(s, "state"), lambda r: " fullscreen=true " in r, "fullscreen")
+                    if sys.platform == "darwin":
+                        # AppKit sets the flag before its Space transition finishes.
+                        time.sleep(1.25)
+
+                    def filled():
+                        full = s.query_ui_json()["window"]
+                        rect = driver["video_rect"](s)
+                        if rect and all(abs(a - b) < 1 for a, b in zip(rect, (0, 0, full["w"], full["h"]))):
+                            return full
+
+                    full = wait(filled, bool, "fullscreen without docked panels")
+                    assert not json.loads(reply(s, "panel-state"))["native"]
+                    assert disk() == expected
+                    driver["key"](s, "f")
+                    wait(lambda: reply(s, "state"), lambda r: " fullscreen=false " in r, "exit fullscreen")
+                    wait(s.query_ui_json, lambda u: u["window"] == normal, "restored window size")
+                    widths(committed)
+                    assert s.get_prop("pause") == "yes" and s.media_is_ready(movie)
+                    assert disk() == expected
+                    print(f"PASS: fullscreen {full} returned to {normal} and {actual}")
+                driver["close_last_window"](s, "splitter release")
+            assert disk() == expected
+            print(f"PASS: {side} start={initial} drag={preview} cancel={cancelled} wide={wide} committed={actual}"
+                  f" outer={start_bounds} expanded={outer}")
 
 
 def native_panels(s, movie):
@@ -357,8 +447,20 @@ def exercise(s, examples, movie):
     click(x + w + 1, y - 63)
     wait(state, lambda a: a["confirm"], "dirty close guard")
     assert note()["bytes"] == 25
+    key("escape")
+    wait(state, lambda a: not a["confirm"], "cancel dirty close")
+    wait(note, lambda d: d and d["focused"] and d["bytes"] == 25, "editor focus after cancellation")
+    key("space")
+    wait(note, lambda d: d["bytes"] == 26, "first key edits the retained draft")
+    assert s.get_prop("pause") == "yes", "Space escaped the close confirmation"
+    key(f"{mod}-enter")
+    wait(note, lambda d: d["accepted"] == d["revision"], "save after cancellation")
+    click(x + w + 1, y - 63)
+    wait(state, lambda a: not a["confirm"] and len(a["panels"]) == 1, "close saved draft")
+    mount = open_notes()
+    wait(note, lambda d: d and d["bytes"] == 26, "saved draft on reopen")
     print("PASS: input, submission, undo, detach/edit/reattach, 4 edges, resize, float, "
-          "seek, simultaneous output, sidebar, collapse, tabs, reload, unsaved close guard")
+          "seek, simultaneous output, sidebar, collapse, tabs, reload, cancel closing and save")
 
 
 def main():

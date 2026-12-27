@@ -1,5 +1,5 @@
 //! Host controls for the catalog visit owned by the visible page.
-use super::super::PageTarget;
+use super::super::Nav;
 use super::{
     IrisWindow, ItemBindContext, LayoutNodeCtx, WindowShell, grid::catalog_item, host_button,
 };
@@ -9,9 +9,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_api::{CatalogSource, ViewAction, ViewNode};
-use iris_app::{
-    CatalogEntryKey, CatalogVisitEntry, NewCatalogVisit, sidebar_pages::episode_number,
-};
+use iris_app::sidebar_pages::episode_number;
 use std::{collections::BTreeSet, rc::Rc};
 
 pub(super) fn ensure_fixed(
@@ -19,39 +17,35 @@ pub(super) fn ensure_fixed(
     src: &CatalogSource,
     cx: &mut Context<IrisWindow>,
 ) -> Option<u64> {
-    let pid = &ctx.rctx.plugin_id;
+    let plugin = &ctx.rctx.plugin_id;
     let shell = ctx.model.read(cx);
-    if let Some(v) = shell.plugins().catalog_visits.fixed_visit(pid, src) {
-        return Some(v.visit_id);
-    }
-    let installation = shell.plugins().plugin_identity(pid)?.0.to_owned();
-    let spec = NewCatalogVisit {
-        plugin_id: pid.clone(),
-        provider_installation_id: installation,
-        source_id: src.source_id.clone(),
-        folder_id: src.folder_id.clone(),
-        tab_label: src.source_id.clone(),
-        ..Default::default()
-    };
-    let src = src.clone();
-    let weak = ctx.model.downgrade();
     let pages = ctx.rctx.page_target();
+    if let Some(v) = shell.plugins().catalog_visits().fixed_visit(
+        plugin,
+        src,
+        pages.mount.as_ref().map(|m| m.generation),
+        pages.path.as_deref(),
+        pages.page_id.as_deref(),
+    ) {
+        return shell
+            .plugins()
+            .live_catalog_visit(v.visit_id)
+            .map(|v| v.visit_id);
+    }
+    let plugin = plugin.clone();
+    let source = src.clone();
+    let weak = ctx.model.downgrade();
     cx.defer(move |cx| {
         let _ = weak.update(cx, |shell, cx| {
-            if shell
-                .app
-                .active_custom_workbench()
-                .is_none_or(|wb| pages.read(wb, |_| ()).is_none())
-                || shell
-                    .plugins()
-                    .catalog_visits
-                    .fixed_visit(&spec.plugin_id, &src)
-                    .is_some()
-            {
-                return;
-            }
-            let vid = shell.app.plugins_mut().catalog_visits.open_fixed(spec, src);
-            shell.browse_workbench_visit(vid, None, cx);
+            pages.request(
+                shell,
+                Nav::Fixed {
+                    plugin: &plugin,
+                    source: &source,
+                },
+                None,
+                cx,
+            );
         });
     });
     None
@@ -63,7 +57,7 @@ pub(super) fn source_item(
     cx: &mut Context<IrisWindow>,
 ) -> Option<ItemBindContext> {
     let id = ensure_fixed(ctx, src, cx)?;
-    let v = ctx.model.read(cx).plugins().catalog_visits.visit(id)?;
+    let v = ctx.model.read(cx).plugins().live_catalog_visit(id)?;
     Some(ItemBindContext {
         item_name: v.tab_label.clone(),
         source_plugin_id: Some(v.plugin_id.clone()),
@@ -73,65 +67,6 @@ pub(super) fn source_item(
         entry_key: None,
         is_folder: true,
     })
-}
-
-fn change_page(
-    shell: &mut WindowShell,
-    pages: &PageTarget,
-    spec: NewCatalogVisit,
-    dest: Option<&str>,
-    folder: Option<CatalogVisitEntry>,
-    window: &mut Window,
-    cx: &mut Context<WindowShell>,
-) {
-    let Some(page) = pages.current(shell) else {
-        return;
-    };
-    if shell
-        .plugins()
-        .plugin_identity(&spec.plugin_id)
-        .is_none_or(|(owner, _)| owner != spec.provider_installation_id)
-    {
-        return;
-    }
-    let id = if let Some(old) = page.visit_id {
-        shell
-            .app
-            .plugins_mut()
-            .catalog_visits
-            .open_refinement(old, spec)
-    } else {
-        shell.app.plugins_mut().catalog_visits.open_visit(spec)
-    };
-    let selected = folder.as_ref().map(|e| e.key.clone());
-    shell
-        .app
-        .plugins_mut()
-        .catalog_visits
-        .visit_mut(id)
-        .unwrap()
-        .folder = folder;
-    if let Some(dest) = dest {
-        shell.navigate_workbench_to(pages, dest, Some(id), selected, window, cx);
-    } else if let Some(wb) = shell.app.active_custom_workbench_mut() {
-        pages.update(wb, |p| p.replace_visit(id, selected));
-        shell.workbench_page_changed(window, cx);
-        if let Some(old) = page.visit_id
-            && shell.app.active_custom_workbench().and_then(|wb| {
-                pages.read(wb, |state| {
-                    state
-                        .back_stack()
-                        .iter()
-                        .chain(state.forward_stack())
-                        .all(|entry| entry.visit_id != Some(old))
-                })
-            }) == Some(true)
-        {
-            shell.app.plugins_mut().catalog_visits.close_visit(old);
-        }
-    }
-    shell.browse_workbench_visit(id, None, cx);
-    shell.notify_ui(cx);
 }
 
 pub(super) fn render(
@@ -151,7 +86,7 @@ pub(super) fn render(
     };
     let shell = model.read(cx);
     let visit = match fixed {
-        Some(id) => id.and_then(|id| shell.plugins().catalog_visits.visit(id)),
+        Some(id) => id.and_then(|id| shell.plugins().live_catalog_visit(id)),
         None => pages.visit(shell),
     };
     let Some(v) = visit else {
@@ -187,16 +122,17 @@ pub(super) fn render(
                 move |shell: &mut WindowShell,
                       window: &mut Window,
                       cx: &mut Context<WindowShell>| {
-                    let Some(v) = shell.plugins().catalog_visits.visit(id) else {
-                        return;
-                    };
-                    let mut spec = v.request();
-                    let value = shell.form_value(&submit).trim();
-                    if value.len() > 4096 {
-                        return;
-                    }
-                    spec.query = (!value.is_empty()).then(|| value.to_owned());
-                    change_page(shell, &pages, spec, Some(&target), None, window, cx);
+                    let query = shell.form_value(&submit).to_owned();
+                    pages.request(
+                        shell,
+                        Nav::Search {
+                            visit: id,
+                            query: &query,
+                            destination: &target,
+                        },
+                        Some(window),
+                        cx,
+                    );
                 },
             );
             render_text_field(
@@ -238,13 +174,16 @@ pub(super) fn render(
                             option.label.clone(),
                             !active || !f.required,
                             move |shell, w, cx| {
-                                let Some(v) = pages.visit(shell) else {
-                                    return;
-                                };
-                                let Some(spec) = v.filter_request(&origin, &field, &value) else {
-                                    return;
-                                };
-                                change_page(shell, &pages, spec, None, v.folder.clone(), w, cx);
+                                pages.request(
+                                    shell,
+                                    Nav::Filter {
+                                        origin: &origin,
+                                        field: &field,
+                                        value: &value,
+                                    },
+                                    Some(w),
+                                    cx,
+                                );
                             },
                         )
                         .flex_none()
@@ -282,29 +221,14 @@ pub(super) fn render(
                 false,
                 cx,
                 move |index, shell, w, cx| {
-                    let Some(v) = pages
-                        .visit(shell)
-                        .filter(|v| v.visit_id == id && v.page_generation() == generation)
-                    else {
-                        return;
-                    };
-                    let Some(entry) = v.siblings.get(index).cloned() else {
-                        return;
-                    };
-                    let mut spec = v.request();
-                    spec.folder_id = Some(entry.id.clone());
-                    spec.tab_label = entry.name.clone();
-                    spec.query = None;
-                    spec.filter.clear();
-                    let key =
-                        CatalogEntryKey::new(&v.provider_installation_id, &v.source_id, &entry.id);
-                    change_page(
+                    pages.request(
                         shell,
-                        &pages,
-                        spec,
-                        None,
-                        Some(CatalogVisitEntry { key, entry }),
-                        w,
+                        Nav::Sibling {
+                            visit: id,
+                            generation,
+                            index,
+                        },
+                        Some(w),
                         cx,
                     );
                 },
@@ -431,24 +355,28 @@ fn episodes(
     let shell = model.read(cx);
     let t = ctx.rctx.tokens;
     let loc = shell.ui_locale();
-    let v = shell.plugins().catalog_visits.visit(id).unwrap();
+    let v = shell.plugins().live_catalog_visit(id).unwrap();
+    let generation = v.page_generation();
     if let Some(cursor) = v.episode_page_cursor().map(String::from) {
         let weak = model.downgrade();
+        let pending = pages.clone();
         cx.defer(move |cx| {
             let _ = weak.update(cx, |s, cx| {
-                if s.plugins()
-                    .catalog_visits
-                    .visit(id)
-                    .and_then(|v| v.episode_page_cursor())
-                    == Some(&cursor)
-                {
-                    s.browse_workbench_visit(id, Some(cursor), cx);
-                }
+                pending.request(
+                    s,
+                    Nav::More {
+                        visit: id,
+                        generation,
+                        cursor: &cursor,
+                    },
+                    None,
+                    cx,
+                );
             });
         });
     }
     let shell = model.read(cx);
-    let v = shell.plugins().catalog_visits.visit(id).unwrap();
+    let v = shell.plugins().live_catalog_visit(id).unwrap();
     let current = shell
         .plugins()
         .active_stream_meta()
@@ -533,13 +461,17 @@ fn episodes(
                 true,
                 cx,
                 move |index, shell, _, cx| {
-                    if target_page.visit(shell).is_some_and(|v| v.visit_id == id)
-                        && let Some(v) = shell.app.plugins_mut().catalog_visits.visit_mut(id)
-                    {
-                        v.episode_segment = Some(groups[index]);
-                        v.jump = None;
-                        shell.notify_ui(cx);
-                    }
+                    target_page.request(
+                        shell,
+                        Nav::Episode {
+                            visit: id,
+                            generation,
+                            segment: Some(groups[index]),
+                            jump: None,
+                        },
+                        None,
+                        cx,
+                    );
                 },
             );
             let field = crate::ui::state::catalog_field(pages.instance.0, id, "jump");
@@ -570,17 +502,20 @@ fn episodes(
                     };
                     let item = catalog_item(v, row);
                     let play = v.jump == Some(n);
-                    let v = shell
-                        .app
-                        .plugins_mut()
-                        .catalog_visits
-                        .visit_mut(id)
-                        .unwrap();
-                    v.episode_segment = Some((n - 1) / 100);
-                    v.jump = Some(n);
+                    if !pages.request(
+                        shell,
+                        Nav::Episode {
+                            visit: id,
+                            generation,
+                            segment: (!play).then_some((n - 1) / 100),
+                            jump: (!play).then_some(n),
+                        },
+                        None,
+                        cx,
+                    ) {
+                        return;
+                    }
                     if play {
-                        v.episode_segment = None;
-                        v.jump = None;
                         shell.execute_workbench_action(
                             &pages,
                             play_action,
@@ -638,21 +573,36 @@ fn episodes(
             true,
             cx,
             move |index, shell, _, cx| {
-                if target_page.visit(shell).is_some_and(|v| v.visit_id == id)
-                    && let Some(v) = shell.app.plugins_mut().catalog_visits.visit_mut(id)
-                {
-                    v.episode_segment = Some(index as u32);
-                    v.jump = None;
-                    shell.notify_ui(cx);
-                }
+                target_page.request(
+                    shell,
+                    Nav::Episode {
+                        visit: id,
+                        generation,
+                        segment: Some(index as u32),
+                        jump: None,
+                    },
+                    None,
+                    cx,
+                );
             },
         );
         result = result.child(bar);
         let start = active_seg as usize * EPISODE_SEGMENT;
         pos_range = start..(start + EPISODE_SEGMENT).min(total_entries);
     }
+    let (scroll, _) = shell.workbench_ui.collection_scroll(
+        ctx.rctx.element_id("episodes", ctx.path),
+        Some(id),
+        None,
+        shell.plugins().catalog_visits(),
+    );
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    if !ctx.rctx.in_slot() {
+        *shell.workbench_ui.page_scroll.borrow_mut() = Some(scroll.clone());
+    }
     let mut cells = div()
         .id(("episodes", id as usize))
+        .track_scroll(&scroll)
         .w_full()
         .min_h_0()
         .flex_1()
@@ -672,7 +622,6 @@ fn episodes(
         let pages = pages.clone();
         let target = target.clone();
         let item = catalog_item(v, entry);
-        let generation = v.page_generation();
         cells = cells.child(
             host_button(
                 model,
@@ -681,15 +630,18 @@ fn episodes(
                 label,
                 entry.entry.is_playable(),
                 move |shell, w, cx| {
-                    if !pages
-                        .visit(shell)
-                        .is_some_and(|v| v.visit_id == id && v.page_generation() == generation)
-                    {
+                    if !pages.request(
+                        shell,
+                        Nav::Episode {
+                            visit: id,
+                            generation,
+                            segment: None,
+                            jump: None,
+                        },
+                        None,
+                        cx,
+                    ) {
                         return;
-                    }
-                    if let Some(v) = shell.app.plugins_mut().catalog_visits.visit_mut(id) {
-                        v.episode_segment = None;
-                        v.jump = None;
                     }
                     shell.execute_workbench_action(
                         &pages,
@@ -699,6 +651,16 @@ fn episodes(
                         w,
                         cx,
                     );
+                },
+            )
+            .when_some(
+                shell.workbench_ui.catalog_focus.as_ref().filter(|row| {
+                    row.visit == id && row.key == entry.key && entry.entry.is_playable()
+                }),
+                |button, row| {
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    row.position.set(Some(i));
+                    button.track_focus(&row.handle)
                 },
             )
             .min_w(px(44.))

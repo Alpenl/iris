@@ -127,17 +127,38 @@ impl WindowShell {
         true
     }
 
-    /// Cancels an active (or still-loading) inline sidebar plugin form without ever
-    /// disturbing a floating center plugin modal.
+    /// Player-side navigation and overlays can only retire the player's own
+    /// Browse form. A detached panel has a separate native focus tree.
+    pub(in crate::ui) fn cancel_player_inline_form(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.browse_panel_detached() {
+            self.cancel_inline_plugin_form(window, cx);
+        }
+    }
+
+    /// Check the request owner, not visibility. Closing a tab can remove Browse
+    /// from the deck before this runs. Its modal must not turn into a floating one.
     pub(in crate::ui) fn cancel_inline_plugin_form(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_floating_plugin_modal()
-            && (self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some())
+        let Some(inline) = &self.catalog_ui.inline_form else {
+            return;
+        };
+        if self
+            .plugins()
+            .window()
+            .active_modal()
+            .is_some_and(|(pid, _)| pid == inline.plugin_id)
         {
             self.cancel_active_plugin_modal(window, cx);
+        } else {
+            self.clear_inline_plugin_form(None);
+            self.notify_ui(cx);
         }
     }
 
@@ -149,8 +170,14 @@ impl WindowShell {
         self.has_host_consent() || self.has_trusted_workbench_modal()
     }
 
+    // Both prompts are painted above plugin forms. Leave any pending focus
+    // request intact until the last covering prompt has gone away.
+    pub(super) fn prompt_covers_forms(&self) -> bool {
+        self.has_trusted_modal() || self.has_document_confirmation()
+    }
+
     pub(super) fn has_active_modal(&self) -> bool {
-        self.has_trusted_modal()
+        self.prompt_covers_forms()
             || self.overlays.palette_open
             || (self.overlays.dialog.is_some() && !self.overlays.dialog_in_settings)
             || self.has_floating_plugin_modal()
@@ -615,19 +642,10 @@ impl WindowShell {
                 source_id,
             } => {
                 self.reload_plugin_source(&plugin_id, &source_id, cx);
-                let ids: Vec<_> = self
-                    .plugins()
-                    .catalog_visits
-                    .ordered_visits()
-                    .into_iter()
-                    .filter(|v| v.plugin_id == plugin_id && v.source_id == source_id)
-                    .map(|v| v.visit_id)
-                    .collect();
-                for id in ids {
-                    if self.app.plugins_mut().catalog_visits.prepare_refresh(id) {
-                        self.browse_workbench_visit(id, None, cx);
-                    }
-                }
+                let out = self
+                    .app
+                    .refresh_workbench_source(&plugin_id, &source_id, Instant::now());
+                self.apply_plugin_outcome(out, None, cx);
                 flags.dirty = true;
             }
             PluginSideEffect::TakeScreenshot { allow_clipboard } => {
@@ -712,12 +730,22 @@ impl WindowShell {
                     );
                 });
             }
-            PluginSideEffect::ActivatePluginPreset { plugin_id, active } => {
+            PluginSideEffect::ActivatePluginPreset {
+                plugin_id,
+                installation,
+                digest,
+                active,
+            } => {
                 let win_size = self.current_window_size_for_preset(window.as_deref());
-                if let Some(switch_out) = self
-                    .app
-                    .apply_plugin_preset_request(&plugin_id, active, win_size, now)
-                {
+                let peers = WindowManager::peer_preset_streams(self.window_id, cx);
+                if let Some(switch_out) = self.app.apply_plugin_preset_request(
+                    &plugin_id,
+                    (&installation, digest),
+                    active,
+                    &peers,
+                    win_size,
+                    now,
+                ) {
                     let loc = self.ui_locale();
                     let name = self
                         .app
@@ -774,7 +802,7 @@ impl WindowShell {
     ) {
         if let Some(mode) = mode {
             if open != Some(false) && mode != SidebarMode::Browse {
-                self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
+                self.cancel_player_inline_form(window.as_deref_mut(), cx);
                 self.clear_plugin_slider_drag();
             }
             self.app.catalog_mut().set_sidebar_mode(mode);
@@ -1017,16 +1045,13 @@ impl WindowShell {
             return;
         };
         if self.text_inputs.reconcile_modal_input(pid, modal, false) {
-            self.text_inputs.reset_text_interaction();
             self.text_inputs.reveal_modal_input(pid, modal);
         }
     }
 
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_trusted_modal() {
+        if self.prompt_covers_forms() {
             self.overlays.close_app_menu();
-            // Keep plugin focus pending. All trusted prompts take focus in
-            // reconcile_input_focus, including those opened by the workbench.
             return;
         }
         if !self.app.plugins_mut().modal_mut().take_focus_pending() {
@@ -1088,19 +1113,18 @@ impl WindowShell {
                 .modal_has_visible_input_key(pid, modal, &key)
                 && self.text_inputs.form_fields.contains_key(&key)
             {
-                self.text_inputs.active_form_key = Some(key);
+                self.text_inputs.select_form(key, None);
                 focus_input = true;
             }
         }
-        let owns_focus = self.text_inputs.form_focus.is_focused(window)
+        let owns_focus = self.text_inputs.form_focused_here(window)
             || (self.has_floating_plugin_modal()
                 && self.text_inputs.overlay_focus.is_focused(window));
         if focus_input
             && (!refreshing || owns_focus)
             && self
                 .text_inputs
-                .active_form_key
-                .as_deref()
+                .active_form_key()
                 .is_some_and(|key| self.is_form_key_visible(key))
         {
             self.text_inputs.focus_active_form(window, cx);
@@ -1344,7 +1368,7 @@ impl WindowShell {
         }
     }
 
-    fn is_plugin_enabled_live(&self, plugin_id: &str) -> bool {
+    pub(super) fn is_plugin_enabled_live(&self, plugin_id: &str) -> bool {
         let disabled_in_prefs = self
             .app
             .settings()
@@ -1420,11 +1444,9 @@ impl WindowShell {
     }
 
     fn clear_plugin_workbench_pending(&mut self, plugin_id: &str) {
-        self.app
-            .plugins_mut()
-            .catalog_visits
-            .clear_for_plugin(plugin_id);
-        self.trusted_modals.prune_for_plugin(|pid| pid != plugin_id);
+        if let Some(prompt) = self.trusted_modals.prune_for_plugin(|pid| pid != plugin_id) {
+            self.app.cancel_preset_switch(&prompt);
+        }
     }
 
     fn reconcile_plugin_workbench_pending(&mut self, enabled_ids: Option<&[String]>) {
@@ -1450,8 +1472,12 @@ impl WindowShell {
                 )
             })
             .collect();
-        self.trusted_modals
-            .prune_for_plugin(|pid| live_plugins.iter().any(|(id, _)| id == pid));
+        if let Some(prompt) = self
+            .trusted_modals
+            .prune_for_plugin(|pid| live_plugins.iter().any(|(id, _)| id == pid))
+        {
+            self.app.cancel_preset_switch(&prompt);
+        }
         let plugins = self.app.plugins();
         self.trusted_modals.retain_matching_identities(
             |pid, digest| {
@@ -1461,18 +1487,6 @@ impl WindowShell {
             },
             |pid, inst_id, digest| plugins.plugin_identity(pid) == Some((inst_id, digest)),
         );
-    }
-
-    pub(in crate::ui) fn browse_workbench_visit(
-        &mut self,
-        visit: u64,
-        cursor: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self
-            .app
-            .browse_workbench_visit(visit, cursor, Instant::now());
-        self.apply_plugin_outcome(out, None, cx);
     }
 
     /// Reconciles active custom workbench UI resources with [`AppModel::reconcile_custom_workbench`]:
@@ -1657,6 +1671,15 @@ impl WindowShell {
     ) {
         self.poll_plugins(window, cx);
         match event {
+            PluginLifecycleBroadcast::PresetDisabled(stops) => {
+                if let Some((pid, outcome)) =
+                    self.app.apply_peer_preset_stops(stops, Instant::now())
+                {
+                    self.clear_plugin_sidebar_runtime(&pid);
+                    self.clear_plugin_workbench_pending(&pid);
+                    self.apply_plugin_outcome(outcome, Some(window), cx);
+                }
+            }
             PluginLifecycleBroadcast::Disabled(pid) => {
                 self.clear_plugin_sidebar_runtime(pid);
                 self.clear_plugin_workbench_pending(pid);
@@ -1926,10 +1949,7 @@ mod tests {
         stack.push(TrustedModal::WorkbenchConsent(Box::new(make_consent(
             "plugin.a",
         ))));
-        stack.push(TrustedModal::PresetStreamGuard {
-            preset_id: "preset.1".to_owned(),
-            affected_plugins: vec!["plugin.b".to_owned(), "plugin.c".to_owned()],
-        });
+        stack.push(TrustedModal::sample_preset_guard(&["plugin.b", "plugin.c"]));
         stack.push(TrustedModal::SubtitleTransfer(
             super::super::workbench_view::SubtitleTransferPromptState::test_for_plugin("plugin.d"),
         ));

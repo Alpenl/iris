@@ -24,7 +24,7 @@ use iris_core::write_guard::WriteBlock;
 
 pub use backup::BackupImportOutcome;
 pub use iris_core::preset::PersistMode;
-pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
+pub use presets::{PresetDeleteStep, PresetSwitchStep};
 pub use settings_ops::{
     BOTTOM_DRAWER_HEIGHT_RATIO, BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE,
     COMPACT_SIDEBAR_WINDOW_H, MIN_DOCKED_SIDEBAR_WINDOW_W, MIN_SIDE_DRAWER_WINDOW_W,

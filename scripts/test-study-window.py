@@ -393,8 +393,25 @@ def exercise_media_notes(s, movie):
     wait(docs, lambda items: items[0]["focused"], "movie note focus")
     driver["key"](s, driver["MOD"] + "-s")
     wait(docs, lambda items: items[0]["accepted"] == items[0]["revision"], "save media note")
-    assert [p.read_text() for p in s.private_dir.rglob("notes/*.md")] == ["a"]
-    print("PASS media note isolation, draft retention and native Markdown save")
+    path, = s.private_dir.rglob("notes/*.md")
+    assert path.read_text(encoding="utf-8") == "a"
+    accepted = docs()[0]["accepted"]
+    path.write_text("external edit", encoding="utf-8")
+    driver["key"](s, "end")
+    driver["key"](s, "b")
+    draft = wait(docs, lambda items: items[0]["bytes"] == 2, "second revision")[0]
+    driver["key"](s, driver["MOD"] + "-s")
+    failed = wait(docs, lambda items: items[0]["failed"], "external edit detected")[0]
+    assert failed["accepted"] == accepted and failed["revision"] == draft["revision"]
+    assert path.read_text(encoding="utf-8") == "external edit"
+    # Resolve the disk conflict without touching the pending draft.
+    path.write_text("a", encoding="utf-8")
+    driver["key"](s, driver["MOD"] + "-s")
+    wait(docs, lambda items: not items[0]["failed"] and items[0]["accepted"] == draft["revision"],
+         "retry same revision")
+    assert path.read_text(encoding="utf-8") == "ab"
+    assert s.get_prop("pause") == "yes", "document input reached the player"
+    print("PASS media note isolation, draft retention, external change detection and save retry")
 
 
 def exercise_page(s, movie, output):

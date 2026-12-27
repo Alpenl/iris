@@ -383,6 +383,43 @@ fn cancelling_or_superseding_a_group_before_loaded_releases_the_candidate() {
 }
 
 #[test]
+fn preset_disable_releases_a_scoped_url_after_its_host_admission_has_gone() {
+    let (_server, mut rig) = loaded_group();
+    // URL-resolver playback can have neither a plugin URI nor stream metadata.
+    rig.player.uri = Some(iris_core::media_uri::MediaUri::HttpUrl(
+        "https://example.test/track".into(),
+    ));
+    rig.ctrl.window().clear_active_stream();
+    rig.ctrl.clear_active_stream_meta();
+    assert!(rig.player.scoped.is_some());
+    assert!(
+        rig.ctrl
+            .active_playing_plugin_ids(&rig.player)
+            .contains(PLUGIN)
+    );
+    for pid in ["another.provider", PLUGIN] {
+        let out = rig.ctrl.cleanup_playback(
+            &mut super::PluginContext {
+                player: &mut rig.player,
+                store: &mut rig.store,
+                settings: &rig.settings,
+                active_source: &mut rig.active_source,
+                ownership: None,
+            },
+            Some(pid),
+            None,
+            Instant::now(),
+        );
+        assert_eq!(
+            out.effects.contains(&PluginSideEffect::PlaybackStopped),
+            pid == PLUGIN
+        );
+        assert_eq!(rig.player.scoped.is_some(), pid != PLUGIN);
+    }
+    assert!(rig.ctrl.active_playing_plugin_ids(&rig.player).is_empty());
+}
+
+#[test]
 fn withdrawing_interrupted_source_keeps_the_local_cut_in_playing() {
     let (_server, mut rig) = loaded_group();
     rig.ctrl.advance_media(&mut rig.player);
@@ -2647,7 +2684,7 @@ fn check_resolved_cover(queued: bool, different_row_cover: bool) {
             query: Some("nextlist".into()),
             ..Default::default()
         });
-    app.browse_workbench_visit(id, None, Instant::now());
+    app.plugins.browse_visit(id, None, Instant::now());
     wait_until("revised album", || {
         app.poll_plugins(Instant::now());
         app.plugins

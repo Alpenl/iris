@@ -2,8 +2,11 @@
 //! on [`super::AppModel`].
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Instant;
 
+use iris_api::v2::{Capability, Id};
+use iris_core::media_uri::MediaUri;
 use iris_core::ownership::ControlledStateKey;
 use iris_core::player::Command;
 use iris_core::preset::{
@@ -17,19 +20,87 @@ use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginBatchOutcome};
 use crate::workbench::{PresetSwitchStep, WorkbenchDomainChanges};
 
-/// Outcome of a stream-guarded workspace preset switch.
+/// An explicit user operation. Programmatic plugin activation, startup,
+/// profile restore and platform recovery cannot consume a user's confirmation.
+#[derive(Clone, Debug)]
+pub enum PresetSwitchRequest {
+    Activate(String),
+    Reapply,
+    Save {
+        name: String,
+        description: String,
+        scope: PresetCaptureScope,
+    },
+    Duplicate {
+        source_id: String,
+        name: String,
+    },
+    Delete(String),
+}
+
+/// The prompt exposes only the window and plugin, never a private media URI.
+/// Only the exact Arc issued by this AppModel can settle the pending request.
+#[derive(Debug)]
+pub struct PresetSwitchPrompt {
+    pub request: PresetSwitchRequest,
+    pub target_name: String,
+    pub streams: Vec<(u64, String)>,
+    pub changed: bool,
+}
+
+impl PresetSwitchPrompt {
+    pub fn affected(&self) -> &[(u64, String)] {
+        &self.streams
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PresetInstallation {
+    id: String,
+    digest: [u8; 32],
+    grants: [bool; 4],
+}
+
+/// Facts from one live playback window, scoped to an admission rather than
+/// playback position, focus, dimensions or the current seek revision.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PresetStream {
+    window: u64,
+    plugin_id: String,
+    installation: Option<PresetInstallation>,
+    media: Id,
+    load: u64,
+    session: Option<Id>,
+    item: Option<(String, String)>,
+}
+
+/// Emitted only after the approved switch actually disables the provider.
+/// The receipt stays opaque outside the preset domain, including in logs.
+pub struct PresetPeerStops(Vec<PresetStream>);
+
+impl std::fmt::Debug for PresetPeerStops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresetPeerStops")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+pub(super) struct PendingPresetSwitch {
+    prompt: Arc<PresetSwitchPrompt>,
+    target: WorkspacePreset,
+    installation: Option<PresetInstallation>,
+    from: String,
+    affected: BTreeSet<PresetStream>,
+}
+
+/// Outcome of a stream-guarded workspace preset operation.
 #[derive(Debug)]
 pub enum GuardedPresetSwitchOutcome {
-    /// Requested preset ID does not exist (or is unavailable in Safe Mode).
-    NotFound,
-    /// Applying this preset would disable plugin(s) actively streaming in this or another window;
-    /// zero state has been mutated so the caller may prompt the user and cancel or retry with `confirmed = true`.
-    NeedsConfirmation {
-        preset_id: String,
-        affected_plugins: Vec<String>,
-    },
-    /// Preset switch completed cleanly.
+    Unavailable,
+    NeedsConfirmation(Arc<PresetSwitchPrompt>),
     Switched(Box<PresetSwitchOutcome>),
+    Deleted(Box<PresetDeleteOutcome>),
 }
 
 /// Complete outcome of switching to (or reapplying / falling back) a workspace preset.
@@ -38,23 +109,17 @@ pub struct PresetSwitchOutcome {
     pub active_preset_id: String,
     pub active_preset_name: String,
     pub cleared_sidebar_plugins: Vec<String>,
+    pub peer_stops: Option<Arc<PresetPeerStops>>,
     pub command_errors: Vec<anyhow::Error>,
     pub plugin_outcome: PluginBatchOutcome,
     pub workbench: WorkbenchDomainChanges,
-}
-
-/// Combined outcome of saving current state as a new custom preset and activating it.
-#[derive(Debug)]
-pub struct PresetSaveOutcome {
-    pub saved_id: String,
-    pub saved_name: String,
-    pub switched: PresetSwitchOutcome,
 }
 
 /// Combined outcome of deleting a custom preset (including fallback switch when active).
 #[derive(Debug)]
 pub struct PresetDeleteOutcome {
     pub deleted_id: String,
+    pub deleted_name: String,
     pub workbench: WorkbenchDomainChanges,
     pub fallback_switch: Option<PresetSwitchOutcome>,
 }
@@ -202,6 +267,7 @@ impl<S: SessionPort> AppModel<S> {
         send_exit_event: bool,
         now: Instant,
     ) -> PresetSwitchOutcome {
+        self.pending_preset_switch = None;
         let mut plugin_outcome = PluginBatchOutcome::default();
 
         // 1. Notify outgoing plugin preset of deactivation (strictly scoped to owner).
@@ -289,6 +355,7 @@ impl<S: SessionPort> AppModel<S> {
             active_preset_id: self.workbench.settings.active_preset.clone(),
             active_preset_name: target_name,
             cleared_sidebar_plugins,
+            peer_stops: None,
             command_errors,
             plugin_outcome,
             workbench: step.changes,
@@ -317,76 +384,303 @@ impl<S: SessionPort> AppModel<S> {
         self.finish_preset_switch_step(id, target_name, step, true, now)
     }
 
-    /// Dry-runs switching to `preset_id` against a write-blocked clone of `PresetRuntime`
-    /// (ZERO mutation and ZERO disk I/O) and returns the sorted list of actively streaming
-    /// plugin IDs (across this window and `peer_active_streams`) that would be disabled.
-    pub fn affected_streaming_plugins_for_preset(
-        &self,
-        preset_id: &str,
-        peer_active_streams: &BTreeSet<String>,
-    ) -> Vec<String> {
-        let mut active_streams = self.active_playing_plugin_ids();
-        active_streams.extend(peer_active_streams.iter().cloned());
-        if active_streams.is_empty() {
-            return Vec::new();
-        }
-        let target = if preset_id == "default" {
-            None
-        } else {
-            let Some(preset) = self.find_preset(preset_id) else {
-                return Vec::new();
-            };
-            Some(preset)
-        };
-        let mut probe_rt = self.workbench.preset_rt.clone();
-        probe_rt.block_settings_writes();
-        let mut probe_settings = self.workbench.settings.clone();
-        let layout = self.capture_current_layout_snap(None);
-        let _ = probe_rt.switch_to_preset(preset_id, target.as_ref(), &mut probe_settings, layout);
-        active_streams
+    fn preset_installation(&self, plugin_id: &str) -> Option<PresetInstallation> {
+        let (id, digest) = self.plugins.plugin_identity(plugin_id)?;
+        let info = self
+            .plugins
+            .list()
+            .iter()
+            .find(|info| info.id == plugin_id)?;
+        // A package can keep its digest when the user changes a grant.
+        let grants = [
+            Capability::ControlPlayback,
+            Capability::UiTheme,
+            Capability::UiSidebar,
+            Capability::MediaSource,
+        ]
+        .map(|grant| info.has_capability(grant));
+        Some(PresetInstallation {
+            id: id.to_owned(),
+            digest,
+            grants,
+        })
+    }
+
+    pub fn active_preset_streams(&self) -> BTreeSet<PresetStream> {
+        let window = self.plugins.window();
+        let item = self.playback.session().current_media_uri();
+        self.active_playing_plugin_ids()
             .into_iter()
-            .filter(|pid| probe_settings.disabled_plugins.iter().any(|d| d == pid))
+            .map(|plugin_id| {
+                let session = window.active_stream_id(Some(&plugin_id));
+                // Retain the media identity even with an admission. The host
+                // can revoke the admission before a paused peer processes
+                // the disable, while mpv still holds this exact item.
+                let item = match &item {
+                    Some(MediaUri::Plugin {
+                        plugin_id: owner,
+                        source_id,
+                        entry_id,
+                    }) if owner == &plugin_id => Some((source_id.clone(), entry_id.clone())),
+                    _ => None,
+                };
+                PresetStream {
+                    window: window.window_id().0,
+                    installation: self.preset_installation(&plugin_id),
+                    media: window.generation().media,
+                    load: self.playback.load_generation(),
+                    session,
+                    plugin_id,
+                    item,
+                }
+            })
             .collect()
     }
 
-    /// Switches to `id` with an active-stream confirmation guard: if `confirmed == false`
-    /// and switching would disable any plugin currently streaming in this or a peer window,
-    /// returns [`GuardedPresetSwitchOutcome::NeedsConfirmation`] with ZERO state mutation.
-    pub fn try_switch_preset_guarded(
+    /// Finish a sibling's confirmed disable without sending another enablement
+    /// command or writing preferences. A delayed event cannot stop a replacement
+    /// item, a new load of the same item, or a reinstalled provider.
+    pub fn apply_peer_preset_stops(
         &mut self,
-        id: &str,
-        window_size: Option<(f32, f32)>,
-        peer_active_streams: &BTreeSet<String>,
-        confirmed: bool,
+        stops: &PresetPeerStops,
         now: Instant,
-    ) -> GuardedPresetSwitchOutcome {
-        let target = if id == "default" {
-            None
-        } else {
-            let Some(preset) = self.find_preset(id) else {
-                return GuardedPresetSwitchOutcome::NotFound;
-            };
-            Some(preset)
-        };
-        if !confirmed {
-            let affected = self.affected_streaming_plugins_for_preset(id, peer_active_streams);
-            if !affected.is_empty() {
-                return GuardedPresetSwitchOutcome::NeedsConfirmation {
-                    preset_id: id.to_owned(),
-                    affected_plugins: affected,
-                };
-            }
+    ) -> Option<(String, PluginBatchOutcome)> {
+        let window = self.plugins.window();
+        let expected = stops.0.iter().find(|s| s.window == window.window_id().0)?;
+        let pid = &expected.plugin_id;
+        if !self.settings().disabled_plugins.contains(pid)
+            || expected.media != window.generation().media
+            || expected.load != self.playback.load_generation()
+        {
+            return None;
         }
-        GuardedPresetSwitchOutcome::Switched(Box::new(self.switch_to_resolved_preset_inner(
-            id,
-            target.as_ref(),
-            window_size,
-            now,
-        )))
+        // Revocation removes the live binding and session. The installed
+        // package and the player's media identity still belong to this load.
+        let installed = self
+            .plugins
+            .list()
+            .iter()
+            .find(|p| p.id == *pid)?
+            .installed
+            .as_ref()?;
+        let owner = expected.installation.as_ref()?;
+        if installed.installation_id != owner.id || installed.digest != owner.digest {
+            return None;
+        }
+        let current = self
+            .active_preset_streams()
+            .into_iter()
+            .find(|s| s.plugin_id == *pid)?;
+        if current.item != expected.item
+            || (current.session.is_some() && current.session != expected.session)
+        {
+            return None;
+        }
+        let mut out = self
+            .with_plugin_ctx(|ctrl, mut ctx| ctrl.cleanup_playback(&mut ctx, Some(pid), None, now));
+        self.reconcile_plugin_outcome(&mut out);
+        Some((pid.clone(), out))
     }
 
-    /// Switches to any built-in, plugin, or custom workspace preset by canonical ID.
-    pub fn switch_preset(
+    /// Use the same transition as the commit. Reverting an outgoing preset
+    /// can disable a temporarily enabled plugin even for the default target.
+    fn affected_preset_streams(
+        &self,
+        target: &WorkspacePreset,
+        peer_streams: &BTreeSet<PresetStream>,
+    ) -> BTreeSet<PresetStream> {
+        let mut streams = self.active_preset_streams();
+        streams.extend(peer_streams.iter().cloned());
+        if streams.is_empty() {
+            return streams;
+        }
+        let mut probe = self.workbench.preset_rt.clone();
+        probe.block_settings_writes();
+        let mut settings = self.workbench.settings.clone();
+        probe.switch_to_preset(
+            &target.id,
+            Some(target),
+            &mut settings,
+            self.capture_current_layout_snap(None),
+        );
+        streams.retain(|stream| settings.disabled_plugins.contains(&stream.plugin_id));
+        streams
+    }
+
+    /// All interactive entries, including a copy or deletion that activates a
+    /// different preset, check the streams before any write to either file.
+    pub fn try_switch_preset_guarded(
+        &mut self,
+        request: &PresetSwitchRequest,
+        window_size: Option<(f32, f32)>,
+        peer_streams: &BTreeSet<PresetStream>,
+        now: Instant,
+    ) -> Result<GuardedPresetSwitchOutcome, String> {
+        self.pending_preset_switch = None;
+        self.evaluate_preset_switch(request, None, window_size, peer_streams, now)
+    }
+
+    pub fn has_pending_preset_switch(&self) -> bool {
+        self.pending_preset_switch.is_some()
+    }
+
+    pub fn cancel_preset_switch(&mut self, prompt: &Arc<PresetSwitchPrompt>) -> bool {
+        self.pending_preset_switch
+            .take_if(|pending| Arc::ptr_eq(&pending.prompt, prompt))
+            .is_some()
+    }
+
+    pub fn confirm_preset_switch(
+        &mut self,
+        prompt: &Arc<PresetSwitchPrompt>,
+        window_size: Option<(f32, f32)>,
+        peer_streams: &BTreeSet<PresetStream>,
+        now: Instant,
+    ) -> Result<GuardedPresetSwitchOutcome, String> {
+        let Some(approved) = self
+            .pending_preset_switch
+            .take_if(|pending| Arc::ptr_eq(&pending.prompt, prompt))
+        else {
+            return Ok(GuardedPresetSwitchOutcome::Unavailable);
+        };
+        self.evaluate_preset_switch(
+            &prompt.request,
+            Some(approved),
+            window_size,
+            peer_streams,
+            now,
+        )
+    }
+
+    fn evaluate_preset_switch(
+        &mut self,
+        request: &PresetSwitchRequest,
+        approved: Option<Box<PendingPresetSwitch>>,
+        window_size: Option<(f32, f32)>,
+        peer_streams: &BTreeSet<PresetStream>,
+        now: Instant,
+    ) -> Result<GuardedPresetSwitchOutcome, String> {
+        use GuardedPresetSwitchOutcome as Outcome;
+        use PresetSwitchRequest as Request;
+
+        let current = &self.workbench.settings.active_preset;
+        let Some(target) = (match request {
+            Request::Activate(id) | Request::Duplicate { source_id: id, .. } => {
+                self.find_preset(id)
+            }
+            Request::Reapply => self.find_preset(current),
+            Request::Delete(id) => self.find_preset(id).filter(WorkspacePreset::is_custom),
+            Request::Save {
+                name,
+                description,
+                scope,
+            } => Some(self.workbench.capture_custom_preset(
+                name,
+                description.clone(),
+                *scope,
+                &self.capture_current_layout_snap(window_size),
+            )),
+        }) else {
+            return Ok(Outcome::Unavailable);
+        };
+        let installation = if let Some(pid) = parse_plugin_preset_id(&target.id) {
+            let Some(identity) = self.preset_installation(pid) else {
+                return Ok(Outcome::Unavailable);
+            };
+            Some(identity)
+        } else {
+            None
+        };
+
+        if approved.as_ref().is_some_and(|p| {
+            p.target != target || p.installation != installation || p.from != *current
+        }) {
+            return Ok(Outcome::Unavailable);
+        }
+
+        let affected = match request {
+            Request::Delete(id) if id != current => BTreeSet::new(),
+            Request::Delete(_) => self.affected_preset_streams(
+                self.workbench
+                    .presets()
+                    .get("default")
+                    .expect("built-in default"),
+                peer_streams,
+            ),
+            _ => self.affected_preset_streams(&target, peer_streams),
+        };
+        if !affected.is_empty()
+            && !approved
+                .as_ref()
+                .is_some_and(|p| affected.is_subset(&p.affected))
+        {
+            let prompt = Arc::new(PresetSwitchPrompt {
+                request: request.clone(),
+                changed: approved.is_some(),
+                target_name: target.localized_name(self.active_locale).to_owned(),
+                streams: affected
+                    .iter()
+                    .map(|s| (s.window, s.plugin_id.clone()))
+                    .collect(),
+            });
+            self.pending_preset_switch = Some(Box::new(PendingPresetSwitch {
+                prompt: Arc::clone(&prompt),
+                target,
+                installation,
+                from: current.clone(),
+                affected,
+            }));
+            return Ok(Outcome::NeedsConfirmation(prompt));
+        }
+
+        let local = self.plugins.window().window_id().0;
+        let mut peer_stops: Vec<_> = affected
+            .into_iter()
+            .filter(|s| {
+                s.window != local
+                    && s.installation.is_some()
+                    && s.installation == self.preset_installation(&s.plugin_id)
+            })
+            .collect();
+        let attach_stops = |switched: &mut PresetSwitchOutcome| {
+            peer_stops.retain(|s| switched.cleared_sidebar_plugins.contains(&s.plugin_id));
+            if !peer_stops.is_empty() {
+                switched.peer_stops = Some(Arc::new(PresetPeerStops(peer_stops)));
+            }
+        };
+        let mut switched = match request {
+            Request::Activate(_) | Request::Reapply => {
+                self.switch_to_resolved_preset_inner(&target.id, Some(&target), window_size, now)
+            }
+            Request::Delete(id) => {
+                return Ok(match self.delete_custom_preset(id, window_size, now)? {
+                    Some(mut deleted) => {
+                        if let Some(switched) = &mut deleted.fallback_switch {
+                            attach_stops(switched);
+                        }
+                        Outcome::Deleted(Box::new(deleted))
+                    }
+                    None => Outcome::Unavailable,
+                });
+            }
+            Request::Duplicate { name, .. } => {
+                let id = self.workbench.presets.duplicate_as_custom(&target, name)?;
+                self.switch_preset(&id, window_size, now)
+                    .ok_or_else(|| "duplicated preset could not be activated".to_owned())?
+            }
+            Request::Save { .. } => {
+                let id = self.workbench.presets.save_custom(target)?;
+                self.switch_preset(&id, window_size, now)
+                    .ok_or_else(|| "saved preset could not be activated".to_owned())?
+            }
+        };
+        attach_stops(&mut switched);
+        Ok(Outcome::Switched(Box::new(switched)))
+    }
+
+    /// Internal replay after a committed save, profile import or forced fallback.
+    /// Interactive callers must go through the stream guard.
+    pub(super) fn switch_preset(
         &mut self,
         id: &str,
         window_size: Option<(f32, f32)>,
@@ -400,46 +694,6 @@ impl<S: SessionPort> AppModel<S> {
         Some(self.switch_to_resolved_preset_inner(id, target.as_ref(), window_size, now))
     }
 
-    /// Reapplies the currently active preset cleanly (discarding transient tweaks while
-    /// keeping the clean personal baseline intact).
-    pub fn reapply_active_preset(
-        &mut self,
-        window_size: Option<(f32, f32)>,
-        now: Instant,
-    ) -> Option<PresetSwitchOutcome> {
-        let id = self.workbench.settings.active_preset.clone();
-        self.switch_preset(&id, window_size, now)
-    }
-
-    /// Captures live workspace state into a new custom preset, saves `presets.json`,
-    /// and switches onto the newly saved preset.
-    pub fn save_current_as_preset(
-        &mut self,
-        name: String,
-        description: String,
-        scope: PresetCaptureScope,
-        default_name: &str,
-        window_size: Option<(f32, f32)>,
-        now: Instant,
-    ) -> Result<PresetSaveOutcome, String> {
-        let layout_snap = self.capture_current_layout_snap(window_size);
-        let saved = self.workbench.capture_and_save_custom_preset(
-            name,
-            description,
-            scope,
-            default_name,
-            &layout_snap,
-        )?;
-        let switched = self
-            .switch_preset(&saved.saved_id, window_size, now)
-            .ok_or_else(|| "saved preset could not be activated".to_owned())?;
-        Ok(PresetSaveOutcome {
-            saved_id: saved.saved_id,
-            saved_name: saved.saved_name,
-            switched,
-        })
-    }
-
     /// Updates an existing custom preset's sparse patches from current live state.
     pub fn update_preset_from_current(
         &mut self,
@@ -451,38 +705,16 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.update_custom_preset(id, scope, &layout_snap)
     }
 
-    /// Clones any built-in, plugin, or custom preset into a new editable custom preset
-    /// and switches to it.
-    pub fn duplicate_preset_as_custom(
-        &mut self,
-        source_id: &str,
-        new_name: &str,
-        window_size: Option<(f32, f32)>,
-        now: Instant,
-    ) -> Result<PresetSaveOutcome, String> {
-        let source = self
-            .find_preset(source_id)
-            .ok_or_else(|| format!("preset `{source_id}` not found"))?;
-        let saved =
-            self.workbench
-                .duplicate_preset_as_custom(&source, new_name, self.active_locale)?;
-        let switched = self
-            .switch_preset(&saved.saved_id, window_size, now)
-            .ok_or_else(|| "duplicated preset could not be activated".to_owned())?;
-        Ok(PresetSaveOutcome {
-            saved_id: saved.saved_id,
-            saved_name: saved.saved_name,
-            switched,
-        })
-    }
-
     /// Deletes a custom preset; falls back cleanly to `"default"` if it was currently active.
-    pub fn delete_custom_preset(
+    fn delete_custom_preset(
         &mut self,
         id: &str,
         window_size: Option<(f32, f32)>,
         now: Instant,
     ) -> Result<Option<PresetDeleteOutcome>, String> {
+        let Some(deleted_name) = self.find_preset(id).map(|p| p.name) else {
+            return Ok(None);
+        };
         let Some(step) = self.workbench.delete_custom_preset(id)? else {
             return Ok(None);
         };
@@ -493,6 +725,7 @@ impl<S: SessionPort> AppModel<S> {
         };
         Ok(Some(PresetDeleteOutcome {
             deleted_id: step.deleted_id,
+            deleted_name,
             workbench: step.changes,
             fallback_switch,
         }))
@@ -507,32 +740,39 @@ impl<S: SessionPort> AppModel<S> {
     pub fn apply_plugin_preset_request(
         &mut self,
         plugin_id: &str,
+        origin: (&str, [u8; 32]),
         active: bool,
+        peer_streams: &BTreeSet<PresetStream>,
         window_size: Option<(f32, f32)>,
         now: Instant,
     ) -> Option<PresetSwitchOutcome> {
-        if active {
-            let full_id = plugin_preset_id(plugin_id);
-            let preset = self.find_preset(&full_id)?;
+        if self.plugins.plugin_identity(plugin_id)? != origin {
+            return None;
+        }
+        let target = if active {
+            let preset = self.find_preset(&plugin_preset_id(plugin_id))?;
             if !self
                 .plugins
                 .is_plugin_preset_authorized_for_programmatic_activation(plugin_id, &preset)
             {
-                log::warn!(
-                    "rejecting programmatic ActivatePreset `{full_id}` from `{plugin_id}`: missing required capability"
-                );
                 return None;
             }
-            Some(self.switch_to_resolved_preset_inner(&full_id, Some(&preset), window_size, now))
+            preset
         } else {
-            let is_owned_active =
-                parse_plugin_preset_id(&self.workbench.settings.active_preset) == Some(plugin_id);
-            if is_owned_active {
-                self.switch_preset("default", window_size, now)
-            } else {
-                None
+            if parse_plugin_preset_id(&self.workbench.settings.active_preset) != Some(plugin_id) {
+                return None;
             }
+            self.find_preset("default")?
+        };
+        // A plugin can only switch itself. Even a fully authorized plugin
+        // cannot approve the loss of a stream when leaving a user preset.
+        if !self
+            .affected_preset_streams(&target, peer_streams)
+            .is_empty()
+        {
+            return None;
         }
+        Some(self.switch_to_resolved_preset_inner(&target.id, Some(&target), window_size, now))
     }
 
     fn is_plugin_dormant(&self, plugin_id: &str) -> bool {
@@ -607,6 +847,7 @@ impl<S: SessionPort> AppModel<S> {
                     active_preset_id: active_id,
                     active_preset_name: active_name,
                     cleared_sidebar_plugins: Vec::new(),
+                    peer_stops: None,
                     command_errors: Vec::new(),
                     plugin_outcome: browse_out,
                     workbench: WorkbenchDomainChanges::changed(),

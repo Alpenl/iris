@@ -288,7 +288,7 @@ fn render_video_page(
         .child(wb_toggle_row(
             model,
             "set-hold-right-speed",
-            s_media::hold_right_speed_boost_copy(loc),
+            s_media::hold_right_speed_boost_copy(loc, &model.read(cx).hold_seek_key_label()),
             s.hold_right_speed_boost,
             None,
             t,

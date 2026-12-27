@@ -47,7 +47,8 @@ pub use debug::{
 };
 pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
 pub use presets_ops::{
-    GuardedPresetSwitchOutcome, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
+    GuardedPresetSwitchOutcome, PresetDeleteOutcome, PresetPeerStops, PresetStream,
+    PresetSwitchOutcome, PresetSwitchPrompt, PresetSwitchRequest,
 };
 pub use workbench_ops::{
     EffectiveShellConfig, PortableImportOutcome, ResetAppearanceOutcome, ThemeSelectError,
@@ -64,6 +65,7 @@ pub struct AppModel<S = Session> {
     pub(crate) catalog: CatalogController,
     pub(crate) plugins: PluginController,
     pub(crate) workbench: WorkbenchController,
+    pending_preset_switch: Option<Box<presets_ops::PendingPresetSwitch>>,
     updater_state: UpdaterState,
     pub(crate) launch_mode: LaunchMode,
     pub(crate) custom_workbench: Option<ActiveCustomWorkbench>,
@@ -224,6 +226,7 @@ impl<S: SessionPort> AppModel<S> {
             catalog,
             plugins,
             workbench,
+            pending_preset_switch: None,
             updater_state: UpdaterState::Idle,
             launch_mode,
             custom_workbench: None,

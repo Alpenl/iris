@@ -59,6 +59,18 @@ l10n! {
     pub(crate) media_info_label => ("媒体详情", "Media Info");
 }
 
+pub(in crate::ui) fn pin_toggle_label(
+    locale: UiLocale,
+    mode: iris_core::settings::AlwaysOnTopMode,
+) -> &'static str {
+    use iris_core::settings::AlwaysOnTopMode;
+    match mode {
+        AlwaysOnTopMode::Never => locale.pick("开启始终置顶", "Enable Always on Top"),
+        AlwaysOnTopMode::Always => locale.pick("关闭始终置顶", "Disable Always on Top"),
+        AlwaysOnTopMode::WhilePlaying => locale.pick("切为始终置顶", "Switch to Always on Top"),
+    }
+}
+
 pub(in crate::ui) const fn frame_toggle_label(locale: UiLocale, frameless: bool) -> &'static str {
     if frameless {
         locale.pick("恢复标准窗口", "Standard Window")
@@ -175,6 +187,38 @@ mod tests {
         s.chars().any(|c| {
             ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c)
         })
+    }
+
+    #[test]
+    fn pin_action_labels_follow_the_requested_mode_even_when_playback_changes() {
+        use iris_app::WorkbenchController;
+        use iris_core::keymap::Keymap;
+        use iris_core::settings::{AlwaysOnTopMode::*, Settings};
+
+        for playing in [true, false] {
+            for (mode, next, zh, en) in [
+                (Never, Always, "开启始终置顶", "Enable Always on Top"),
+                (
+                    WhilePlaying,
+                    Always,
+                    "切为始终置顶",
+                    "Switch to Always on Top",
+                ),
+                (Always, Never, "关闭始终置顶", "Disable Always on Top"),
+            ] {
+                let settings = Settings {
+                    always_on_top_mode: mode,
+                    ..Default::default()
+                };
+                let mut wb = WorkbenchController::new(settings, Keymap::default());
+                assert_eq!(super::pin_toggle_label(UiLocale::ZhHans, mode), zh);
+                assert_eq!(super::pin_toggle_label(UiLocale::En, mode), en);
+                let (pinned, _) = wb.toggle_always_on_top();
+                assert_eq!(wb.settings().always_on_top_mode, next);
+                assert_eq!(pinned, next.should_pin(playing));
+                assert_eq!(pinned, next.should_pin(!playing));
+            }
+        }
     }
 
     #[test]

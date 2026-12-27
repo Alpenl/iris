@@ -1,13 +1,14 @@
 //! UTF-8 / UTF-16 text buffer (`TextInputState`) and
-//! window-independent form/modal field store (`TextInputBuffers`).
+//! form/modal field store and input sessions (`TextInputBuffers`).
 
 pub(in crate::ui) mod markdown;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::text_field::{ActiveTextLayout, TextFieldDrag};
 use iris_api::{PluginModal, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1249,7 +1250,10 @@ pub(in crate::ui) struct TextInputBuffers {
     pub(in crate::ui) search_input: TextInputState,
     pub(in crate::ui) palette_input: TextInputState,
     pub(in crate::ui) form_fields: HashMap<String, TextInputState>,
-    pub(in crate::ui) active_form_key: Option<String>,
+    active_form_key: Option<String>,
+    form_window: Option<gpui::WindowId>,
+    pub(in crate::ui) active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
+    pub(in crate::ui) active_drag: Option<TextFieldDrag>,
     active_modal_tag: Option<(String, String)>,
     /// Monotonic counter bumped whenever the plugin modal closes or switches identity
     /// so closing and reopening the same `(plugin_id, modal_id)` resets modal scroll.
@@ -1287,6 +1291,57 @@ fn draft_owner(key: &str) -> Option<&str> {
 }
 
 impl TextInputBuffers {
+    pub(in crate::ui) fn active_form_key(&self) -> Option<&str> {
+        self.active_form_key.as_deref()
+    }
+
+    pub(in crate::ui) fn active_form_mut(&mut self) -> Option<&mut TextInputState> {
+        self.form_fields.get_mut(self.active_form_key.as_deref()?)
+    }
+
+    pub(in crate::ui) fn form_belongs_to(&self, owner: gpui::WindowId) -> bool {
+        self.form_window.is_none_or(|window| window == owner)
+    }
+
+    pub(in crate::ui) fn clear_form_in_window(&mut self, owner: gpui::WindowId) -> bool {
+        self.form_window == Some(owner) && self.clear_active_form()
+    }
+
+    // A new modal may select a field before its native host takes focus.
+    // All other transfers supply the receiving window's identity.
+    pub(in crate::ui) fn select_form(&mut self, key: String, owner: Option<gpui::WindowId>) {
+        if self.active_form_key.as_ref() == Some(&key) && self.form_window == owner {
+            return;
+        }
+        if !self.clear_active_form() {
+            self.reset_text_interaction();
+        }
+        self.active_form_key = Some(key);
+        self.form_window = owner;
+    }
+
+    pub(in crate::ui) fn reset_text_interaction(&mut self) {
+        self.active_drag = None;
+        // A previously rendered canvas still holds its own Rc. A late paint
+        // must not publish that layout into a reopened field with the same key.
+        self.active_layout = Default::default();
+    }
+
+    pub(in crate::ui) fn take_active_form(&mut self) -> Option<String> {
+        let key = self.active_form_key.take()?;
+        self.form_window = None;
+        self.reset_text_interaction();
+        if let Some(field) = self.form_fields.get_mut(&key) {
+            // Retain the visible draft and account for preedit text exactly once.
+            field.finish_composition();
+        }
+        Some(key)
+    }
+
+    pub(in crate::ui) fn clear_active_form(&mut self) -> bool {
+        self.take_active_form().is_some()
+    }
+
     pub(in crate::ui) fn bind_text_area_owner(&mut self, pid: &str, owner: &str) {
         if !self.owns_text_area(pid, owner) {
             self.orphan_drafts(pid);
@@ -1314,7 +1369,7 @@ impl TextInputBuffers {
             false
         });
         if self.active_form_key.as_deref().and_then(draft_owner) == Some(pid) {
-            self.active_form_key = None;
+            self.clear_active_form();
         }
     }
 
@@ -1405,7 +1460,7 @@ impl TextInputBuffers {
             }
             // Closing ends the native composition session. Keep its visible
             // text but never resurrect the former input method's marked range.
-            v.marked_range = None;
+            v.finish_composition();
             v.draft.is_some()
         });
         self.active_modal_tag = None;
@@ -1416,7 +1471,7 @@ impl TextInputBuffers {
             .as_deref()
             .is_some_and(|k| k.starts_with("modal:"))
         {
-            self.active_form_key = None;
+            self.clear_active_form();
         }
     }
 
@@ -1429,7 +1484,7 @@ impl TextInputBuffers {
             .as_deref()
             .is_some_and(|k| k.starts_with(&prefix))
         {
-            self.active_form_key = None;
+            self.clear_active_form();
         }
     }
 
@@ -1461,13 +1516,13 @@ impl TextInputBuffers {
             .and_then(draft_owner)
             .is_some_and(|pid| !self.draft_owners.contains_key(pid))
         {
-            self.active_form_key = None;
+            self.clear_active_form();
         }
         if let Some(active) = self.active_form_key.as_deref()
             && let Some(rest) = active.strip_prefix("sb:")
             && !rest.split_once(':').is_some_and(|(pid, _)| is_enabled(pid))
         {
-            self.active_form_key = None;
+            self.clear_active_form();
         }
     }
 
@@ -1728,7 +1783,7 @@ impl TextInputBuffers {
             let Some(first) = targets.first() else {
                 return false;
             };
-            self.active_form_key = Some(first.clone());
+            self.select_form(first.clone(), None);
         } else {
             let Some(focused) = &self.active_form_key else {
                 return false;
@@ -1741,11 +1796,15 @@ impl TextInputBuffers {
             };
             // Prefer the replacement branch, not a persistent field that moved
             // up when multiple inputs disappeared (e.g. a public folder name).
-            self.active_form_key = targets
+            if let Some((_, key)) = targets
                 .iter()
                 .enumerate()
                 .min_by_key(|(i, key)| (previous.contains(key), i.abs_diff(index)))
-                .map(|(_, key)| key.clone());
+            {
+                self.select_form(key.clone(), self.form_window);
+            } else {
+                self.clear_active_form();
+            }
         }
         self.active_form_key.is_some()
     }
@@ -2304,7 +2363,7 @@ mod tests {
         // Opening directly on the label-only step must leave a detached field alone.
         assert!(!buffers.sync_plugin_modal(None));
         let field = "dock:7:query";
-        buffers.active_form_key = Some(field.into());
+        buffers.select_form(field.into(), None);
         assert!(!buffers.sync_plugin_modal(Some(("demo", &step3))));
         assert_eq!(buffers.active_form_key.as_deref(), Some(field));
     }
@@ -2707,7 +2766,7 @@ mod tests {
         for field in ["user", "password"] {
             let mut buffers = TextInputBuffers::default();
             buffers.sync_plugin_modal(Some(("demo", &modal)));
-            buffers.active_form_key = Some(format!("modal:demo:form:{field}"));
+            buffers.select_form(format!("modal:demo:form:{field}"), None);
             buffers.form_fields.insert(
                 "modal:demo:form:custom".into(),
                 TextInputState::with_text("true"),

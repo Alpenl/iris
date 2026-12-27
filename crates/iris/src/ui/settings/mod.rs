@@ -184,7 +184,7 @@ pub(super) fn confirm_button(
 pub(super) fn wb_toggle_row(
     model: &Entity<WindowShell>,
     id: &'static str,
-    (title, hint): (&'static str, &'static str),
+    (title, hint): (impl Into<SharedString>, impl Into<SharedString>),
     checked: bool,
     disabled_reason: Option<SharedString>,
     t: ThemeTokens,

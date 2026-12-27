@@ -555,6 +555,27 @@ impl WindowManager {
             };
             if command == "id" {
                 eprintln!("[iris/control] {kind} {:?}", handle.window_id());
+            } else if command == "focus" {
+                let activated = cx
+                    .update_window(handle, |_, window, cx| {
+                        window.activate_window();
+                        cx.activate(true);
+                    })
+                    .is_ok();
+                eprintln!("[iris/control] {kind} focus {activated}");
+            } else if command == "input" && panel.is_some() {
+                if cx
+                    .update_window(handle, |_, window, cx| {
+                        mru.shell
+                            .upgrade()
+                            .map(|s| s.read(cx).debug_panel_input(window))
+                    })
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    eprintln!("[iris/control] panel-window missing");
+                }
             } else if let Some(k) = command.strip_prefix("key ") {
                 let handled = cx
                     .update_window(handle, |_, window, cx| {
@@ -577,6 +598,31 @@ impl WindowManager {
                     )
                 }));
             }
+            return DebugControlOutcome::None;
+        }
+        if let Some(arg) = trimmed.strip_prefix("key-repeat ")
+            && platform::is_disposable_devtools_profile(std::env::var_os)
+        {
+            // dispatch_keystroke always synthesizes a fresh key-down. Exercise
+            // GPUI's actual held-key path without generating another press.
+            let sent = cx
+                .update_window(mru.handle.into(), |_, window, cx| {
+                    let Ok(keystroke) = gpui::Keystroke::parse_with_os(arg, cx.platform_info().os)
+                    else {
+                        return false;
+                    };
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke,
+                            is_held: true,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                    true
+                })
+                .unwrap_or(false);
+            eprintln!("[iris/control] key-repeat {sent}");
             return DebugControlOutcome::None;
         }
         if let Some(arg) = trimmed.strip_prefix("key ") {

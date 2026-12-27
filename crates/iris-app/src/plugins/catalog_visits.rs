@@ -20,6 +20,10 @@
 //!   recovers keyboard/selection focus by exact [`CatalogEntryKey`] across
 //!   column reflows (e.g. 6 -> 3 columns).
 
+mod navigation;
+pub use navigation::{
+    WorkbenchNavigation, WorkbenchNavigationOutcome, WorkbenchPageMount, WorkbenchPageTarget,
+};
 mod playback_group;
 pub(crate) use playback_group::{PendingPlaybackGroup, PlaybackGroup};
 
@@ -33,8 +37,6 @@ use iris_api::GridMetrics;
 use iris_api::v2::source::SourceEntry;
 use iris_api::v2::{ErrorCode, Id};
 use iris_plugin_host::{AcceptedPage, Binding, SourceError};
-
-use crate::state_util::NavigationHistory;
 
 /// Strict upper bound on automatic pages fetched during stale-cursor recovery
 /// (1 initial page + 1 follow-up page) before prompting the user with "继续加载".
@@ -159,18 +161,6 @@ pub struct CatalogEntryTarget {
     pub key: CatalogEntryKey,
 }
 
-/// Read-only Back/Forward navigation snapshot.
-/// Structurally carries ZERO side-effect actions (`play_entry` / `translate_track`
-/// can never be replayed by history navigation).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CatalogHistorySnapshot {
-    pub page_id: String,
-    pub visit_id: Option<u64>,
-    pub selected_entry_id: Option<CatalogEntryKey>,
-    pub scroll_anchor_entry_id: Option<CatalogEntryKey>,
-    pub focus_entry_id: Option<CatalogEntryKey>,
-}
-
 /// Computed virtualized grid viewport slice + focus coordinates across column reflows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CatalogGridWindow {
@@ -214,6 +204,8 @@ pub struct CatalogVisit {
     pub siblings: Vec<SourceEntry>,
     pub folder: Option<CatalogVisitEntry>,
     pub fixed: Option<iris_api::CatalogSource>,
+    mount: Option<u64>,
+    fixed_owner: Option<(String, String)>,
     pub episode_segment: Option<u32>,
     pub jump: Option<u32>,
 
@@ -238,7 +230,8 @@ impl CatalogVisit {
             .binding
             .as_ref()
             .filter(|b| {
-                b.installed.installation_id == self.provider_installation_id
+                b.is_live()
+                    && b.installed.installation_id == self.provider_installation_id
                     && Some(b.installed.digest) == self.provider_digest
             })
     }
@@ -503,9 +496,7 @@ impl CatalogVisit {
     }
 }
 
-/// Window-local manager for multi-tab catalog visits, bounded stale-cursor
-/// recovery and side-effect-free
-/// Back/Forward navigation history.
+/// Window-local visits. WorkbenchPages owns all history, including hidden pages.
 #[derive(Clone, Debug, Default)]
 pub struct CatalogVisitManager {
     retired_views: Vec<(String, Id)>,
@@ -513,7 +504,6 @@ pub struct CatalogVisitManager {
     visits: BTreeMap<u64, CatalogVisit>,
     tab_order: Vec<u64>,
     active_visit_id: Option<u64>,
-    history: NavigationHistory<CatalogHistorySnapshot>,
 }
 
 impl CatalogVisitManager {
@@ -525,15 +515,6 @@ impl CatalogVisitManager {
     pub fn open_visit(&mut self, spec: NewCatalogVisit) -> u64 {
         self.next_visit_id = self.next_visit_id.saturating_add(1).max(1);
         let visit_id = self.next_visit_id;
-        if self.tab_order.len() >= MAX_CATALOG_VISITS_PER_WINDOW
-            && let Some(evict_id) = self
-                .tab_order
-                .iter()
-                .copied()
-                .find(|&id| Some(id) != self.active_visit_id)
-        {
-            self.close_visit(evict_id);
-        }
         let visit = CatalogVisit {
             visit_id,
             tab_label: spec.tab_label,
@@ -552,6 +533,8 @@ impl CatalogVisitManager {
             siblings: vec![],
             folder: None,
             fixed: None,
+            mount: None,
+            fixed_owner: None,
             episode_segment: None,
             jump: None,
             provider_digest: None,
@@ -574,10 +557,15 @@ impl CatalogVisitManager {
         &self,
         plugin: &str,
         source: &iris_api::CatalogSource,
+        mount: Option<u64>,
+        path: Option<&str>,
+        page: Option<&str>,
     ) -> Option<&CatalogVisit> {
-        self.visits
-            .values()
-            .find(|v| v.plugin_id == plugin && v.fixed.as_ref() == Some(source))
+        self.visits.values().find(|v| {
+            v.plugin_id == plugin
+                && v.fixed.as_ref() == Some(source)
+                && v.owned_by(mount, path, page)
+        })
     }
 
     /// Keep the previous result visible during first-page search/filter I/O. The
@@ -613,7 +601,7 @@ impl CatalogVisitManager {
         id
     }
 
-    pub fn open_fixed(&mut self, spec: NewCatalogVisit, source: iris_api::CatalogSource) -> u64 {
+    fn open_fixed(&mut self, spec: NewCatalogVisit, source: iris_api::CatalogSource) -> u64 {
         let old = self.active_visit_id;
         let id = self.open_visit(spec);
         self.visits.get_mut(&id).unwrap().fixed = Some(source);
@@ -621,7 +609,7 @@ impl CatalogVisitManager {
         id
     }
 
-    pub fn prepare_refresh(&mut self, id: u64) -> bool {
+    pub(crate) fn prepare_refresh(&mut self, id: u64) -> bool {
         let Some(v) = self.visit_mut(id) else {
             return false;
         };
@@ -633,8 +621,7 @@ impl CatalogVisitManager {
         true
     }
 
-    /// Closes a visit/tab, moving focus to an adjacent tab if it was active and
-    /// pruning dangling history entries targeting the closed visit.
+    /// Retire a tab after removing its last reference or revoking its installation.
     pub fn close_visit(&mut self, visit_id: u64) -> bool {
         let Some(visit) = self.visits.remove(&visit_id) else {
             return false;
@@ -652,16 +639,6 @@ impl CatalogVisitManager {
                 };
             }
         }
-        self.history.retain(|s| s.visit_id != Some(visit_id));
-        true
-    }
-
-    /// Switches the active catalog tab without mutating other tabs' state.
-    pub fn activate_visit(&mut self, visit_id: u64) -> bool {
-        if !self.visits.contains_key(&visit_id) {
-            return false;
-        }
-        self.active_visit_id = Some(visit_id);
         true
     }
 
@@ -673,17 +650,11 @@ impl CatalogVisitManager {
         self.active_visit_id.and_then(|id| self.visits.get(&id))
     }
 
-    /// A bound page keeps its provider even if a sibling activates another
-    /// tab. An evicted visit must not fall through to the active provider.
-    pub fn page_visit(&self, bound: Option<u64>) -> Option<&CatalogVisit> {
-        self.visit(bound.or(self.active_visit_id)?)
-    }
-
     pub fn visit(&self, visit_id: u64) -> Option<&CatalogVisit> {
         self.visits.get(&visit_id)
     }
 
-    pub fn visit_mut(&mut self, visit_id: u64) -> Option<&mut CatalogVisit> {
+    pub(crate) fn visit_mut(&mut self, visit_id: u64) -> Option<&mut CatalogVisit> {
         self.visits.get_mut(&visit_id)
     }
 
@@ -925,73 +896,6 @@ impl CatalogVisitManager {
             } => StaleCursorRecoveryAction::Complete,
         }
     }
-
-    /// Records a pure navigation transition onto the history stack, clearing any
-    /// forward stack. Stores ONLY presentation/visit restoration state (zero side effects).
-    pub fn navigate_to(&mut self, next: CatalogHistorySnapshot) {
-        let visit_id = next.visit_id;
-        let snap_for_visit = next.clone();
-        self.history.push(next);
-        if let Some(visit_id) = visit_id {
-            self.apply_snapshot_to_visit(visit_id, &snap_for_visit);
-        }
-    }
-
-    /// Navigates Back to the prior page/visit snapshot WITHOUT replaying `play_entry`
-    /// or `translate_track` actions.
-    pub fn navigate_back(&mut self) -> Option<CatalogHistorySnapshot> {
-        let prev = self.history.go_back()?;
-        if let Some(visit_id) = prev.visit_id {
-            self.apply_snapshot_to_visit(visit_id, &prev);
-        }
-        Some(prev)
-    }
-
-    /// Navigates Forward to the next page/visit snapshot WITHOUT replaying `play_entry`
-    /// or `translate_track` actions.
-    pub fn navigate_forward(&mut self) -> Option<CatalogHistorySnapshot> {
-        let next = self.history.go_forward()?;
-        if let Some(visit_id) = next.visit_id {
-            self.apply_snapshot_to_visit(visit_id, &next);
-        }
-        Some(next)
-    }
-
-    pub fn can_go_back(&self) -> bool {
-        self.history.can_go_back()
-    }
-
-    pub fn can_go_forward(&self) -> bool {
-        self.history.can_go_forward()
-    }
-
-    /// Clears visits and history owned by `plugin_id`.
-    pub fn clear_for_plugin(&mut self, plugin_id: &str) {
-        let doomed: Vec<u64> = self
-            .visits
-            .iter()
-            .filter(|(_, v)| v.plugin_id == plugin_id)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in doomed {
-            self.close_visit(id);
-        }
-    }
-
-    fn apply_snapshot_to_visit(&mut self, visit_id: u64, snap: &CatalogHistorySnapshot) {
-        if let Some(visit) = self.visits.get_mut(&visit_id) {
-            self.active_visit_id = Some(visit_id);
-            if snap.selected_entry_id.is_some() {
-                visit.selected_entry_id = snap.selected_entry_id.clone();
-            }
-            if snap.scroll_anchor_entry_id.is_some() {
-                visit.scroll_anchor_entry_id = snap.scroll_anchor_entry_id.clone();
-            }
-            if snap.focus_entry_id.is_some() {
-                visit.focus_entry_id = snap.focus_entry_id.clone();
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1030,6 +934,16 @@ impl CatalogVisitManager {
 
 impl PluginController {
     fn close_retired_views(&mut self) {
+        self.pending_intents.retain(|intent| match intent.kind {
+            PendingIntentKind::CatalogVisit {
+                visit_id,
+                generation,
+            } => self
+                .catalog_visits
+                .visit(visit_id)
+                .is_some_and(|v| v.page_generation == generation),
+            _ => true,
+        });
         for (plugin, view) in self.catalog_visits.retired_views.drain(..) {
             let _ = self.window.close_view(&plugin, view);
         }
@@ -1042,7 +956,7 @@ impl PluginController {
             .values()
             .filter(|v| {
                 v.provider_digest.is_some_and(|digest| {
-                    self.plugin_identity(&v.plugin_id)
+                    self.catalog_provider(&v.plugin_id)
                         != Some((v.provider_installation_id.as_str(), digest))
                 })
             })
@@ -1063,8 +977,6 @@ impl PluginController {
             self.catalog_visits.close_visit(id);
         }
         self.close_retired_views();
-        self.pending_intents
-            .retain(|intent| !matches!(intent.kind, PendingIntentKind::CatalogVisit { .. }));
         stopped_opening
     }
 
@@ -1123,13 +1035,19 @@ impl PluginController {
             return Ok(());
         }
         let pid = v.plugin_id.clone();
-        let (installation, digest) = self.plugin_identity(&pid).ok_or(ErrorCode::StaleHandle)?;
-        if self.safe_mode
-            || installation != v.provider_installation_id
+        let (installation, digest) = self.catalog_provider(&pid).ok_or(ErrorCode::StaleHandle)?;
+        if installation != v.provider_installation_id
             || v.provider_digest.is_some_and(|d| d != digest)
         {
             return Err(ErrorCode::StaleHandle);
         }
+        // Pin identity even if a newly attached provider has not published
+        // this source yet. Its error and Retry still belong to this page.
+        let v = self
+            .catalog_visits
+            .visit_mut(id)
+            .ok_or(ErrorCode::StaleHandle)?;
+        v.provider_digest = Some(digest);
         let target = v.browse_target()?;
         let ready = self.window.is_ready(&pid);
         if ready
@@ -1141,11 +1059,6 @@ impl PluginController {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        let v = self
-            .catalog_visits
-            .visit_mut(id)
-            .ok_or(ErrorCode::StaleHandle)?;
-        v.provider_digest = Some(digest);
         if !ready || (cursor.is_some() && v.view.is_none()) {
             if cursor.take().is_some()
                 && self.catalog_visits.on_stale_cursor_evicted(id)
@@ -1222,6 +1135,11 @@ impl PluginController {
         page: &AcceptedPage,
         now: Instant,
     ) -> Option<PluginBatchOutcome> {
+        if self.catalog_provider(&installed.plugin_id)
+            != Some((installed.installation_id.as_str(), installed.digest))
+        {
+            return None;
+        }
         let (id, pending) = self
             .catalog_visits
             .take_request(&installed.plugin_id, request)?;
@@ -1670,13 +1588,13 @@ mod tests {
             "Source B Ep 1"
         );
         assert!(mgr.visit(tab_b).unwrap().find_entry(&key_a).is_none());
-        assert_eq!(mgr.page_visit(None).unwrap().visit_id, tab_b);
-        let page = mgr.page_visit(Some(tab_a)).unwrap();
+        assert_eq!(mgr.active_visit().unwrap().visit_id, tab_b);
+        let page = mgr.visit(tab_a).unwrap();
         assert_eq!(page.provider_installation_id, "inst-a");
         assert_eq!(page.find_entry(&key_a).unwrap().entry.name, "Source A Ep 1");
         assert!(mgr.close_visit(tab_a));
-        assert!(mgr.page_visit(Some(tab_a)).is_none());
-        assert_eq!(mgr.page_visit(None).unwrap().visit_id, tab_b);
+        assert!(mgr.visit(tab_a).is_none());
+        assert_eq!(mgr.active_visit().unwrap().visit_id, tab_b);
     }
 
     #[test]
@@ -1932,39 +1850,6 @@ mod tests {
             mgr.next_stale_requery_action(vid),
             StaleCursorRecoveryAction::Complete
         );
-    }
-
-    #[test]
-    fn history_restores_directory_and_selection() {
-        let mut mgr = CatalogVisitManager::new();
-        let key = CatalogEntryKey::new("inst-1", "movies", "ep-1");
-        let vid2 = mgr.open_visit(NewCatalogVisit {
-            tab_label: "Movies".into(),
-            provider_installation_id: "inst-1".into(),
-            plugin_id: "vendor.src".into(),
-            source_id: "movies".into(),
-            ..Default::default()
-        });
-        let catalog_snap = CatalogHistorySnapshot {
-            page_id: "catalog".into(),
-            visit_id: Some(vid2),
-            selected_entry_id: Some(key.clone()),
-            scroll_anchor_entry_id: Some(key.clone()),
-            focus_entry_id: Some(key.clone()),
-        };
-        let detail_snap = CatalogHistorySnapshot {
-            page_id: "detail".into(),
-            visit_id: Some(vid2),
-            selected_entry_id: Some(key.clone()),
-            scroll_anchor_entry_id: None,
-            focus_entry_id: Some(key),
-        };
-        mgr.navigate_to(catalog_snap.clone());
-        mgr.navigate_to(detail_snap.clone());
-        assert!(mgr.can_go_back());
-        assert_eq!(mgr.navigate_back(), Some(catalog_snap));
-        assert!(mgr.can_go_forward());
-        assert_eq!(mgr.navigate_forward(), Some(detail_snap));
     }
 
     #[test]

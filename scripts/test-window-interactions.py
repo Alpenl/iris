@@ -623,6 +623,191 @@ def check_shared_preferences(binary, log):
     return results
 
 
+def open_audio_workbench(session, plugin):
+    """Enter the local example. Consent may already have been granted in a sibling window."""
+    reply(session, "workbench open " + plugin)
+    state = wait(lambda: reply(session, "workbench"),
+                 lambda v: v.startswith(("- true ", plugin + " ")), "workbench consent")
+    if state.startswith("- true "):
+        key(session, "enter")
+    wait(lambda: reply(session, "workbench"), lambda v: v.startswith(plugin + " "), "workbench")
+
+
+def example_button(session, plugin, page, button, index=0):
+    def bounds():
+        doc = workbench_document(session)
+        if doc["page"] == page and doc["active_workbench"] == plugin:
+            rows = [b["bounds"] for b in doc["buttons"] if b["id"] == button
+                    and b["bounds"] and not b["disabled"]]
+            if len(rows) > index:
+                return rows[index]
+
+    return wait(bounds, bool, f"painted {page} {button} #{index}")
+
+
+def audio_series(session, expected):
+    return wait(lambda: json.loads(reply(session, "workbench-catalog")),
+                lambda r: r["ready"] and r["entries"] == expected, f"loaded {expected} episodes")
+
+
+def check_catalog_navigation(binary, package, log):
+    """Back to the same item and scroll offset with an independent browse in a second player."""
+    plugin = "example.virtual-audio"
+    profile = tempfile.TemporaryDirectory(prefix="iris-navigation-")
+    with profile as folder:
+        (Path(folder) / "settings.conf").write_text(
+            "auto_update=off\naudio_device=null\nmuted=true\n", encoding="utf-8")
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            def nav():
+                return json.loads(reply(session, "workbench-navigation"))
+
+            def button(page, name, index=0):
+                return example_button(session, plugin, page, name, index)
+
+            def visit(index, entries):
+                session.resize(780, 400)
+                open_audio_workbench(session, plugin)
+                poster = button("home", "poster", index)
+                if index:
+                    x = poster["x"] + poster["w"] / 2
+                    y = poster["y"] + poster["h"] / 2
+                    check(reply(session, f"wheel {x} {y} -4") == "ok", "scroll posters")
+                    wait(nav, lambda r: r["y"] and r["y"] > 50, "poster page scrolled")
+                    wait(lambda: button("home", "poster", index),
+                         lambda b: b["y"] < poster["y"] - 50, "scrolled poster hit target")
+                origin = nav()
+                click(session, button("home", "poster", index))
+                button("series", "back")
+                audio_series(session, entries)
+                detail = wait(nav, lambda n: n["current"] and n["back"] == 1, "series identity")
+                return origin["y"], detail["current"]
+
+            def back_to(index, offset, previous):
+                click(session, button("series", "back"))
+                button("home", "poster", index)
+                restored = wait(nav, lambda n: n["back"] == 0 and n["forward"] == 1
+                                and n["focus"] and n["focus"][1] == index and n["y"] is not None
+                                and abs(n["y"] - offset) < 1, "restored focus and scroll position")
+                check(previous in {v["id"] for v in restored["visits"]}, "forward visit was reclaimed")
+                row = next(v for v in restored["visits"] if v["id"] == restored["focus"][0])
+                check(row["n"] > index and row["selected"] == row["focus"] == row["anchor"] == index,
+                      f"restored cursor does not match the focused button {row}")
+                return restored
+
+            focus_test_window(session)
+            session.install_dev_plugin(package, expected_plugin_id=plugin)
+            a = interaction(session)["window_id"]
+            offset, detail_a = visit(1, 1000)
+            b = new_player(session)
+            peer_offset, detail_b = visit(0, 397)
+            focus_window(session, a)
+            audio_series(session, 1000)
+            check(nav()["current"] == detail_a, "peer replaced the first window's series")
+            home = back_to(1, offset, detail_a)
+            key(session, "enter")
+            button("series", "back")
+            audio_series(session, 1000)
+            reopened = wait(nav, lambda n: n["back"] == 1 and n["forward"] == 0, "history branch")
+            check(reopened["current"] and (reopened["current"] == detail_a or
+                  detail_a not in {v["id"] for v in reopened["visits"]}), "unreferenced forward visit")
+            focus_window(session, b)
+            audio_series(session, 397)
+            check(nav()["current"] == detail_b, "keyboard activation leaked into second player")
+            back_to(0, peer_offset, detail_b)
+            close_player(session, b)
+            focus_window(session, a)
+            audio_series(session, 1000)
+            close_last_window(session, "workbench navigation")
+        return {"restored_row": home["focus"][1], "scroll_before": offset, "scroll_after": home["y"],
+                "after_enter": 1000, "independent_window": 397, "forward_retained": True}
+
+
+def check_preset_guard(binary, package, log):
+    """Run two independent PCM sources in a disposable profile, then change one preset."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-preset-")
+    first, second = "example.virtual-audio", "example.second-audio"
+    with profile as folder:
+        root = Path(folder)
+        settings = root / "settings.conf"
+        settings.write_text("auto_update=off\nsimultaneous_playback=true\naudio_device=null\n"
+                            "muted=true\nvolume=0\n", encoding="utf-8")
+        (root / "presets.json").write_text(json.dumps([{
+            "id": "no-tones", "name": "No tones", "plugins": {"disable_plugins": [first, second]},
+        }]), encoding="utf-8")
+        (root / "keymap.json").write_text(json.dumps({
+            "scheme": "iris_default", "overrides": {"preset:no-tones": "f8"},
+        }), encoding="utf-8")
+        other = root / (second + ".irisplugin")
+        with zipfile.ZipFile(package) as source, zipfile.ZipFile(other, "w") as copied:
+            manifest = json.loads(source.read("plugin.json"))
+            check(manifest["id"] == first, "expected the virtual-audio example")
+            manifest.update(id=second, name="Second audio source")
+            copied.writestr("plugin.json", json.dumps(manifest))
+            for member in source.namelist():
+                if member != "plugin.json":
+                    copied.writestr(member, source.read(member))
+
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            def guard():
+                default, streams, shown = reply(session, "preset-guard").split()
+                return (default == "true", int(streams), int(shown))
+
+            def pending(count):
+                wait(guard, lambda v: v == (True, 1, count), f"pending {count} affected streams")
+                check(not re.search(r"(?m)^active_preset\s*=\s*no-tones\s*$",
+                                    settings.read_text(encoding="utf-8")), "premature preset write")
+                check(session.get_prop("pause") == "yes", "paused stream was lost")
+
+            def open_source(plugin):
+                session.resize(1000, 730)
+                open_audio_workbench(session, plugin)
+                click(session, example_button(session, plugin, "home", "poster"))
+                audio_series(session, 397)
+                click(session, example_button(session, plugin, "series", "listen"))
+                wait(lambda: interaction(session), lambda r: r["media_ready"], "PCM playback")
+                check(session.pause_playback(), "could not pause PCM")
+                wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "paused PCM")
+                check(reply(session, "workbench exit").startswith("- false "), "exit to player")
+                wait(lambda: interaction(session), lambda r: r["viewport_focus"], "player focus")
+                pending(0)
+
+            focus_test_window(session)
+            a = interaction(session)["window_id"]
+            for pid, artifact in [(first, package), (second, other)]:
+                session.install_dev_plugin(artifact, expected_plugin_id=pid)
+            open_source(first)
+            key(session, "f8")
+            pending(1)
+            key(session, "escape")
+            pending(0)
+            key(session, "f8")
+            pending(1)
+            b = new_player(session)
+            open_source(second)
+            focus_window(session, a)
+            pending(1)
+            key(session, "enter")
+            pending(2)
+            check(reply(session, "key-repeat enter") == "true", "held confirmation key missing")
+            pending(2)
+            focus_window(session, b)
+            pending(0)
+            session.resize(930, 670)
+            focus_window(session, a)
+            pending(2)
+            key(session, "enter")
+            wait(guard, lambda v: v == (False, 0, 0), "confirmed preset stops first stream")
+            check(re.search(r"(?m)^active_preset\s*=\s*no-tones\s*$",
+                            settings.read_text(encoding="utf-8")), "confirmed preset missing on disk")
+            focus_window(session, b)
+            wait(guard, lambda v: v == (False, 0, 0), "peer accepted preset stops second stream")
+            close_player(session, b)
+            close_last_window(session, "preset guard")
+        return {"cancelled": True, "affected_before": 1, "affected_after": 2,
+                "peer_preserved": True, "resized_before_commit": True,
+                "held_enter_ignored": True, "both_stopped_after_commit": True, "saved": True}
+
+
 def check_update_policy(binary, log, entries=("settings", "backup", "portable")):
     """Keep one local HTTP request open until the process cancels it. No installers or assets."""
     results = {}
@@ -746,8 +931,7 @@ def check_update_policy(binary, log, entries=("settings", "backup", "portable"))
     return results
 
 
-def check_inline_focus(session):
-    """Exercise a real inline plugin form without submitting it or inspecting any field text."""
+def open_source_list(session):
     session.resize(1100, 720)
     focus_test_window(session)
     home = wait(session.query_ui_json, lambda s: (
@@ -758,7 +942,64 @@ def check_inline_focus(session):
         click(session, home["bounds"]["sidebar_toggle"])
         wait(session.query_ui_json, lambda s: s["directory_open"], "sidebar open")
     reply(session, "sidebar home")
-    start = wait(lambda: interaction(session), lambda s: s["add_source"], "single source provider")
+    return wait(lambda: interaction(session), lambda s: s["add_source"], "single source provider")
+
+
+def check_detached_form(session):
+    """Hiding the main sidebar must not end an independent WebDAV editing session."""
+    start = open_source_list(session)
+    target = "panel-window files "
+
+    def files():
+        panels = json.loads(reply(session, "panel-state"))["native"]
+        return next((p for p in panels if p["panel"] == "files"), None)
+
+    def child():
+        return json.loads(reply(session, target + "input"))
+
+    def type_key(stroke):
+        check(reply(session, target + "key " + stroke) == "key true", "detached input " + stroke)
+
+    x, y, w, h = wait(files, lambda p: p and p["header"][2], "Files panel")["header"]
+    reply(session, f"click {x+w-88} {y+h/2}")
+    x, y, w, h = wait(files, lambda p: p["detach"][2], "detach action")["detach"]
+    reply(session, f"click {x+w/2} {y+h/2}")
+    x, y, w, h = wait(files, lambda p: p and p["mode"] == "window" and p["header"][1] < 8,
+                      "detached Files")["header"]
+    source = wait(child, lambda c: c["active"] and c["add"], "detached provider")
+    click(session, source["add"], target=target)
+    first = wait(child, lambda c: c["inline"] and c["field"], "detached form")
+    type_key("tab")
+    wait(child, lambda c: c["field"] and c["field"]["y"] > first["field"]["y"],
+         "next detached field")
+    type_key("a")
+    type_key("b")
+    wait(child, lambda c: c["chars"] == 2, "draft started in child")
+    focus_test_window(session)
+    wait(lambda: interaction(session), lambda i: i["active"], "parent focused")
+    key(session, "tab")
+    wait(session.query_ui_json, lambda u: not u["directory_open"], "parent sidebar hidden")
+    pending = child()
+    check(pending["inline"] and pending["chars"] == 2, f"child lost its draft {pending}")
+    # Activate the native window without clicking a field to reestablish focus.
+    check(reply(session, target + "focus") == "focus true", "reactivate detached panel")
+    wait(child, lambda c: c["active"] and c["chars"] == 2, "return to child")
+    type_key("space")
+    wait(child, lambda c: c["chars"] == 3, "next key edits the child")
+    type_key("backspace")
+    wait(child, lambda c: c["chars"] == 2, "Backspace edits only text")
+    check(interaction(session)["pause_dispatches"] == start["pause_dispatches"], "Space leaked to playback")
+    check(reply(session, f"{target}click {x+w-17} {y+h/2}") == "pointer true", "close child")
+    wait(lambda: reply(session, target + "id"), lambda v: v == "missing", "child is closed")
+    focus_test_window(session)
+    wait(lambda: interaction(session), lambda i: i["viewport_focus"] and not i["form_focus"],
+         "player focus after child close")
+    return {"draft_after_hide": 2, "space_then_backspace": True, "closed": True}
+
+
+def check_inline_focus(session):
+    """Exercise a real inline plugin form without submitting it or inspecting any field text."""
+    start = open_source_list(session)
     click(session, start["add_source"])
 
     def field(expected=None):
@@ -1941,6 +2182,173 @@ def make_movie(movie, source):
     ], check=True)
 
 
+def check_shortcut_actions(binary, log):
+    """Exercise a remapped tap/hold and an overlapping recording on the actual settings surface."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-actions-")
+    with profile as folder:
+        root = Path(folder)
+        (root / "settings.conf").write_text(
+            "auto_update=off\nmuted=true\naudio_device=null\nhold_right_speed_boost=true\n"
+            "hold_speed_boost_rate=3x\nseek_step=5\n", encoding="utf-8")
+        path = root / "keymap.json"
+        overrides = {"seek_forward": "d", "hold_speed_boost": "shift-d"}
+        path.write_text(json.dumps({"scheme": "iris_default", "overrides": overrides}), encoding="utf-8")
+        movie = root / "test.mp4"
+        make_movie(movie, "testsrc2=")
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            def release(stroke):
+                check(reply(session, "key-up " + stroke) == "ok", "key release failed")
+
+            def speed(rate):
+                wait(lambda: number(session, "speed"), lambda r: r == rate, f"{rate}x playback")
+
+            focus_test_window(session)
+            session.open_and_wait(movie)
+            a = interaction(session)["window_id"]
+            wait(lambda: session.get_prop("pause"), lambda v: v == "no", "playing")
+            speed(1)
+            start = number(session, "time-pos")
+            key(session, "d")
+            release("d")
+            after = wait(lambda: number(session, "time-pos"), lambda t: t - start >= 4.5, "short tap")
+            check(after - start < 7, "short tap dispatched more than one seek")
+            key(session, "d")
+            speed(3)
+            check(reply(session, "key-repeat d") == "true", "missing held key")
+            release("k")
+            speed(3)
+            b = new_player(session)
+            focus_window(session, a)
+            speed(1)
+            release("d")
+            key(session, "shift-d")
+            speed(3)
+            release("d")
+            speed(1)
+            check(session.pause_playback(), "could not pause after releasing the boost")
+            wait(lambda: session.get_prop("pause"), lambda v: v == "yes", "paused after boost")
+            close_player(session, b)
+            focus_window(session, a)
+
+            def settings_key(stroke):
+                check(reply(session, "settings-window key " + stroke) == "key true", stroke)
+
+            def controls():
+                return interaction(session)["settings_controls"]
+
+            original = path.read_bytes()
+            count = interaction(session)["pause_dispatches"]
+            open_settings_tab(session, 5)
+            click_setting(session, 3)
+            for ch in "open settings":
+                settings_key("space" if ch == " " else ch)
+            for accept in (False, True):
+                click_setting(session, 0)
+                wait(controls, lambda c: c[2] and not c[1], "listening for shortcut")
+                settings_key("space")
+                wait(controls, lambda c: c[2] and c[1], "confirm or cancel conflict")
+                check(reply(session, "shortcut-guard") == "2", "expected play/pause and photo advance")
+                check(path.read_bytes() == original, "recording changed bindings before confirmation")
+                click_setting(session, 1 if accept else 2)
+                wait(controls, lambda c: not c[2], "recorder closed")
+                if not accept:
+                    check(path.read_bytes() == original, "cancelled recording changed keymap")
+            check(json.loads(path.read_text(encoding="utf-8"))["overrides"] ==
+                  {**overrides, "open_settings": "space"}, "unexpected shortcut edits")
+            click_setting(session, 3)
+            window_id = settings_window(session)
+            settings_key("escape")
+            check(settings_window(session) == window_id, "search escape closed settings")
+            close_settings(session)
+            key(session, "space")
+            settings_window(session)
+            check(interaction(session)["pause_dispatches"] == count, "recording dispatched pause")
+            close_settings(session)
+            close_last_window(session, "shortcut actions")
+        return {"tap": True, "boost": 3, "after_blur": 1, "affected": 2,
+                "cancelled_unchanged": True, "space_opens_settings": True}
+
+
+def check_photo_shortcuts(binary, log):
+    """Protect the visible original on decode failure, and keep Space bound to one photo action."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-photo-keys-")
+    with profile as folder:
+        root = Path(folder)
+        (root / "settings.conf").write_text("auto_update=off\nmuted=true\naudio_device=null\n",
+                                            encoding="utf-8")
+        png = ui["write_synthetic_test_png"]
+        a = png(root / "failed" / "a.png", 680, 450)
+        b = a.with_name("b.png")
+        b.write_bytes(b"invalid picture")
+        c = png(a.with_name("c.png"), 680, 450)
+        originals = {item: item.read_bytes() for item in (a, b, c)}
+        still = png(root / "animation" / "a.png", 640, 448)
+        motion = still.with_name("b.gif")
+        motion.write_bytes(runpy.run_path(str(SCRIPTS / "photo_animation.py"))["fixtures"]()["motion.gif"])
+
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            def picture(path):
+                wait(lambda: session.media_is_ready(path), bool, f"show {path.name}")
+                return wait(lambda: interaction(session), lambda r: r["media_ready"] and r["viewport_focus"],
+                            "picture focused")
+
+            def gallery():
+                return json.loads(reply(session, "gallery"))
+
+            focus_test_window(session)
+            session.open_and_wait(a)
+            picture(a)
+            key(session, "=")
+            before = wait(lambda: interaction(session), lambda r: r["photo_view"][0] != 0, "zoom in")
+            key(session, "z")
+            wait(lambda: interaction(session), lambda r: r["photo_peek"], "temporary view")
+            check(reply(session, "key-up z") == "ok", "release temporary view")
+            wait(lambda: interaction(session), lambda r: not r["photo_peek"]
+                 and r["photo_view"] == before["photo_view"], "restore zoom")
+            key(session, "right")
+            wait(lambda: interaction(session), lambda r: r["photo_open_failed"]
+                 and r["photo_target_index"] == 1 and r["photo_stage"] == "failed", "bad image")
+            for stroke in ("5", "shift-x", "s", "r", "delete"):
+                session.send_key(stroke)
+            blocked = interaction(session)
+            check(blocked["photo_open_failed"] and not blocked["dialog_open"], "acted on a failed photo")
+            check(" favorite=false " in reply(session, "state"), "favorited the retained photo")
+            key(session, "right")
+            picture(c)
+            session.open_and_wait(still)
+            picture(still)
+            key(session, "shift-g")
+            wait(gallery, lambda g: g["open"] and g["cursor"] == 0, "gallery opened")
+            session.send_key("shift-g")
+            check(gallery()["open"], "gallery shortcut escaped the grid")
+            key(session, "right")
+            wait(gallery, lambda g: g["cursor"] == 1, "move gallery cursor")
+            key(session, "enter")
+            picture(motion)
+            key(session, "escape")
+            wait(gallery, lambda g: g["open"] and g["cursor"] == 1, "return to gallery")
+            key(session, "escape")
+            wait(gallery, lambda g: not g["open"], "leave gallery")
+            picture(motion)
+            key(session, "p")
+            wait(lambda: interaction(session), lambda r: r["slideshow"] and r["photo_animated"],
+                 "animation in slideshow")
+            key(session, "space")
+            wait(lambda: interaction(session), lambda r: not r["slideshow"], "stop slideshow")
+            check(reply(session, "key-repeat space") == "true", "held Space missing")
+            check(reply(session, "key-up space") == "ok", "release Space")
+            playing = picture(motion)
+            check(not playing["photo_animation_paused"], "held Space paused both slideshow and animation")
+            key(session, "space")
+            wait(lambda: interaction(session), lambda r: r["photo_animation_paused"], "pause animation")
+            close_last_window(session, "photo shortcuts")
+        db = root / "annotations.json"
+        check(not db.exists() or not json.loads(db.read_text(encoding="utf-8")), "retained photo was annotated")
+        check(all(p.read_bytes() == raw for p, raw in originals.items()), "picture files changed")
+        return {"restored_zoom": True, "skipped_failed": True, "gallery_return": True,
+                "held_space_stopped_slideshow_only": True, "next_space_paused_animation": True}
+
+
 def check_shortcut_scope(binary, log):
     """Load the saved keymap into real GPUI windows. The workbench tests drive recording/reset."""
     profile = tempfile.TemporaryDirectory(prefix="iris-keys-")
@@ -2955,8 +3363,14 @@ def parse_args(argv=None):
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--playlist-drop", action="store_true", help="Drop local files into the playlist after keyboard input")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
+    mode.add_argument("--catalog-navigation", type=Path, metavar="VIRTUAL_AUDIO",
+                      help="Check catalog history, keyboard focus and independent player windows")
+    mode.add_argument("--preset-guard", type=Path, metavar="VIRTUAL_AUDIO", help="Confirm only disclosed streaming sources")
     mode.add_argument("--update-policy", action="store_true", help="Check live updater policy using loopback")
     mode.add_argument("--shared-preferences", action="store_true", help="Check two-window settings and restart")
+    mode.add_argument("--shortcut-actions", action="store_true", help="Check hold, blur and shortcut confirmation")
+    mode.add_argument("--shortcut-photos", action="store_true",
+                      help="Check temporary zoom, failed pictures, gallery and animated playback")
     mode.add_argument("--shortcut-scope", action="store_true", help="Check Space across video, audio and photos")
     mode.add_argument("--account-settings", action="store_true", help="Only test telemetry opt-out in Settings")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
@@ -2972,10 +3386,19 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.catalog_navigation:
+        return write_report(check_catalog_navigation(
+            args.bin.resolve(), args.catalog_navigation.resolve(), log), args.output_report)
+    if args.preset_guard:
+        return write_report(check_preset_guard(args.bin.resolve(), args.preset_guard.resolve(), log), args.output_report)
     if args.update_policy:
         return write_report(check_update_policy(args.bin.resolve(), log), args.output_report)
     if args.shared_preferences:
         return write_report(check_shared_preferences(args.bin.resolve(), log), args.output_report)
+    if args.shortcut_actions:
+        return write_report(check_shortcut_actions(args.bin.resolve(), log), args.output_report)
+    if args.shortcut_photos:
+        return write_report(check_photo_shortcuts(args.bin.resolve(), log), args.output_report)
     if args.shortcut_scope:
         return write_report(check_shortcut_scope(args.bin.resolve(), log), args.output_report)
     if args.account_settings:
@@ -3019,6 +3442,9 @@ def main():
                 close_last_window(session, "inline-focus", timeout=8,
                                   shortcut="cmd-w" if sys.platform == "darwin" else None)
                 report["last_window_exit"] = True
+            with IrisHarnessSession(args.bin.resolve(), profile=profile, log_path=log) as session:
+                report["detached_form"] = check_detached_form(session)
+                close_last_window(session, "detached-form")
         return write_report(report, args.output_report)
 
     with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:

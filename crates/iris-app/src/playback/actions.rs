@@ -1173,8 +1173,17 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.execute_with_osd(Command::SetAspect(next), Some(format!("{prefix} · {val}")))
     }
 
+    /// A pending or failed new photo can leave the last successful session
+    /// visible. A transform must never be sent to that previous picture.
+    pub fn can_rotate_or_flip(&self) -> bool {
+        self.pending_uri().is_none()
+            && self.failed_photo_uri().is_none()
+            && matches!(self.session.kind(), Some(Kind::Photo | Kind::Video))
+            && !self.session.is_failed()
+    }
+
     pub fn rotate_media(&mut self, degrees: i64, label: &'static str) -> PlaybackActionOutcome {
-        if !self.view().can_rotate_or_flip() {
+        if !self.can_rotate_or_flip() {
             return PlaybackActionOutcome::default();
         }
         match self.session.execute(Command::RotateMedia(degrees)) {
@@ -1191,7 +1200,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn flip_display_axis(&mut self, horizontal: bool) -> PlaybackActionOutcome {
-        if !self.view().can_rotate_or_flip() {
+        if !self.can_rotate_or_flip() {
             return PlaybackActionOutcome::default();
         }
         let command = if horizontal {

@@ -609,6 +609,8 @@ impl PluginController {
             ActionKind::ActivatePreset { active } => {
                 out.effects.push(PluginSideEffect::ActivatePluginPreset {
                     plugin_id: pid,
+                    installation: origin.binding.installed.installation_id.clone(),
+                    digest: origin.binding.installed.digest,
                     active,
                 });
             }

@@ -38,10 +38,10 @@ use iris_plugin_host::{
 
 pub use crate::i18n::error_code_label;
 pub use catalog_visits::{
-    CatalogEntryKey, CatalogEntryTarget, CatalogGridWindow, CatalogHistorySnapshot,
-    CatalogPaginationError, CatalogVisit, CatalogVisitEntry, CatalogVisitManager,
-    MAX_STALE_REQUERY_PAGES, NewCatalogVisit, PageApplyOutcome, StaleCursorRecoveryAction,
-    VisitPaginationState,
+    CatalogEntryKey, CatalogEntryTarget, CatalogGridWindow, CatalogPaginationError, CatalogVisit,
+    CatalogVisitEntry, CatalogVisitManager, MAX_STALE_REQUERY_PAGES, NewCatalogVisit,
+    PageApplyOutcome, StaleCursorRecoveryAction, VisitPaginationState, WorkbenchNavigation,
+    WorkbenchNavigationOutcome, WorkbenchPageMount, WorkbenchPageTarget,
 };
 pub use commands::{PluginPlaylistStep, ResolveEntryParams, SourceBrowseParams};
 pub use consent::REVIEW_EXPIRY;
@@ -183,7 +183,7 @@ pub struct PluginController {
     deferred_preset_activation: Option<String>,
     subtitle_track_revisions: BTreeMap<i64, u64>,
     alive_workbench_ids: BTreeSet<Id>,
-    pub catalog_visits: CatalogVisitManager,
+    pub(crate) catalog_visits: CatalogVisitManager,
     pending_group: Option<catalog_visits::PendingPlaybackGroup>,
     browse: BrowseState,
     stream: StreamPlaybackState,
@@ -407,6 +407,7 @@ impl PluginController {
     }
 
     pub fn unmount_component(&mut self, generation: u64) {
+        self.close_mounted_visits(generation);
         if let Ok(window) = self.component_window() {
             window.unmount_component(generation);
         }
@@ -415,6 +416,10 @@ impl PluginController {
     pub fn set_component_native(&mut self, plugin: &str, active: bool) -> Result<(), ErrorCode> {
         self.component_window()?
             .set_component_native(plugin, active)
+    }
+
+    pub fn catalog_visits(&self) -> &CatalogVisitManager {
+        &self.catalog_visits
     }
 
     pub fn window(&self) -> &WindowSession {

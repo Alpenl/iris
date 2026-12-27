@@ -28,8 +28,8 @@ use crate::playback::{PlaybackActionOutcome, SessionPort};
 use crate::plugins::{
     ActiveCustomWorkbench, AuxiliaryAction, DialCancelReason, PluginBatchOutcome,
     PluginThemeStatus, WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchEnterOutcome,
-    WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPages, WorkbenchRangeState,
-    build_workbench_consent_prompt,
+    WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchNavigation, WorkbenchNavigationOutcome,
+    WorkbenchPageTarget, WorkbenchPages, WorkbenchRangeState, build_workbench_consent_prompt,
 };
 use crate::telemetry::TelemetryPolicy;
 use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
@@ -210,6 +210,27 @@ impl<S> AppModel<S> {
     /// Mutable access to this window's active custom workbench state (dial, button, pages).
     pub fn active_custom_workbench_mut(&mut self) -> Option<&mut ActiveCustomWorkbench> {
         self.custom_workbench.as_mut()
+    }
+
+    /// Check the event against this window's current instance. Complete the
+    /// history transition, source-view lifetime and browse as one operation.
+    pub fn navigate_workbench(
+        &mut self,
+        target: WorkbenchPageTarget<'_>,
+        action: WorkbenchNavigation<'_>,
+        now: Instant,
+    ) -> Option<WorkbenchNavigationOutcome>
+    where
+        S: SessionPort,
+    {
+        let mut result = self.plugins.navigate_workbench(
+            self.custom_workbench.as_mut()?,
+            target,
+            action,
+            now,
+        )?;
+        self.reconcile_plugin_outcome(&mut result.plugins);
+        Some(result)
     }
 
     /// Returns the non-blocking fault notice from the most recent custom workbench fallback, if any.
@@ -923,6 +944,7 @@ impl<S: SessionPort> AppModel<S> {
     /// active `UiTheme` plugins, dismisses plugin modals, clears active plugin theme selection,
     /// restores Graphite appearance + `"default"` preset, and pushes restored settings to playback.
     pub fn reset_appearance(&mut self, now: Instant) -> ResetAppearanceOutcome {
+        self.pending_preset_switch = None;
         self.exit_and_stash_custom_workbench(WorkbenchExitReason::ResetAppearance);
         let mut plugin_outcome = PluginBatchOutcome::default();
         if let Some(pid) =

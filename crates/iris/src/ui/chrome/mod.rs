@@ -1491,18 +1491,28 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn resizable_video_size(&self, window: &Window) -> Option<(f32, f32)> {
+        if !is_normal_window(window)
+            || self.app.active_custom_workbench().is_some()
+            || self.document_viewer.is_open()
+            || self.media_load_pending()
+            || self.photo_open_failed()
+            || self.playback_view().is_failed()
+        {
+            return None;
+        }
+        self.active_video_display_size()
+    }
+
     pub(in crate::ui) fn resize_video_window(
         &mut self,
         scale: VideoScale,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(video) = self.active_video_display_size() else {
+        let Some(video) = self.resizable_video_size(window) else {
             return;
         };
-        if !is_normal_window(window) || self.app.active_custom_workbench().is_some() {
-            return;
-        }
         let work = self
             .chrome
             .geometry
@@ -1915,6 +1925,7 @@ impl WindowShell {
             }
             return;
         }
+        self.cancel_panel_drag();
         if self.document_viewer.is_open() {
             self.document_viewer.controls_hidden = fs;
         }

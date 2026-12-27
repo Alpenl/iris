@@ -3,6 +3,7 @@
 //! with full `Up`/`Down`/`Home`/`End`/`Enter` keyboard navigation skipping dividers & headers.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, Pixels, Point,
@@ -17,13 +18,14 @@ use iris_core::media_uri::MediaUri;
 use iris_core::settings::{OnEof, Side, SidebarRowDensity, WindowFrame};
 
 use super::WindowShell;
+use super::actions::MenuPluginCommand;
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
-use super::kit::{IconSize, ellipsis_text, hstack, icon};
+use super::kit::{IconSize, ellipsis_text, hstack, icon, stable_ui_hash};
 use super::nav::{ListCursor, MenuKeyAction};
 use super::photo_transfer::CopyPhoto;
-use super::state::PopoverKind;
+use super::state::{ActiveOverlayLayer, MenuSelection, PopoverKind};
 use super::strings::actions::action_title;
 use super::strings::settings::media::effective_on_eof_label;
 use super::views::model_listener;
@@ -51,10 +53,7 @@ enum ContextAction {
     ToggleDirectory,
     ToggleSidebarRowDensity,
     RevealLocal(PathBuf),
-    PluginCommand {
-        plugin_id: String,
-        command_id: String,
-    },
+    PluginCommand(MenuPluginCommand),
     PluginSourceRefresh {
         plugin_id: String,
         source_id: String,
@@ -188,9 +187,69 @@ impl ContextEntry {
         )
     }
 
-    fn is_selectable(&self) -> bool {
-        matches!(self, Self::Item { .. })
+    fn plugin_command(
+        title: impl Into<SharedString>,
+        command: MenuPluginCommand,
+        binding: Option<SharedString>,
+    ) -> Self {
+        Self::item(
+            format!("cm-plugin:{:016x}", stable_ui_hash(&command)),
+            None,
+            title,
+            binding,
+            false,
+            ContextAction::PluginCommand(command),
+        )
     }
+
+    fn bookmark(bookmark: &PinnedBookmark, is_current: bool) -> Self {
+        Self::item(
+            format!("cm-sbf-bm:{:016x}", stable_ui_hash(bookmark)),
+            Some(Icon::Bookmark),
+            bookmark.name.clone(),
+            None,
+            is_current,
+            ContextAction::OpenBookmark(bookmark.clone()),
+        )
+    }
+
+    fn id(&self) -> Option<&SharedString> {
+        match self {
+            Self::Item { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    fn is_selectable(&self) -> bool {
+        self.id().is_some()
+    }
+}
+
+impl ContextMenu {
+    fn generation(&self, shell: &WindowShell) -> Option<u64> {
+        matches!(self.target, ContextTarget::Viewport).then(|| shell.playback().load_generation())
+    }
+
+    fn entries(&self, shell: &WindowShell, window: &Window, cx: &App) -> Vec<ContextEntry> {
+        build_context_entries(
+            shell,
+            &self.target,
+            cx.can_select_mixed_files_and_dirs(),
+            WindowShell::is_window_maximized(window),
+            window.scale_factor() as f64,
+        )
+    }
+}
+
+fn context_selected_index(
+    entries: &[ContextEntry],
+    selection: Option<&MenuSelection>,
+    generation: Option<u64>,
+) -> Option<usize> {
+    let selection = selection.filter(|s| s.generation == generation)?;
+    entries
+        .iter()
+        .position(|row| row.id() == Some(&selection.id))
 }
 
 pub(super) fn render_context_menu(
@@ -204,17 +263,14 @@ pub(super) fn render_context_menu(
     const BASE_MENU_W: f32 = 268.;
     let vp = window.viewport_size();
     let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-    let entries = build_context_entries(
-        m,
-        &menu.target,
-        cx.can_select_mixed_files_and_dirs(),
-        WindowShell::is_window_maximized(window),
-        window.scale_factor() as f64,
+    let entries = menu.entries(m, window, cx);
+    let generation = menu.generation(m);
+    let focused_ix = context_selected_index(
+        &entries,
+        m.overlays.context_menu_selection.as_ref(),
+        generation,
     );
-    let focused_ix = m
-        .overlays
-        .context_menu_index
-        .filter(|&i| entries.get(i).is_some_and(ContextEntry::is_selectable));
+    let rendered_menu = Rc::new(menu.clone());
 
     let items: Vec<AnyElement> = entries
         .into_iter()
@@ -240,16 +296,34 @@ pub(super) fn render_context_menu(
                 shortcut,
                 active_accent,
                 checked,
-                action,
+                ..
             } => {
                 let kb_focused = focused_ix == Some(ix);
+                let menu = rendered_menu.clone();
+                let selection = MenuSelection {
+                    id: id.clone(),
+                    generation,
+                };
                 let row = menu_row(id, glyph, label, shortcut, active_accent, t, cx)
                     .when(checked, |d| {
                         d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
                     });
                 with_kb_focus_ring(row, kb_focused, t)
                     .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.execute_context_action(action.clone(), w, cx);
+                        if this.top_overlay_layer() != Some(ActiveOverlayLayer::ContextMenu)
+                            || this.overlays.context_menu.as_ref() != Some(menu.as_ref())
+                        {
+                            return;
+                        }
+                        let mut entries = menu.entries(this, w, cx);
+                        if let Some(index) = context_selected_index(
+                            &entries,
+                            Some(&selection),
+                            menu.generation(this),
+                        ) && let ContextEntry::Item { action, .. } = entries.swap_remove(index)
+                        {
+                            this.execute_context_action(action, w, cx);
+                        }
                     }))
                     .into_any_element()
             }
@@ -354,34 +428,31 @@ fn build_context_entries(
     // Only the current viewport is a supported plugin context. Browsed
     // files are never passed to a command as an implicit selection grant.
     if matches!(target, ContextTarget::Viewport) {
-        let commands = m.plugins().window().commands();
-        let contributions: Vec<_> = commands
+        let contributions = m
+            .plugins()
+            .window()
+            .commands()
             .into_iter()
-            .filter(|(_, _, c)| c.context_menu)
-            .take(32)
-            .collect();
-        if !contributions.is_empty() {
-            entries.push(ContextEntry::Divider);
-            let mut last_plugin = "";
-            for (plugin, name, command) in contributions {
-                if plugin != last_plugin {
-                    last_plugin = plugin;
-                    entries.push(ContextEntry::Header(name.to_string()));
-                }
-                let pid = plugin.to_owned();
-                let cid = command.id.clone();
-                entries.push(ContextEntry::item(
-                    format!("cm-plugin-{pid}-{cid}"),
-                    None,
-                    command.title.clone(),
-                    None,
-                    false,
-                    ContextAction::PluginCommand {
-                        plugin_id: pid,
-                        command_id: cid,
-                    },
-                ));
+            .filter(|(_, _, spec)| spec.context_menu)
+            .filter_map(|(pid, name, spec)| {
+                let (command, binding) = m.menu_plugin_command(pid, &spec.id)?;
+                Some((
+                    pid,
+                    name,
+                    ContextEntry::plugin_command(spec.title.clone(), command, binding),
+                ))
+            })
+            .take(32);
+        let mut last_plugin = None;
+        for (plugin, name, row) in contributions {
+            if last_plugin.is_none() {
+                entries.push(ContextEntry::Divider);
             }
+            if last_plugin != Some(plugin) {
+                last_plugin = Some(plugin);
+                entries.push(ContextEntry::Header(name.to_string()));
+            }
+            entries.push(row);
         }
         // Keep the settings and recovery actions accessible even with a custom theme.
         // Frameless Windows also offers system actions while the header is out of view.
@@ -643,18 +714,20 @@ fn viewport_context_entries(
 ) -> Vec<ContextEntry> {
     let loc = m.ui_locale();
     let session = m.playback_view();
-    let kind = session.kind();
+    let selected = !m.photo_open_failed() && !m.media_load_pending() && !session.is_failed();
+    let kind = session.kind().filter(|_| selected);
     let st = session.state();
-    let cur_uri = session.current_media_uri();
+    let cur_uri = session.current_media_uri().filter(|_| selected);
     let cur_local = session
         .current()
+        .filter(|_| selected)
         .map(std::path::Path::to_path_buf)
         .or_else(|| {
             cur_uri
                 .as_ref()
                 .and_then(|u| u.as_archive().map(|(archive, _)| archive.to_path_buf()))
         });
-    let pinned = m.always_on_top_target();
+    let pinned = m.settings().always_on_top_mode == iris_core::settings::AlwaysOnTopMode::Always;
 
     let mut out = viewport_playback_context_entries(
         loc,
@@ -785,7 +858,7 @@ fn viewport_context_entries(
             false,
         ));
     }
-    if matches!(kind, Some(Kind::Video | Kind::Photo)) {
+    if selected && m.playback().can_rotate_or_flip() && !m.gallery_open() {
         out.push(ContextEntry::action(
             m,
             "cm-vp-rot",
@@ -794,13 +867,7 @@ fn viewport_context_entries(
             false,
         ));
     }
-    if kind == Some(Kind::Video)
-        || (kind == Some(Kind::Photo)
-            && !m.photo_animated()
-            && !m.photos.comparing()
-            && !m.photo_open_failed()
-            && (session.native_photo_rotation().is_none() || m.can_copy_photo_pixels()))
-    {
+    if m.can_take_screenshot() {
         out.push(ContextEntry::action(
             m,
             "cm-vp-shot",
@@ -859,7 +926,7 @@ fn viewport_context_entries(
         false,
         ContextAction::OpenNotes(false),
     ));
-    if m.playback_view().is_loaded() && !m.settings().privacy_mode && !m.media_load_pending() {
+    if selected && m.playback_view().is_loaded() && !m.settings().privacy_mode {
         out.push(ContextEntry::item(
             "cm-vp-media-notes",
             Some(Icon::Bookmark),
@@ -886,11 +953,7 @@ fn viewport_context_entries(
         m,
         "cm-vp-pin",
         Some(Icon::Pin),
-        if pinned {
-            loc.pick("取消窗口置顶", "Disable Always on Top")
-        } else {
-            loc.pick("窗口置顶", "Always on Top")
-        },
+        super::strings::chrome::pin_toggle_label(loc, m.settings().always_on_top_mode),
         "toggle_always_on_top",
         pinned,
     ));
@@ -1094,16 +1157,8 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
             loc.pick("切换常驻书签", "Switch Bookmark").to_string(),
         ));
         let current = m.catalog().current_location_bookmark();
-        for (i, bm) in bookmarks.iter().take(8).enumerate() {
-            let is_cur = current == Some(bm);
-            out.push(ContextEntry::item(
-                format!("cm-sbf-bm-{i}"),
-                Some(Icon::Bookmark),
-                bm.name.clone(),
-                None,
-                is_cur,
-                ContextAction::OpenBookmark(bm.clone()),
-            ));
+        for bm in bookmarks.iter().take(8) {
+            out.push(ContextEntry::bookmark(bm, current == Some(bm)));
         }
     }
     out
@@ -1303,16 +1358,14 @@ impl WindowShell {
         let Some(menu) = &self.overlays.context_menu else {
             return "closed";
         };
-        let Some(index) = self.overlays.context_menu_index else {
+        let entries = menu.entries(self, window, cx);
+        let Some(index) = context_selected_index(
+            &entries,
+            self.overlays.context_menu_selection.as_ref(),
+            menu.generation(self),
+        ) else {
             return "none";
         };
-        let entries = build_context_entries(
-            self,
-            &menu.target,
-            cx.can_select_mixed_files_and_dirs(),
-            WindowShell::is_window_maximized(window),
-            window.scale_factor() as f64,
-        );
         let Some(ContextEntry::Item { action, .. }) = entries.get(index) else {
             return "none";
         };
@@ -1391,7 +1444,7 @@ impl WindowShell {
 
     fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
         self.overlays.context_menu = None;
-        self.overlays.context_menu_index = None;
+        self.overlays.context_menu_selection = None;
         self.wake_cursor(cx);
     }
 
@@ -1401,23 +1454,30 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let can_select_mixed = cx.can_select_mixed_files_and_dirs();
         let Some(menu) = self.overlays.context_menu.as_ref() else {
             return false;
         };
-        let entries = build_context_entries(
-            self,
-            &menu.target,
-            can_select_mixed,
-            WindowShell::is_window_maximized(window),
-            window.scale_factor() as f64,
+        let child = (window.window_handle() != self.window_handle)
+            .then(|| window.window_handle().window_id());
+        if menu.child != child || self.top_overlay_layer() != Some(ActiveOverlayLayer::ContextMenu)
+        {
+            return false;
+        }
+        let entries = menu.entries(self, window, cx);
+        let generation = menu.generation(self);
+        let current = context_selected_index(
+            &entries,
+            self.overlays.context_menu_selection.as_ref(),
+            generation,
         );
-        let len = entries.len();
-        match ListCursor::handle_menu_key(key, self.overlays.context_menu_index, len, false, |i| {
+        match ListCursor::handle_menu_key(key, current, entries.len(), false, |i| {
             entries[i].is_selectable()
         }) {
             Some(MenuKeyAction::Move(idx)) => {
-                self.overlays.context_menu_index = Some(idx);
+                self.overlays.context_menu_selection = entries[idx].id().map(|id| MenuSelection {
+                    id: id.clone(),
+                    generation,
+                });
                 self.overlays.menu_scroll.scroll_to_item(idx);
                 self.notify_ui(cx);
                 true
@@ -1482,7 +1542,7 @@ impl WindowShell {
                 let _ = self.photo_transfer.cancel_export();
                 self.notify_ui(cx);
             }
-            ContextAction::PluginCommand { .. }
+            ContextAction::PluginCommand(_)
             | ContextAction::PluginSourceRefresh { .. }
             | ContextAction::PluginSourceEdit { .. }
             | ContextAction::PluginSourceRemove { .. } => {
@@ -1652,12 +1712,9 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         match action {
-            ContextAction::PluginCommand {
-                plugin_id,
-                command_id,
-            } => {
+            ContextAction::PluginCommand(command) => {
                 self.notify_ui(cx);
-                self.invoke_plugin_command(&plugin_id, &command_id, w, cx);
+                self.invoke_menu_plugin_command(command, w, cx);
             }
             ContextAction::PluginSourceRefresh {
                 plugin_id,
@@ -1838,6 +1895,87 @@ mod tests {
     use crate::ui::controls::playback_mode_icon;
     use crate::ui::nav::{ListCursor, MenuKeyAction};
     use crate::ui::strings::settings::media::on_eof_label;
+
+    #[test]
+    fn bookmark_ids_do_not_retain_paths_or_match_reused_ids() {
+        use super::{MediaUri, PinnedBookmark};
+        let mut bookmark = PinnedBookmark {
+            id: "p1".into(),
+            name: "Private bookmark".into(),
+            uri: MediaUri::Local("/private/secret/photos".into()),
+            folder_id: None,
+        };
+        let first = ContextEntry::bookmark(&bookmark, false);
+        let key = first.id().unwrap().strip_prefix("cm-sbf-bm:").unwrap();
+        assert_eq!(key.len(), 16);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(first.id(), ContextEntry::bookmark(&bookmark, true).id());
+        bookmark.uri = MediaUri::Local("/private/secret/movies".into());
+        assert_ne!(first.id(), ContextEntry::bookmark(&bookmark, false).id());
+    }
+
+    #[test]
+    fn plugin_rows_follow_the_live_binding_and_not_the_position_of_a_removed_installation() {
+        use super::{MenuPluginCommand, MenuSelection, context_selected_index};
+        use iris_core::keymap::{Keymap, SCOPE_AUDIO, SCOPE_VIDEO};
+        let mut saved = Keymap::default();
+        saved
+            .import_json(
+                r#"{
+            "scheme":"iris_default",
+            "overrides":{"plugin:demo:play":"space","frame_forward":"space"}
+        }"#,
+            )
+            .unwrap();
+        let plugin = |installation, scope| {
+            let hint = saved.key_hint_string("plugin:demo:play", scope, crate::platform::IS_MACOS);
+            ContextEntry::plugin_command(
+                "Play",
+                MenuPluginCommand::new("demo", "play", installation),
+                hint.map(Into::into),
+            )
+        };
+        let selected = plugin("original", SCOPE_AUDIO);
+        let ContextEntry::Item { id, shortcut, .. } = &selected else {
+            panic!()
+        };
+        assert_eq!(shortcut.as_deref(), Some("Space"));
+        let key = id.strip_prefix("cm-plugin:").unwrap();
+        assert_eq!(key.len(), 16);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(matches!(
+            plugin("original", SCOPE_VIDEO),
+            ContextEntry::Item { shortcut: None, .. }
+        ));
+        let cursor = MenuSelection {
+            id: id.clone(),
+            generation: Some(7),
+        };
+        let locate = |rows: &[ContextEntry], generation| {
+            context_selected_index(rows, Some(&cursor), Some(generation))
+        };
+        let next = || {
+            ContextEntry::item(
+                "settings",
+                None,
+                "Settings",
+                None,
+                false,
+                ContextAction::Action("open_settings"),
+            )
+        };
+        assert_eq!(
+            locate(&[next(), ContextEntry::Divider, selected], 7),
+            Some(2)
+        );
+        assert_eq!(
+            locate(&[plugin("original", SCOPE_AUDIO), next()], 7),
+            Some(0)
+        );
+        assert_eq!(locate(&[next()], 7), None);
+        assert_eq!(locate(&[plugin("replacement", SCOPE_AUDIO)], 7), None);
+        assert_eq!(locate(&[plugin("original", SCOPE_AUDIO)], 8), None);
+    }
 
     #[test]
     fn viewport_playback_menu_lists_all_five_after_playback_modes_with_active_check() {

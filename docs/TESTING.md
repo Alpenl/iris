@@ -1,5 +1,67 @@
 # 测试与实测记录
 
+## 2026-12-27 键位、确认和窗口归属（#473 第三、四阶段）
+
+[动作目录](../crates/iris-core/src/keymap/catalog.rs) 有 100 项。[逐项预期](../crates/iris/src/ui/actions/catalog_tests.rs) 覆盖原评审的 97 项及后来加入的 `next_highlight`、`play_highlights`、`note_highlight`。按动作 ID 对照，不依赖目录行号。四套方案分别检查空闲、视频、音频、图片和文档下的有效绑定、提示与触发方式。仅限媒体的按键另查弹层与输入焦点。动图、无效媒体、插件状态与连续按键还有单独的操作检查。
+
+### #476 跨动作场景 01–19
+
+| 编号 | 操作 | 结论与证据 |
+|---|---|---|
+| 01 | 视频下一帧改为空格 | `frame_forward_space` 覆盖重置和重新读取。实窗视频前进 0.25 秒，音频仍可播放和暂停，图片翻到第二张。 |
+| 02 | 打开设置追加空格 | 实窗显示暂停和图片主操作两项影响，取消保持原文件，确认后只新增目标键。兄弟窗改变影响清单时，`shortcut_confirmation_rechecks_all_space_owners` 要求再确认。插件命令和预设走相同计算。 |
+| 03 | 录制、导入、重置 | 同一局部占用得到一致结果，重置恢复默认，主动解绑不复活。显式键无法局部转移时先列出整键损失。手写配置中无法裁决的交集暂停，原记录可重新编辑。解析失败保护原件。 |
+| 04 | 平台保留键 | 录制不得覆盖系统入口，导入后受同一平台限制。平台参数用例与实际操作系统验收分开记录。 |
+| 05 | Z 临时查看 | 实窗放大后按住、松开，原视图恢复。命令面板不提供需要松手的临时操作。 |
+| 06 | 播放时置顶 | 右键菜单按置顶模式说明下一次操作。仅“始终置顶”显示取消。播放时临时置顶不会被误标成永久置顶。 |
+| 07 | 投屏控制窗 | `presenter_nav` 核对完整修饰键、四套方案、自定义键与附加键。控制窗仅执行支持的绑定，双屏硬件另验。 |
+| 08 | 动图轮播时按空格 | 实窗第一次停止轮播，按住不再暂停动图，松开再按才暂停动图。动画按钮仅在按键执行相同操作时显示该提示。 |
+| 09 | 底栏、更多菜单、预设选择 | 逐处检查入口。仅打开选择列表时不把轮换、加减或恢复操作标作同一快捷键。 |
+| 10 | 改键后短按和长按 | 实窗短按 D 快进一次，长按临时加速至 3 倍，失焦恢复 1 倍。Shift+D 单独加速，先松修饰键仍能结束。 |
+| 11 | 截图、视频调窗和指定屏幕 | `palette_rechecks_hold_only_commands_media_targets_and_displays` 检查平台、显示数量、媒体和窗口能力。执行时再次核对。插件重装、媒体替换或列表重排后，菜单按原选择定位，找不到原目标则放弃执行。见 `palette_cursor_tracks_the_command` 和 `plugin_rows_follow_the_live_binding`。 |
+| 12 | 上一项和下一项 | 根据当前播放队列、照片筛选和来源选择目标。不把所有不可前进情况写成“只有一项”。实窗另查评分筛选、坏图后翻页。 |
+| 13 | 解绑普通键 | 固定入口单独列出。`fixed_shortcuts_survive_unbinding` 核对详情、命令面板和 macOS 退出等固定入口，避免重复注册。 |
+| 14 | 评分后自动前进 | 基线实窗给 A 评四星后，按住会继续标记 B。回归检查在 B 收到重复按下和松手后，只改 A。清分、淘汰和删除按单次触发验证。 |
+| 15 | A 正常、B 损坏、C 正常 | 实窗在 B 依次尝试评分、淘汰、收藏、旋转和删除，原文件和标记不变，继续翻到 C。截图检查失败选择的能力限制。 |
+| 16 | 编辑器、表单、录制和弹层 | 实窗检查菜单返回、录制不触发暂停、编辑器保存、分离窗空格和退格。控件和模态层的按键优先级另由焦点契约验证。 |
+| 17 | 连续调速与临时倍速 | 只在匹配的松键或失焦等取消条件下结束。实窗加速时松开 K 仍为 3 倍。手动设置接管和切换媒体另查播放控制用例。 |
+| 18 | 音频字幕 | 保持现有能力。切轨、偏移增减与归零、加载字幕五项快捷动作和逐句定位仅视频可用。音频保留已有控件，隐藏不可用快捷键。 |
+| 19 | 打开图库 | 保留分层返回。实窗 Shift+G 打开，重复按仍在网格，方向键选中第二项，Enter 打开，第一次 Esc 返回原项，第二次退出。 |
+
+### #477–#479 交叉流程
+
+- **预设 S09**。用同一个本地虚拟音频示例的两个安装生成暂停中的 PCM 播放。A 按 F8 后取消，预设和磁盘不变。再次触发，B 新开第二路。旧确认在基线上直接提交。修复后显示两路，按住回车不能越过新提示，B 保持暂停。仅调整 B 的窗口大小后再次确认，两窗的活动来源均归零，磁盘保存新预设。四窗模型另查中途替换条目、重开同一地址和无关本地队列，插件主动请求不能授权中断。
+- **面板尺寸**。宽 900，左中右 258、300、342，向左拖 1 变为 257、301、342。切窗、Esc、回到起点或缩放窗口都会撤销预览。放宽至 1200 后为 342、516、342。有效松手后则为 257、601、342，右侧镜像相同。左右两次均检查了外窗原点 (95, 58)、高度 640 和播放器焦点。全屏时画面铺满 1470×923，退出后 1200×640 和两侧宽度恢复。另查四边停靠、浮动、480×320 窄窗切换标签及两个独立窗重新停靠。布局测试还检查双向拖动、临时合并、扩展列、损坏文件和预检后替换原件。
+- **输入 S11、S12**。在分离的 WebDAV 表单输入两个字符，主窗 Tab 隐藏侧栏，基线丢失子窗草稿。修复后激活子窗无需再点输入框，空格、退格后依次为 3、2 个字符。主窗未执行暂停，关闭子窗后视口恢复输入。
+- **文档 S18**。`document_save_receipt` 和 `document_queued_save` 按指定顺序投递回执，旧成功只确认已发送的修订。实窗中先写入 a，外部改文件后再输入 b，保存失败保留外部内容和新草稿。恢复原文件后重试，得到 ab。
+- **插件导航 S13、S17**。`model::tests::workbench_navigation` 截留已抵达宿主的 Wasm 回执，再退出、切换、重装或重试，旧结果不接管新页，新请求能完成。实窗用 780×400 窗口滚动到第二个系列，基线返回时丢失滚动位置，回车进了全屏。修复后焦点回到第二项，返回前后的滚动偏移都是 214，前进历史仍持有详情访问。第一次回车重新打开 1000 条的系列，另一窗口仍为 397 条。新分支不保留已丢弃的旧详情访问。
+
+### 本轮实测范围
+
+- 基线 `abc6cda4`，整合代码 `b66c9350`，外窗位置断言 `c8c4bfbc`。Iris 0.0.63 源码，macOS 27.3.1 Apple 芯片，Rust 1.100.0，Python 3.12。整合后复核了两种关窗顺序、跨窗偏好、备份重启、表单焦点、改键、播放中切换预设、图片操作、插件目录和文档关闭。各自使用临时配置和本地素材。
+- Rust 工作区合计 2,617 项通过，24 项按现有配置忽略。磁盘空间不足中断了更新器和文档测试。腾出空间后，原工作区测试程序中的 4 个失败用例、更新器 54 项及文档测试都通过，统计不重复计数。项目检查通过，含官方插件校验和 28 组 Python 测试（468 项通过，1 项仅 Windows 运行）。格式与严格 Clippy 通过。
+- 同步主线 `e013f555`（v0.0.64）后，在 `20211982` 复核了同一批工作台文件涉及的音频分析、播放来源和导航逻辑。14 项针对性测试、格式和严格 Clippy 通过。用新编译的程序重测双窗预设确认与目录返回，确认范围从一路变为两路，目录滚动偏移从 214 恢复到 214。上述工作区总数取自同步前，复验单独记录。
+- 实窗使用 GPUI 合成按键、按住、鼠标及焦点事件。组合输入与缩放变化另有状态测试。未在 Windows x64、macOS Intel、实体双屏或跨屏 DPI 环境验收，也未操作物理键鼠或系统中文输入法。
+
+### 复验入口
+
+在可显示窗口的桌面用 Python 3.11 或更新版本依次运行。示例使用本地合成音频，脚本在临时配置中操作，通过实际绘制的控件和 GPUI 事件检查结果。测试不需要真实账号。Windows 将可执行文件路径改为 `target/debug/iris.exe`，按下文设置 mpv 环境。
+
+```sh
+cargo build --locked -p iris --features devtools
+python3 -B scripts/build-example-plugins.py --output target/473-examples
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --shared-preferences
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --shortcut-scope
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --shortcut-actions
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --shortcut-photos
+python3 -B scripts/test-photo-culling.py --bin target/debug/iris
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --preset-guard target/473-examples/example.virtual-audio.irisplugin
+python3 -B scripts/test-panel-windows.py --bin target/debug/iris --examples target/473-examples
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --inline-focus
+python3 -B scripts/test-study-window.py --bin target/debug/iris
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --catalog-navigation target/473-examples/example.virtual-audio.irisplugin
+```
+
 ## 2026-12-27 从用户操作定位跨模块回归（#473 第一、二阶段）
 
 先找要改变的对象，再检查必须保持的状态和下一次操作。以「视频下一帧改为空格」为例，搜 `frame_forward` 找到[动作定义](../crates/iris-core/src/keymap/catalog.rs)，沿[录制和重置](../crates/iris-app/src/workbench/shortcuts.rs)、[生效范围](../crates/iris-core/src/keymap/mod.rs)、[GPUI 绑定](../crates/iris/src/ui/actions.rs)检查输入。下面第一条命令会执行同名开头的三项测试。其他主题可按第二列选择过滤词，确认执行数大于零。
@@ -8,7 +70,7 @@
 |---|---|---|
 | 视频改键，切音频、图片，再重置 | `frame_forward_space` | 录制确认和导入后，视频逐帧，音频仍暂停，图片仍翻页。重置后重读磁盘，视频空格恢复暂停。另验文本输入焦点。 |
 | 主窗口与[投屏控制台](../crates/iris/src/ui/presenter_control.rs)的导航 | `nav_respects_media_claims` | 图片下一张改绑 PageUp 后，图片前进、视频后退。附加的 Alt+P 仍可后退，重置后图片 PageUp 也恢复后退。 |
-| [受限面板](../crates/iris/src/ui/plugin_ui/panels.rs)拖小、取消、放大 | `constrained_panel_shrink`、`panel_resize_`、`floating_resize_` | 两种分配顺序都检查单侧宽度、画面宽度、落盘和目标丢失。有效拖动释放后采用可见尺寸还是偏好差量仍待产品确认。 |
+| [受限面板](../crates/iris/src/ui/plugin_ui/panels.rs)拖小、取消、放大 | `constrained_panel_shrink`、`panel_resize_`、`floating_resize_` | 两种分配顺序都检查单侧宽度、画面宽度、落盘和目标丢失。有效拖动松手时保存可见尺寸，取消保留原偏好，见第三、四阶段复验。 |
 | 同名[插件表单](../crates/iris-app/src/plugins/tests/modal.rs)重开并再次提交 | `late_submission_cannot`、`dependency_modal_` | Wasm 返回的独立状态标记证明旧结果已送达。新表单仍等自己的响应，有效响应可完成。接收文本的插件独立维护自己的表单。 |
 | [同值倍速接管](../crates/iris-app/src/model/tests/wave3.rs)和[照片评分](../crates/iris-app/src/model/tests/photo_edits.rs) | `ownership_manual_same_value`、`failed_manual_takeover`、`on_media_changed_resets`、`rating_receipt_after_opening` | 1.5 倍手动接管后拒绝自动改为 1.75 倍，另验失败和换媒体。A 评分，切到 C 后收到成功，只保存 A，撤销仍停在 C。留在 A 则只前进到 B。 |
 | [偏好写入](../crates/iris-core/src/preset/runtime.rs)与[跨窗接收](../crates/iris/src/ui/window_manager/sync.rs) | `secondary_edits_`、`global_memory_multi_window_a3`、`serial_locale_`、`importing_privacy_settings`、`sibling_reverting_compact` | 核对本窗值、个人基线、备份、重试、重启和两种关窗顺序。已准备好的旧图片在切换隐私及往返后送达均无效，之后新的打开可完成。 |

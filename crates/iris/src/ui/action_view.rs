@@ -327,7 +327,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.playback_view().current_media_uri().is_none() {
+        if self.app.current_favorite_target().is_none() {
             return;
         }
         let loc = self.ui_locale();
@@ -417,7 +417,11 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_active_modal() {
+        if self.has_active_modal()
+            || self
+                .live_command_owner(&act.plugin_id, &act.command_id)
+                .is_none()
+        {
             return;
         }
         self.overlays.close_menus();
@@ -443,7 +447,8 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_active_modal() {
+        if self.has_active_modal() || !self.shortcut_target_available(&format!("preset:{}", act.id))
+        {
             return;
         }
         self.overlays.close_menus();
@@ -533,6 +538,29 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    pub(super) fn can_take_screenshot(&self) -> bool {
+        let session = self.playback_view();
+        if !session.is_loaded()
+            || session.is_failed()
+            || self.media_load_pending()
+            || self.photo_open_failed()
+            || self.gallery_open()
+            || self.photos.comparing()
+            || self.document_viewer.is_open()
+        {
+            return false;
+        }
+        match session.kind() {
+            Some(Kind::Video) => true,
+            Some(Kind::Photo) => {
+                !self.photo_animated()
+                    && self.photo_interactive()
+                    && (session.native_photo_rotation().is_none() || self.can_copy_photo_pixels())
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn take_screenshot(
         &mut self,
         _: &TakeScreenshot,
@@ -550,28 +578,22 @@ impl WindowShell {
     ) {
         let session = self.playback_view();
         let loc = self.ui_locale();
-        if self.gallery_open()
-            || self.photos.comparing()
-            || self.photo_open_failed()
-            || self.photo_animated()
-        {
-            self.show_toast(
-                loc.pick("请先打开一张静态照片", "Open a still photo first"),
-                cx,
-            );
-            return;
-        }
-        if session.kind() == Some(Kind::Audio) {
-            self.show_toast(
-                loc.pick(
+        if !self.can_take_screenshot() {
+            let message = match self.viewport_media_kind() {
+                Some(Kind::Audio) => loc.pick(
                     "当前为音频文件，无法截图",
                     "Screenshots are unavailable for audio",
                 ),
-                cx,
-            );
-            return;
-        }
-        if session.current().is_none() && session.current_uri().is_none() {
+                Some(Kind::Photo) => loc.pick(
+                    "请先打开一张可截图的静态照片",
+                    "Open a still photo that supports screenshots first",
+                ),
+                _ => loc.pick(
+                    "当前没有可截图的画面",
+                    "No frame available for a screenshot",
+                ),
+            };
+            self.show_toast(message, cx);
             return;
         }
         let mut stem = String::new();
@@ -867,7 +889,7 @@ impl WindowShell {
             self.begin_overlay_focus(window, cx);
             self.finish_overlay_transition_from_dir_popup(was_dir_open, true, Some(window), cx);
             self.text_inputs.palette_input.clear();
-            self.overlays.palette_index = 0;
+            self.overlays.palette_selection.take();
             self.text_inputs.palette_focus.focus(window, cx);
         }
         self.reconcile_input_focus(window, cx);
@@ -882,6 +904,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.close_menus();
+        self.cancel_panel_drag();
         let currently_fs = window.is_fullscreen();
         if self
             .chrome
@@ -912,8 +935,16 @@ impl WindowShell {
                 }
                 return;
             }
+            Some(ActiveOverlayLayer::DocumentConfirmation) => {
+                self.cancel_document_close(window, cx);
+                return;
+            }
             Some(ActiveOverlayLayer::WorkbenchEntryMenu) => {
                 self.close_entry_menu(window, cx);
+                return;
+            }
+            None if window.window_handle() == self.window_handle && self.cancel_panel_drag() => {
+                self.notify_ui(cx);
                 return;
             }
             _ => {}
@@ -928,7 +959,7 @@ impl WindowShell {
         }
         let plugin_form = if self.has_floating_plugin_modal() {
             PluginFormLayer::Floating
-        } else if self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some() {
+        } else if self.catalog_ui.inline_form.is_some() && self.inline_form_tabs_here(window) {
             PluginFormLayer::Inline
         } else {
             PluginFormLayer::sidebar(

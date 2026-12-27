@@ -11,6 +11,7 @@ use iris_api::DockEdge::{self, *};
 pub(in crate::ui) const EDGES: [DockEdge; 4] = [Left, Right, Top, Bottom];
 /// Smallest usable panel frame, and the picture kept free beside docked panels.
 const MIN_PANEL: (f32, f32) = (232., 156.);
+const MAX_PANEL: (f32, f32) = (1280., 960.);
 const MIN_PICTURE: (f32, f32) = (300., 172.);
 const COLLAPSED: f32 = 36.;
 
@@ -50,6 +51,10 @@ impl PanelLayout {
             Top | Bottom => self.height = frame.height,
         }
     }
+    pub fn valid_size(&self) -> bool {
+        (MIN_PANEL.0..=MAX_PANEL.0).contains(&self.width)
+            && (MIN_PANEL.1..=MAX_PANEL.1).contains(&self.height)
+    }
     /// A docked splitter only controls its own axis. The other dimension is
     /// the size of the whole row/column, never the panel's preferred size.
     pub fn with_visible_size(mut self, width: f32, height: f32) -> Self {
@@ -69,17 +74,17 @@ impl PanelLayout {
         }
 
         if matches!(self.mode, Placement::Floating { .. }) {
-            self.width = (self.width + dx).clamp(232., 1280.);
-            self.height = (self.height + dy).clamp(156., 960.);
+            self.width = (self.width + dx).clamp(MIN_PANEL.0, MAX_PANEL.0);
+            self.height = (self.height + dy).clamp(MIN_PANEL.1, MAX_PANEL.1);
         } else {
             match self.edge {
                 Left | Right => {
-                    self.width =
-                        (self.width + if self.edge == Left { dx } else { -dx }).clamp(232., 1280.)
+                    self.width = (self.width + if self.edge == Left { dx } else { -dx })
+                        .clamp(MIN_PANEL.0, MAX_PANEL.0)
                 }
                 Top | Bottom => {
-                    self.height =
-                        (self.height + if self.edge == Top { dy } else { -dy }).clamp(156., 960.)
+                    self.height = (self.height + if self.edge == Top { dy } else { -dy })
+                        .clamp(MIN_PANEL.1, MAX_PANEL.1)
                 }
             }
         }
@@ -129,6 +134,27 @@ impl<K> Default for PanelDeck<K> {
 impl<K: Copy + Eq> PanelDeck<K> {
     pub fn get(&self, key: K) -> Option<PanelLayout> {
         self.entries.iter().find(|(k, _)| *k == key).map(|p| p.1)
+    }
+    /// A saved extent wins over a frame built only from defaults, regardless
+    /// of which tab was restored first. Explicitly moving a tab still joins
+    /// the existing frame at its current size.
+    pub fn restore(&mut self, key: K, layout: PanelLayout) {
+        if !layout.follows_default
+            && layout.mode == Placement::Docked
+            && !self
+                .entries
+                .iter()
+                .any(|(_, p)| p.docked_on(layout.edge) && !p.follows_default)
+        {
+            for (_, p) in self
+                .entries
+                .iter_mut()
+                .filter(|(_, p)| p.docked_on(layout.edge))
+            {
+                p.share_extent(&layout);
+            }
+        }
+        self.put(key, layout);
     }
     /// Tabs docked on one edge share a frame and therefore its size. A panel that joins an
     /// edge takes the size of the frame there; changing a docked panel changes its frame.
@@ -613,6 +639,43 @@ mod tests {
         deck.put(1, float);
         assert_eq!(deck.get(0).unwrap().width, 420.);
         assert!(deck.siblings(0).is_empty());
+    }
+
+    #[test]
+    fn restoring_one_saved_tab_and_one_default_retains_the_saved_extent_in_either_order() {
+        for edge in [Left, Top] {
+            for order in [[0, 1], [1, 0]] {
+                let mut deck = PanelDeck::default();
+                let saved = PanelLayout {
+                    width: 257.,
+                    height: 190.,
+                    follows_default: false,
+                    ..PanelLayout::new(edge)
+                };
+                for key in order {
+                    deck.restore(
+                        key,
+                        if key == 0 {
+                            saved
+                        } else {
+                            PanelLayout::new(edge)
+                        },
+                    );
+                }
+                assert_eq!(deck.get(0), Some(saved));
+                let default = deck.get(1).unwrap();
+                assert!(default.follows_default);
+                assert_eq!(
+                    (default.width, default.height),
+                    if edge == Left {
+                        (257., 248.)
+                    } else {
+                        (342., 190.)
+                    }
+                );
+                assert!(deck.active(order[1]));
+            }
+        }
     }
 
     #[test]

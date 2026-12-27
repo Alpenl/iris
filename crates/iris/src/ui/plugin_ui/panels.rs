@@ -25,6 +25,7 @@ use iris_base::fs_util;
 use iris_core::{catalog::SidebarMode, settings::Side};
 mod native;
 pub(in crate::ui) mod page;
+mod preferences;
 use PanelKey::{Mounted, Native};
 /// A rendered panel can belong to the player or to a Wasm instance.
 /// Host bindings and event capabilities stay in the plugin host.
@@ -95,12 +96,19 @@ pub(in crate::ui) struct PanelWorkspace {
     native_bounds: [native::NativeBounds; 2],
     menu: Option<PanelKey>,
     page: page::Page,
-    confirm: Option<Id>,
-    closing: Option<Id>,
+    confirm: Option<Rc<documents::CloseRequest>>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    Press,
+    Move,
+    Resize,
+    Click,
+}
+
 pub(in crate::ui) struct Drag {
     id: PanelKey,
-    resize: bool,
+    kind: DragKind,
     origin: Point<Pixels>,
     initial: PanelLayout,
     viewport: gpui::Size<Pixels>,
@@ -119,7 +127,11 @@ impl Drag {
     ) -> Self {
         Self {
             id,
-            resize: resize_from.is_some(),
+            kind: if resize_from.is_some() {
+                DragKind::Resize
+            } else {
+                DragKind::Press
+            },
             origin,
             viewport,
             scale_factor,
@@ -135,9 +147,12 @@ impl Drag {
         let dx = f32::from(delta.x);
         let dy = f32::from(delta.y);
         self.snap = None;
-        if self.resize {
+        if self.kind == DragKind::Resize {
             p.resize(dx, dy);
         } else if dx.abs() + dy.abs() > 8. {
+            // Returning to the press point cancels the move without turning
+            // it back into a click on a previously inactive tab.
+            self.kind = DragKind::Move;
             let x = f32::from(pos.x);
             let y = f32::from(pos.y);
             self.snap = snap_edge(
@@ -163,6 +178,67 @@ impl Drag {
 }
 
 impl PanelWorkspace {
+    /// A selected tab takes the place of its frame's previous tab. Raising
+    /// the whole frame would also steal space from a constrained opposite edge.
+    fn select_tab(&mut self, id: PanelKey, visible: &PanelDeck<PanelKey>) -> bool {
+        let Some(p) = visible.get(id).filter(|p| p.mode == Placement::Docked) else {
+            return false;
+        };
+        if visible.siblings(id).is_empty() {
+            return false;
+        }
+        let Some((active, _)) = visible
+            .entries
+            .iter()
+            .rev()
+            .find(|(_, l)| l.mode == Placement::Docked && l.edge == p.edge)
+        else {
+            return false;
+        };
+        let entries = &mut self.deck.entries;
+        let Some(previous) = entries.iter().position(|(k, _)| k == active) else {
+            return false;
+        };
+        let Some(next) = entries.iter().position(|(k, _)| *k == id) else {
+            return false;
+        };
+        entries.swap(previous, next);
+        true
+    }
+
+    /// Merging frames for a compact viewport does not give one tab permission
+    /// to resize or reset the others. A temporary drawer has no saved grip.
+    fn can_resize(&self, id: PanelKey, visible: &PanelDeck<PanelKey>, drawer: bool) -> bool {
+        let Some(p) = self.deck.get(id) else {
+            return false;
+        };
+        if p.mode == Placement::Detached || visible.get(id) != Some(p) || !visible.active(id) {
+            return false;
+        }
+        if p.mode == Placement::Docked {
+            if drawer && matches!(id, Native(_)) {
+                return false;
+            }
+            return visible.siblings(id).into_iter().all(|tab| {
+                self.deck
+                    .get(tab)
+                    .is_some_and(|t| t.mode == Placement::Docked && t.edge == p.edge)
+            });
+        }
+        true
+    }
+
+    fn prune_unmounted(&mut self) {
+        let count = self.deck.entries.len();
+        self.deck.entries.retain(|(key, _)| match key {
+            Native(_) => true,
+            Mounted(id) => self.mounts.contains_key(id),
+        });
+        if self.deck.entries.len() != count {
+            self.cancel_drag();
+        }
+    }
+
     fn update_drag(&mut self, pos: Point<Pixels>, viewport: gpui::Size<Pixels>, scale_factor: f32) {
         let Some(drag) = &mut self.drag else {
             return;
@@ -178,6 +254,21 @@ impl PanelWorkspace {
         drag.drag_to(pos);
     }
 
+    fn release_click(&mut self) -> bool {
+        let Some(drag) = self.drag.as_mut().filter(|d| d.kind == DragKind::Press) else {
+            return false;
+        };
+        drag.kind = DragKind::Click;
+        true
+    }
+
+    fn pending_click(&self) -> Option<PanelKey> {
+        self.drag
+            .as_ref()
+            .filter(|d| d.kind == DragKind::Click)
+            .map(|d| d.id)
+    }
+
     /// Use the space the frame actually obtained. A drag into a limit can
     /// have zero net movement. Never commit a target that is no longer drawn.
     fn finish_drag(
@@ -187,7 +278,8 @@ impl PanelWorkspace {
         let drag = self.drag.take()?;
         let mut p = drag.draft?;
         let rect = rects.iter().find(|rect| rect.key == drag.id)?;
-        if drag.resize {
+        let resize = drag.kind == DragKind::Resize;
+        if resize {
             p = p.with_visible_size(rect.width, rect.height);
             if p == drag.initial {
                 return None;
@@ -205,7 +297,7 @@ impl PanelWorkspace {
             p.mode = Placement::Docked;
             p.edge = edge;
         }
-        (p != drag.initial).then_some((drag.id, p, drag.resize))
+        (p != drag.initial).then_some((drag.id, p, resize))
     }
 
     /// A preview may temporarily claim space from the opposite side. Keep the
@@ -233,43 +325,70 @@ fn edge_key(edge: DockEdge) -> &'static str {
         Bottom => "bottom",
     }
 }
-fn preferences(file: PathBuf, default: PanelLayout) -> Option<(PathBuf, PanelLayout)> {
-    let Some(raw) = fs_util::read_regular_utf8_bounded(&file, 256).ok()? else {
-        return Some((file, default));
-    };
-    let mut parts = raw.trim_end_matches('\n').split('\t');
-    let name = parts.next()?;
-    let edge = EDGES.into_iter().find(|e| edge_key(*e) == name)?;
-    let width: f32 = parts.next()?.parse().ok()?;
-    let height: f32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some()
-        || !(232.0..=1280.).contains(&width)
-        || !(156.0..=960.).contains(&height)
-    {
-        return None;
-    }
-    Some((
-        file,
-        PanelLayout {
-            width,
-            height,
-            follows_default: false,
-            ..PanelLayout::new(edge)
-        },
-    ))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelChange {
+    Activate,
+    Session,
+    Arrange,
+    Resize,
+    Reset,
 }
-fn persist(file: Option<PathBuf>, p: PanelLayout) -> bool {
-    let Some((path, _)) = file.and_then(|file| preferences(file, p)) else {
-        return false;
-    };
-    fs_util::create_parent(&path)
-        .and_then(|()| {
-            fs_util::atomic_write_private(
-                &path,
-                format!("{}\t{}\t{}\n", edge_key(p.edge), p.width, p.height),
-            )
-        })
-        .is_ok()
+
+impl PanelWorkspace {
+    /// Resolve the entire frame before touching its files. A real group shares
+    /// one axis; a reset removes only the requested preference and, for native
+    /// panels, its native siblings. Other explicit tabs keep their own records.
+    fn arrange(
+        &self,
+        next: &mut PanelDeck<PanelKey>,
+        id: PanelKey,
+        mut p: PanelLayout,
+        change: PanelChange,
+    ) -> Vec<(PanelKey, Option<PanelLayout>)> {
+        let mut edits = Vec::new();
+        if change == PanelChange::Reset && matches!(id, Native(_)) {
+            for key in self
+                .deck
+                .siblings(id)
+                .into_iter()
+                .filter(|k| matches!(k, Native(_)))
+            {
+                next.put(key, p);
+                edits.push((key, None));
+            }
+        }
+        if matches!(change, PanelChange::Arrange | PanelChange::Resize) {
+            p.follows_default = false;
+        }
+        if change == PanelChange::Activate && self.deck.get(id).is_none() {
+            next.restore(id, p);
+        } else {
+            next.put(id, p);
+        }
+        match change {
+            PanelChange::Activate | PanelChange::Session => return edits,
+            PanelChange::Reset => edits.push((id, None)),
+            // A new tab adopts the target frame's actual preference.
+            PanelChange::Arrange | PanelChange::Resize => {
+                edits.push((id, Some(next.get(id).unwrap_or(p))))
+            }
+        }
+        if matches!(change, PanelChange::Resize | PanelChange::Reset) {
+            let siblings = next.siblings(id);
+            for (key, sibling) in &mut next.entries {
+                if !siblings.contains(key) {
+                    continue;
+                }
+                if change == PanelChange::Resize {
+                    sibling.follows_default = false;
+                }
+                if !sibling.follows_default && self.deck.get(*key) != Some(*sibling) {
+                    edits.push((*key, Some(*sibling)));
+                }
+            }
+        }
+        edits
+    }
 }
 
 impl WindowShell {
@@ -302,29 +421,50 @@ impl WindowShell {
         if self.page_open() && self.panels.page.shows(id) == Some(false) {
             self.collapse_page(cx);
         }
-        self.place_panel(id, p, false, cx);
+        self.place_panel(id, p, PanelChange::Activate, cx);
     }
     fn place_panel(
         &mut self,
         id: PanelKey,
-        mut p: PanelLayout,
-        save: bool,
+        p: PanelLayout,
+        change: PanelChange,
         cx: &mut Context<Self>,
     ) {
-        if let Native(mode) = id {
-            self.app.catalog_mut().set_sidebar_mode(mode);
-        } else if let Mounted(mount) = id
+        if let Mounted(mount) = id
             && !self.panels.mounts.contains_key(&mount)
         {
             return;
         }
-        if save {
-            p.follows_default = false;
+        self.cancel_panel_drag();
+        let save = matches!(change, PanelChange::Arrange | PanelChange::Resize);
+        let selected = change == PanelChange::Activate
+            && self.panels.deck.get(id) == Some(p)
+            && self.panels.select_tab(id, &self.visible_deck());
+        let mut saved = true;
+        if !selected {
+            let mut next = self.panels.deck.clone();
+            let edits = self.panels.arrange(&mut next, id, p, change);
+            let batch = preferences::Batch::prepare(
+                edits
+                    .into_iter()
+                    .map(|(key, layout)| (self.layout_file(key), layout)),
+            );
+            if change == PanelChange::Reset && batch.is_err() {
+                self.show_error_toast(
+                    self.ui_locale().pick(
+                        "无法安全恢复默认布局，已保留原文件",
+                        "Could not reset the layout safely. The original files were kept.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            self.panels.deck = next;
+            saved = batch.and_then(preferences::Batch::commit).is_ok();
         }
-        self.panels.deck.put(id, p);
-        // Joining an edge adopts the size of the frame already there.
-        let p = self.panels.deck.get(id).unwrap_or(p);
-        let ok = !save || persist(self.layout_file(id), p);
+        if let Native(mode) = id {
+            self.app.catalog_mut().set_sidebar_mode(mode);
+        }
         self.panels.menu = None;
         self.cancel_all_pointer_drags(cx);
         if matches!(id, Native(_))
@@ -339,8 +479,14 @@ impl WindowShell {
             self.apply_workbench_changes(wb, None, cx);
         }
         self.schedule_sync_window_fit(cx);
-        if !ok {
-            self.show_error_toast("无法保存面板布局，已保留原文件", cx);
+        if !saved {
+            self.show_error_toast(
+                self.ui_locale().pick(
+                    "面板布局已在当前窗口生效，未全部保存",
+                    "The layout is active in this window. Some changes could not be saved.",
+                ),
+                cx,
+            );
         }
         self.drop_hidden_field();
         self.reconcile_note_jobs(cx);
@@ -348,24 +494,12 @@ impl WindowShell {
         self.notify_ui(cx);
     }
     fn drop_hidden_field(&mut self) {
-        if let Some(key) = self.text_inputs.active_form_key.as_deref()
+        if let Some(key) = self.text_inputs.active_form_key()
             && (key.starts_with("doc:") || key.starts_with("dock:"))
             && !self.panel_key_visible(key)
         {
             self.text_inputs.clear_active_form();
             self.chrome.pending_focus_reconcile = true;
-        }
-    }
-    /// Keep saved siblings in step after their shared frame changed size.
-    fn save_frame(&mut self, id: PanelKey, cx: &mut Context<Self>) {
-        let mut ok = true;
-        for key in self.panels.deck.siblings(id) {
-            if let Some(p) = self.panels.deck.get(key).filter(|p| !p.follows_default) {
-                ok &= persist(self.layout_file(key), p);
-            }
-        }
-        if !ok {
-            self.show_error_toast("无法保存面板布局，已保留原文件", cx);
         }
     }
     fn panel_visible(&self, id: Id) -> bool {
@@ -438,18 +572,21 @@ impl WindowShell {
             .map(|_| panel)
     }
 
+    pub(in crate::ui) fn browse_panel_detached(&self) -> bool {
+        self.detached_owner(Native(SidebarMode::Browse)).is_some()
+    }
+
     pub(in crate::ui) fn inline_form_tabs_here(&self, window: &Window) -> bool {
         use crate::ui::state::{FormKeyScope, classify_form_key};
         if window.window_handle() == self.window_handle {
-            return self.detached_owner(Native(SidebarMode::Browse)).is_none();
+            return !self.browse_panel_detached();
         }
         // In a child, Tab comes from the focused field. Only a detached
         // Browse panel can host the inline modal.
         self.text_inputs.form_focused_here(window)
             && self
                 .text_inputs
-                .active_form_key
-                .as_deref()
+                .active_form_key()
                 .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::PluginModal(_)))
     }
 
@@ -482,10 +619,20 @@ impl WindowShell {
         let Some(p) = self.panels.deck.get(id) else {
             return;
         };
-        if p.mode == Placement::Detached {
+        if p.mode == Placement::Detached
+            || window.window_handle() != self.window_handle
+            || self.page_open()
+        {
             return;
         }
         self.cancel_all_pointer_drags(cx);
+        if resize_from.is_some()
+            && !self
+                .panels
+                .can_resize(id, &self.visible_deck(), self.floating_sidebar_open())
+        {
+            return;
+        }
         self.panels.drag = Some(Drag::new(
             id,
             p,
@@ -502,8 +649,32 @@ impl WindowShell {
         end: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.page_open()
+            || self.app.active_custom_workbench().is_some()
+            || window.is_fullscreen() != self.is_fullscreen()
+        {
+            self.cancel_panel_drag();
+            cx.stop_propagation();
+            self.notify_ui(cx);
+            return;
+        }
         self.panels
             .update_drag(pos, window.viewport_size(), window.scale_factor());
+        if end && self.panels.release_click() {
+            // The window sees MouseUp during capture. Let GPUI perform the
+            // tab's hit test and click during bubble. A release off the tab
+            // gets no click, so discard its press after this dispatch too.
+            let shell = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = shell.update(cx, |shell, _| {
+                    if shell.panels.pending_click().is_some() {
+                        shell.cancel_panel_drag();
+                    }
+                });
+            });
+            return;
+        }
+        cx.stop_propagation();
         if !end || self.panels.drag.is_none() {
             self.notify_ui(cx);
             return;
@@ -513,17 +684,12 @@ impl WindowShell {
             self.notify_ui(cx);
             return;
         };
-        if resize {
-            for key in self.panels.deck.siblings(id) {
-                if let Some((_, p)) = self.panels.deck.entries.iter_mut().find(|(k, _)| *k == key) {
-                    p.follows_default = false;
-                }
-            }
-        }
-        self.place_panel(id, p, true, cx);
-        if resize {
-            self.save_frame(id, cx);
-        }
+        let change = if resize {
+            PanelChange::Resize
+        } else {
+            PanelChange::Arrange
+        };
+        self.place_panel(id, p, change, cx);
     }
     pub(in crate::ui) fn detached_windows(&self, cx: &App) -> Vec<gpui::WindowHandle<PanelWindow>> {
         let owner = self.root_view.as_ref().map(|r| r.entity_id());
@@ -563,7 +729,7 @@ impl WindowShell {
         let root = self.root_view.clone();
         p.mode = Placement::Detached;
         p.collapsed = false;
-        self.place_panel(id, p, false, cx);
+        self.place_panel(id, p, PanelChange::Session, cx);
         PanelWindow::open(
             id,
             title,
@@ -586,16 +752,15 @@ impl WindowShell {
         self.dismiss_detached_menu();
         if self
             .detached_window(id, cx)
-            .is_some_and(|handle| self.text_inputs.form_window == Some(handle.window_id()))
+            .is_some_and(|handle| self.text_inputs.clear_form_in_window(handle.window_id()))
         {
-            self.text_inputs.form_window = None;
             self.chrome.pending_focus_reconcile = true;
         }
         if let Some(mut p) = self.panels.deck.get(id)
             && p.mode == Placement::Detached
         {
             p.mode = Placement::Docked;
-            self.place_panel(id, p, false, cx);
+            self.place_panel(id, p, PanelChange::Session, cx);
         }
     }
 }
@@ -641,6 +806,9 @@ fn detached_content(
             .bg(ThemeTokens::of(cx).panel)
             .font_family(ui_font)
             .text_color(ThemeTokens::of(cx).text)
+            .capture_key_down(model_listener(model, |shell, event, window, cx| {
+                shell.capture_document_prompt_key(event, window, cx);
+            }))
             .when(matches!(id, Native(_)), |d| {
                 d.track_focus(&focus)
                     .child(div().absolute().size(px(0.)).track_focus(&overlay))
@@ -815,7 +983,7 @@ fn panel_body(
                 collapsed: !p.collapsed,
                 ..p
             },
-            false,
+            PanelChange::Session,
             cx,
         );
     }));
@@ -853,7 +1021,14 @@ fn panel_body(
                     },
                 ))
                 .child(chip_button(k.element("select"), name, k == id, t).on_click(
-                    model_listener(model, move |s, _, _, cx| s.activate_panel(k, cx)),
+                    model_listener(model, move |s, event, _, cx| {
+                        if !matches!(event, gpui::ClickEvent::Mouse(_))
+                            || s.panels.pending_click() == Some(k)
+                        {
+                            s.activate_panel(k, cx);
+                        }
+                        cx.stop_propagation();
+                    }),
                 ));
             #[cfg(any(debug_assertions, feature = "devtools"))]
             let tab = match k {
@@ -965,7 +1140,7 @@ fn panel_body(
                             mode: Placement::Docked,
                             ..p
                         },
-                        true,
+                        PanelChange::Arrange,
                         cx,
                     )
                 })),
@@ -995,7 +1170,7 @@ fn panel_body(
                                 mode: Placement::Floating { x: 42., y: 32. },
                                 ..p
                             },
-                            false,
+                            PanelChange::Session,
                             cx,
                         )
                     }),
@@ -1013,8 +1188,12 @@ fn panel_body(
         .panels
         .drag
         .as_ref()
-        .is_some_and(|d| d.resize && d.id == id);
-    let handle = (!detached && (displayed == p || resizing_this)).then(|| {
+        .is_some_and(|d| d.kind == DragKind::Resize && d.id == id);
+    let handle = (resizing_this
+        || shell
+            .panels
+            .can_resize(id, &visible, shell.floating_sidebar_open()))
+    .then(|| {
         let resize_id = id.element("resize");
         let resize_group = id.element("resize-grip");
         let mut hover_accent = t.accent;
@@ -1285,5 +1464,245 @@ mod tests {
         panels.deck.put(key, layout);
         assert!(panels.deck.active(id));
         assert_eq!(panels.deck.get(tab).unwrap().width, 354.);
+    }
+
+    #[test]
+    fn releasing_a_constrained_splitter_keeps_the_visible_extent_on_either_side() {
+        for (edge, opposite, sign, after) in [
+            (Left, Right, 1., [257., 601., 342.]),
+            (Right, Left, -1., [342., 601., 257.]),
+        ] {
+            let mut panels = PanelWorkspace::default();
+            let id = Native(Browse);
+            let opposite_id = Native(Playlist);
+            panels.deck.put(id, PanelLayout::new(edge));
+            panels.deck.put(opposite_id, PanelLayout::new(opposite));
+            let committed = panels.deck.entries.clone();
+            let extent = |panels: &PanelWorkspace| {
+                rects(panels, 900.)
+                    .into_iter()
+                    .find(|r| r.key == id)
+                    .unwrap()
+                    .width
+            };
+            start_resize(&mut panels, id);
+            for (delta, width) in [
+                (0., 258.),
+                (10., 268.),
+                (110., 368.),
+                (200., 368.),
+                (0., 258.),
+            ] {
+                move_splitter(&mut panels, sign * delta);
+                assert_eq!(extent(&panels), width);
+            }
+            let visible = rects(&panels, 900.);
+            assert!(panels.finish_drag(&visible).is_none());
+            assert_eq!(panels.deck.entries, committed);
+
+            start_resize(&mut panels, id);
+            move_splitter(&mut panels, -sign);
+            assert_eq!(extent(&panels), 257.);
+            let visible = rects(&panels, 900.);
+            let (key, layout, _) = panels.finish_drag(&visible).unwrap();
+            assert_eq!((key, layout.width, layout.height), (id, 257., 248.));
+            panels.deck.put(id, layout);
+            assert_eq!(extent(&panels), 257.);
+            assert_eq!(widths(&panels, 1200.), after);
+        }
+    }
+
+    #[test]
+    fn single_side_and_vertical_splits_follow_the_final_delta_without_axis_leaks() {
+        let id = Native(Browse);
+        for (edge, w, h, start, delta, expected) in [
+            (Left, 600., 640., (300., 640.), (-20., 33.), (280., 400.)),
+            (Right, 600., 640., (300., 640.), (20., 33.), (280., 400.)),
+            (Top, 900., 520., (900., 348.), (33., -20.), (400., 328.)),
+            (Bottom, 900., 520., (900., 348.), (33., 20.), (400., 328.)),
+        ] {
+            let mut panels = PanelWorkspace::default();
+            let p = PanelLayout {
+                width: 400.,
+                height: 400.,
+                ..PanelLayout::new(edge)
+            };
+            panels.deck.put(id, p);
+            let r = panels.deck.rectangles(w, h)[0];
+            assert_eq!((r.width, r.height), start);
+            let viewport = size(px(w), px(h));
+            let origin = point(px(200.), px(200.));
+            for steps in [1, 20] {
+                panels.drag = Some(Drag::new(id, p, origin, Some(start), viewport, 2.));
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let pos = origin + point(px(delta.0 * t), px(delta.1 * t));
+                    panels.update_drag(pos, viewport, 2.);
+                }
+                let visible = panels.projected_deck().rectangles(w, h);
+                let (_, resized, _) = panels.finish_drag(&visible).unwrap();
+                assert_eq!((resized.width, resized.height), expected);
+                assert_eq!(panels.deck.get(id), Some(p));
+            }
+        }
+    }
+
+    #[test]
+    fn tab_activation_keeps_priority_and_temporary_groups_have_no_resize_target() {
+        let mut panels = PanelWorkspace::default();
+        let files = Native(Browse);
+        let list = Native(Playlist);
+        let other = Mounted(Id(5));
+        panels.deck.put(files, PanelLayout::new(Left));
+        panels.deck.put(list, PanelLayout::new(Left));
+        panels.deck.put(other, PanelLayout::new(Right));
+        for id in [files, list, files] {
+            let visible = panels.projected_deck();
+            assert!(panels.select_tab(id, &visible));
+            assert!(panels.deck.active(id));
+            assert_eq!(widths(&panels, 900.), [258., 300., 342.]);
+            assert!(panels.can_resize(id, &panels.deck, false));
+            assert!(!panels.can_resize(id, &panels.deck, true));
+        }
+        let compact = panels.projected_deck().for_viewport(700., 640.);
+        assert!(panels.select_tab(files, &compact));
+        let switched = panels.projected_deck().for_viewport(700., 640.);
+        assert!(switched.active(files));
+        assert!(!panels.can_resize(files, &switched, false));
+        assert_eq!(panels.deck.get(other), Some(PanelLayout::new(Right)));
+        assert_eq!(panels.deck.siblings(files), [list]);
+    }
+
+    #[test]
+    fn tab_click_survives_root_capture_only_for_the_original_unmoved_press() {
+        for (width, height, files, playlist) in [
+            (
+                480.,
+                320.,
+                PanelLayout {
+                    mode: Placement::Floating { x: 42., y: 32. },
+                    ..PanelLayout::new(Left)
+                },
+                PanelLayout::new(Right),
+            ),
+            (
+                1160.,
+                740.,
+                PanelLayout::new(Bottom),
+                PanelLayout::new(Bottom),
+            ),
+        ] {
+            let mut panels = PanelWorkspace::default();
+            let a = Native(Browse);
+            let b = Native(Playlist);
+            panels.deck.put(b, playlist);
+            panels.deck.put(a, files);
+            let origin = point(px(90.), px(180.));
+            let viewport = size(px(width), px(height));
+            let press = || Drag::new(b, playlist, origin, None, viewport, 2.);
+            for drift in [0., 8.] {
+                panels.drag = Some(press());
+                panels.update_drag(origin + point(px(drift), px(0.)), viewport, 2.);
+                assert!(panels.release_click());
+                assert_eq!(panels.pending_click(), Some(b));
+                assert!(!panels.release_click());
+                panels.cancel_drag();
+                let visible = panels.projected_deck().for_viewport(width, height);
+                assert!(panels.select_tab(b, &visible));
+                let switched = panels.projected_deck().for_viewport(width, height);
+                assert!(switched.active(b));
+                assert!(panels.select_tab(a, &switched));
+                assert_eq!(panels.deck.entries, [(b, playlist), (a, files)]);
+            }
+            panels.drag = Some(press());
+            panels.update_drag(origin + point(px(9.), px(0.)), viewport, 2.);
+            panels.update_drag(origin, viewport, 2.);
+            assert!(!panels.release_click());
+            assert!(panels.finish_drag(&[]).is_none());
+            panels.drag = Some(press());
+            panels.cancel_drag();
+            assert!(!panels.release_click());
+            assert!(panels.pending_click().is_none());
+            assert_eq!(panels.deck.entries, [(b, playlist), (a, files)]);
+        }
+    }
+
+    #[test]
+    fn unmount_discards_the_preview_before_any_replacement_receives_input() {
+        let mut panels = PanelWorkspace::default();
+        let old = Mounted(Id(5));
+        let new = Mounted(Id(6));
+        panels.deck.put(old, PanelLayout::new(Left));
+        panels.deck.put(Native(Browse), PanelLayout::new(Right));
+        start_resize(&mut panels, old);
+        move_splitter(&mut panels, -10.);
+        panels.prune_unmounted();
+        assert!(panels.drag.is_none());
+        panels.deck.put(new, PanelLayout::new(Left));
+        let visible = rects(&panels, 900.);
+        assert!(panels.finish_drag(&visible).is_none());
+        assert!(panels.deck.get(old).is_none());
+        assert_eq!(panels.deck.get(new), Some(PanelLayout::new(Left)));
+    }
+
+    #[test]
+    fn resizing_and_resetting_a_shared_frame_only_changes_its_own_records() {
+        let mut panels = PanelWorkspace::default();
+        let files = Native(Browse);
+        let list = Native(Playlist);
+        let notes = Mounted(Id(7));
+        let other = Mounted(Id(8));
+        panels.deck.put(files, PanelLayout::new(Left));
+        panels.deck.put(list, PanelLayout::new(Left));
+        panels.deck.put(
+            notes,
+            PanelLayout {
+                height: 190.,
+                ..PanelLayout::new(Left)
+            },
+        );
+        panels.deck.put(other, PanelLayout::new(Right));
+        let mut next = panels.deck.clone();
+        let edit = PanelLayout {
+            width: 257.,
+            ..PanelLayout::new(Left)
+        };
+        let changes = panels.arrange(&mut next, files, edit, PanelChange::Resize);
+        assert_eq!(changes.len(), 3);
+        for id in [files, list, notes] {
+            let saved = next.get(id).unwrap();
+            assert!(!saved.follows_default);
+            assert_eq!(saved.width, 257.);
+            assert_eq!(saved.height, if id == notes { 190. } else { 248. });
+            assert!(changes.contains(&(id, Some(saved))));
+        }
+        assert_eq!(next.get(other), panels.deck.get(other));
+        panels.deck = next.clone();
+        let default = PanelLayout::new(Left);
+        let changes = panels.arrange(&mut next, list, default, PanelChange::Reset);
+        assert_eq!(changes.len(), 3);
+        for id in [files, list] {
+            assert!(changes.contains(&(id, None)));
+            assert_eq!(next.get(id), Some(default));
+        }
+        let note = next.get(notes).unwrap();
+        assert!(changes.contains(&(notes, Some(note))));
+        assert_eq!(
+            (note.width, note.height, note.follows_default),
+            (342., 190., false)
+        );
+        assert_eq!(next.get(other), panels.deck.get(other));
+        assert_eq!(panels.deck.get(files).unwrap().width, 257.);
+        next = panels.deck.clone();
+        let changes = panels.arrange(
+            &mut next,
+            notes,
+            PanelLayout::new(Right),
+            PanelChange::Reset,
+        );
+        assert_eq!(changes, [(notes, None)]);
+        for id in [files, list, other] {
+            assert_eq!(next.get(id), panels.deck.get(id));
+        }
     }
 }

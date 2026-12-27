@@ -1,34 +1,24 @@
 //! Shortcut recording normalization, reserved-chord protection, scope-aware
 //! conflict detection, scheme switching, and binding reset on [`super::WorkbenchController`].
 
-use iris_core::keymap::{self, ConflictTarget, KeymapImportError, KeymapScheme};
+use std::collections::BTreeSet;
+
+pub use iris_core::keymap::ShortcutRecordMode;
+use iris_core::keymap::{self, BindingResult, KeymapImportError, KeymapScheme, ShortcutConflict};
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
-
-/// Whether shortcut recording replaces an existing binding slot or appends a new binding.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ShortcutRecordMode {
-    /// Replace a specific existing key binding (`Some(old_key)`) or the primary slot (`None`).
-    Replace(Option<String>),
-    /// Append an additional binding (or set the primary binding if currently unbound).
-    Add,
-}
 
 /// Typed domain result of recording one normalized keystroke for `target_id`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShortcutRecordOutcome {
     /// Chord could not be normalized (e.g. bare modifier press); recorder stays armed.
     Ignored,
-    /// `Escape` pressed; cancel active recording without modifying bindings.
+    /// Escape was pressed or the recorded slot is no longer valid.
     Cancelled,
     /// Reserved emergency shortcut (`reset_appearance`) pressed; pass through to action system.
     PassThroughReserved(&'static str),
-    /// Chord conflicts with an existing reserved/action/plugin shortcut in overlapping scope.
-    Conflict {
-        display: String,
-        canonical: String,
-        target: ConflictTarget,
-    },
+    /// Every affected slot and the exact edit that may subsequently be confirmed.
+    Conflict(ShortcutConflict),
     /// The candidate could not be saved. Existing bindings are unchanged.
     SaveFailed,
     /// Chord bound and persisted to `keymap.json`; caller should rebind GPUI keys.
@@ -39,22 +29,11 @@ pub enum ShortcutRecordOutcome {
 }
 
 impl WorkbenchController {
-    /// Returns the formatted display label for `action_id` under the active `Keymap`, if bound.
-    pub fn key_hint_string(&self, action_id: &str, scope: u8, is_macos: bool) -> Option<String> {
-        let raw = self.keymap.effective_key_in_scope(action_id, scope);
-        if raw.is_empty() {
-            return None;
-        }
-        let disp = keymap::format_keystroke_display(&raw, is_macos);
-        (!disp.is_empty()).then_some(disp)
-    }
-
     /// Evaluates a raw GPUI keystroke against the active shortcut recorder target.
     #[allow(clippy::too_many_arguments)]
     pub fn record_shortcut_keystroke(
         &mut self,
         target_id: &str,
-        context_pred: &str,
         mode: &ShortcutRecordMode,
         key: &str,
         modifiers_cmd: bool,
@@ -62,6 +41,7 @@ impl WorkbenchController {
         modifiers_alt: bool,
         modifiers_shift: bool,
         is_macos: bool,
+        inactive: &BTreeSet<String>,
     ) -> ShortcutRecordOutcome {
         let Some(spec) = keymap::normalize_gpui_keystroke_for_os(
             key,
@@ -73,17 +53,17 @@ impl WorkbenchController {
         ) else {
             return ShortcutRecordOutcome::Ignored;
         };
-        self.record_normalized_shortcut(target_id, context_pred, mode, &spec, is_macos)
+        self.record_normalized_shortcut(target_id, mode, &spec, is_macos, inactive)
     }
 
     /// Evaluates an already-normalized portable shortcut spec (e.g. `"secondary-k"`, `"escape"`).
     pub fn record_normalized_shortcut(
         &mut self,
         target_id: &str,
-        context_pred: &str,
         mode: &ShortcutRecordMode,
         spec: &str,
         is_macos: bool,
+        inactive: &BTreeSet<String>,
     ) -> ShortcutRecordOutcome {
         let Some(canonical) = keymap::canonical_binding(spec) else {
             return ShortcutRecordOutcome::Ignored;
@@ -91,36 +71,41 @@ impl WorkbenchController {
         if canonical == "escape" {
             return ShortcutRecordOutcome::Cancelled;
         }
-        if keymap::reserved_shortcut(&canonical) == Some("reset_appearance") {
+        if keymap::reserved_for_os(&canonical, is_macos) == Some("reset_appearance") {
             return ShortcutRecordOutcome::PassThroughReserved("reset_appearance");
         }
         if let Some(os_id) = keymap::os_reserved_window_shortcut(&canonical, is_macos) {
             return ShortcutRecordOutcome::PassThroughReserved(os_id);
         }
-        let display = keymap::format_keystroke_display(&canonical, is_macos);
-        if let Some(conflict) = self
-            .keymap
-            .find_conflict(context_pred, &canonical, target_id)
-        {
-            return ShortcutRecordOutcome::Conflict {
-                display,
-                canonical,
-                target: conflict,
-            };
-        }
-        let ok = match mode {
-            ShortcutRecordMode::Replace(Some(old_key)) => {
-                self.keymap.replace_binding(target_id, old_key, canonical)
-            }
-            ShortcutRecordMode::Replace(None) => self.keymap.set_binding(target_id, canonical),
-            ShortcutRecordMode::Add => self.keymap.add_binding(target_id, canonical),
-        };
-        if !ok {
-            return ShortcutRecordOutcome::SaveFailed;
-        }
-        ShortcutRecordOutcome::Bound {
-            display,
-            changes: Self::keymap_domain_changes(),
+        Self::record_result(
+            self.keymap
+                .record_binding(target_id, mode, &canonical, is_macos, inactive),
+            || keymap::format_keystroke_display(&canonical, is_macos),
+        )
+    }
+
+    pub fn confirm_shortcut(
+        &mut self,
+        shown: &ShortcutConflict,
+        inactive: &BTreeSet<String>,
+    ) -> ShortcutRecordOutcome {
+        Self::record_result(self.keymap.confirm_binding(shown, inactive), || {
+            shown.display()
+        })
+    }
+
+    fn record_result(
+        result: BindingResult,
+        display: impl FnOnce() -> String,
+    ) -> ShortcutRecordOutcome {
+        match result {
+            BindingResult::Conflict(pending) => ShortcutRecordOutcome::Conflict(pending),
+            BindingResult::Rejected => ShortcutRecordOutcome::Cancelled,
+            BindingResult::SaveFailed => ShortcutRecordOutcome::SaveFailed,
+            BindingResult::Applied => ShortcutRecordOutcome::Bound {
+                display: display(),
+                changes: Self::keymap_domain_changes(),
+            },
         }
     }
 
@@ -138,32 +123,6 @@ impl WorkbenchController {
         self.keymap
             .unbind(target_id)
             .then(Self::keymap_domain_changes)
-    }
-
-    pub fn force_override_shortcut(
-        &mut self,
-        target_id: &str,
-        context_pred: &str,
-        mode: &ShortcutRecordMode,
-        canonical: &str,
-    ) -> Option<WorkbenchDomainChanges> {
-        let ok = match mode {
-            ShortcutRecordMode::Replace(Some(old_key)) => self.keymap.force_replace_binding(
-                target_id,
-                context_pred,
-                old_key,
-                canonical.to_string(),
-            ),
-            ShortcutRecordMode::Replace(None) => {
-                self.keymap
-                    .force_set_binding(target_id, context_pred, canonical.to_string())
-            }
-            ShortcutRecordMode::Add => {
-                self.keymap
-                    .force_add_binding(target_id, context_pred, canonical.to_string())
-            }
-        };
-        ok.then(Self::keymap_domain_changes)
     }
 
     pub fn export_keymap_json(&self) -> Result<String, String> {

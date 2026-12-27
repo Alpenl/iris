@@ -35,33 +35,104 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Reopening even the same draft creates a new decision. A painted button in
+/// another window cannot consume the new request or discard a newer revision.
+pub(super) struct CloseRequest {
+    document: Id,
+    panel: Option<Id>,
+}
+
+#[derive(Clone)]
+struct DraftPrompt {
+    request: Rc<CloseRequest>,
+    revision: u64,
+    flight: Option<(Id, u64)>,
+}
+
+impl DraftPrompt {
+    fn current(
+        &self,
+        request: Option<&Rc<CloseRequest>>,
+        revision: u64,
+        flight: Option<(Id, u64)>,
+    ) -> bool {
+        request.is_some_and(|r| Rc::ptr_eq(&self.request, r))
+            && self.revision == revision
+            && self.flight == flight
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Delivery {
     accepted: u64,
     flight: Option<(Id, u64)>,
     error: Option<&'static str>,
-    again: bool,
+    queued: Option<(u64, Cause)>,
     first: Option<Instant>,
     timer: Option<gpui::Task<()>>,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum Receipt {
+    Stale,
+    Failed,
+    Saved,
+    Edited,
+    Submit(Cause),
+}
+
+fn ready_revision(field: &TextInputState) -> Option<u64> {
+    let revision = field.area.as_ref()?.revision;
+    (revision > 0 && field.marked_range.is_none()).then_some(revision)
+}
+
 impl Delivery {
-    fn resolve(&mut self, id: Id, revision: u64, outcome: Option<TextSubmitOutcome>) -> bool {
-        if self.flight != Some((id, revision)) {
+    // A second explicit save applies only to the revision the user requested.
+    // Automatic edits are debounced separately once the active request ends.
+    fn defer(&mut self, revision: u64, cause: Cause) -> bool {
+        let Some((_, pending)) = self.flight else {
             return false;
+        };
+        if pending != revision && cause != Cause::Change {
+            self.queued = Some((revision, cause));
+        }
+        true
+    }
+
+    fn resolve(
+        &mut self,
+        id: Id,
+        revision: u64,
+        outcome: Option<TextSubmitOutcome>,
+        current: Option<u64>,
+    ) -> Receipt {
+        if self.flight != Some((id, revision)) {
+            return Receipt::Stale;
         }
         self.flight = None;
         self.timer = None;
+        let queued = self.queued.take();
         self.error = match outcome {
-            Some(TextSubmitOutcome::Accepted) => {
-                self.accepted = revision;
-                None
-            }
+            Some(TextSubmitOutcome::Accepted) => None,
             Some(TextSubmitOutcome::Rejected) => Some("提交失败"),
             None => Some("结果未知"),
         };
-        true
+        if self.error.is_some() {
+            return Receipt::Failed;
+        }
+        self.accepted = revision;
+        if current == Some(revision) {
+            Receipt::Saved
+        } else if let Some((requested, cause)) = queued
+            && current == Some(requested)
+        {
+            Receipt::Submit(cause)
+        } else {
+            Receipt::Edited
+        }
     }
 }
+
 pub(in crate::ui::plugin_ui) struct Document {
     pub info: DocumentInfo,
     pub key: String,
@@ -109,7 +180,7 @@ impl Document {
         if self.editor_mounted.get() && self.owns_editor_field(key) {
             // A caption bar disappears when focus moves to another field.
             // An overlay can temporarily clear the form slot and restore it.
-            let active = shell.text_inputs.active_form_key.as_deref();
+            let active = shell.text_inputs.active_form_key();
             return self.key == key || active.is_none_or(|active| active == key);
         }
         self.searching(shell) && self.search_keys().iter().any(|k| k == key)
@@ -253,7 +324,7 @@ impl WindowShell {
         let docs=self.panels.docs.values().map(|d|{
  let f=&self.text_inputs.form_fields[&d.key];let a=f.area.as_ref().unwrap();
  let rect=a.scroll.image_rect.get().map(|r|[f32::from(r.origin.x),r.origin.y.into(),r.size.width.into(),r.size.height.into()]).unwrap_or_default();
- format!(r#"{{{},"preview":{},"source":{},"toolbar":{:?},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.diagnostics(),d.preview.show,a.source_mode,d.toolbar.get(),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key.as_ref()==Some(&d.key),a.scroll.bounds.get())
+ format!(r#"{{{},"preview":{},"source":{},"toolbar":{:?},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.diagnostics(),d.preview.show,a.source_mode,d.toolbar.get(),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key()==Some(&d.key),a.scroll.bounds.get())
  }).collect::<Vec<_>>().join(",");
         eprintln!(
             r#"[iris/control] panel-state {{"native":[{native}],"panels":[{panels}],"docs":[{docs}],"page":{},"confirm":{}}}"#,
@@ -270,10 +341,7 @@ impl WindowShell {
         self.panels
             .mounts
             .extend(mounts.into_iter().map(|m| (m.mount_id, m.into())));
-        self.panels.deck.entries.retain(|(key, _)| match key {
-            Native(_) => true,
-            Mounted(id) => self.panels.mounts.contains_key(id),
-        });
+        self.panels.prune_unmounted();
         self.text_inputs.form_fields.retain(|k, _| {
             !k.starts_with("dock:")
                 || self
@@ -298,7 +366,7 @@ impl WindowShell {
                 d.notebook = Default::default();
                 d.delivery.timer = None;
                 d.delivery.flight = None;
-                self.panels.confirm = Some(id);
+                self.ask_document_close(id, None);
             } else {
                 self.remove_document(id);
             }
@@ -423,10 +491,9 @@ impl WindowShell {
         }
     }
     fn remove_document(&mut self, id: Id) {
-        if self.panels.confirm == Some(id) {
-            self.panels.confirm = None;
-            self.panels.closing = None;
-        }
+        self.panels
+            .confirm
+            .take_if(|request| request.document == id);
         if let Some(d) = self.panels.docs.remove(&id) {
             for key in d
                 .search_keys()
@@ -434,7 +501,7 @@ impl WindowShell {
                 .chain([d.caption_key(), d.reader_key(), d.key])
             {
                 self.text_inputs.form_fields.remove(&key);
-                if self.text_inputs.active_form_key.as_ref() == Some(&key) {
+                if self.text_inputs.active_form_key() == Some(&key) {
                     self.text_inputs.clear_active_form();
                     self.chrome.pending_focus_reconcile = true;
                 }
@@ -491,21 +558,21 @@ impl WindowShell {
         media: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(key) = self.text_inputs.active_form_key.as_ref()
+        if let Some(key) = self.text_inputs.active_form_key()
             && let Some((&id, _)) = self
                 .panels
                 .docs
                 .iter()
-                .find(|(_, d)| &d.key == key && d.info.markdown.is_some_and(|m| m.time_links))
+                .find(|(_, d)| d.key == key && d.info.markdown.is_some_and(|m| m.time_links))
         {
             self.note_seek(id, ms, media, cx);
         }
     }
     pub(in crate::ui) fn document_edited(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.text_inputs.active_form_key.as_ref() else {
+        let Some(key) = self.text_inputs.active_form_key() else {
             return;
         };
-        let Some((&id, _)) = self.panels.docs.iter().find(|(_, d)| &d.key == key) else {
+        let Some((&id, _)) = self.panels.docs.iter().find(|(_, d)| d.key == key) else {
             return;
         };
         self.update_limits();
@@ -546,18 +613,16 @@ impl WindowShell {
         }));
     }
     pub(in crate::ui) fn submit_document(&mut self, id: Id, cause: Cause, cx: &mut Context<Self>) {
-        let Some(d) = self.panels.docs.get(&id).filter(|d| !d.orphan) else {
+        let Some(d) = self.panels.docs.get_mut(&id).filter(|d| !d.orphan) else {
             return;
         };
-        if d.delivery.flight.is_some() {
-            self.panels.docs.get_mut(&id).unwrap().delivery.again = true;
-            return;
-        }
-        let revision = d.revision(self);
         let Some(f) = self.text_inputs.form_fields.get(&d.key) else {
             return;
         };
-        if f.marked_range.is_some() || revision == 0 {
+        let Some(revision) = ready_revision(f) else {
+            return;
+        };
+        if d.delivery.defer(revision, cause) {
             return;
         }
         if d.info.local.is_some() {
@@ -598,28 +663,28 @@ impl WindowShell {
         let Some(d) = self.panels.docs.get_mut(&id) else {
             return;
         };
-        if !d.delivery.resolve(delivery, rev, outcome) {
-            return;
-        }
-        let again = std::mem::take(&mut d.delivery.again);
-        let d = &self.panels.docs[&id];
-        if !d.dirty(self) {
-            self.finish_document_save(id, cx);
-        } else if outcome == Some(TextSubmitOutcome::Accepted) {
-            if again {
-                self.submit_document(id, Cause::Submit, cx);
-            } else {
-                self.schedule_change(id, cx);
-            }
+        let current = self
+            .text_inputs
+            .form_fields
+            .get(&d.key)
+            .and_then(ready_revision);
+        match d.delivery.resolve(delivery, rev, outcome, current) {
+            Receipt::Stale => return,
+            Receipt::Failed => {}
+            Receipt::Saved => self.finish_document_save(id, cx),
+            Receipt::Edited => self.schedule_change(id, cx),
+            Receipt::Submit(cause) => self.submit_document(id, cause, cx),
         }
         self.notify_ui(cx);
     }
     fn finish_document_save(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.panels.confirm == Some(id) {
-            self.panels.confirm = None;
-            if let Some(mount) = self.panels.closing.take() {
-                self.request_panel_close(mount, cx);
-            }
+        if let Some(request) = self
+            .panels
+            .confirm
+            .take_if(|request| request.document == id)
+            && let Some(mount) = request.panel
+        {
+            self.request_panel_close(mount, cx);
         }
     }
     pub(in crate::ui) fn invoke_panel_widget(
@@ -633,7 +698,7 @@ impl WindowShell {
         if !self.panel_visible(mount) {
             return;
         }
-        let active = self.text_inputs.active_form_key.as_ref();
+        let active = self.text_inputs.active_form_key();
         let editor = self
             .panels
             .docs
@@ -643,7 +708,7 @@ impl WindowShell {
                     && d.mount() == Some(mount)
                     && matches!(d.info.content, Content::Editor { .. })
             })
-            .max_by_key(|d| Some(&d.key) == active)
+            .max_by_key(|d| Some(d.key.as_str()) == active)
             .and_then(|d| {
                 let f = self.text_inputs.form_fields.get(&d.key)?;
                 d.selection = Some(f.selected_range.clone());
@@ -666,10 +731,25 @@ impl WindowShell {
             .iter()
             .find_map(|(&id, d)| d.dirty(self).then_some(id))
     }
+    pub(in crate::ui) fn has_document_confirmation(&self) -> bool {
+        self.panels.confirm.is_some()
+    }
+
+    fn ask_document_close(&mut self, document: Id, panel: Option<Id>) {
+        if let Some(d) = self.panels.docs.get(&document)
+            && let Some(field) = self.text_inputs.form_fields.get_mut(&d.key)
+        {
+            field.finish_composition();
+        }
+        self.panels.confirm = Some(Rc::new(CloseRequest { document, panel }));
+    }
+
     pub(in crate::ui) fn guard_documents(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.has_document_confirmation() {
+            return true;
+        }
         if let Some(id) = self.unsaved_document() {
-            self.panels.confirm = Some(id);
-            self.panels.closing = None;
+            self.ask_document_close(id, None);
             self.notify_ui(cx);
             true
         } else {
@@ -683,8 +763,7 @@ impl WindowShell {
             .iter()
             .find(|(_, d)| d.mount() == Some(id) && d.dirty(self))
         {
-            self.panels.confirm = Some(doc);
-            self.panels.closing = Some(id);
+            self.ask_document_close(doc, Some(id));
         } else if self
             .panels
             .mounts
@@ -698,54 +777,138 @@ impl WindowShell {
         }
         self.notify_ui(cx);
     }
-    fn resolve_close(&mut self, id: Id, discard: bool, cx: &mut Context<Self>) {
-        self.panels.confirm = None;
-        if discard {
-            if let Some(d) = self.panels.docs.get(&id) {
-                if d.info.local.is_some() {
-                    self.close_note(id, cx);
-                    self.panels.closing = None;
-                } else if d.orphan {
-                    self.remove_document(id);
-                } else {
-                    let key = d.key.clone();
-                    let read = matches!(d.info.content, Content::ReadOnly { .. });
-                    self.text_inputs.form_fields.insert(
-                        key,
-                        TextInputState::document(
-                            String::new(),
-                            read,
-                            iris_api::TEXT_DOCUMENT_BYTES,
-                        ),
-                    );
-                    self.panels.docs.get_mut(&id).unwrap().delivery = Default::default();
-                    if self.panels.closing.is_none() {
-                        let _ = self.plugins().window().retry_text(id);
-                    }
-                }
-            }
-            if let Some(mount) = self.panels.closing.take() {
-                self.request_panel_close(mount, cx);
-            }
-        } else {
-            self.panels.closing = None;
+    pub(in crate::ui) fn capture_document_prompt_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.has_document_confirmation() || self.has_trusted_modal() {
+            return false;
         }
-        if self.panels.confirm.is_none() {
-            self.panels.confirm = self
-                .panels
-                .docs
-                .iter()
-                .find(|(_, d)| d.orphan)
-                .map(|(&k, _)| k);
+        if !event.is_held
+            && event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.modified()
+        {
+            self.cancel_document_close(window, cx);
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    pub(in crate::ui) fn cancel_document_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.panels.confirm.as_ref() else {
+            return;
+        };
+        let Some(doc) = self
+            .panels
+            .docs
+            .get_mut(&request.document)
+            .filter(|d| !d.orphan)
+        else {
+            return;
+        };
+        if doc
+            .delivery
+            .queued
+            .is_some_and(|(_, cause)| cause == Cause::Save)
+        {
+            doc.delivery.queued = None;
+        }
+        let key = doc.key.clone();
+        self.panels.confirm = None;
+        self.offer_orphaned_draft();
+        if self.is_player_window(window) {
+            self.reconcile_input_focus(window, cx);
+        }
+        // The close button may have blurred the editor before the prompt
+        // captured focus. Resume only an editor mounted in this native window.
+        if !self.text_inputs.is_any_focused(window)
+            && self.text_inputs.active_form_key().is_none()
+            && let Some(panel) = self.visible_field_panel(&key)
+            && match self.detached_owner(panel) {
+                None => self.is_player_window(window),
+                Some(child) => self
+                    .detached_window(child, cx)
+                    .is_some_and(|h| h.window_id() == window.window_handle().window_id()),
+            }
+        {
+            self.text_inputs.focus_form(key, window, cx);
         }
         self.notify_ui(cx);
+    }
+
+    fn discard_document(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.panels.confirm.take() else {
+            return;
+        };
+        let id = request.document;
+        if let Some(d) = self.panels.docs.get_mut(&id) {
+            if d.info.local.is_some() {
+                self.close_note(id, cx);
+            } else if d.orphan {
+                self.remove_document(id);
+            } else {
+                let key = d.key.clone();
+                let read = matches!(d.info.content, Content::ReadOnly { .. });
+                if self.text_inputs.active_form_key() == Some(&key) {
+                    self.text_inputs.clear_active_form();
+                }
+                self.text_inputs.form_fields.insert(
+                    key,
+                    TextInputState::document(String::new(), read, iris_api::TEXT_DOCUMENT_BYTES),
+                );
+                d.delivery = Default::default();
+                if let Some(mount) = request.panel {
+                    self.request_panel_close(mount, cx);
+                } else {
+                    let _ = self.plugins().window().retry_text(id);
+                }
+            }
+        }
+        self.offer_orphaned_draft();
+        self.notify_ui(cx);
+    }
+
+    fn offer_orphaned_draft(&mut self) {
+        if self.panels.confirm.is_none()
+            && let Some((&id, _)) = self.panels.docs.iter().find(|(_, d)| d.orphan)
+        {
+            self.ask_document_close(id, None);
+        }
     }
 }
 
 pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Option<AnyElement> {
     let shell = model.read(cx);
-    let id = shell.panels.confirm?;
+    let request = shell.panels.confirm.as_ref()?;
+    let id = request.document;
     let d = shell.panels.docs.get(&id)?;
+    let prompt = DraftPrompt {
+        request: Rc::clone(request),
+        revision: d.revision(shell),
+        flight: d.delivery.flight,
+    };
+    let guarded = |action: fn(&mut WindowShell, Id, &mut Window, &mut Context<WindowShell>)| {
+        let prompt = prompt.clone();
+        model_listener(model, move |s, _: &gpui::ClickEvent, window, cx| {
+            if s.top_overlay_layer()
+                == Some(crate::ui::state::ActiveOverlayLayer::DocumentConfirmation)
+                && let Some(doc) = s.panels.docs.get(&id)
+                && prompt.current(
+                    s.panels.confirm.as_ref(),
+                    doc.revision(s),
+                    doc.delivery.flight,
+                )
+            {
+                action(s, id, window, cx);
+            }
+        })
+    };
     let t = ThemeTokens::of(cx);
     let title = if d.orphan {
         "文档已失效，请复制保留草稿"
@@ -780,34 +943,35 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
                     .child(
                         hstack(5.)
                             .flex_wrap()
-                            .child(chip_button("draft-copy", "复制", false, t).on_click(
-                                model_listener(model, move |s, _, _, cx| {
-                                    if let Some(f) = s.text_inputs.form_fields.get(&key) {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            f.text().into(),
-                                        ));
-                                    }
-                                }),
-                            ))
-                            .child(chip_button("draft-discard", "放弃", false, t).on_click(
-                                model_listener(model, move |s, _, _, cx| {
-                                    s.resolve_close(id, true, cx)
-                                }),
-                            ))
+                            .child(
+                                chip_button("draft-copy", "复制", false, t).on_click(guarded(
+                                    |s, id, _, cx| {
+                                        if let Some(f) =
+                                            s.text_inputs.form_fields.get(&s.panels.docs[&id].key)
+                                        {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                f.text().into(),
+                                            ));
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                chip_button("draft-discard", "放弃", false, t)
+                                    .on_click(guarded(|s, _, _, cx| s.discard_document(cx))),
+                            )
                             .when(!d.orphan, |row| {
                                 row.child(
                                     chip_button("draft-cancel", "继续编辑", false, t).on_click(
-                                        model_listener(model, move |s, _, _, cx| {
-                                            s.resolve_close(id, false, cx)
+                                        guarded(|s, _, window, cx| {
+                                            s.cancel_document_close(window, cx)
                                         }),
                                     ),
                                 )
                                 .child(
-                                    chip_button("draft-submit", "保存", true, t).on_click(
-                                        model_listener(model, move |s, _, _, cx| {
-                                            s.submit_document(id, Cause::Save, cx)
-                                        }),
-                                    ),
+                                    chip_button("draft-submit", "保存", true, t).on_click(guarded(
+                                        |s, id, _, cx| s.submit_document(id, Cause::Save, cx),
+                                    )),
                                 )
                             }),
                     )
@@ -946,8 +1110,7 @@ pub(super) fn document_actions(
                         if !doc.show_editor(width)
                             && shell
                                 .text_inputs
-                                .active_form_key
-                                .as_deref()
+                                .active_form_key()
                                 .is_some_and(|key| doc.owns_editor_field(key))
                         {
                             shell.text_inputs.clear_active_form();
@@ -1093,7 +1256,7 @@ pub(in crate::ui) fn text_area(
         .and_then(|f| f.area.as_ref())
         .is_some_and(|a| a.overflow);
     let fill = matches!(height, iris_api::TextAreaHeight::Fill);
-    let slash = (shell.text_inputs.active_form_key.as_ref() == Some(&key))
+    let slash = (shell.text_inputs.active_form_key() == Some(&key))
         .then(|| shell.text_inputs.form_fields.get(&key)?.slash_menu())
         .flatten();
     let mut spec = TextFieldSpec::form(
@@ -1304,18 +1467,103 @@ mod tests {
         assert!(area.crop.is_none());
     }
     #[test]
+    fn document_close_confirmation_expires_on_edit_save_or_cancel() {
+        let open = || {
+            Rc::new(CloseRequest {
+                document: Id(3),
+                panel: Some(Id(4)),
+            })
+        };
+        let request = open();
+        let prompt = DraftPrompt {
+            request: Rc::clone(&request),
+            revision: 2,
+            flight: None,
+        };
+        assert!(prompt.current(Some(&request), 2, None));
+        assert!(!prompt.current(Some(&request), 3, None));
+        assert!(!prompt.current(Some(&request), 2, Some((Id(7), 2))));
+        assert!(!prompt.current(None, 2, None));
+        assert!(!prompt.current(Some(&open()), 2, None));
+    }
+
+    #[test]
     fn stale_receipts_cannot_acknowledge_new_edits() {
         let mut d = Delivery {
             accepted: 1,
             flight: Some((Id(5), 2)),
             ..Default::default()
         };
-        assert!(!d.resolve(Id(4), 2, Some(TextSubmitOutcome::Accepted)));
-        assert!(!d.resolve(Id(5), 3, Some(TextSubmitOutcome::Accepted)));
+        let ok = Some(TextSubmitOutcome::Accepted);
+        assert_eq!(d.resolve(Id(4), 2, ok, Some(2)), Receipt::Stale);
+        assert_eq!(d.resolve(Id(5), 3, ok, Some(2)), Receipt::Stale);
         assert_eq!(d.accepted, 1);
-        assert!(d.resolve(Id(5), 2, None));
+        assert_eq!(d.resolve(Id(5), 2, None, Some(2)), Receipt::Failed);
         assert_eq!(d.accepted, 1);
-        assert!(!d.resolve(Id(5), 2, Some(TextSubmitOutcome::Accepted)));
+        assert_eq!(d.resolve(Id(5), 2, ok, Some(2)), Receipt::Stale);
+    }
+
+    #[test]
+    fn document_save_receipt_keeps_later_draft_and_retries_only_requested_revision() {
+        let ok = Some(TextSubmitOutcome::Accepted);
+        let mut field = TextInputState::document(String::new(), false, 100);
+        field.replace_utf16(None, "甲");
+        let mut d = Delivery {
+            flight: Some((Id(10), 1)),
+            ..Default::default()
+        };
+        assert_eq!(ready_revision(&field), Some(1));
+        assert!(d.defer(1, Cause::Submit));
+        field.replace_utf16(None, "乙");
+        assert_eq!(
+            d.resolve(Id(10), 1, ok, ready_revision(&field)),
+            Receipt::Edited
+        );
+        assert_eq!(d.accepted, 1);
+        assert_eq!(field.text(), "甲乙");
+        assert_eq!(ready_revision(&field), Some(2));
+
+        d.flight = Some((Id(11), 2));
+        let rejected = Some(TextSubmitOutcome::Rejected);
+        assert_eq!(
+            d.resolve(Id(11), 2, rejected, ready_revision(&field)),
+            Receipt::Failed
+        );
+        assert_eq!(d.accepted, 1);
+        assert!(d.error.is_some());
+        d.flight = Some((Id(12), 2));
+        assert_eq!(
+            d.resolve(Id(11), 2, ok, ready_revision(&field)),
+            Receipt::Stale
+        );
+        assert_eq!(
+            d.resolve(Id(12), 2, ok, ready_revision(&field)),
+            Receipt::Saved
+        );
+        assert_eq!(d.accepted, 2);
+        assert!(d.error.is_none());
+        assert_eq!(field.text(), "甲乙");
+    }
+
+    #[test]
+    fn document_queued_save_preserves_the_cause_and_does_not_follow_newer_typing() {
+        for (current, expected) in [
+            (Some(2), Receipt::Submit(Cause::Save)),
+            (Some(3), Receipt::Edited),
+            (None, Receipt::Edited), // Composition is still in progress.
+        ] {
+            let mut d = Delivery {
+                flight: Some((Id(7), 1)),
+                ..Default::default()
+            };
+            assert!(d.defer(2, Cause::Save));
+            assert_eq!(
+                d.resolve(Id(7), 1, Some(TextSubmitOutcome::Accepted), current),
+                expected
+            );
+            assert!(d.queued.is_none());
+            assert_eq!(d.accepted, 1);
+        }
     }
     #[test]
     fn document_edits_are_atomic_and_grapheme_aligned() {

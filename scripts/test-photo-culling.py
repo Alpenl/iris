@@ -145,6 +145,10 @@ def exercise(s, photos, db, seed):
     expect(auto=True)
     key(s, "4")
     opened.append(at(s, b))
+    # The first save has already moved the selection to B. A repeat of
+    # the same physical press must not rate B or empty the unrated filter.
+    check(reply(s, "key-repeat 4") == "true", "could not deliver a held rating key")
+    check(reply(s, "key-up 4") == "ok", "could not release the rating key")
     saved(4, "green", record_rating=True)
     expect(matches=1, undo=True)
 

@@ -19,7 +19,7 @@ impl WindowShell {
                     || self.media_load_pending()
                     || self.has_blocking_overlay()
                     || self.text_inputs.is_any_focused(window)
-                    || self.text_inputs.active_form_key.is_some()
+                    || self.text_inputs.active_form_key().is_some()
                 {
                     return r#"{"open":false,"ready":false,"error":"requires_idle_window"}"#.into();
                 }

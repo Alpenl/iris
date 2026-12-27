@@ -134,21 +134,23 @@ impl WindowSession {
 
     /// Returns whether a live plugin stream is currently admitted (optionally matching `plugin_id`).
     pub fn has_active_stream_for(&self, plugin_id: Option<&str>) -> bool {
-        let Some(active) = self.live_active_stream() else {
-            return false;
-        };
-        match plugin_id {
-            None => true,
-            Some(target) => {
-                active.plugin_id == target
-                    || self
-                        .list()
-                        .iter()
-                        .find(|p| p.id == target)
-                        .and_then(|p| p.binding.as_ref())
-                        .is_some_and(|b| b.installed.installation_id == active.owner)
-            }
-        }
+        self.active_stream_id(plugin_id).is_some()
+    }
+
+    /// The admitted playback session survives pauses and seeks. Reopening the
+    /// same media creates a new session, even for the same installation.
+    pub fn active_stream_id(&self, plugin_id: Option<&str>) -> Option<Id> {
+        let active = self.live_active_stream()?;
+        let matches = plugin_id.is_none_or(|target| {
+            active.plugin_id == target
+                || self
+                    .list()
+                    .iter()
+                    .find(|p| p.id == target)
+                    .and_then(|p| p.binding.as_ref())
+                    .is_some_and(|b| b.installed.installation_id == active.owner)
+        });
+        matches.then_some(active.session.id)
     }
 
     /// Sends `HostEvent::StreamStatus` for the currently admitted stream, if live at this generation.

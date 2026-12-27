@@ -298,8 +298,8 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = {
         (
             Playback,
             Some(Sv::Playback(PlaybackView::Video)),
-            "长按 → 临时倍速与长按倍速倍率（2× / 2.5× / 3×）",
-            "Hold Right Arrow for Temporary Speed & Boost Rate (2× / 2.5× / 3×)",
+            "长按快进键临时倍速与长按倍速倍率（2× / 2.5× / 3×）",
+            "Hold Seek Forward for Temporary Speed & Boost Rate (2× / 2.5× / 3×)",
             "长按 方向键 右键 倍速 临时倍速 加速 2x 2.5x 3x hold right arrow temporary speed boost rate"
         ),
         (

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use gpui::{Context, RenderImage, Window};
 use iris_app::{
-    GuardedPresetSwitchOutcome, MIN_WINDOW_SIZE, PresetSwitchOutcome, WorkbenchDomainChanges,
-    WorkbenchEnterOutcome, WorkbenchExitReason, WorkbenchSyncSnapshot,
+    GuardedPresetSwitchOutcome, MIN_WINDOW_SIZE, PresetSwitchOutcome, PresetSwitchRequest,
+    WorkbenchDomainChanges, WorkbenchEnterOutcome, WorkbenchExitReason, WorkbenchSyncSnapshot,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
@@ -422,17 +422,11 @@ impl WindowShell {
         self.reconcile_shortcut_edits(changes.keymap_changed, cx);
         // Settings and detached panels edit the owning player's native shell.
         let mut window = window.filter(|w| self.is_player_window(w));
-        if changes.keymap_changed {
-            rebind_keys(cx, self.keymap());
-        }
+        self.sync_shortcut_bindings(&changes, cx);
         self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
         if changes.locale_changed {
             let loc = self.app.active_ui_locale();
             cx.set_global(ActiveLocale(loc));
-        }
-        if changes.keymap_changed || changes.locale_changed {
-            cx.set_menus(app_menus(self.ui_locale()));
-            platform::mark_app_menus_dirty();
         }
         if changes.always_on_top_changed.is_some() {
             self.on_player_window(window.as_deref_mut(), cx, |this, w, cx| {
@@ -500,6 +494,7 @@ impl WindowShell {
         let was_private = self.settings().privacy_mode;
         let changes = self.app.apply_workbench_sync_snapshot(snap);
         self.apply_privacy_transition(was_private, cx);
+        self.sync_shortcut_bindings(&changes, cx);
         self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
         self.reconcile_shortcut_edits(changes.keymap_changed, cx);
         if !self.app.workbench().has_deferred_save() {
@@ -908,7 +903,7 @@ impl WindowShell {
 
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         if mode != SidebarMode::Browse {
-            self.cancel_inline_plugin_form(None, cx);
+            self.cancel_player_inline_form(None, cx);
             self.clear_plugin_slider_drag();
         }
         self.cancel_edge_hover_dwell();
@@ -993,6 +988,12 @@ impl WindowShell {
         cx: &mut Context<Self>,
         toast: Option<String>,
     ) {
+        // Completing a deferred source browse also returns a switch outcome.
+        // It does not supersede a user's unrelated, still pending switch.
+        if !self.app.has_pending_preset_switch() {
+            self.trusted_modals
+                .remove_kind(super::workbench_view::TrustedModalKind::PresetStreamGuard);
+        }
         self.overlays.close_menus();
         if self.app.active_custom_workbench().is_none()
             && (self.workbench_assets.is_some()
@@ -1011,6 +1012,16 @@ impl WindowShell {
         }
         self.apply_plugin_outcome(outcome.plugin_outcome, window.as_deref_mut(), cx);
         self.apply_workbench_changes(outcome.workbench, window.as_deref_mut(), cx);
+        if let Some(stops) = outcome.peer_stops {
+            let source = self.window_id;
+            cx.defer(move |cx| {
+                WindowManager::broadcast_plugin_lifecycle(
+                    source,
+                    PluginLifecycleBroadcast::PresetDisabled(stops),
+                    cx,
+                );
+            });
+        }
         if !self.sidebar_is_visible() {
             self.catalog_ui.sidebar_kb_active = false;
         } else if self.catalog_ui.sidebar_kb_active {
@@ -1029,34 +1040,60 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    fn activate_preset_inner(
+    pub(in crate::ui) fn request_preset_change(
         &mut self,
-        id: &str,
-        confirmed: bool,
-        is_reapply: bool,
-        window: Option<&mut Window>,
+        request: PresetSwitchRequest,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let win_size = self.current_window_size_for_preset(window.as_deref());
-        let peer_streams = WindowManager::peer_active_stream_plugins(self.window_id, cx);
-        match self.app.try_switch_preset_guarded(
-            id,
-            win_size,
-            &peer_streams,
-            confirmed,
-            Instant::now(),
-        ) {
-            GuardedPresetSwitchOutcome::NotFound => {}
-            GuardedPresetSwitchOutcome::NeedsConfirmation {
-                preset_id,
-                affected_plugins,
-            } => {
+        self.trusted_modals
+            .remove_kind(super::workbench_view::TrustedModalKind::PresetStreamGuard);
+        let size = self.current_window_size_for_preset(window.as_deref());
+        let peers = WindowManager::peer_preset_streams(self.window_id, cx);
+        let result = self
+            .app
+            .try_switch_preset_guarded(&request, size, &peers, Instant::now());
+        if matches!(request, PresetSwitchRequest::Save { .. })
+            && let Some(w) = window.as_deref_mut()
+        {
+            if result.is_err() {
+                self.overlays.dialog_error = Some(self.preset_save_error_message().into());
+                self.notify_ui(cx);
+                return;
+            }
+            self.close_builtin_dialog(w, cx);
+        }
+        self.finish_preset_request(&request, result, window, cx);
+    }
+
+    fn finish_preset_request(
+        &mut self,
+        request: &PresetSwitchRequest,
+        result: Result<GuardedPresetSwitchOutcome, String>,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        use GuardedPresetSwitchOutcome as Outcome;
+        let loc = self.ui_locale();
+        match result {
+            Ok(Outcome::Unavailable) | Err(_) => {
+                if let Some(window) = window {
+                    self.reconcile_input_focus(window, cx);
+                }
+                let message = if result.is_err() {
+                    self.preset_save_error_message()
+                } else {
+                    p_str::switch_invalidated(loc)
+                };
+                self.show_error_toast(message, cx);
+                self.notify_ui(cx);
+            }
+            Ok(Outcome::NeedsConfirmation(prompt)) => {
                 self.overlays.close_menus();
                 self.trusted_modals
-                    .push(super::workbench_view::TrustedModal::PresetStreamGuard {
-                        preset_id,
-                        affected_plugins,
-                    });
+                    .push(super::workbench_view::TrustedModal::PresetStreamGuard(
+                        prompt,
+                    ));
                 let from_companion = window.as_deref().is_some_and(|w| !self.is_player_window(w));
                 let settings_handle = self.settings_window;
                 self.on_player_window(window, cx, move |this, player_win, cx| {
@@ -1070,21 +1107,23 @@ impl WindowShell {
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
-            GuardedPresetSwitchOutcome::Switched(outcome) => {
-                self.trusted_modals
-                    .remove_kind(super::workbench_view::TrustedModalKind::PresetStreamGuard);
-                let loc = self.ui_locale();
-                let name = self
-                    .app
-                    .find_preset(&outcome.active_preset_id)
-                    .map(|p| p_str::preset_display_name(loc, &p))
-                    .unwrap_or_else(|| outcome.active_preset_name.clone());
-                let toast = if is_reapply {
-                    p_str::reapplied_toast(loc, &name)
-                } else {
-                    p_str::switched_toast(loc, &name)
+            Ok(Outcome::Switched(outcome)) => {
+                let name = &outcome.active_preset_name;
+                let toast = match request {
+                    PresetSwitchRequest::Reapply => p_str::reapplied_toast(loc, name),
+                    PresetSwitchRequest::Save { .. } => p_str::saved_toast(loc, name),
+                    PresetSwitchRequest::Duplicate { .. } => p_str::duplicated_toast(loc, name),
+                    _ => p_str::switched_toast(loc, name),
                 };
                 self.apply_preset_switch_outcome(*outcome, window, cx, Some(toast));
+            }
+            Ok(Outcome::Deleted(outcome)) => {
+                self.apply_workbench_changes(outcome.workbench, window.as_deref_mut(), cx);
+                if let Some(fallback) = outcome.fallback_switch {
+                    self.apply_preset_switch_outcome(fallback, window, cx, None);
+                }
+                self.show_toast(p_str::deleted_toast(loc, &outcome.deleted_name), cx);
+                self.notify_ui(cx);
             }
         }
     }
@@ -1095,29 +1134,32 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.activate_preset_inner(id, false, false, window, cx);
+        self.request_preset_change(PresetSwitchRequest::Activate(id.to_owned()), window, cx);
     }
 
-    /// Confirms a pending global preset switch after warning about actively streaming plugins
-    /// in this or sibling windows.
     pub(in crate::ui) fn confirm_preset_stream_guard(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((preset_id, _)) = self.trusted_modals.take_preset_stream_guard() else {
+        let Some(prompt) = self.trusted_modals.take_preset_stream_guard() else {
             return;
         };
-        self.activate_preset_inner(&preset_id, true, false, Some(window), cx);
+        let size = self.current_window_size_for_preset(Some(window));
+        let peers = WindowManager::peer_preset_streams(self.window_id, cx);
+        let result = self
+            .app
+            .confirm_preset_switch(&prompt, size, &peers, Instant::now());
+        self.finish_preset_request(&prompt.request, result, Some(window), cx);
     }
 
-    /// Cancels a pending global preset stream guard without disturbing active streams.
     pub(in crate::ui) fn cancel_preset_stream_guard(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.trusted_modals.take_preset_stream_guard().is_some() {
+        if let Some(prompt) = self.trusted_modals.take_preset_stream_guard() {
+            self.app.cancel_preset_switch(&prompt);
             self.reconcile_input_focus(window, cx);
             self.notify_ui(cx);
         }
@@ -1133,8 +1175,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let active_id = self.settings().active_preset.clone();
-        self.activate_preset_inner(&active_id, false, true, window, cx);
+        self.request_preset_change(PresetSwitchRequest::Reapply, window, cx);
     }
 
     pub(in crate::ui) fn preset_save_error_message(&self) -> &'static str {
@@ -1190,52 +1231,47 @@ impl WindowShell {
             return;
         };
         let src_name = p_str::preset_display_name(loc, &source);
-        let new_name = p_str::duplicate_copy_name(loc, &src_name);
-        let win_size = self.current_window_size_for_preset(window.as_deref());
-        match self
-            .app
-            .duplicate_preset_as_custom(source_id, &new_name, win_size, Instant::now())
-        {
-            Ok(saved) => {
-                self.apply_preset_switch_outcome(
-                    saved.switched,
-                    window,
-                    cx,
-                    Some(p_str::duplicated_toast(loc, &saved.saved_name)),
-                );
-            }
-            Err(_) => {
-                self.show_error_toast(self.preset_save_error_message(), cx);
-            }
-        }
+        self.request_preset_change(
+            PresetSwitchRequest::Duplicate {
+                source_id: source_id.to_owned(),
+                name: p_str::duplicate_copy_name(loc, &src_name),
+            },
+            window,
+            cx,
+        );
     }
 
     pub(in crate::ui) fn delete_custom_preset(
         &mut self,
         id: &str,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let loc = self.ui_locale();
-        let deleted_name = self
-            .app
-            .find_preset(id)
-            .map(|p| p_str::preset_display_name(loc, &p))
-            .unwrap_or_else(|| id.to_owned());
-        let win_size = self.current_window_size_for_preset(window.as_deref());
-        match self.app.delete_custom_preset(id, win_size, Instant::now()) {
-            Ok(Some(outcome)) => {
-                self.apply_workbench_changes(outcome.workbench, window.as_deref_mut(), cx);
-                if let Some(fallback) = outcome.fallback_switch {
-                    self.apply_preset_switch_outcome(fallback, window, cx, None);
-                }
-                self.show_toast(p_str::deleted_toast(loc, &deleted_name), cx);
-                self.notify_ui(cx);
+        self.request_preset_change(PresetSwitchRequest::Delete(id.to_owned()), window, cx);
+    }
+
+    fn sync_shortcut_bindings(&self, changes: &WorkbenchDomainChanges, cx: &mut Context<Self>) {
+        if changes.keymap_changed || changes.locale_changed {
+            if WindowManager::is_keymap_owner(self.window_id, cx) {
+                self.install_window_bindings(cx);
             }
-            Ok(None) => {}
-            Err(_) => {
-                self.show_error_toast(self.preset_save_error_message(), cx);
-            }
+        } else if changes.layout_changed || changes.theme_changed {
+            self.refresh_dynamic_bindings(cx);
+        }
+    }
+
+    fn install_window_bindings(&self, cx: &mut Context<Self>) {
+        rebind_keys(cx, &self.live_keymap());
+        cx.set_menus(app_menus(self.ui_locale()));
+        platform::mark_app_menus_dirty();
+    }
+
+    pub(super) fn refresh_dynamic_bindings(&self, cx: &mut Context<Self>) {
+        let map = self.keymap();
+        if WindowManager::is_keymap_owner(self.window_id, cx)
+            && (!map.plugin_bindings().is_empty() || !map.preset_bindings().is_empty())
+        {
+            self.install_window_bindings(cx);
         }
     }
 
@@ -1245,6 +1281,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.reconcile_shortcut_edits(false, cx);
+        self.refresh_dynamic_bindings(cx);
         let win_size = self.current_window_size_for_preset(window.as_deref());
         let Some(outcome) = self.app.reconcile_plugin_presets(win_size, Instant::now()) else {
             return;

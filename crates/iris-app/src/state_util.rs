@@ -272,8 +272,7 @@ impl ShufflePlan {
     }
 }
 
-/// Bounded Back/Forward navigation history stack shared by workbench page navigation
-/// and catalog visit navigation.
+/// Bounded Back/Forward history for one workbench page container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NavigationHistory<T> {
     current: Option<T>,
@@ -314,6 +313,10 @@ impl<T> NavigationHistory<T> {
 
     pub(crate) fn current(&self) -> Option<&T> {
         self.current.as_ref()
+    }
+
+    pub(crate) fn current_mut(&mut self) -> Option<&mut T> {
+        self.current.as_mut()
     }
 
     pub(crate) fn back_stack(&self) -> &[T] {

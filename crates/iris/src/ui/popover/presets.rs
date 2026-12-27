@@ -400,7 +400,9 @@ pub(super) fn render_presets_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let cycle_hint = m.key_hint("cycle_preset");
+    let cycle_hint = m
+        .key_hint("cycle_preset")
+        .map(|key| format!("{} {key}", loc.pick("轮换", "Cycle")).into());
     let parts = presets_model.into_render_parts(m.overlays.popover_index);
 
     let scroll_children: Vec<AnyElement> = parts

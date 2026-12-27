@@ -66,7 +66,6 @@ l10n! {
         name_placeholder => ("例如：夜间追番、外语精听、双屏审片", "e.g. Night Cinema, Language Study");
         desc_label => ("简短说明（可选）", "Description (optional)");
         desc_placeholder => ("记录此预设的适用场景", "Notes about when to use this preset");
-        default_new_preset_name => ("自定义预设", "Custom Preset");
         scope_heading => ("要保存到此预设的内容", "Include in This Preset");
         scope_layout_label => ("界面与布局（主题、窗口与控制栏、缩放、侧栏、窗口置顶、OSD）", "Appearance & Layout (theme, window & controls, UI scale, sidebar, pin, OSD)");
     }
@@ -259,8 +258,20 @@ l10n_fmt! {
     duplicated_toast(name: &str) => ("已复制为自定义预设：{name}", "Duplicated as custom preset: {name}"),
     deleted_toast(name: &str) => ("已删除预设：{name}", "Deleted preset: {name}"),
     stream_guard_desc(preset_name: &str, affected_count: usize) => (
-        "切换到「{preset_name}」会停用正在为其他窗口供流的 {affected_count} 个插件。继续切换将立即中断这些窗口的远程播放。",
-        "Switching to \"{preset_name}\" will disable {affected_count} plugin(s) currently streaming media in other windows. Continuing will interrupt those streams."
+        "切换到「{preset_name}」会停用下列插件，中断 {affected_count} 路播放。",
+        "Switching to “{preset_name}” will disable the listed plugins and interrupt {affected_count} active stream(s)."
+    ),
+    stream_guard_save(preset_name: &str, affected_count: usize) => (
+        "保存并切换到「{preset_name}」会停用下列插件，中断 {affected_count} 路播放。",
+        "Saving and switching to “{preset_name}” will disable the listed plugins and interrupt {affected_count} active stream(s)."
+    ),
+    stream_guard_duplicate(preset_name: &str, affected_count: usize) => (
+        "创建并切换到副本「{preset_name}」会停用下列插件，中断 {affected_count} 路播放。",
+        "Creating and switching to the copy “{preset_name}” will disable the listed plugins and interrupt {affected_count} active stream(s)."
+    ),
+    stream_guard_delete(preset_name: &str, affected_count: usize) => (
+        "删除「{preset_name}」并恢复默认工作区会停用下列插件，中断 {affected_count} 路播放。",
+        "Deleting “{preset_name}” and returning to the default workspace will disable the listed plugins and interrupt {affected_count} active stream(s)."
     ),
 }
 
@@ -269,8 +280,9 @@ l10n! {
         fallback_default_toast => ("当前插件预设已不可用，已回退到默认工作区", "Active plugin preset is no longer available; restored Default workspace");
 
         // ── Preset active-stream conflict guard ───────────────────────────────────────
-        stream_guard_title => ("Iris · 切换预设将中断其他窗口的播放流", "Iris · Switching Preset Will Interrupt Active Streams");
-        stream_guard_plugins_heading => ("受影响的供流插件", "Affected Streaming Plugins");
+        switch_invalidated => ("预设已变更或不可用，请重新选择", "The preset changed or is unavailable. Select it again.");
+        stream_guard_title => ("Iris · 切换预设将中断播放", "Iris · Switching Presets Will Interrupt Playback");
+        stream_guard_plugins_heading => ("受影响的窗口与插件", "Affected Windows and Plugins");
         stream_guard_confirm_btn => ("仍然切换预设", "Switch Anyway");
         stream_guard_cancel_btn => ("取消切换", "Cancel");
     }
@@ -395,8 +407,8 @@ mod tests {
                 desc_placeholder(UiLocale::En),
             ),
             (
-                default_new_preset_name(UiLocale::ZhHans),
-                default_new_preset_name(UiLocale::En),
+                switch_invalidated(UiLocale::ZhHans),
+                switch_invalidated(UiLocale::En),
             ),
             (scope_heading(UiLocale::ZhHans), scope_heading(UiLocale::En)),
             (
@@ -584,6 +596,9 @@ mod tests {
             duplicated_toast(UiLocale::En, "Night"),
             deleted_toast(UiLocale::En, "Night"),
             stream_guard_desc(UiLocale::En, "Cinema", 2),
+            stream_guard_save(UiLocale::En, "Cinema", 2),
+            stream_guard_duplicate(UiLocale::En, "Cinema", 2),
+            stream_guard_delete(UiLocale::En, "Cinema", 2),
         ];
         for s in en_dynamic {
             assert!(!s.is_empty() && !has_cjk(&s), "unexpected CJK in EN: {s}");

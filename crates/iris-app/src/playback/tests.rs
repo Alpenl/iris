@@ -652,7 +652,7 @@ fn speed_ab_loop_seek_sub_delay_and_transform_actions_cover_success_and_failure_
 fn visual_actions_recheck_the_source_before_sending_or_announcing_any_command() {
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
     // A valid selection in an open palette can outlive the source it was built for.
-    assert!(ctrl.view().can_rotate_or_flip());
+    assert!(ctrl.can_rotate_or_flip());
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
     for (kind, failed) in [
         (None, false),
@@ -661,7 +661,7 @@ fn visual_actions_recheck_the_source_before_sending_or_announcing_any_command() 
     ] {
         ctrl.session_mut().kind = kind;
         ctrl.session_mut().failed = failed;
-        assert!(!ctrl.view().can_rotate_or_flip());
+        assert!(!ctrl.can_rotate_or_flip());
         for outcome in [
             ctrl.rotate_media(90, "Rotate"),
             ctrl.rotate_media(-90, "Rotate"),
@@ -820,7 +820,7 @@ fn photo_and_video_transforms_follow_display_axes_and_only_announce_success() {
             ..Default::default()
         };
         let mut ctrl = PlaybackOrchestrator::new(session, Instant::now());
-        assert!(ctrl.view().can_rotate_or_flip());
+        assert!(ctrl.can_rotate_or_flip());
         let rotation = ctrl.rotate_media(-90, "逆时针旋转 90°");
         assert_eq!(rotation.osd.as_deref(), Some("逆时针旋转 90°"));
         assert!(rotation.reset_image_view);

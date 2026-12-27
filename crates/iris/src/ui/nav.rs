@@ -209,6 +209,7 @@ pub(in crate::ui) fn resolve_root_nav_layer(s: RootNavSnapshot) -> RootNavLayer 
         return RootNavLayer::Blocked;
     }
     match top {
+        Some(ActiveOverlayLayer::DocumentConfirmation) => RootNavLayer::Blocked,
         Some(ActiveOverlayLayer::FloatingPluginModal) => RootNavLayer::PluginModal,
         Some(ActiveOverlayLayer::BuiltinDialog) => RootNavLayer::BuiltinDialog,
         Some(ActiveOverlayLayer::Palette) => RootNavLayer::Palette,
@@ -459,11 +460,12 @@ impl WindowShell {
         &mut self,
         kind: &TextFieldKind,
         delta: isize,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> bool {
         match kind {
             TextFieldKind::Palette => {
-                self.move_palette_selection(delta, cx);
+                self.move_palette_selection(delta, window, cx);
                 true
             }
             TextFieldKind::Search => {
@@ -625,8 +627,9 @@ impl WindowShell {
     ) {
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
-        self.cancel_inline_plugin_form(Some(window), cx);
+        self.cancel_player_inline_form(Some(window), cx);
         if reset_browse_home_if_same
+            && !self.browse_panel_detached()
             && target_mode == SidebarMode::Browse
             && self.catalog().sidebar_mode() == target_mode
         {
@@ -864,6 +867,16 @@ mod tests {
         ListCursor, MenuKeyAction, OverlayStackSnapshot, RootNavLayer, RootNavSnapshot,
         is_settings_tab_shortcut_modifier, resolve_root_nav_layer,
     };
+
+    #[test]
+    fn document_close_prompt_blocks_shortcuts_without_preempting_host_consent() {
+        let mut snapshot = RootNavSnapshot::default();
+        snapshot.overlays.has_document_confirmation = true;
+        snapshot.overlays.has_floating_plugin_modal = true;
+        assert_eq!(resolve_root_nav_layer(snapshot), RootNavLayer::Blocked);
+        snapshot.overlays.has_host_consent = true;
+        assert_eq!(resolve_root_nav_layer(snapshot), RootNavLayer::HostConsent);
+    }
 
     #[test]
     fn app_menu_and_trusted_modals_match_overlay_stack_z_order() {

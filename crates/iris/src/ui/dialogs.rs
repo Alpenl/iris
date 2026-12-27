@@ -122,7 +122,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_inline_plugin_form(Some(window), cx);
+        self.cancel_player_inline_form(Some(window), cx);
         self.begin_overlay_focus(window, cx);
         let initial_field = match &dialog {
             BuiltinDialog::OpenUrl => {
@@ -190,8 +190,7 @@ impl WindowShell {
         // begin_overlay_focus already parked this window's field. A confirmation
         // without a text input must leave the other window's field alone.
         if let Some(key) = initial_field {
-            self.text_inputs.active_form_key = Some(key.into());
-            self.text_inputs.focus_active_form(window, cx);
+            self.text_inputs.focus_form(key.into(), window, cx);
         }
         self.notify_ui(cx);
     }
@@ -212,7 +211,7 @@ impl WindowShell {
         }
     }
 
-    fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(BuiltinDialog::PortableConfigImport {
             mode: PortableImportPromptMode::Startup,
             candidate,
@@ -257,7 +256,7 @@ impl WindowShell {
             ]
         } else if settings {
             if !self.is_form_key_visible(settings_keys::UI_FONT)
-                || self.text_inputs.active_form_key.as_deref() == Some(settings_keys::GLOBAL_SEARCH)
+                || self.text_inputs.active_form_key() == Some(settings_keys::GLOBAL_SEARCH)
             {
                 return;
             }
@@ -281,7 +280,7 @@ impl WindowShell {
         {
             modal_targets(self)
         } else if self.text_inputs.form_focused_here(window)
-            && let Some(key) = self.text_inputs.active_form_key.as_ref()
+            && let Some(key) = self.text_inputs.active_form_key()
         {
             self.panel_tab_targets(key)
         } else {
@@ -292,8 +291,7 @@ impl WindowShell {
         }
         let cur = self
             .text_inputs
-            .active_form_key
-            .as_ref()
+            .active_form_key()
             .and_then(|k| targets.iter().position(|(x, _)| x == k));
         let next = match cur {
             Some(ix) => {
@@ -315,8 +313,7 @@ impl WindowShell {
             }
         };
         let (key, scroll_ix) = &targets[next];
-        self.text_inputs.active_form_key = Some(key.clone());
-        self.text_inputs.focus_active_form(window, cx);
+        self.text_inputs.focus_form(key.clone(), window, cx);
         if let Some(ix) = *scroll_ix {
             self.text_inputs.modal_scroll.scroll_to_item(ix);
         }
@@ -511,30 +508,15 @@ impl WindowShell {
                     self.notify_ui(cx);
                     return;
                 }
-                let win_size = self.current_window_size_for_preset(Some(w));
-                let default_name = p_str::default_new_preset_name(loc);
-                match self.app.save_current_as_preset(
-                    name,
-                    desc,
-                    scope,
-                    default_name,
-                    win_size,
-                    Instant::now(),
-                ) {
-                    Ok(saved) => {
-                        self.close_builtin_dialog(w, cx);
-                        self.apply_preset_switch_outcome(
-                            saved.switched,
-                            Some(w),
-                            cx,
-                            Some(p_str::saved_toast(loc, &saved.saved_name)),
-                        );
-                    }
-                    Err(_) => {
-                        self.overlays.dialog_error = Some(self.preset_save_error_message().into());
-                        self.notify_ui(cx);
-                    }
-                }
+                self.request_preset_change(
+                    iris_app::PresetSwitchRequest::Save {
+                        name,
+                        description: desc,
+                        scope,
+                    },
+                    Some(w),
+                    cx,
+                );
             }
             BuiltinDialog::PortableConfigImport { candidate, mode } => {
                 let was_privacy = self.settings().privacy_mode;
@@ -707,8 +689,7 @@ impl DialogCx<'_> {
                             move |this, _, w, cx| {
                                 this.set_form_value(field_key, spec.clone());
                                 this.overlays.dialog_error = None;
-                                this.text_inputs.active_form_key = Some(field_key.into());
-                                this.text_inputs.focus_active_form(w, cx);
+                                this.text_inputs.focus_form(field_key.into(), w, cx);
                                 this.notify_ui(cx);
                             },
                         ))
@@ -800,8 +781,8 @@ impl DialogCx<'_> {
                             color: opt,
                         });
                         this.overlays.dialog_error = None;
-                        this.text_inputs.active_form_key = Some(dialog_keys::MARKER_LABEL.into());
-                        this.text_inputs.focus_active_form(w, cx);
+                        this.text_inputs
+                            .focus_form(dialog_keys::MARKER_LABEL.into(), w, cx);
                         this.notify_ui(cx);
                     }),
                 )

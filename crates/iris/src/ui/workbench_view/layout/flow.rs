@@ -19,6 +19,7 @@ use super::super::{
 };
 use super::{LayoutNodeCtx, host_button, render_empty_workbench_fallback, render_view_node};
 use crate::assets::Icon;
+use iris_app::WorkbenchNavigation as Nav;
 
 /// Responsive `Flow` breakpoint: switches to `Column` strictly when `allocated_width < compact_below`
 /// (`560.0` stays `Row`, `559.0` switches to `Column`).
@@ -274,6 +275,25 @@ pub(super) fn render_flow(
     // reachable without scrolling a native surface or a virtualized list.
     if !has_flex_child {
         container = container.max_h(px(ctx.allocated_h)).overflow_y_scroll();
+        if ctx.fill_parent && ctx.rctx.page_id.is_some() {
+            let shell = ctx.model.read(cx);
+            let visit = ctx
+                .rctx
+                .page_target()
+                .current(shell)
+                .and_then(|page| page.visit_id);
+            let (scroll, _) = shell.workbench_ui.collection_scroll(
+                ctx.rctx.element_id("page-flow", ctx.path),
+                visit,
+                None,
+                shell.plugins().catalog_visits(),
+            );
+            container = container.track_scroll(&scroll);
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            if !ctx.rctx.in_slot() {
+                *shell.workbench_ui.page_scroll.borrow_mut() = Some(scroll);
+            }
+        }
     }
 
     let count = children.len().max(1) as f32;
@@ -361,12 +381,12 @@ pub(super) fn render_pages(
                 })
             })
             .unwrap_or_else(|| (start.to_owned(), false, false));
-        let visits = &m.plugins().catalog_visits;
+        let visits = m.plugins().catalog_visits();
         let active_vid = target.visit(m).map(|v| v.visit_id);
         let tabs: Vec<(u64, String, bool)> = visits
             .ordered_visits()
             .into_iter()
-            .filter(|v| v.fixed.is_none())
+            .filter(|v| v.is_workbench_tab())
             .map(|v| {
                 (
                     v.visit_id,
@@ -392,7 +412,9 @@ pub(super) fn render_pages(
             ctx.rctx.element_id("host-back", pages_id),
             back_label,
             can_back,
-            move |shell, window, cx| shell.navigate_workbench_history(&back, false, window, cx),
+            move |shell, window, cx| {
+                back.request(shell, Nav::Back, Some(window), cx);
+            },
         )
         .into_any_element(),
         host_button(
@@ -401,7 +423,9 @@ pub(super) fn render_pages(
             ctx.rctx.element_id("host-forward", pages_id),
             forward_label,
             can_fwd,
-            move |shell, window, cx| shell.navigate_workbench_history(&forward, true, window, cx),
+            move |shell, window, cx| {
+                forward.request(shell, Nav::Forward, Some(window), cx);
+            },
         )
         .into_any_element(),
     ];
@@ -481,12 +505,12 @@ pub(super) fn render_pages(
                     .aria_selected(active)
                     .on_click(move |_, window, cx| {
                         let _ = weak_tab.update(cx, |shell, cx| {
-                            click_pages.activate_tab(shell, vid, window, cx)
+                            click_pages.request(shell, Nav::Activate(vid), Some(window), cx);
                         });
                     })
                     .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                         let _ = weak_a11y.update(cx, |shell, cx| {
-                            a11y_pages.activate_tab(shell, vid, window, cx)
+                            a11y_pages.request(shell, Nav::Activate(vid), Some(window), cx);
                         });
                     })
                     .child(ellipsis_text(tab_label))
@@ -741,8 +765,7 @@ pub(super) fn render_flow_button(
             .and_then(|(id, key)| {
                 shell
                     .plugins()
-                    .catalog_visits
-                    .visit(*id)?
+                    .live_catalog_visit(*id)?
                     .find_entry(key)?
                     .entry
                     .watched_ratio

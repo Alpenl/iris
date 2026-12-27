@@ -199,9 +199,9 @@ fn build_av_tokens(
         let sub_pop = m.overlays.popover == Some(PopoverKind::Subtitles);
         let sub_btn = Button::icon("subs", Icon::Subtitles, t)
             .selected(subs || sub_pop)
-            .tooltip(m.act_tip(
+            .tooltip(tip(
                 loc.pick("字幕 · 点击选轨与偏移", "Subtitles · Tracks & delay"),
-                "cycle_sub",
+                None,
             ))
             .on_click(model_listener(model, |this, _, w, cx| {
                 this.toggle_popover(PopoverKind::Subtitles, w, cx);
@@ -239,12 +239,12 @@ fn build_av_tokens(
                         .text_size(t.text_sm)
                         .child(audio),
                 )
-                .tooltip(m.act_tip(
+                .tooltip(tip(
                     loc.pick(
                         "音轨与输出设备 · 点击选择",
                         "Audio Tracks & Output · Click to choose",
                     ),
-                    "cycle_audio",
+                    None,
                 ))
                 .on_click(model_listener(model, |this, _, w, cx| {
                     this.toggle_popover(PopoverKind::Audio, w, cx);
@@ -252,9 +252,9 @@ fn build_av_tokens(
         } else {
             Button::icon("audio", Icon::Audio, t)
                 .selected(audio_pop)
-                .tooltip(m.act_tip(
+                .tooltip(tip(
                     loc.pick("音轨与输出设备", "Audio Tracks & Output"),
-                    "cycle_audio",
+                    None,
                 ))
                 .on_click(model_listener(model, |this, _, w, cx| {
                     this.toggle_popover(PopoverKind::Audio, w, cx);
@@ -364,7 +364,7 @@ fn build_photo_tokens(
     ));
 
     let playing = m.catalog_ui.slideshow.is_active();
-    if m.photo_animated() {
+    if m.photo_animated() && m.photo_ready() {
         let paused = m.photo_animation_paused();
         let (icon, label) = if paused {
             (Icon::Play, loc.pick("播放动图", "Play Animation"))

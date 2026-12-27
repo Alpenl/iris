@@ -284,6 +284,8 @@ pub(in crate::ui) struct WindowShell {
     subtitle_drag_pointer: Option<Point<Pixels>>,
     last_macos_traffic_lights: Cell<Option<(bool, bool, f32)>>,
     media_keys: Option<MediaKeyBridge>,
+    pending_key_action: Option<gpui::KeyBinding>,
+    speed_ramp_key: Option<iris_core::keymap::HeldKey>,
     memory_flush_task: Option<Task<()>>,
     pending_launch_action: Option<WindowLaunchAction>,
     _pending_launch_timeout: Option<Task<()>>,
@@ -322,6 +324,7 @@ impl WindowShell {
             has_host_consent: self.has_host_consent(),
             has_trusted_workbench_modal: !self.trusted_modals.is_empty(),
             has_workbench_entry_menu: self.workbench_ui.entry_menu.is_some(),
+            has_document_confirmation: self.has_document_confirmation(),
             has_floating_plugin_modal: self.has_floating_plugin_modal(),
             has_builtin_dialog: self.overlays.dialog.is_some() && !self.overlays.dialog_in_settings,
             palette_open: self.overlays.palette_open,
@@ -381,22 +384,23 @@ impl WindowShell {
             self.on_sidebar_hidden(window, cx);
         } else {
             if cancel_inline_if_docked {
-                self.cancel_inline_plugin_form(window, cx);
+                self.cancel_player_inline_form(window, cx);
             }
             self.clear_plugin_slider_drag();
         }
     }
 
     /// Unified sidebar-close teardown whenever a docked or floating sidebar hides:
-    /// cancels inline plugin forms, clears keyboard nav / source-tab dropdown / slider drag,
+    /// ends the player's inline form, clears keyboard nav / source-tab dropdown / slider drag,
     /// and updates sidebar view timers.
     pub(in crate::ui) fn on_sidebar_hidden(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_panel_drag();
         self.cancel_edge_hover_dwell();
-        self.cancel_inline_plugin_form(window, cx);
+        self.cancel_player_inline_form(window, cx);
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.clear_plugin_slider_drag();
@@ -469,9 +473,21 @@ impl WindowShell {
     fn handle_root_capture_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
+        rendered_guard: Option<&Arc<iris_app::PresetSwitchPrompt>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.capture_document_prompt_key(event, window, cx) {
+            self.pending_key_action = None;
+            return;
+        }
+        if let Some(binding) = self.pending_key_action.take() {
+            if !event.is_held {
+                window.dispatch_action(binding.action().boxed_clone(), cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         self.reconcile_app_menu();
         let top = self.top_overlay_layer();
         let recorder_focused = self.text_inputs.recorder_focus.is_focused(window);
@@ -502,6 +518,10 @@ impl WindowShell {
         }
         if event.keystroke.key == "enter" {
             let trusted_top = top.is_some_and(ActiveOverlayLayer::is_trusted);
+            if event.is_held && trusted_top {
+                cx.stop_propagation();
+                return;
+            }
             if !trusted_top && self.text_inputs.is_any_focused(window) {
                 return;
             }
@@ -512,7 +532,15 @@ impl WindowShell {
                 }
                 Some(ActiveOverlayLayer::TrustedWorkbenchModal) => {
                     if let Some(kind) = self.trusted_modals.top_kind() {
-                        self.confirm_top_trusted_modal(kind, window, cx);
+                        // An expanded guard needs a fresh keypress after
+                        // the revised list has reached this window's frame.
+                        if kind != workbench_view::TrustedModalKind::PresetStreamGuard
+                            || (!event.is_held
+                                && rendered_guard
+                                    .is_some_and(|p| self.trusted_modals.shows_preset_guard(p)))
+                        {
+                            self.confirm_top_trusted_modal(kind, window, cx);
+                        }
                         cx.stop_propagation();
                     }
                 }
@@ -579,7 +607,13 @@ impl WindowShell {
     ) {
         self.end_photo_peek(Some(&event.keystroke.key), cx);
         self.handle_speed_boost_key_up(&event.keystroke.key, cx);
-        self.app.playback_mut().reset_speed_shortcut_ramp();
+        if self
+            .speed_ramp_key
+            .as_ref()
+            .is_some_and(|key| key.matches_key_up(&event.keystroke.key))
+        {
+            self.end_speed_ramp();
+        }
         self.flush_deferred_memory_save(cx);
     }
 
@@ -594,6 +628,11 @@ impl WindowShell {
             key.matches_modifiers_released(mods.shift, mods.control, mods.alt, mods.platform)
         }) {
             self.end_photo_peek(None, cx);
+        }
+        if self.speed_ramp_key.as_ref().is_some_and(|key| {
+            key.matches_modifiers_released(mods.shift, mods.control, mods.alt, mods.platform)
+        }) {
+            self.end_speed_ramp();
         }
         self.handle_speed_boost_modifiers_changed(mods, cx);
     }
@@ -771,6 +810,7 @@ impl WindowShell {
         });
 
         let subscriptions = vec![
+            Self::observe_shortcut_input(window, cx),
             cx.observe_window_visibility(window, |this, visibility, _, cx| {
                 this.plugin_ui.window_hidden = !visibility.is_visible();
                 this.sync_view_timer(cx);
@@ -798,7 +838,11 @@ impl WindowShell {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     let wid = this.window_id;
-                    cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
+                    let shell = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        WindowManager::on_window_activated(wid, cx);
+                        let _ = shell.update(cx, |this, cx| this.refresh_dynamic_bindings(cx));
+                    });
                     this.chrome.last_cursor_activity = Instant::now();
                     if this.cursor_auto_hide_eligible() {
                         this.arm_chrome_hide(cx);
@@ -826,7 +870,7 @@ impl WindowShell {
                         iris_app::SpeedBoostCancelReason::ResetToIdle,
                         cx,
                     );
-                    this.app.playback_mut().reset_speed_shortcut_ramp();
+                    this.end_speed_ramp();
                     this.flush_deferred_memory_save(cx);
                     this.flush_progress_async(cx);
                 }
@@ -839,6 +883,8 @@ impl WindowShell {
                 } else {
                     iris_app::SpeedBoostCancelReason::ResetToIdle
                 };
+                this.end_speed_ramp();
+                this.end_photo_peek(None, cx);
                 this.cancel_temporary_speed_boost(reason, cx);
             }),
             cx.on_focus_out(&text_inputs.form_focus, window, |this, _, window, cx| {
@@ -1038,6 +1084,8 @@ impl WindowShell {
             subtitle_drag_pointer: None,
             last_macos_traffic_lights: Cell::new(initial_macos_traffic_lights),
             media_keys,
+            pending_key_action: None,
+            speed_ramp_key: None,
             memory_flush_task: None,
             pending_launch_action: None,
             _pending_launch_timeout: None,
@@ -1960,6 +2008,8 @@ impl WindowShell {
     }
 
     fn apply_viewport_size(&mut self, (w, h): (f32, f32), cx: &mut Context<Self>) {
+        // A later resize back to the old coordinates cannot revive a captured grip.
+        self.cancel_panel_drag();
         self.cancel_workbench_interactions(iris_app::DialCancelReason::LayoutDiscontinuity, cx);
         self.cancel_edge_hover_dwell();
         self.chrome.last_viewport_w = w;
@@ -1994,6 +2044,9 @@ impl WindowShell {
         }
         let user_resized = self.snapshot_window_state(window, cx);
         let scale = window.scale_factor() as f64;
+        if self.chrome.geometry.last_scale() != scale && self.cancel_panel_drag() {
+            self.notify_ui(cx);
+        }
         self.chrome.geometry.set_scale(scale);
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
             v.sync_display(scale);
@@ -2578,15 +2631,14 @@ impl Render for IrisWindow {
         self.model.update(cx, |m, _| m.sync_page_surface());
         let (updated_title, needs_focus_reconcile, needs_exclusive_pull) = {
             let m = self.model.read(cx);
-            let has_trusted_modal = m.has_trusted_modal();
+            let prompt = m.prompt_covers_forms();
             let reconcile = m.chrome.pending_focus_reconcile
-                || (!has_trusted_modal && m.plugins().modal().focus_pending())
-                || (has_trusted_modal && m.text_inputs.is_any_focused(window))
+                || (!prompt && m.plugins().modal().focus_pending())
+                || (prompt && m.text_inputs.is_any_focused(window))
                 || (m.text_inputs.form_focus.is_focused(window)
                     && (!m.text_inputs.form_belongs_here(window)
                         || m.text_inputs
-                            .active_form_key
-                            .as_deref()
+                            .active_form_key()
                             .is_none_or(|key| !m.is_form_key_visible(key))))
                 || m.overlays.focus.active() != m.has_blocking_overlay();
             let exclusive_pull = m.needs_exclusive_sidebar_pull();
@@ -2677,6 +2729,13 @@ impl Render for IrisWindow {
             m.settings().single_window,
         );
 
+        let rendered_guard = match (m.top_overlay_layer(), m.trusted_modals.top()) {
+            (
+                Some(ActiveOverlayLayer::TrustedWorkbenchModal),
+                Some(workbench_view::TrustedModal::PresetStreamGuard(prompt)),
+            ) => Some(Arc::clone(prompt)),
+            _ => None,
+        };
         let root = div()
             .id("root")
             .relative()
@@ -2689,10 +2748,9 @@ impl Render for IrisWindow {
                     .size(px(0.))
                     .track_focus(&m.text_inputs.overlay_focus),
             )
-            .capture_key_down(model_listener(
-                &self.model,
-                WindowShell::handle_root_capture_key_down,
-            ))
+            .capture_key_down(model_listener(&self.model, move |this, ev, window, cx| {
+                this.handle_root_capture_key_down(ev, rendered_guard.as_ref(), window, cx)
+            }))
             .on_key_down(model_listener(
                 &self.model,
                 WindowShell::handle_root_key_down,
@@ -2958,7 +3016,7 @@ impl Render for IrisWindow {
                 ))
             })
             // Layer 3: modal shells mounted in strict `ActiveOverlayLayer` order
-            // (`Palette < BuiltinDialog < FloatingPluginModal < Trusted`).
+            // (`Palette < BuiltinDialog < FloatingPluginModal < DocumentConfirmation < Trusted`).
             .when(palette_open, |d| {
                 d.child(palette::render_command_palette(&self.model, window, cx))
             })

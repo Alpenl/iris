@@ -65,14 +65,13 @@ impl WindowShell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(active) = self.text_inputs.active_form_key.as_ref() else {
+        let Some(active) = self.text_inputs.active_form_key() else {
             return false;
         };
-        let Some(d) =
-            self.panels.docs.values().find(|d| {
-                d.searching(self) && (d.key == *active || d.search_keys().contains(active))
-            })
-        else {
+        let Some(d) = self.panels.docs.values().find(|d| {
+            d.searching(self)
+                && (d.key == active || d.search_keys().iter().any(|key| key == active))
+        }) else {
             return false;
         };
         let key = d.key.clone();

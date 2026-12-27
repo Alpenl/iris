@@ -61,10 +61,10 @@ pub(super) fn toolbar(
 ) -> Option<AnyElement> {
     let shell = model.read(cx);
     let ti = &shell.text_inputs;
-    if ti.active_form_key.as_ref() == Some(&d.caption_key()) {
+    if ti.active_form_key() == Some(&d.caption_key()) {
         return Some(caption_bar(model, d, window, cx));
     }
-    if ti.active_form_key.as_ref() != Some(&d.key)
+    if ti.active_form_key() != Some(&d.key)
         || ti.is_dragging()
         || !ti.form_focus.is_focused(window)
         || d.searching(shell)
@@ -348,7 +348,7 @@ impl WindowShell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(key) = self.text_inputs.active_form_key.clone() else {
+        let Some(key) = self.text_inputs.active_form_key().map(str::to_owned) else {
             return false;
         };
         let Some(d) = self

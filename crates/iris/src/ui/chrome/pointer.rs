@@ -719,8 +719,14 @@ impl WindowShell {
         }
         match self.active_pointer_drag() {
             Some(ActivePointerDrag::Panel) => {
-                self.move_panel_drag(ev.position, window, false, cx);
-                cx.stop_propagation();
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    self.move_panel_drag(ev.position, window, false, cx);
+                } else {
+                    self.cancel_panel_drag();
+                    self.notify_ui(cx);
+                    cx.stop_propagation();
+                }
+                return;
             }
             Some(ActivePointerDrag::InfoCard) => {
                 if let Some((start_mx, start_my, start_left, start_top)) = self.overlays.info_drag {
@@ -890,7 +896,6 @@ impl WindowShell {
     ) {
         if self.panels.drag.is_some() {
             self.move_panel_drag(ev.position, window, true, cx);
-            cx.stop_propagation();
             return;
         }
         if self.handle_text_field_drag_up(ev.position, window, cx) {

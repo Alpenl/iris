@@ -7,7 +7,9 @@ use iris_core::preset::{PluginPatch, WorkspacePreset};
 use iris_core::safe_mode::{LaunchMode, SafeModeReason};
 use iris_plugin_host::{BeginSubtitleTranslationParams, PluginHost, PluginUpdaterHandle};
 
-use crate::model::GuardedPresetSwitchOutcome;
+use crate::model::{
+    GuardedPresetSwitchOutcome as Guard, PresetSwitchPrompt, PresetSwitchRequest as Request,
+};
 use crate::plugins::{
     AuxiliaryAction, PENDING_INTENT_TTL, PendingIntentKind, PluginController, PluginSideEffect,
     ScopedPendingIntent, WorkbenchEnterOutcome, WorkbenchExitReason,
@@ -937,44 +939,399 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
         Some(&winner)
     );
 
-    // 6. Global Preset Active-Stream Guard prompts before disabling a streaming plugin in a peer window
-    //    and cancels cleanly with ZERO mutation.
-    let disabling_preset = WorkspacePreset {
-        id: "focus-no-nas".into(),
-        name: "Focus No NAS".into(),
-        description: String::new(),
-        origin: iris_core::preset::PresetOrigin::Custom,
-        layout: None,
-        playback: None,
-        plugins: Some(PluginPatch {
-            enable_plugins: Vec::new(),
-            disable_plugins: vec!["iris.webdav".into()],
-        }),
-        open_source: None,
+    // 6. A peer's playing stream is protected through cancellation and
+    // resubmission. Time, pause and a resize do not start a new stream.
+    let saved_id = save_stream_preset(&mut app, false);
+    let mut peer = preset_peer(&dir, &app);
+    peer.playback
+        .session_mut()
+        .play_plugin_item("iris.webdav", "nas", "first");
+    let request = Request::Activate(saved_id.clone());
+    let preview = |app: &mut AppModel<MockAppSession>| {
+        expect_prompt(app.try_switch_preset_guarded(
+            &request,
+            None,
+            &peer.active_preset_streams(),
+            now,
+        ))
     };
-    let saved_id = app.workbench.presets.save_custom(disabling_preset).unwrap();
-    let peer_streams = BTreeSet::from(["iris.webdav".to_owned()]);
-    assert_eq!(
-        app.affected_streaming_plugins_for_preset(&saved_id, &peer_streams),
-        vec!["iris.webdav".to_owned()]
-    );
-
-    let prev_preset = app.settings().active_preset.clone();
-    let prev_disabled = app.settings().disabled_plugins.clone();
-    let guarded = app.try_switch_preset_guarded(&saved_id, None, &peer_streams, false, now);
+    let previous = app.settings().active_preset.clone();
+    let disabled = app.settings().disabled_plugins.clone();
+    let before = preset_files(&dir);
+    let commands = peer.playback.session().commands.clone();
+    let canceled = preview(&mut app);
+    assert_eq!(canceled.affected().len(), 1);
+    assert_eq!(canceled.affected()[0].1, "iris.webdav");
+    assert!(app.cancel_preset_switch(&canceled));
+    let prompt = preview(&mut app);
     assert!(matches!(
-        guarded,
-        GuardedPresetSwitchOutcome::NeedsConfirmation { ref affected_plugins, .. }
-            if affected_plugins == &vec!["iris.webdav".to_owned()]
+        app.confirm_preset_switch(&canceled, None, &peer.active_preset_streams(), now),
+        Ok(Guard::Unavailable)
     ));
-    assert_eq!(app.settings().active_preset, prev_preset);
-    assert_eq!(app.settings().disabled_plugins, prev_disabled);
+    assert_eq!(app.settings().active_preset, previous);
+    assert_eq!(app.settings().disabled_plugins, disabled);
+    assert_eq!(preset_files(&dir), before);
+    assert_eq!(peer.playback.session().commands, commands);
 
-    // Confirming applies the preset cleanly.
-    let confirmed = app.try_switch_preset_guarded(&saved_id, None, &peer_streams, true, now);
-    assert!(matches!(confirmed, GuardedPresetSwitchOutcome::Switched(_)));
+    peer.playback.session_mut().state.paused = true;
+    peer.playback.session_mut().state.time_pos += 7.0;
+    assert!(matches!(
+        app.confirm_preset_switch(
+            &prompt,
+            Some((995., 600.)),
+            &peer.active_preset_streams(),
+            now
+        ),
+        Ok(Guard::Switched(_))
+    ));
     assert_eq!(app.settings().active_preset, saved_id);
+    assert!(matches!(
+        app.confirm_preset_switch(&prompt, None, &peer.active_preset_streams(), now),
+        Ok(Guard::Unavailable)
+    ));
+    app.shutdown_plugins();
+}
 
+pub(super) fn preset_peer(
+    dir: &TempAppDir,
+    app: &AppModel<MockAppSession>,
+) -> AppModel<MockAppSession> {
+    shared_test_window(
+        dir,
+        app.clone_workbench_for_secondary_window().workbench,
+        PlaybackOrchestrator::new(
+            MockAppSession::new(dir.join("peer.mp4"), Rc::default()),
+            Instant::now(),
+        ),
+        &app.plugins().shared_host(),
+        app.plugins().github_updater_handle().unwrap(),
+    )
+}
+
+pub(super) fn save_stream_preset(app: &mut AppModel<MockAppSession>, enable: bool) -> String {
+    let patch = if enable {
+        PluginPatch {
+            enable_plugins: vec!["iris.webdav".into()],
+            disable_plugins: vec![],
+        }
+    } else {
+        PluginPatch {
+            enable_plugins: vec![],
+            disable_plugins: vec!["iris.webdav".into(), "vendor.b".into()],
+        }
+    };
+    app.workbench
+        .presets
+        .save_custom(WorkspacePreset {
+            id: "focus-nas".into(),
+            name: "Focus NAS".into(),
+            description: String::new(),
+            origin: iris_core::preset::PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: Some(patch),
+            open_source: None,
+        })
+        .unwrap()
+}
+
+fn preset_files(dir: &TempAppDir) -> (Option<Vec<u8>>, Vec<u8>) {
+    (
+        std::fs::read(dir.join("settings.conf")).ok(),
+        std::fs::read(dir.join("presets.json")).unwrap(),
+    )
+}
+
+fn expect_prompt(result: Result<Guard, String>) -> Arc<PresetSwitchPrompt> {
+    match result.unwrap() {
+        Guard::NeedsConfirmation(prompt) => prompt,
+        other => panic!("expected a stream confirmation, got {other:?}"),
+    }
+}
+
+#[test]
+fn preset_guard_rechecks_both_windows_and_same_plugin_source_changes() {
+    let dir = TempAppDir::new("preset-recheck");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+    let target = save_stream_preset(&mut app, false);
+    let mut peer = preset_peer(&dir, &app);
+    app.playback
+        .session_mut()
+        .play_plugin_item("iris.webdav", "nas", "first");
+    let before = preset_files(&dir);
+    let commands = app.playback.session().commands.clone();
+    let first = expect_prompt(app.try_switch_preset_guarded(
+        &Request::Activate(target.clone()),
+        None,
+        &peer.active_preset_streams(),
+        now,
+    ));
+    assert_eq!(first.affected().len(), 1);
+    assert!(!first.changed);
+    let mut prompt = Arc::clone(&first);
+    for (plugin, source, item) in [
+        ("vendor.b", "remote", "second"),
+        ("iris.webdav", "nas", "first"),
+        ("iris.webdav", "other", "first"),
+        ("iris.webdav", "other", "second"),
+    ] {
+        peer.playback
+            .session_mut()
+            .play_plugin_item(plugin, source, item);
+        let peers = peer.active_preset_streams();
+        prompt = expect_prompt(app.confirm_preset_switch(&prompt, None, &peers, now));
+        assert!(prompt.changed);
+        assert_eq!(prompt.affected().len(), 2);
+        assert_ne!(prompt.affected()[0].0, prompt.affected()[1].0);
+        assert!(prompt.affected().iter().any(|(_, id)| id == plugin));
+        assert!(matches!(
+            app.confirm_preset_switch(&first, None, &peers, now),
+            Ok(Guard::Unavailable)
+        ));
+        assert!(!app.cancel_preset_switch(&first));
+        assert_eq!(app.settings().active_preset, "default");
+        assert_eq!(preset_files(&dir), before);
+        assert_eq!(app.playback.session().commands, commands);
+    }
+    // Only a subset remains. The current receipt may still switch once.
+    peer.playback.session_mut().state.ended = true;
+    assert!(peer.active_preset_streams().is_empty());
+    assert!(matches!(
+        app.confirm_preset_switch(&prompt, None, &peer.active_preset_streams(), now),
+        Ok(Guard::Switched(_))
+    ));
+    assert_eq!(app.settings().active_preset, target);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn preset_guard_stops_only_confirmed_peer_loads_after_shared_disable() {
+    let dir = TempAppDir::new("preset-peer-stop");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Rc::default());
+    let pid = "vendor.b";
+    install_automation_guest(
+        &mut app,
+        &dir,
+        pid,
+        "0.0.1",
+        make_dormant_wasm_zip(pid, "ping", &["notifications"]),
+    );
+    let target = save_stream_preset(&mut app, false);
+    let mut paused = preset_peer(&dir, &app);
+    let mut replaced = preset_peer(&dir, &app);
+    let mut local = preset_peer(&dir, &app);
+    for peer in [&mut paused, &mut replaced] {
+        wait_until_app("peer sees installation", || {
+            let _ = peer.poll_plugins(Instant::now());
+            peer.plugins().plugin_identity(pid).is_some()
+        });
+    }
+    paused.workbench.settings.window_width = Some(901.);
+    assert!(local.push_queue_item(QueueItem::new(MediaUri::Local(media), "Local", Kind::Video)));
+    let local_uri = local.playback.session().current_media_uri();
+    let now = Instant::now();
+    app.playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "one");
+    let initial = expect_prompt(app.try_switch_preset_guarded(
+        &Request::Activate(target),
+        None,
+        &BTreeSet::new(),
+        now,
+    ));
+    paused
+        .playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "two");
+    paused.playback.session_mut().state.paused = true;
+    replaced
+        .playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "three");
+    let mut peers = paused.active_preset_streams();
+    peers.extend(replaced.active_preset_streams());
+    let revised = expect_prompt(app.confirm_preset_switch(&initial, None, &peers, now));
+    assert_eq!(revised.affected().len(), 3);
+    assert!(app.playback.session().is_loaded() && paused.playback.session().is_loaded());
+    let Guard::Switched(switched) = app
+        .confirm_preset_switch(&revised, None, &peers, now)
+        .unwrap()
+    else {
+        panic!("confirmed streams should be disabled");
+    };
+    assert!(!app.playback.session().is_loaded());
+    let stops = switched.peer_stops.expect("targeted peer cleanup");
+    let committed = preset_files(&dir);
+    // A disable requires the committed preference, even with a valid receipt.
+    assert!(paused.apply_peer_preset_stops(&stops, now).is_none());
+    let snapshot = app.export_workbench_sync_snapshot();
+    for peer in [&mut paused, &mut replaced, &mut local] {
+        peer.apply_workbench_sync_snapshot(&snapshot);
+        wait_until_app("shared provider disabled", || {
+            let _ = peer.poll_plugins(Instant::now());
+            peer.plugins()
+                .list()
+                .iter()
+                .any(|p| p.id == pid && !p.enabled)
+        });
+    }
+    assert_eq!(paused.settings().window_width, Some(901.));
+    assert!(paused.playback.session().state.paused);
+    let (stopped, out) = paused.apply_peer_preset_stops(&stops, now).unwrap();
+    assert_eq!(stopped, pid);
+    assert!(out.effects.contains(&PluginSideEffect::PlaybackStopped));
+    for effect in &out.effects {
+        paused.apply_plugin_media_side_effect(effect, now);
+    }
+    assert!(!paused.playback.session().is_loaded());
+    assert!(paused.active_playing_plugin_ids().is_empty());
+    assert!(paused.apply_peer_preset_stops(&stops, now).is_none());
+
+    // A delayed delivery may encounter a different item or a new load of the same URI.
+    replaced
+        .playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "four");
+    assert!(replaced.apply_peer_preset_stops(&stops, now).is_none());
+    replaced
+        .playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "three");
+    replaced.playback.commit_media_open_generation();
+    assert!(replaced.apply_peer_preset_stops(&stops, now).is_none());
+    assert!(replaced.playback.session().is_loaded());
+
+    assert!(local.apply_peer_preset_stops(&stops, now).is_none());
+    assert_eq!(local.playback.session().current_media_uri(), local_uri);
+    assert!(local.playback.session().is_loaded());
+    assert_eq!(local.catalog().queue().len(), 1);
+    assert_eq!(preset_files(&dir), committed);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn preset_guard_rejects_replaced_and_removed_targets_even_when_the_stream_ends() {
+    use iris_core::backup::BackupSelection;
+    let dir = TempAppDir::new("preset-replacement");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+    let id = save_stream_preset(&mut app, false);
+    let request = Request::Activate(id.clone());
+    app.playback
+        .session_mut()
+        .play_plugin_item("iris.webdav", "nas", "first");
+    let peers = BTreeSet::new();
+    let prompt = expect_prompt(app.try_switch_preset_guarded(&request, None, &peers, now));
+    let other_dir = TempAppDir::new("preset-import");
+    let (mut other, _, _, _) = build_test_app_model(&other_dir, Rc::default());
+    assert_eq!(save_stream_preset(&mut other, true), id);
+    let selection = BackupSelection {
+        settings: false,
+        bookmarks: false,
+        keymap: false,
+        presets: true,
+    };
+    let bundle = other
+        .export_profile_bundle_json("0.0.63", selection)
+        .unwrap();
+    other.shutdown_plugins();
+    let (out, _) = app
+        .import_profile_bundle_bytes(bundle.as_bytes(), selection, now)
+        .unwrap();
+    assert!(out.presets_changed);
+    assert_eq!(app.find_preset(&id).unwrap().name, prompt.target_name);
+    app.playback.session_mut().state.ended = true;
+    let replaced = preset_files(&dir);
+    assert!(matches!(
+        app.confirm_preset_switch(&prompt, None, &peers, now),
+        Ok(Guard::Unavailable)
+    ));
+    assert_eq!(app.settings().active_preset, "default");
+    assert_eq!(preset_files(&dir), replaced);
+
+    assert!(app.workbench.presets.delete_custom(&id).unwrap());
+    assert_eq!(save_stream_preset(&mut app, false), id);
+    app.playback.session_mut().state.ended = false;
+    let prompt = expect_prompt(app.try_switch_preset_guarded(&request, None, &peers, now));
+    assert!(app.workbench.presets.delete_custom(&id).unwrap());
+    let removed = preset_files(&dir);
+    assert!(matches!(
+        app.confirm_preset_switch(&prompt, None, &peers, now),
+        Ok(Guard::Unavailable)
+    ));
+    assert_eq!(app.settings().active_preset, "default");
+    assert_eq!(preset_files(&dir), removed);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn preset_guard_cancels_copy_save_reapply_and_active_delete_before_writes() {
+    let dir = TempAppDir::new("preset-outgoing");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+    let peers = BTreeSet::new();
+    app.workbench
+        .set_plugin_enabled_preference("iris.webdav", false);
+    let id = save_stream_preset(&mut app, true);
+    app.switch_preset(&id, None, now).unwrap();
+    app.playback
+        .session_mut()
+        .play_plugin_item("iris.webdav", "nas", "first");
+    let before = preset_files(&dir);
+    let commands = app.playback.session().commands.clone();
+    let delete = Request::Delete(id.clone());
+    for request in [
+        Request::Activate("default".into()),
+        Request::Duplicate {
+            source_id: "study".into(),
+            name: "Copy".into(),
+        },
+        Request::Save {
+            name: "Snapshot".into(),
+            description: String::new(),
+            scope: iris_core::preset::PresetCaptureScope {
+                plugins: false,
+                ..Default::default()
+            },
+        },
+        delete.clone(),
+    ] {
+        let prompt = expect_prompt(app.try_switch_preset_guarded(&request, None, &peers, now));
+        assert!(app.cancel_preset_switch(&prompt));
+        assert_eq!(app.settings().active_preset, id);
+        assert_eq!(app.playback.session().commands, commands);
+        assert_eq!(preset_files(&dir), before);
+    }
+    let prompt = expect_prompt(app.try_switch_preset_guarded(&delete, None, &peers, now));
+    assert!(matches!(
+        app.confirm_preset_switch(&prompt, None, &peers, now),
+        Ok(Guard::Deleted(_))
+    ));
+    assert_eq!(app.settings().active_preset, "default");
+    assert!(app.find_preset(&id).is_none());
+
+    let id = save_stream_preset(&mut app, false);
+    app.switch_preset(&id, None, now).unwrap();
+    app.workbench
+        .set_plugin_enabled_preference("iris.webdav", true);
+    let before = preset_files(&dir);
+    let prompt = expect_prompt(app.try_switch_preset_guarded(&Request::Reapply, None, &peers, now));
+    assert!(app.cancel_preset_switch(&prompt));
+    assert_eq!(preset_files(&dir), before);
+    // Once the last stream has gone the action is safe to commit.
+    let prompt = expect_prompt(app.try_switch_preset_guarded(&Request::Reapply, None, &peers, now));
+    app.playback.session_mut().state.ended = true;
+    assert!(matches!(
+        app.confirm_preset_switch(&prompt, None, &peers, now),
+        Ok(Guard::Switched(_))
+    ));
+    assert!(
+        app.settings()
+            .disabled_plugins
+            .iter()
+            .any(|pid| pid == "iris.webdav")
+    );
     app.shutdown_plugins();
 }
 

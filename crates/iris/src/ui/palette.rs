@@ -2,6 +2,9 @@
 //! `ResetAppearance`, themes, dynamic `source_providers()` &
 //! `browsable_media_sources()`, pinned bookmarks, recent media, and plugin commands using `kit::text_field`.
 
+use std::cell::OnceCell;
+use std::hash::{Hash, Hasher};
+
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -15,11 +18,12 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 
 use super::WindowShell;
+use super::actions::{MenuPluginCommand, ShortcutTrigger, shortcut_trigger};
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{badge_pill, ellipsis_text, hstack};
+use super::kit::{badge_pill, ellipsis_text, hstack, stable_ui_hash};
 use super::nav::ListCursor;
-use super::state::{BuiltinDialog, SettingsTab};
+use super::state::{ActiveOverlayLayer, BuiltinDialog, MenuSelection, SettingsTab};
 use super::strings::actions::{action_category_label, action_search_keywords, action_title};
 use super::strings::chrome;
 use super::strings::presets as p_str;
@@ -66,10 +70,32 @@ enum PaletteTarget {
     SeekSeconds(f64),
     OpenNotes(bool),
     OpenPanel(String, String),
-    Plugin {
-        plugin_id: String,
-        command_id: String,
-    },
+    Plugin(MenuPluginCommand),
+    AddSource(MenuPluginCommand),
+}
+
+impl Hash for PaletteTarget {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Action(id) | Self::Theme(id) | Self::ActivatePreset(id) => id.hash(state),
+            Self::Host(id) => id.hash(state),
+            Self::UiSize(size) => std::mem::discriminant(size).hash(state),
+            Self::SidebarMode(mode) => std::mem::discriminant(mode).hash(state),
+            Self::SavePreset | Self::PinLocation => {}
+            Self::BrowsePluginSource {
+                plugin_id,
+                source_id,
+            } => (plugin_id, source_id).hash(state),
+            Self::Bookmark(bookmark) => bookmark.hash(state),
+            Self::RecentMedia { uri, title } => (uri, title).hash(state),
+            Self::Chapter(index) => index.hash(state),
+            Self::SeekSeconds(seconds) => seconds.to_bits().hash(state),
+            Self::OpenNotes(media) => media.hash(state),
+            Self::OpenPanel(plugin, panel) => (plugin, panel).hash(state),
+            Self::Plugin(command) | Self::AddSource(command) => command.hash(state),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -112,11 +138,27 @@ impl PaletteEntry {
 
 #[inline]
 fn palette_entry_element_id(entry: &PaletteEntry) -> SharedString {
-    SharedString::from(format!("pal-row:{:?}", entry.target))
+    SharedString::from(format!("pal-row:{:016x}", stable_ui_hash(&entry.target)))
 }
 
-fn palette_selected_index(palette_index: usize, entry_count: usize) -> Option<usize> {
-    (entry_count > 0).then(|| palette_index.min(entry_count - 1))
+fn palette_selected_index(
+    selection: &OnceCell<MenuSelection>,
+    entries: &[PaletteEntry],
+    generation: u64,
+) -> Option<usize> {
+    // Remember even the initial highlighted result. Rebuilding the list before
+    // Enter must not silently pick a different command after a plugin unload.
+    let first = entries.first()?;
+    let selection = selection.get_or_init(|| MenuSelection {
+        id: palette_entry_element_id(first),
+        generation: Some(generation),
+    });
+    if selection.generation != Some(generation) {
+        return None;
+    }
+    entries
+        .iter()
+        .position(|entry| palette_entry_element_id(entry) == selection.id)
 }
 
 fn palette_matches_query(entry: &PaletteEntry, tokens: &[String]) -> bool {
@@ -148,18 +190,45 @@ fn sidebar_mode_entry(loc: UiLocale, current: SidebarMode) -> PaletteEntry {
     .kw("sidebar mode browse playlist files library sources queue 浏览 播放列表 文件 媒体库 队列 cl meitiku sjy")
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PaletteCapabilities {
+    scope: u8,
+    transforms: bool,
+    screenshot: bool,
+    video_resize: bool,
+    target_displays: usize,
+}
+
+impl PaletteCapabilities {
+    fn supports(self, action: &keymap::ActionEntry) -> bool {
+        if self.scope & action.scope_mask() == 0
+            || shortcut_trigger(action.id) == ShortcutTrigger::Hold
+        {
+            return false;
+        }
+        match action.id {
+            "open_palette" => false,
+            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" => self.transforms,
+            "take_screenshot" => self.screenshot,
+            "fullscreen_display_1" => self.target_displays >= 1,
+            "fullscreen_display_2" => self.target_displays >= 2,
+            "video_window_fit"
+            | "video_window_half"
+            | "video_window_actual"
+            | "video_window_one_half"
+            | "video_window_double" => self.video_resize,
+            _ => true,
+        }
+    }
+}
+
 fn palette_action_entry(
     loc: UiLocale,
     action: &keymap::ActionEntry,
-    can_rotate_or_flip: bool,
+    capabilities: PaletteCapabilities,
 ) -> Option<PaletteEntry> {
     let id = action.id;
-    if !can_rotate_or_flip
-        && matches!(
-            id,
-            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip"
-        )
-    {
+    if !capabilities.supports(action) {
         return None;
     }
     Some(
@@ -173,13 +242,72 @@ fn palette_action_entry(
 }
 
 impl WindowShell {
+    fn palette_capabilities(&self, window: &Window, cx: &App) -> PaletteCapabilities {
+        PaletteCapabilities {
+            scope: self.shortcut_scope(),
+            transforms: self.playback().can_rotate_or_flip()
+                && !self.media_load_pending()
+                && !self.gallery_open(),
+            screenshot: self.can_take_screenshot(),
+            video_resize: self.resizable_video_size(window).is_some(),
+            target_displays: if crate::platform::IS_WINDOWS {
+                cx.displays().len()
+            } else {
+                0
+            },
+        }
+    }
+
+    fn palette_target_available(&self, id: &str) -> bool {
+        match id {
+            "photo_prev" => self.can_step_photo(-1),
+            "photo_next" => self.can_step_photo(1),
+            "open_prev" => self.document_viewer.is_open() || self.app.can_step_media(-1),
+            "open_next" => self.document_viewer.is_open() || self.app.can_step_media(1),
+            "photo_advance" => {
+                self.catalog_ui.slideshow.is_active()
+                    || (self.photo_animated() && self.photo_ready())
+                    || self.can_step_photo(1)
+            }
+            "toggle_favorite" => {
+                self.app.current_favorite_target().is_some()
+                    && self.playback_view().may_share_current_identity()
+            }
+            "photo_trash" => self.can_trash_photo(),
+            "photo_gallery" => self.can_open_gallery() && !self.gallery_open(),
+            "photo_compare" => self.photos.comparing() || self.can_compare_photos(),
+            "photo_undo" => self
+                .app
+                .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
+            "photo_redo" => self
+                .app
+                .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
+            "toggle_filmstrip" => self.photo_filmstrip_available(),
+            "toggle_slideshow" => self.catalog_ui.slideshow.is_active() || self.can_step_photo(1),
+            "photo_reject" => self.photo_interactive() && self.app.can_cull_photos(),
+            id if keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
+                self.photo_interactive() && self.app.can_access_photo_annotations()
+            }
+            "fit_image" | "zoom_in" | "zoom_out" | "toggle_image_size"
+                if self.shortcut_scope() == keymap::SCOPE_IMAGE =>
+            {
+                self.photo_interactive()
+            }
+            _ => true,
+        }
+    }
+
     fn live_key(&self, id: &str) -> Option<String> {
         self.key_hint(id).map(|s| s.to_string())
     }
 
     /// High-frequency daily actions plus bindable core actions, followed by low-frequency
     /// maintenance & emergency recovery entries (which still match immediately when searching).
-    fn builtin_palette_entries(&self) -> (Vec<PaletteEntry>, Vec<PaletteEntry>) {
+    fn builtin_palette_entries(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (Vec<PaletteEntry>, Vec<PaletteEntry>) {
         use PaletteTarget::Host;
 
         let loc = self.ui_locale();
@@ -203,9 +331,10 @@ impl WindowShell {
                 env!("CARGO_PKG_VERSION")
             ),
         };
-        let can_rotate_or_flip = self.playback_view().can_rotate_or_flip();
+        let capabilities = self.palette_capabilities(window, cx);
         let action_entry = |action: &keymap::ActionEntry| {
-            palette_action_entry(loc, action, can_rotate_or_flip)
+            palette_action_entry(loc, action, capabilities)
+                .filter(|_| self.palette_target_available(action.id))
                 .map(|entry| entry.keys(self.live_key(action.id)))
         };
 
@@ -278,16 +407,7 @@ impl WindowShell {
         primary.extend(
             keymap::actions()
                 .iter()
-                .filter(|a| {
-                    !matches!(
-                        a.id,
-                        "open_file"
-                            | "open_folder"
-                            | "open_url"
-                            | "open_palette"
-                            | "hold_speed_boost"
-                    )
-                })
+                .filter(|a| !matches!(a.id, "open_file" | "open_folder" | "open_url"))
                 .filter_map(action_entry),
         );
 
@@ -583,7 +703,10 @@ impl WindowShell {
             }
         }
         for (pid, pname, cmd) in self.plugins().window().commands() {
-            let bound = self.live_key(&format!("plugin:{pid}:{}", cmd.id));
+            let Some((command, binding)) = self.menu_plugin_command(pid, &cmd.id) else {
+                continue;
+            };
+            let bound = binding.map(|key| key.to_string());
             let hint_note = if bound.is_none() {
                 cmd.shortcut_hint.as_deref().and_then(|s| {
                     let disp = keymap::format_keystroke_display(s, IS_MACOS);
@@ -601,21 +724,19 @@ impl WindowShell {
                 (None, Some(note)) => Some(note.to_string()),
                 (None, None) => None,
             };
-            let mut entry = PaletteEntry::new(
-                cmd.title.clone(),
-                pname,
-                PaletteTarget::Plugin {
-                    plugin_id: pid.to_string(),
-                    command_id: cmd.id.clone(),
-                },
-            )
-            .keys(bound)
-            .kw(format!("plugin {pid} {}", cmd.id));
+            let mut entry =
+                PaletteEntry::new(cmd.title.clone(), pname, PaletteTarget::Plugin(command))
+                    .keys(bound)
+                    .kw(format!("plugin {pid} {}", cmd.id));
             entry.subtitle = subtitle;
             secondary_dynamic.push(entry);
         }
 
         for (pid, spec) in self.plugins().window().source_providers() {
+            let Some((command, binding)) = self.menu_plugin_command(&pid, &spec.add_command_id)
+            else {
+                continue;
+            };
             let title = match loc {
                 UiLocale::ZhHans => format_zh_prefix_label("媒体库：添加", &spec.label, "…"),
                 UiLocale::En => format!("Library: Add {}…", spec.label),
@@ -624,16 +745,17 @@ impl WindowShell {
                 PaletteEntry::new(
                     title,
                     loc.pick("媒体库", "Library"),
-                    PaletteTarget::Plugin {
-                        plugin_id: pid,
-                        command_id: spec.add_command_id,
-                    },
+                    PaletteTarget::AddSource(command),
                 )
+                .keys(binding.map(|key| key.to_string()))
                 .kw("library source provider add meitiku sjy"),
             );
         }
 
         for preset in self.app.all_presets() {
+            if !self.shortcut_target_available(&format!("preset:{}", preset.id)) {
+                continue;
+            }
             let active = self.settings().active_preset == preset.id;
             let name = p_str::preset_display_name(loc, &preset);
             let desc = p_str::preset_display_description(loc, &preset);
@@ -715,7 +837,7 @@ impl WindowShell {
         }
     }
 
-    fn palette_entries(&self) -> Vec<PaletteEntry> {
+    fn palette_entries(&self, window: &Window, cx: &App) -> Vec<PaletteEntry> {
         let tokens: Vec<String> = self
             .text_inputs
             .palette_input
@@ -724,7 +846,7 @@ impl WindowShell {
             .map(str::to_lowercase)
             .filter(|s| !s.is_empty())
             .collect();
-        let (primary_builtins, maintenance) = self.builtin_palette_entries();
+        let (primary_builtins, maintenance) = self.builtin_palette_entries(window, cx);
         let mut top_context = Vec::new();
         let mut secondary_dynamic = Vec::new();
         self.dynamic_palette_entries(&mut top_context, &mut secondary_dynamic, !tokens.is_empty());
@@ -771,13 +893,22 @@ impl WindowShell {
         entries
     }
 
-    pub(in crate::ui) fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.palette_entries().len();
-        let cur = palette_selected_index(self.overlays.palette_index, len);
-        let Some(next) = ListCursor::move_by(cur, delta, len) else {
+    pub(in crate::ui) fn move_palette_selection(
+        &mut self,
+        delta: isize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = self.palette_entries(window, cx);
+        let generation = self.playback().load_generation();
+        let cur = palette_selected_index(&self.overlays.palette_selection, &entries, generation);
+        let Some(next) = ListCursor::move_by(cur, delta, entries.len()) else {
             return;
         };
-        self.overlays.palette_index = next;
+        self.overlays.palette_selection = OnceCell::from(MenuSelection {
+            id: palette_entry_element_id(&entries[next]),
+            generation: Some(generation),
+        });
         self.overlays.palette_scroll.scroll_to_item(next);
         self.notify_ui(cx);
     }
@@ -787,21 +918,25 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.palette_entries();
-        if let Some(entry) = palette_selected_index(self.overlays.palette_index, entries.len())
-            .and_then(|ix| entries.get(ix))
-            .cloned()
-        {
-            self.run_palette_target(entry.target, window, cx);
-        }
+        self.run_palette_selection(self.overlays.palette_selection.clone(), window, cx);
     }
 
-    fn run_palette_target(
+    fn run_palette_selection(
         &mut self,
-        target: PaletteTarget,
+        selection: OnceCell<MenuSelection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.top_overlay_layer() != Some(ActiveOverlayLayer::Palette) {
+            return;
+        }
+        let mut entries = self.palette_entries(window, cx);
+        let Some(index) =
+            palette_selected_index(&selection, &entries, self.playback().load_generation())
+        else {
+            return;
+        };
+        let target = entries.swap_remove(index).target;
         self.overlays
             .close_palette_with_inputs(&mut self.text_inputs);
         self.touch_dock_if_visible(cx);
@@ -809,7 +944,12 @@ impl WindowShell {
 
         match target {
             PaletteTarget::Action(action_id) => {
-                self.dispatch_action_id(&action_id, window, cx);
+                if keymap::find_action(&action_id).is_none_or(|action| {
+                    self.palette_capabilities(window, cx).supports(action)
+                        && self.palette_target_available(action.id)
+                }) {
+                    self.dispatch_action_id(&action_id, window, cx);
+                }
             }
             PaletteTarget::SidebarMode(mode) => self.set_sidebar_mode(mode, cx),
             PaletteTarget::Host(id) => match id {
@@ -889,11 +1029,8 @@ impl WindowShell {
             }
             PaletteTarget::OpenNotes(media) => self.open_notes(media, cx),
             PaletteTarget::OpenPanel(pid, panel) => self.open_panel(&pid, &panel, cx),
-            PaletteTarget::Plugin {
-                plugin_id,
-                command_id,
-            } => {
-                self.invoke_plugin_command(&plugin_id, &command_id, window, cx);
+            PaletteTarget::Plugin(command) | PaletteTarget::AddSource(command) => {
+                self.invoke_menu_plugin_command(command, window, cx);
             }
         }
         self.reconcile_input_focus(window, cx);
@@ -909,8 +1046,9 @@ pub(super) fn render_command_palette(
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
-    let entries = m.palette_entries();
-    let active_ix = palette_selected_index(m.overlays.palette_index, entries.len());
+    let entries = m.palette_entries(window, cx);
+    let generation = m.playback().load_generation();
+    let active_ix = palette_selected_index(&m.overlays.palette_selection, &entries, generation);
     let scroll_handle = m.overlays.palette_scroll.clone();
     let viewport = window.viewport_size();
     let scrim_top = m.modal_scrim_top(t);
@@ -1019,7 +1157,7 @@ pub(super) fn render_command_palette(
                         .children(entries.into_iter().enumerate().map(|(ix, entry)| {
                             let selected = Some(ix) == active_ix;
                             let row_id = palette_entry_element_id(&entry);
-                            let target = entry.target;
+                            let selection = MenuSelection { id: row_id.clone(), generation: Some(generation) };
                             let row = with_kb_focus_ring(
                                 div()
                                     .id(row_id)
@@ -1038,7 +1176,7 @@ pub(super) fn render_command_palette(
                             );
                             row.when(selected, |d| d.bg(t.selected))
                                 .on_click(model_listener(model, move |this, _, w, cx| {
-                                    this.run_palette_target(target.clone(), w, cx);
+                                    this.run_palette_selection(OnceCell::from(selection.clone()), w, cx);
                                 }))
                                 .child(
                                     div()
@@ -1120,11 +1258,20 @@ mod tests {
 
     #[test]
     fn palette_offers_transforms_only_for_visual_media_and_ui_size_for_all_media() {
+        let audio = super::PaletteCapabilities {
+            scope: keymap::SCOPE_AUDIO,
+            ..Default::default()
+        };
+        let photo = super::PaletteCapabilities {
+            scope: keymap::SCOPE_IMAGE,
+            transforms: true,
+            ..Default::default()
+        };
         for loc in [UiLocale::ZhHans, UiLocale::En] {
             for id in ["rotate_cw", "rotate_ccw", "toggle_hflip", "toggle_vflip"] {
                 let action = keymap::find_action(id).unwrap();
-                assert!(palette_action_entry(loc, action, false).is_none());
-                let entry = palette_action_entry(loc, action, true).unwrap();
+                assert!(palette_action_entry(loc, action, audio).is_none());
+                let entry = palette_action_entry(loc, action, photo).unwrap();
                 assert!(matches!(entry.target, PaletteTarget::Action(target) if target == id));
             }
             for (id, zh, en) in [
@@ -1133,7 +1280,7 @@ mod tests {
                 ("ui_size_reset", "界面 重置", "ui zoom default"),
             ] {
                 let action = keymap::find_action(id).unwrap();
-                let entry = palette_action_entry(loc, action, false).unwrap();
+                let entry = palette_action_entry(loc, action, audio).unwrap();
                 for query in [zh, en] {
                     let tokens = query
                         .split_whitespace()
@@ -1147,12 +1294,112 @@ mod tests {
     }
 
     #[test]
-    fn palette_executes_highlighted_clamped_entry_when_list_shrinks() {
-        assert_eq!(palette_selected_index(0, 0), None);
-        assert_eq!(palette_selected_index(5, 0), None);
-        assert_eq!(palette_selected_index(1, 4), Some(1));
-        assert_eq!(palette_selected_index(10, 3), Some(2));
-        assert_eq!(palette_selected_index(3, 3), Some(2));
+    fn palette_rechecks_hold_only_commands_media_targets_and_displays() {
+        for scope in [
+            keymap::SCOPE_IDLE,
+            keymap::SCOPE_DOCUMENT,
+            keymap::SCOPE_AUDIO,
+            keymap::SCOPE_VIDEO,
+            keymap::SCOPE_IMAGE,
+        ] {
+            let capabilities = PaletteCapabilities {
+                scope,
+                ..Default::default()
+            };
+            for entry in keymap::actions() {
+                let shown = palette_action_entry(UiLocale::En, entry, capabilities).is_some();
+                if entry.scope_mask() & scope == 0
+                    || matches!(
+                        entry.id,
+                        "photo_peek"
+                            | "hold_speed_boost"
+                            | "open_palette"
+                            | "take_screenshot"
+                            | "fullscreen_display_1"
+                            | "fullscreen_display_2"
+                            | "rotate_cw"
+                            | "rotate_ccw"
+                            | "toggle_hflip"
+                            | "toggle_vflip"
+                    )
+                    || entry.id.starts_with("video_window_")
+                {
+                    assert!(!shown, "{} {scope}", entry.id);
+                } else {
+                    assert!(shown, "{} {scope}", entry.id);
+                }
+            }
+            for displays in 0..=2 {
+                let available = PaletteCapabilities {
+                    video_resize: scope == keymap::SCOPE_VIDEO,
+                    screenshot: matches!(scope, keymap::SCOPE_IMAGE | keymap::SCOPE_VIDEO),
+                    target_displays: displays,
+                    ..capabilities
+                };
+                let shows = |id| available.supports(keymap::find_action(id).unwrap());
+                assert_eq!(shows("fullscreen_display_1"), displays >= 1);
+                assert_eq!(shows("fullscreen_display_2"), displays >= 2);
+                assert_eq!(
+                    shows("take_screenshot"),
+                    matches!(scope, keymap::SCOPE_IMAGE | keymap::SCOPE_VIDEO)
+                );
+                for action in keymap::actions()
+                    .iter()
+                    .filter(|a| a.id.starts_with("video_window_"))
+                {
+                    assert_eq!(shows(action.id), scope == keymap::SCOPE_VIDEO);
+                }
+                for id in [
+                    "cycle_sub",
+                    "sub_delay_back",
+                    "sub_delay_forward",
+                    "sub_delay_reset",
+                    "load_subtitle",
+                    "sub_seek_prev",
+                    "sub_seek_next",
+                ] {
+                    assert_eq!(shows(id), scope == keymap::SCOPE_VIDEO);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_cursor_tracks_the_command_and_rejects_changed_media_or_installations() {
+        let command = |installation| {
+            PaletteEntry::new(
+                "Plugin",
+                "Demo",
+                PaletteTarget::Plugin(MenuPluginCommand::new("demo", "run", installation)),
+            )
+        };
+        let open = PaletteEntry::new("Open", "Host", PaletteTarget::Action("open_file".into()));
+        let old = command("first");
+        let mut selected = OnceCell::new();
+        assert_eq!(palette_selected_index(&selected, &[], 4), None);
+        assert_eq!(
+            palette_selected_index(&selected, std::slice::from_ref(&old), 4),
+            Some(0)
+        );
+        assert_eq!(
+            palette_selected_index(&selected, &[open.clone(), old.clone()], 4),
+            Some(1)
+        );
+        assert_eq!(
+            palette_selected_index(&selected, &[old.clone(), open.clone()], 4),
+            Some(0)
+        );
+        assert_eq!(palette_selected_index(&selected, &[open], 4), None);
+        assert_eq!(
+            palette_selected_index(&selected, &[command("replacement")], 4),
+            None
+        );
+        assert_eq!(palette_selected_index(&selected, &[old], 5), None);
+        selected.take(); // Editing the search query highlights its first result.
+        assert_eq!(
+            palette_selected_index(&selected, &[command("replacement")], 5),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1167,9 +1414,41 @@ mod tests {
             palette_entry_element_id(&first),
             palette_entry_element_id(&second)
         );
+        let relabeled = PaletteEntry::new("打开", "Host", first.target.clone());
         assert_eq!(
-            palette_entry_element_id(&first).as_ref(),
-            "pal-row:Action(\"open_file\")"
+            palette_entry_element_id(&first),
+            palette_entry_element_id(&relabeled)
+        );
+    }
+
+    #[test]
+    fn palette_ids_keep_private_targets_opaque_and_distinct() {
+        let id = |target| {
+            let row = palette_entry_element_id(&PaletteEntry::new("row", "badge", target));
+            let key = row.strip_prefix("pal-row:").unwrap();
+            assert_eq!(key.len(), 16);
+            assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+            row
+        };
+        let media = |token: &str| PaletteTarget::RecentMedia {
+            uri: MediaUri::HttpUrl(format!("https://private.invalid/stream?token={token}")),
+            title: Some("private title".into()),
+        };
+        assert_ne!(id(media("one")), id(media("two")));
+        let command = MenuPluginCommand::new("private-plugin", "run", "installation");
+        let plugin = id(PaletteTarget::Plugin(command.clone()));
+        assert_ne!(plugin, id(PaletteTarget::AddSource(command)));
+        assert_ne!(
+            plugin,
+            id(PaletteTarget::Plugin(MenuPluginCommand::new(
+                "other-plugin",
+                "run",
+                "installation"
+            )))
+        );
+        assert_ne!(
+            id(PaletteTarget::SeekSeconds(0.0625)),
+            id(PaletteTarget::SeekSeconds(0.125))
         );
     }
 
