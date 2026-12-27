@@ -271,8 +271,33 @@ fn clip(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_recommend_page, recommend_request};
-    use iris_plugin_sdk::serde_json::{self, json};
+    use super::{parse_post_detail_page, parse_recommend_page, recommend_request};
+    use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
+
+    #[test]
+    fn opens_multi_image_post_as_gallery_with_individual_assets() {
+        let raw = json!({
+            "data": { "post": {
+                "id": 123,
+                "content": "一组图片",
+                "member": { "id": 42, "name": "皮友" },
+                "imgs": [
+                    { "id": 9001 },
+                    { "id": 9002, "video": 1 }
+                ],
+                "videos": {
+                    "9002": { "url": "https://cdn.ippzone.com/video/9002.mp4" }
+                }
+            }}
+        });
+        let page = parse_post_detail_page(&raw, "123", "post:123:42").unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].id, "asset:123:42:9001:0");
+        assert_eq!(page.entries[1].id, "asset:123:42:9002:1");
+        assert_eq!(page.entries[0].kind, SourceEntryKind::Photo);
+        assert_eq!(page.entries[1].kind, SourceEntryKind::Video);
+        assert_eq!(page.entries[0].subtitle.as_deref(), Some("皮友"));
+    }
 
     #[test]
     fn builds_android_compatible_anonymous_recommend_request() {
