@@ -1,6 +1,8 @@
 //! Small native window, power, media-key and thumbnail helpers,
 //! isolated by operating system.
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod document_pdf;
 mod file_associations;
 mod photo;
 pub(crate) mod photo_transfer;
@@ -43,6 +45,18 @@ pub(crate) enum SyntheticMouse {
     DragStart,
     DragMove,
     DragEnd,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) use document_pdf::render_pdf_page;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(crate) fn render_pdf_page(
+    path: &std::path::Path,
+    page_index: usize,
+) -> anyhow::Result<(usize, std::sync::Arc<gpui::RenderImage>)> {
+    let _ = (path, page_index);
+    anyhow::bail!("Native PDF rendering is not available on this platform")
 }
 
 pub(crate) use file_associations::{
@@ -1104,25 +1118,25 @@ fn decode_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<Arc<RenderImag
     Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
 }
 
-/// Hour of the local wall clock, 0 to 23.
+/// Hour, minute and second in the system time zone.
 #[cfg(target_os = "macos")]
-pub(crate) fn local_hour() -> u32 {
+pub(crate) fn local_time() -> (u32, u32, u32) {
     // SAFETY: `time` accepts a null pointer. `localtime_r` writes only to the
     // zero-initialised `tm` on this stack; the zone pointer is never read.
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&now, &mut tm);
-        tm.tm_hour as u32
+        (tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32)
     }
 }
 
-/// Hour of the local wall clock, 0 to 23.
+/// Hour, minute and second in the system time zone.
 #[cfg(target_os = "windows")]
-pub(crate) fn local_hour() -> u32 {
+pub(crate) fn local_time() -> (u32, u32, u32) {
     // SAFETY: no arguments; returns the time by value.
     let now = unsafe { ::windows::Win32::System::SystemInformation::GetLocalTime() };
-    u32::from(now.wHour)
+    (now.wHour.into(), now.wMinute.into(), now.wSecond.into())
 }
 
 /// Wraps a tightly-packed straight-BGRA pixel buffer (such as [`iris_core::player::PreviewFrame`])

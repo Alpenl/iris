@@ -11,8 +11,8 @@ pub(in crate::ui) use system::*;
 
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{
-    DockStyle, FitWindowToVideoPreference, OpenWindowSize, OsdAnchor, Side, SidebarRowDensity,
-    TimelineVisibility, WindowFrame,
+    DockStyle, FitWindowToVideoPreference, FullscreenClock, OpenWindowSize, OsdAnchor, Side,
+    SidebarRowDensity, TimelineVisibility, WindowFrame,
 };
 
 use crate::ui::state::{
@@ -263,6 +263,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = {
         (
             Appearance,
             Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
+            "全屏时钟",
+            "Fullscreen Clock",
+            "全屏 时间 系统 时钟 秒 小时 分钟 clock time fullscreen seconds minutes"
+        ),
+        (
+            Appearance,
+            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
             "OSD 提示位置与自动隐藏延迟",
             "OSD Position & Auto-Hide Delay",
             "osd 提示 全屏 悬浮 隐藏 光标 anchor hide fullscreen floating cursor delay"
@@ -464,6 +471,7 @@ l10n_copy! {
     fit_window_to_video_copy => ("窗口贴合视频", "Fit Window to Video"; "窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；展开侧栏浏览时自动暂停）", "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; paused while sidebar is open)"),
     music_fit_window_copy => ("音乐模式贴合封面", "Fit Window to Album Cover"; "播放带封面的本地音频时，窗口缩成封面的形状，歌词一次显示一句；关闭时显示封面、歌曲信息和滚动歌词", "Shape the window like the cover of local music and show lyrics one line at a time. Turn off to show the cover, song details, and scrolling lyrics."),
     open_window_size_copy => ("打开视频时的窗口尺寸", "Video Window Size on Open"; "打开新视频时的初始窗口尺寸；按倍率超出桌面可用空间时等比缩小至适合桌面（仅视频；预设锁定窗口尺寸时保持预设）", "Initial window size when opening a video; scaled sizes shrink proportionally to fit the desktop work area when larger (video only; yields to size-locked presets)"),
+    fullscreen_clock_copy => ("全屏时钟", "Fullscreen Clock"; "全屏时显示本机时间，暂停后继续更新", "Show local time in fullscreen, including while paused"),
     osd_anchor_copy => ("OSD 提示位置", "OSD Position"; "音量、倍速与提示消息在视口中的停靠锚点", "Viewport anchor for volume, speed, and status OSD notifications"),
     fullscreen_hide_copy => ("自动隐藏延迟", "Controls Auto-Hide Delay"; "鼠标静止多久后自动隐藏播放控制栏与光标", "Idle delay before auto-hiding the playback controls and cursor"),
     custom_fonts_copy => ("界面与等宽字体", "UI & Monospace Fonts"; "留空时使用内置 Space Grotesk / IBM Plex Mono，可填写系统已安装字体家族名", "Leave blank for built-in Space Grotesk / IBM Plex Mono, or enter an installed font family"),
@@ -633,6 +641,16 @@ pub(in crate::ui) const fn open_window_size_options(
         ("150%", OpenWindowSize::Scale150),
         ("200%", OpenWindowSize::Scale200),
         (loc.pick("全屏", "Fullscreen"), OpenWindowSize::Fullscreen),
+    ]
+}
+
+pub(in crate::ui) const fn fullscreen_clock_options(
+    loc: UiLocale,
+) -> [(&'static str, FullscreenClock); 3] {
+    [
+        (loc.pick("关闭", "Off"), FullscreenClock::Off),
+        ("HH:mm", FullscreenClock::Minutes),
+        ("HH:mm:ss", FullscreenClock::Seconds),
     ]
 }
 

@@ -32,6 +32,7 @@ mod debug_cmd;
 #[cfg(feature = "devtools")]
 mod devtools_mock;
 mod dialogs;
+mod document_viewer;
 mod events;
 mod focus;
 mod info;
@@ -256,6 +257,7 @@ pub(in crate::ui) struct WindowShell {
     settings_window: Option<AnyWindowHandle>,
     focus: FocusHandle,
     viewport: Viewport,
+    document_viewer: document_viewer::DocumentViewerState,
     photos: native_photo::NativePhotos,
     photo_transfer: photo_transfer::PhotoTransfer,
     catalog_ui: CatalogUiState,
@@ -981,6 +983,7 @@ impl WindowShell {
             settings_window: None,
             focus,
             viewport: Viewport::new(video),
+            document_viewer: document_viewer::DocumentViewerState::default(),
             photos,
             photo_transfer: photo_transfer::PhotoTransfer::default(),
             catalog_ui,
@@ -1585,6 +1588,22 @@ impl WindowShell {
     ) {
         match action {
             WindowLaunchAction::Paths(paths) => self.open_launch_paths(*paths, window, cx),
+            WindowLaunchAction::Document {
+                path,
+                ignored_count,
+            } => {
+                self.open_document(path, cx);
+                if ignored_count > 0 {
+                    let loc = self.ui_locale();
+                    self.show_toast(
+                        loc.pick(
+                            "一次只能打开一个文档，已打开第一个文档",
+                            "Only one document can be opened at a time; opened the first document",
+                        ),
+                        cx,
+                    );
+                }
+            }
             WindowLaunchAction::MediaUri { uri, title } => {
                 self.open_media_uri(&uri, title, cx);
             }
@@ -2295,6 +2314,7 @@ pub(in crate::ui) fn observe_native_window_appearance<V: 'static>(
 pub(crate) struct IrisWindow {
     model: Entity<WindowShell>,
     presented_images: state::PresentedImages,
+    clock_wake: Option<(iris_core::settings::FullscreenClock, Task<()>)>,
     last_window_title: String,
     window_appearance: Option<platform::WindowAppearanceState>,
     light_hover: titlebar::LightHover,
@@ -2326,6 +2346,7 @@ impl IrisWindow {
         Self {
             model,
             presented_images: state::PresentedImages::default(),
+            clock_wake: None,
             last_window_title: "Iris".to_string(),
             window_appearance: None,
             light_hover: Default::default(),
@@ -2461,6 +2482,31 @@ impl Render for IrisWindow {
             shell.sync_timeline_curve_sprites(t, window.scale_factor());
         });
         let shell = self.model.read(cx);
+        let clock = shell.fullscreen_clock(window);
+        if self.clock_wake.as_ref().map(|(mode, _)| *mode) != clock {
+            self.clock_wake = clock.map(|mode| {
+                let period = match mode {
+                    iris_core::settings::FullscreenClock::Minutes => 60_000,
+                    _ => 1_000,
+                };
+                let task = cx.spawn(async move |this, cx| {
+                    loop {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        let delay = period - now.as_millis() as u64 % period;
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(delay))
+                            .await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                });
+                (mode, task)
+            });
+        }
+        let shell = self.model.read(cx);
         let retired = self.presented_images.take_retired(
             &shell.video_preview,
             &shell.catalog_ui.thumbs,
@@ -2470,6 +2516,7 @@ impl Render for IrisWindow {
             [
                 shell.theme_illustration.as_ref(),
                 shell.theme_home_art.as_ref(),
+                shell.document_viewer.image.as_ref(),
             ],
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -2618,7 +2665,7 @@ impl Render for IrisWindow {
         let root_drop_label = drop_overlay_label(
             m.ui_locale(),
             root_has_active_drag && m.playlist_drop_visible(),
-            m.app.window_occupancy(),
+            m.window_occupancy(),
             m.settings().single_window,
         );
 

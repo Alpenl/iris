@@ -151,6 +151,12 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(!precision_changes.theme_changed);
     assert!(wb.settings().dock_precision_controls);
 
+    use iris_core::settings::FullscreenClock;
+    assert!(
+        wb.set_fullscreen_clock(FullscreenClock::Seconds)
+            .layout_changed
+    );
+    assert!(!wb.set_fullscreen_clock(FullscreenClock::Seconds).changed);
     assert!(wb.set_timeline_curve(false).layout_changed);
     assert!(!wb.set_timeline_curve(false).layout_changed);
     let timeline_changes = wb.set_timeline_visibility(TimelineVisibility::Always);
@@ -164,6 +170,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(disk_after_style.dock_style, DockStyle::Floating);
     assert!(disk_after_style.dock_precision_controls);
     assert!(!disk_after_style.timeline_curve);
+    assert_eq!(disk_after_style.fullscreen_clock, FullscreenClock::Seconds);
     assert_eq!(
         disk_after_style.timeline_visibility,
         TimelineVisibility::Always
@@ -194,6 +201,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(wb.settings().timeline_visibility, TimelineVisibility::Auto);
     assert!(!wb.settings().dock_precision_controls);
     assert!(wb.settings().timeline_curve);
+    assert_eq!(wb.settings().fullscreen_clock, FullscreenClock::Off);
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(!wb.settings().always_on_top_mode.should_pin(false));
     assert_eq!(wb.settings().ui_size, UiSize::Standard);

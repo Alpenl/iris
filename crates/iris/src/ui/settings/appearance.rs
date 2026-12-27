@@ -512,6 +512,15 @@ fn render_layout_overlays_page(
         ))
         .child(wb_segmented_row(
             model,
+            "set-fullscreen-clock",
+            s_str::fullscreen_clock_copy(loc),
+            &s_str::fullscreen_clock_options(loc),
+            s.fullscreen_clock,
+            t,
+            |this, val| this.app.workbench_mut().set_fullscreen_clock(val),
+        ))
+        .child(wb_segmented_row(
+            model,
             "set-osd-anchor",
             s_str::osd_anchor_copy(loc),
             &s_str::osd_anchor_options(loc),

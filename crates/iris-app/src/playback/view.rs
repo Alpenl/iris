@@ -139,6 +139,17 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         })
     }
 
+    /// Use the same loaded state as playlist_view. A pending title must not
+    /// insert a standalone Now Playing section while the queue is switching.
+    pub fn playlist_now_title(&self) -> Option<String> {
+        if !self.is_loaded() {
+            return None;
+        }
+        self.current_title()
+            .map(str::to_owned)
+            .or_else(|| self.current_media_uri().map(|uri| uri.display_name()))
+    }
+
     /// A playlist or plugin title can contain private details even when the
     /// screenshot filename omits the playback URL itself.
     pub fn screenshot_title(&self) -> Option<&'a str> {

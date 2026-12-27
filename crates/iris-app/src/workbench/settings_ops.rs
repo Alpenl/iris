@@ -262,6 +262,7 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.dock_style = DockStyle::Standard;
     settings.timeline_visibility = iris_core::settings::TimelineVisibility::Auto;
     settings.timeline_curve = true;
+    settings.fullscreen_clock = iris_core::settings::FullscreenClock::Off;
     settings.dock_precision_controls = false;
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
     settings.music_fit_window = false;
@@ -352,6 +353,7 @@ impl WorkbenchController {
         pub set set_dock_style(style: DockStyle) => dock_style = style, layout;
         pub set set_timeline_visibility(visibility: iris_core::settings::TimelineVisibility) => timeline_visibility = visibility, layout;
         pub set set_timeline_curve(enabled: bool) => timeline_curve = enabled, layout;
+        pub set set_fullscreen_clock(clock: iris_core::settings::FullscreenClock) => fullscreen_clock = clock, layout;
         pub set set_dock_precision_controls(enabled: bool) => dock_precision_controls = enabled, layout;
         pub set set_fit_window_to_video(pref: FitWindowToVideoPreference) => fit_window_to_video = pref, layout;
         pub set set_open_window_size(size: OpenWindowSize) => open_window_size = size, changed;

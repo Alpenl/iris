@@ -444,7 +444,7 @@ pub(crate) fn prepare_set_window_bounds(
 
 pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, always_on_top: bool) {
     let Some(hwnd) = hwnd(window) else { return };
-    let restore_maximized = subclass::update_fullscreen_state(hwnd, fullscreen);
+    let (restore_maximized, target) = subclass::update_fullscreen_state(hwnd, fullscreen);
     if fullscreen {
         // SAFETY: `hwnd` is a live main-thread window; strips stale `WS_MAXIMIZE` before sizing.
         unsafe {
@@ -454,42 +454,40 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
             }
         }
         mark_taskbar_fullscreen(hwnd, true);
-        // SAFETY: `hwnd` is a live main-thread window; `MONITORINFO` is stack-allocated with `cbSize`.
+        // GPUI starts its asynchronous transition on the old display. Use
+        // the requested monitor until entry completes, even when Windows has
+        // not yet updated MonitorFromWindow. A disconnected target is invalid.
+        // SAFETY: hwnd belongs to this UI thread and is still live.
         unsafe {
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            if !monitor.is_invalid() {
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
+            let rect = target.and_then(subclass::monitor_rect).or_else(|| {
+                subclass::monitor_rect(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+            });
+            if let Some(mon) = rect {
+                let after = if always_on_top {
+                    HWND_TOPMOST
+                } else {
+                    HWND_TOP
                 };
-                if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-                    let mon = mi.rcMonitor;
-                    let after = if always_on_top {
-                        HWND_TOPMOST
-                    } else {
-                        HWND_TOP
-                    };
-                    let mut current = RECT::default();
-                    let already_matches = GetWindowRect(hwnd, &mut current).is_ok()
-                        && current.left == mon.left
-                        && current.top == mon.top
-                        && current.right == mon.right
-                        && current.bottom == mon.bottom;
-                    let flags = if already_matches {
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
-                    } else {
-                        SWP_FRAMECHANGED | SWP_SHOWWINDOW
-                    };
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(after),
-                        mon.left,
-                        mon.top,
-                        mon.right - mon.left,
-                        mon.bottom - mon.top,
-                        flags,
-                    );
-                }
+                let mut current = RECT::default();
+                let already_matches = GetWindowRect(hwnd, &mut current).is_ok()
+                    && current.left == mon.left
+                    && current.top == mon.top
+                    && current.right == mon.right
+                    && current.bottom == mon.bottom;
+                let flags = if already_matches {
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                } else {
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                };
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(after),
+                    mon.left,
+                    mon.top,
+                    mon.right - mon.left,
+                    mon.bottom - mon.top,
+                    flags,
+                );
             }
         }
     } else {
