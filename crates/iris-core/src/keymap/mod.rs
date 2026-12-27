@@ -30,13 +30,96 @@ pub const RESERVED_SHORTCUTS: [(&str, &str); 4] = [
     ("secondary-alt-shift-r", "reset_appearance"),
 ];
 
+/// Fixed entries stay available even when the editable key is unbound.
+pub fn fixed_binding(action_id: &str, is_macos: bool) -> Option<&'static str> {
+    if is_macos && action_id == "quit" {
+        return Some("cmd-q");
+    }
+    RESERVED_SHORTCUTS
+        .iter()
+        .find_map(|&(key, id)| (id == action_id).then_some(key))
+}
+
 /// Semantic owner of an existing conflicting shortcut binding.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConflictTarget {
     Reserved(&'static str),
     Action(&'static str),
     Preset(String),
     Plugin(String),
+}
+
+/// The selected slot belongs to the recording, not to whichever row is focused later.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShortcutRecordMode {
+    /// Replace the given key, or the primary slot when no specific key was chosen.
+    Replace(Option<String>),
+    Add,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BindingSource {
+    Fixed,
+    Scheme,
+    Primary,
+    Extra,
+}
+
+/// One use of the proposed chord that would change if the edit were accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AffectedBinding {
+    pub target: ConflictTarget,
+    pub source: BindingSource,
+    /// A stored slot disappears entirely, as opposed to being shadowed in part.
+    pub removed: bool,
+    pub inactive: bool,
+    pub lost_scope: u8,
+    pub retained_scope: u8,
+    pub other_keys: Vec<String>,
+}
+
+/// The exact edit shown to the user. Only Keymap can issue or apply it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShortcutConflict {
+    target_id: String,
+    mode: ShortcutRecordMode,
+    key: String,
+    is_macos: bool,
+    original_keys: Vec<(String, u8)>,
+    affected: Vec<AffectedBinding>,
+}
+
+impl ShortcutConflict {
+    pub fn target_id(&self) -> &str {
+        &self.target_id
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn display(&self) -> String {
+        format_keystroke_display(&self.key, self.is_macos)
+    }
+
+    pub fn affected(&self) -> &[AffectedBinding] {
+        &self.affected
+    }
+
+    pub fn can_override(&self) -> bool {
+        self.affected
+            .iter()
+            .all(|item| item.source != BindingSource::Fixed)
+    }
+}
+
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindingResult {
+    Applied,
+    Conflict(ShortcutConflict),
+    Rejected,
+    SaveFailed,
 }
 
 /// Structured error returned when validating or applying an imported `keymap.json` payload.
@@ -480,6 +563,10 @@ pub fn reserved_shortcut(keystroke: &str) -> Option<&'static str> {
 /// `Alt+F4` on Windows) that must pass through instead of being captured by the shortcut recorder.
 pub fn os_reserved_window_shortcut(keystroke: &str, is_macos: bool) -> Option<&'static str> {
     let chord = canonicalize_for_host(keystroke, is_macos)?;
+    os_reserved_for_chord(&chord, is_macos)
+}
+
+fn os_reserved_for_chord(chord: &CanonicalChord<'_>, is_macos: bool) -> Option<&'static str> {
     if is_macos {
         if chord.cmd && !chord.ctrl && !chord.alt && !chord.shift {
             return match chord.key.as_ref() {
@@ -496,30 +583,24 @@ pub fn os_reserved_window_shortcut(keystroke: &str, is_macos: bool) -> Option<&'
     None
 }
 
-fn reserved_for_chord(needle: &CanonicalChord<'_>, is_macos: bool) -> Option<&'static str> {
-    let (primary, other) = if is_macos {
-        (needle.cmd, needle.ctrl)
-    } else {
-        (needle.ctrl, needle.cmd)
-    };
-    if !primary && !other && !needle.alt && !needle.shift && needle.key == "escape" {
-        return Some("exit_fullscreen");
-    }
-    if primary && !other {
-        if !needle.alt && !needle.shift && needle.key == "i" {
-            return Some("toggle_info");
+// Keep assignments made on another platform in the file. On this platform
+// they must neither intercept a system key nor hide the system action's hint.
+fn active_chord(target: &str, chord: &CanonicalChord<'_>, is_macos: bool) -> bool {
+    reserved_for_chord(chord, is_macos).is_none()
+        && match os_reserved_for_chord(chord, is_macos) {
+            Some("os_quit") => target == "quit",
+            Some(_) => false,
+            None => true,
         }
-        if !needle.alt && needle.shift && needle.key == "p" {
-            return Some("open_palette");
-        }
-        if needle.alt && needle.shift && needle.key == "r" {
-            return Some("reset_appearance");
-        }
-    }
-    None
 }
 
-fn reserved_for_os(keystroke: &str, is_macos: bool) -> Option<&'static str> {
+fn reserved_for_chord(needle: &CanonicalChord<'_>, is_macos: bool) -> Option<&'static str> {
+    RESERVED_SHORTCUTS.iter().find_map(|&(key, id)| {
+        (canonicalize_for_host(key, is_macos).as_ref() == Some(needle)).then_some(id)
+    })
+}
+
+pub fn reserved_for_os(keystroke: &str, is_macos: bool) -> Option<&'static str> {
     let needle = canonicalize_for_host(keystroke, is_macos)?;
     reserved_for_chord(&needle, is_macos)
 }
@@ -628,6 +709,10 @@ pub(super) fn scope_mask_for_context(ctx: &str) -> u8 {
     SCOPE_ALL
 }
 
+fn strictly_narrower(scope: u8, other: u8) -> bool {
+    scope != other && scope & other == scope
+}
+
 fn preset_target(id: &str) -> Option<&str> {
     id.strip_prefix("preset:").filter(|id| !id.is_empty())
 }
@@ -695,10 +780,9 @@ fn push_unique_host_key<'a, T: AsRef<str>>(
     let Some(chord) = canonicalize_for_host(spec, is_macos) else {
         return;
     };
-    if reserved_for_chord(&chord, is_macos).is_none()
-        && !out.iter().any(|existing| {
-            canonicalize_for_host(existing.as_ref(), is_macos).as_ref() == Some(&chord)
-        })
+    if !out
+        .iter()
+        .any(|existing| canonicalize_for_host(existing.as_ref(), is_macos).as_ref() == Some(&chord))
     {
         out.push(convert(spec));
     }
@@ -951,6 +1035,34 @@ impl Keymap {
         distinct_custom_target_count(&self.overrides, &self.extra_bindings)
     }
 
+    /// Only dynamic assignments require a live plugin or preset lookup.
+    pub fn dynamic_targets(&self) -> impl Iterator<Item = &str> {
+        self.overrides
+            .keys()
+            .chain(
+                self.extra_bindings
+                    .keys()
+                    .filter(move |id| !self.overrides.contains_key(*id)),
+            )
+            .map(String::as_str)
+            .filter(|id| plugin_target(id).is_some() || preset_target(id).is_some())
+    }
+
+    /// Resolve dynamic claims only while their command or preset is available.
+    /// A filtered dispatch map is transient and has no persistence destination.
+    pub fn for_available_targets(&self, available: impl Fn(&str) -> bool) -> Cow<'_, Self> {
+        let mut result = Cow::Borrowed(self);
+        for id in self.dynamic_targets() {
+            if !available(id) {
+                let map = result.to_mut();
+                map.backing_path = None;
+                map.overrides.remove(id);
+                map.extra_bindings.remove(id);
+            }
+        }
+        result
+    }
+
     pub fn is_overridden(&self, target_id: &str) -> bool {
         self.overrides.contains_key(target_id) || self.extra_bindings.contains_key(target_id)
     }
@@ -976,18 +1088,27 @@ impl Keymap {
         keys
     }
 
-    fn key_specs_in_scope(
-        &self,
-        id: &str,
+    fn key_specs_in_scope<'a>(
+        &'a self,
+        id: &'a str,
         scope: u8,
         is_macos: bool,
-    ) -> impl Iterator<Item = &str> {
-        let active = scope == SCOPE_ALL || override_scope(id).is_none_or(|mask| mask & scope != 0);
-        let primary = active.then(|| self.primary_key_in_scope(id, scope, is_macos));
-        let extras = self.extra_bindings.get(id).filter(|_| active);
+    ) -> impl Iterator<Item = &'a str> {
+        let primary = self
+            .overrides
+            .get(id)
+            .map(String::as_str)
+            .or_else(|| find_action(id).map(|entry| entry.key_for_scheme(self.scheme)));
         primary
             .into_iter()
-            .chain(extras.into_iter().flatten().map(String::as_str))
+            .chain(
+                self.extra_bindings
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            )
+            .filter(move |key| self.binding_scope_for_os(id, key, is_macos) & scope != 0)
     }
 
     /// Returns the primary display key for `action_id` (first active binding, or `""`).
@@ -995,25 +1116,23 @@ impl Keymap {
         self.effective_key_in_scope(action_id, SCOPE_ALL)
     }
 
-    /// The first binding active on the requested surface, including secondary keys
-    /// when the scheme's primary is only available on a different surface.
+    /// The first editable binding active on the requested surface.
     pub fn effective_key_in_scope(&self, action_id: &str, scope: u8) -> String {
-        let is_macos = cfg!(target_os = "macos");
-        self.key_specs_in_scope(action_id, scope, is_macos)
-            .find(|spec| {
-                !spec.is_empty()
-                    && canonicalize_for_host(spec, is_macos)
-                        .is_some_and(|chord| reserved_for_chord(&chord, is_macos).is_none())
-            })
+        self.key_specs_in_scope(action_id, scope, cfg!(target_os = "macos"))
+            .next()
             .unwrap_or_default()
             .to_owned()
     }
 
-    fn primary_key_raw(&self, target_id: &str, is_macos: bool) -> &str {
-        self.primary_key_in_scope(target_id, SCOPE_ALL, is_macos)
+    /// Fixed application entries remain available after unbinding an editable key.
+    pub fn key_hint_string(&self, action_id: &str, scope: u8, is_macos: bool) -> Option<String> {
+        self.key_specs_in_scope(action_id, scope, is_macos)
+            .next()
+            .or_else(|| fixed_binding(action_id, is_macos))
+            .map(|key| format_keystroke_display(key, is_macos))
     }
 
-    fn primary_key_in_scope(&self, target_id: &str, scope: u8, is_macos: bool) -> &str {
+    fn primary_key_raw(&self, target_id: &str, is_macos: bool) -> &str {
         if let Some(custom) = self.overrides.get(target_id) {
             return custom;
         }
@@ -1021,7 +1140,7 @@ impl Keymap {
             return "";
         };
         let default = entry.key_for_scheme(self.scheme);
-        if self.binding_scope_for_os(entry, default, is_macos) & scope == 0 {
+        if self.binding_scope_for_os(target_id, default, is_macos) == 0 {
             return "";
         }
         default
@@ -1041,41 +1160,80 @@ impl Keymap {
                     .flat_map(|(id, keys)| keys.iter().map(move |key| (id, key))),
             )
             .filter(move |(id, key)| {
-                id.as_str() != owner && canonicalize_for_host(key, is_macos).as_ref() == Some(chord)
+                id.as_str() != owner
+                    && canonicalize_for_host(key, is_macos).as_ref() == Some(chord)
+                    && active_chord(id, chord, is_macos)
             })
             .filter_map(|(id, _)| Some((id.as_str(), override_scope(id)?)))
     }
 
-    // A custom chord only displaces the intersecting part of a scheme default.
-    // Never persist this shadow as a user-requested unbind: changing schemes or
-    // resetting the claimant must bring the original key back.
-    fn binding_scope_for_os(&self, entry: &ActionEntry, key: &str, is_macos: bool) -> u8 {
-        let mut scope = entry.scope_mask();
-        if (!self.overrides.is_empty() || !self.extra_bindings.is_empty())
-            && !self.overrides.contains_key(entry.id)
-            && key == entry.key_for_scheme(self.scheme)
-            && let Some(chord) = canonicalize_for_host(key, is_macos)
+    fn binding_source(
+        &self,
+        id: &str,
+        chord: &CanonicalChord<'_>,
+        is_macos: bool,
+    ) -> Option<BindingSource> {
+        let matches = |spec: &str| canonicalize_for_host(spec, is_macos).as_ref() == Some(chord);
+        if self.overrides.get(id).is_some_and(|key| matches(key)) {
+            Some(BindingSource::Primary)
+        } else if self
+            .extra_bindings
+            .get(id)
+            .is_some_and(|keys| keys.iter().any(|key| matches(key)))
         {
-            for (_, claimed) in self.custom_claims(entry.id, &chord, is_macos) {
+            Some(BindingSource::Extra)
+        } else if !self.overrides.contains_key(id)
+            && find_action(id).is_some_and(|entry| matches(entry.key_for_scheme(self.scheme)))
+        {
+            Some(BindingSource::Scheme)
+        } else {
+            None
+        }
+    }
+
+    // An explicit key shadows an intersecting default. Among explicit bindings
+    // a strictly narrower scope wins only its intersection. Both assignments
+    // survive reload and resetting the narrow one restores the broader one.
+    // An imported file can also have competing explicit owners with no such
+    // precedence. Suppress just the ambiguous intersection until resolved.
+    fn chord_scope(
+        &self,
+        id: &str,
+        chord: &CanonicalChord<'_>,
+        source: BindingSource,
+        is_macos: bool,
+    ) -> u8 {
+        let declared = override_scope(id).unwrap_or_default();
+        let mut scope = declared;
+        for (_, claimed) in self.custom_claims(id, chord, is_macos) {
+            if source == BindingSource::Scheme || !strictly_narrower(declared, claimed) {
                 scope &= !claimed;
-                if scope == 0 {
-                    break;
-                }
             }
         }
         scope
+    }
+
+    fn binding_scope_for_os(&self, id: &str, key: &str, is_macos: bool) -> u8 {
+        let Some(chord) = canonicalize_for_host(key, is_macos) else {
+            return 0;
+        };
+        if !active_chord(id, &chord, is_macos) {
+            return 0;
+        }
+        self.binding_source(id, &chord, is_macos)
+            .map_or(0, |source| self.chord_scope(id, &chord, source, is_macos))
     }
 
     /// Narrow an existing GPUI predicate, preserving its focus and navigation guards.
     /// A broad Workspace/Viewport predicate must still work when no media is open.
     pub fn binding_context(
         &self,
-        entry: &ActionEntry,
+        id: &str,
         key: &str,
         context: &'static str,
     ) -> Option<Cow<'static, str>> {
-        let active = self.binding_scope_for_os(entry, key, cfg!(target_os = "macos"));
-        if active == entry.scope_mask() {
+        let active = self.binding_scope_for_os(id, key, cfg!(target_os = "macos"));
+        if active == override_scope(id)? {
             return Some(Cow::Borrowed(context));
         }
         let mask = scope_mask_for_context(context);
@@ -1128,28 +1286,6 @@ impl Keymap {
         changed
     }
 
-    fn clear_conflicts(&mut self, target: &str, context: &str, spec: &str, is_macos: bool) -> bool {
-        let Some(needle) = canonicalize_for_host(spec, is_macos) else {
-            return false;
-        };
-        let target_mask = override_scope(target).unwrap_or_else(|| scope_mask_for_context(context));
-        // Scheme defaults are resolved on read. Only explicit collisions need
-        // an edit; removing an extra must not also disable a matching default.
-        let conflicts: Vec<_> = self
-            .custom_claims(target, &needle, is_macos)
-            .filter(|(_, mask)| mask & target_mask != 0)
-            .map(|(id, _)| id.to_owned())
-            .collect();
-        for id in conflicts {
-            if self.overrides.contains_key(&id) {
-                self.remove_key_from_target(&id, &needle, is_macos);
-            } else {
-                strip_matching_extra(&mut self.extra_bindings, &id, &needle, is_macos);
-            }
-        }
-        true
-    }
-
     fn apply_set_primary(&mut self, target: &str, clean: String, is_macos: bool) {
         if clean.is_empty() {
             set_empty_primary(&mut self.overrides, target);
@@ -1186,10 +1322,23 @@ impl Keymap {
         {
             return Some(false);
         }
+        // Reclaim an imported but fully contested slot without appending a
+        // duplicate. The same confirmation still covers every other owner.
+        if matches!(
+            before.binding_source(target, &needle, is_macos),
+            Some(BindingSource::Primary | BindingSource::Extra)
+        ) {
+            return Some(true);
+        }
         if existing.len() >= MAX_BINDINGS_PER_ACTION {
             return None;
         }
-        if existing.is_empty() {
+        // A platform-reserved or fully shadowed primary is still a saved key.
+        let has_primary = before
+            .overrides
+            .get(target)
+            .is_some_and(|key| !key.is_empty());
+        if existing.is_empty() && !has_primary {
             self.overrides.insert(target.to_string(), clean);
         } else {
             // When the scheme default overlaps an extra or is absent,
@@ -1200,7 +1349,19 @@ impl Keymap {
                 .get(target)
                 .is_some_and(|keys| keys.len() == MAX_BINDINGS_PER_ACTION - 1)
             {
-                self.apply_set_primary(target, existing[0].clone(), is_macos);
+                if has_primary {
+                    return None;
+                }
+                let primary = existing.first()?.clone();
+                if !strip_matching_extra(
+                    &mut self.extra_bindings,
+                    target,
+                    &canonicalize_for_host(&primary, is_macos)?,
+                    is_macos,
+                ) {
+                    return None;
+                }
+                self.overrides.insert(target.to_owned(), primary);
             }
             self.extra_bindings
                 .entry(target.to_string())
@@ -1254,92 +1415,196 @@ impl Keymap {
         false
     }
 
-    fn mutate_target_binding(
+    /// The action catalog owns scope. A caller cannot narrow a workspace binding
+    /// by claiming to record it in a particular viewport.
+    pub fn record_binding(
         &mut self,
-        target_id: &str,
-        keystroke: &str,
-        allow_empty_key: bool,
-        force_context: Option<&str>,
-        edit: impl FnOnce(&mut Self, &Self, &str, String, bool) -> Option<bool>,
-    ) -> bool {
-        let target = target_id.trim();
-        if target.is_empty()
-            || has_control_or_bidi(target)
-            || (force_context.is_some() && override_scope(target).is_none())
-        {
-            return false;
-        }
-        let clean = if allow_empty_key && keystroke.trim().is_empty() {
-            String::new()
-        } else {
-            let Some(spec) = canonical_binding(keystroke) else {
-                return false;
-            };
-            if reserved_shortcut(&spec).is_some() {
-                return false;
-            }
-            spec
+        target: &str,
+        mode: &ShortcutRecordMode,
+        key: &str,
+        is_macos: bool,
+        inactive: &BTreeSet<String>,
+    ) -> BindingResult {
+        let Some(key) = canonical_binding(key) else {
+            return BindingResult::Rejected;
         };
-        let is_macos = cfg!(target_os = "macos");
-        let mut next = self.clone();
-        if let Some(ctx) = force_context
-            && !next.clear_conflicts(target, ctx, &clean, is_macos)
+        self.edit_binding(target, mode, &key, is_macos, inactive, None)
+    }
+
+    pub fn confirm_binding(
+        &mut self,
+        shown: &ShortcutConflict,
+        inactive: &BTreeSet<String>,
+    ) -> BindingResult {
+        self.edit_binding(
+            &shown.target_id,
+            &shown.mode,
+            &shown.key,
+            shown.is_macos,
+            inactive,
+            Some(shown),
+        )
+    }
+
+    fn edit_binding(
+        &mut self,
+        target: &str,
+        mode: &ShortcutRecordMode,
+        key: &str,
+        is_macos: bool,
+        inactive: &BTreeSet<String>,
+        shown: Option<&ShortcutConflict>,
+    ) -> BindingResult {
+        let Some(scope) = override_scope(target) else {
+            return BindingResult::Rejected;
+        };
+        let Some(needle) = canonicalize_for_host(key, is_macos) else {
+            return BindingResult::Rejected;
+        };
+        if inactive.contains(target) {
+            return BindingResult::Rejected;
+        }
+        let live = self.for_available_targets(|id| !inactive.contains(id));
+        let original_keys: Vec<_> = live
+            .effective_keys_for_os(target, SCOPE_ALL, is_macos)
+            .into_iter()
+            .map(|key| {
+                let scope = live.binding_scope_for_os(target, &key, is_macos);
+                (key, scope)
+            })
+            .collect();
+        if shown.is_some_and(|previous| previous.original_keys != original_keys) {
+            return BindingResult::Rejected;
+        }
+        let conflict = |affected| ShortcutConflict {
+            target_id: target.to_owned(),
+            mode: mode.clone(),
+            key: key.to_owned(),
+            is_macos,
+            original_keys,
+            affected,
+        };
+        if let Some(id) = reserved_for_chord(&needle, is_macos)
+            .or_else(|| os_reserved_for_chord(&needle, is_macos))
         {
-            return false;
+            return BindingResult::Conflict(conflict(vec![AffectedBinding {
+                target: ConflictTarget::Reserved(id),
+                source: BindingSource::Fixed,
+                removed: false,
+                inactive: false,
+                lost_scope: 0,
+                retained_scope: SCOPE_ALL,
+                other_keys: Vec::new(),
+            }]));
         }
-        match edit(&mut next, self, target, clean, is_macos) {
-            None => false,
-            Some(false) if force_context.is_none() => !self.is_write_blocked(),
-            Some(_) => self
-                .commit(self.scheme, next.overrides, next.extra_bindings)
-                .is_ok(),
+
+        let mut next = self.clone();
+        match mode {
+            ShortcutRecordMode::Add => {
+                match next.apply_add_binding(&live, target, key.to_owned(), is_macos) {
+                    None => return BindingResult::Rejected,
+                    Some(false) => return BindingResult::Applied,
+                    Some(true) => {}
+                }
+            }
+            ShortcutRecordMode::Replace(Some(old)) => {
+                if !next.apply_replace_binding(&live, target, old, key.to_owned(), is_macos) {
+                    return BindingResult::Rejected;
+                }
+            }
+            ShortcutRecordMode::Replace(None) => {
+                next.apply_set_primary(target, key.to_owned(), is_macos)
+            }
+        }
+
+        let affected = self.reassign_chord(&mut next, target, scope, &needle, is_macos, &live);
+        if !affected.is_empty() {
+            let current = conflict(affected);
+            if shown != Some(&current) {
+                return BindingResult::Conflict(current);
+            }
+        }
+        match self.commit(self.scheme, next.overrides, next.extra_bindings) {
+            Ok(_) => BindingResult::Applied,
+            Err(_) => BindingResult::SaveFailed,
         }
     }
 
-    pub fn set_binding(&mut self, target_id: &str, keystroke: String) -> bool {
-        self.mutate_target_binding(
-            target_id,
-            &keystroke,
-            true,
-            None,
-            |next, _, target, clean, is_macos| {
-                next.apply_set_primary(target, clean, is_macos);
-                Some(true)
-            },
-        )
-    }
-
-    /// Adds an additional key binding to `target_id` (or sets its primary binding if currently
-    /// unbound), up to [`MAX_BINDINGS_PER_ACTION`]. Returns `false` if invalid, reserved,
-    /// already at capacity, or cannot be saved.
-    pub fn add_binding(&mut self, target_id: &str, keystroke: String) -> bool {
-        self.mutate_target_binding(
-            target_id,
-            &keystroke,
-            false,
-            None,
-            |next, before, target, clean, is_macos| {
-                next.apply_add_binding(before, target, clean, is_macos)
-            },
-        )
-    }
-
-    /// Replaces one specific bound key (`old_key`) on `target_id` with `new_key` in place.
-    /// Passing an empty `new_key` removes `old_key`.
-    pub fn replace_binding(&mut self, target_id: &str, old_key: &str, new_key: String) -> bool {
-        if new_key.trim().is_empty() {
-            return self.remove_binding(target_id, old_key);
+    /// Derive the confirmation and the candidate from the same owner list.
+    /// Broader assignments survive a narrower claim. If scopes are equal
+    /// or incomparable, a custom slot can only be removed as a whole.
+    fn reassign_chord(
+        &self,
+        next: &mut Self,
+        target: &str,
+        scope: u8,
+        needle: &CanonicalChord<'_>,
+        is_macos: bool,
+        live: &Self,
+    ) -> Vec<AffectedBinding> {
+        let mut affected = Vec::new();
+        let custom: BTreeSet<_> = self
+            .custom_claims(target, needle, is_macos)
+            .filter(|(_, mask)| mask & scope != 0)
+            .map(|(id, _)| id)
+            .collect();
+        for &id in &custom {
+            if strictly_narrower(scope, override_scope(id).expect("known owner")) {
+                continue;
+            }
+            if self.overrides.contains_key(id) {
+                next.remove_key_from_target(id, needle, is_macos);
+            } else {
+                strip_matching_extra(&mut next.extra_bindings, id, needle, is_macos);
+            }
         }
-        self.mutate_target_binding(
-            target_id,
-            &new_key,
-            false,
-            None,
-            |next, before, target, clean, is_macos| {
-                next.apply_replace_binding(before, target, old_key, clean, is_macos)
-                    .then_some(true)
-            },
-        )
+
+        // An inactive stored command must not hide a live default from this
+        // warning. If the edit would remove its stored key, list that too.
+        let live_next = next.for_available_targets(|id| id == target || live.is_overridden(id));
+        let mut describe = |id: &str, owner: ConflictTarget| {
+            let inactive = custom.contains(id) && !live.is_overridden(id);
+            let (before, after) = if inactive {
+                (self, &*next)
+            } else {
+                (live, live_next.as_ref())
+            };
+            let Some(source) = self.binding_source(id, needle, is_macos) else {
+                return;
+            };
+            let original = before.chord_scope(id, needle, source, is_macos);
+            let remaining = after.binding_source(id, needle, is_macos);
+            let retained =
+                remaining.map_or(0, |slot| after.chord_scope(id, needle, slot, is_macos));
+            let removed = source != BindingSource::Scheme && remaining != Some(source);
+            if !removed && original & !retained == 0 {
+                return;
+            }
+            let mut other_keys = after.effective_keys_for_os(id, SCOPE_ALL, is_macos);
+            other_keys.retain(|key| canonicalize_for_host(key, is_macos).as_ref() != Some(needle));
+            affected.push(AffectedBinding {
+                target: owner,
+                source,
+                removed,
+                inactive,
+                lost_scope: original & !retained,
+                retained_scope: retained,
+                other_keys,
+            });
+        };
+        for entry in ACTIONS {
+            if entry.id != target && entry.scope_mask() & scope != 0 {
+                describe(entry.id, ConflictTarget::Action(entry.id));
+            }
+        }
+        for &id in &custom {
+            if let Some(preset) = preset_target(id) {
+                describe(id, ConflictTarget::Preset(preset.to_owned()));
+            } else if let Some((plugin, command)) = plugin_target(id) {
+                describe(id, ConflictTarget::Plugin(format!("{plugin}:{command}")));
+            }
+        }
+        affected
     }
 
     /// Removes one specific key binding from `target_id`. If the removed key was the primary
@@ -1361,60 +1626,14 @@ impl Keymap {
             .is_ok()
     }
 
-    pub fn unbind(&mut self, target_id: &str) -> bool {
-        self.set_binding(target_id, String::new())
-    }
-
-    /// Binds `keystroke` as `target_id`'s primary binding, automatically removing any conflicting
-    /// non-reserved key bindings in overlapping scopes (promoting extras on other targets).
-    /// Returns `false` if `keystroke` is invalid, reserved, or cannot be saved.
-    pub fn force_set_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
-        self.mutate_target_binding(
-            target_id,
-            &keystroke,
-            false,
-            Some(context),
-            |next, _, target, clean, is_macos| {
-                next.apply_set_primary(target, clean, is_macos);
-                Some(true)
-            },
-        )
-    }
-
-    /// Adds `keystroke` as an additional binding on `target_id`, automatically removing any
-    /// conflicting non-reserved key bindings in overlapping scopes (from either primary or extra
-    /// slots on other targets).
-    pub fn force_add_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
-        self.mutate_target_binding(
-            target_id,
-            &keystroke,
-            false,
-            Some(context),
-            |next, before, target, clean, is_macos| {
-                next.apply_add_binding(before, target, clean, is_macos)
-            },
-        )
-    }
-
-    /// Replaces `old_key` on `target_id` with `new_key`, automatically removing any conflicting
-    /// non-reserved key bindings in overlapping scopes.
-    pub fn force_replace_binding(
-        &mut self,
-        target_id: &str,
-        context: &str,
-        old_key: &str,
-        new_key: String,
-    ) -> bool {
-        self.mutate_target_binding(
-            target_id,
-            &new_key,
-            false,
-            Some(context),
-            |next, before, target, clean, is_macos| {
-                next.apply_replace_binding(before, target, old_key, clean, is_macos)
-                    .then_some(true)
-            },
-        )
+    pub fn unbind(&mut self, target: &str) -> bool {
+        if override_scope(target).is_none() {
+            return false;
+        }
+        let mut next = self.clone();
+        next.apply_set_primary(target, String::new(), cfg!(target_os = "macos"));
+        self.commit(self.scheme, next.overrides, next.extra_bindings)
+            .is_ok()
     }
 
     pub fn export_json(&self) -> std::io::Result<String> {
@@ -1533,13 +1752,8 @@ impl Keymap {
 
     fn custom_target_keys<'a>(&'a self, id: &'a str, is_macos: bool) -> Vec<&'a str> {
         let mut out = Vec::new();
-        if let Some(primary) = self.overrides.get(id) {
-            push_unique_host_key(&mut out, primary, is_macos, |s| s);
-        }
-        if let Some(extras) = self.extra_bindings.get(id) {
-            for spec in extras {
-                push_unique_host_key(&mut out, spec, is_macos, |s| s);
-            }
+        for key in self.key_specs_in_scope(id, SCOPE_ALL, is_macos) {
+            push_unique_host_key(&mut out, key, is_macos, |spec| spec);
         }
         out
     }
@@ -1576,72 +1790,14 @@ impl Keymap {
             (plugin_id, cmd_id, key)
         })
     }
-
-    pub fn find_conflict(
-        &self,
-        context: &str,
-        keystroke: &str,
-        ignore_id: &str,
-    ) -> Option<ConflictTarget> {
-        self.find_conflict_for_os(context, keystroke, ignore_id, cfg!(target_os = "macos"))
-    }
-
-    fn find_conflict_for_os(
-        &self,
-        context: &str,
-        keystroke: &str,
-        ignore_id: &str,
-        is_macos: bool,
-    ) -> Option<ConflictTarget> {
-        let needle = canonicalize_for_host(keystroke, is_macos)?;
-        if let Some(id) = reserved_for_chord(&needle, is_macos) {
-            return Some(ConflictTarget::Reserved(id));
-        }
-        let target_mask =
-            override_scope(ignore_id).unwrap_or_else(|| scope_mask_for_context(context));
-
-        for entry in ACTIONS {
-            if entry.id == ignore_id || (entry.scope_mask() & target_mask) == 0 {
-                continue;
-            }
-            if self
-                .effective_keys_for_os(entry.id, target_mask, is_macos)
-                .iter()
-                .any(|key| canonicalize_for_host(key, is_macos).as_ref() == Some(&needle))
-            {
-                return Some(ConflictTarget::Action(entry.id));
-            }
-        }
-
-        let custom_ids: BTreeSet<&str> = self
-            .overrides
-            .keys()
-            .chain(self.extra_bindings.keys())
-            .map(String::as_str)
-            .filter(|&id| id != ignore_id && find_action(id).is_none())
-            .collect();
-        for id in custom_ids {
-            let matches = self
-                .custom_target_keys(id, is_macos)
-                .into_iter()
-                .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle));
-            if matches {
-                if let Some(preset_id) = preset_target(id) {
-                    return Some(ConflictTarget::Preset(preset_id.to_string()));
-                }
-                if let Some((plugin, command)) = plugin_target(id) {
-                    return Some(ConflictTarget::Plugin(format!("{plugin}:{command}")));
-                }
-            }
-        }
-        None
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIONS, ConflictTarget, Keymap, KeymapImportError, KeymapScheme, RESERVED_SHORTCUTS,
+        ACTIONS, BindingResult, BindingSource, ConflictTarget, Keymap, KeymapImportError,
+        KeymapScheme, RESERVED_SHORTCUTS,
+        ShortcutRecordMode::{self, Add, Replace},
         canonical_binding, canonicalize_for_host, effective_gpui_context,
         effective_gpui_context_for_os, find_action, format_keystroke_display,
         normalize_gpui_keystroke, os_reserved_window_shortcut, reserved_for_os, safe_while_typing,
@@ -1649,20 +1805,46 @@ mod tests {
     use crate::test_util::TestDir;
     use std::collections::BTreeMap;
 
+    const MAC: bool = cfg!(target_os = "macos");
+
+    fn bind(km: &mut Keymap, id: &str, mode: ShortcutRecordMode, key: &str) -> bool {
+        match km.record_binding(id, &mode, key, MAC, &Default::default()) {
+            BindingResult::Conflict(pending) => {
+                km.confirm_binding(&pending, &Default::default()) == BindingResult::Applied
+            }
+            result => result == BindingResult::Applied,
+        }
+    }
+
+    fn conflicts(km: &Keymap, id: &str, key: &str, is_macos: bool) -> Vec<ConflictTarget> {
+        // Exercise the real recording path without writing an accepted edit to disk.
+        let mut probe = km.clone();
+        probe.backing_path = None;
+        match probe.record_binding(id, &Replace(None), key, is_macos, &Default::default()) {
+            BindingResult::Conflict(pending) => pending
+                .affected
+                .into_iter()
+                .map(|item| item.target)
+                .collect(),
+            BindingResult::Applied => vec![],
+            result => panic!("unexpected recording result for {id}, {key}: {result:?}"),
+        }
+    }
+
     #[test]
     fn photo_rating_defaults_and_mpv_scheme_bindings() {
         let mut km = Keymap::default();
         assert_eq!(km.effective_key("rate_photo_1"), "1");
         assert_eq!(km.effective_key("clear_photo_rating"), "x");
-        let image = "Viewport && media == image";
+
         assert_eq!(
-            km.find_conflict(image, "1", "photo_next"),
-            Some(ConflictTarget::Action("rate_photo_1"))
+            conflicts(&km, "photo_next", "1", MAC),
+            [ConflictTarget::Action("rate_photo_1")]
         );
-        km.set_binding("toggle_pause", "1".into()); // Disjoint audio/video scope.
+        bind(&mut km, "toggle_pause", Replace(None), "1"); // Disjoint audio/video scope.
         assert_eq!(km.effective_key("rate_photo_1"), "1");
         km.unbind("rate_photo_1");
-        assert!(km.find_conflict(image, "1", "photo_next").is_none());
+        assert!(conflicts(&km, "photo_next", "1", MAC).is_empty());
         km.reset_binding("rate_photo_1");
         assert_eq!(km.effective_key("rate_photo_1"), "1");
         km.overrides.insert("rate_photo_4".into(), "u".into());
@@ -1678,7 +1860,7 @@ mod tests {
         let dir = TestDir::new("keymap-unknown");
         let file = dir.join("keymap.json");
         let mut km = Keymap::load_from(&file);
-        let image = "Viewport && media == image";
+
         km.import_json(r#"{
             "scheme":"iris_default",
             "overrides":{"retired_action":"2","preset:":"2","plugin:broken":"2","plugin::cmd":"2","plugin:demo:":"2","plugin:demo\u202e:cmd":"2","toggle_loop":"m\u202e"}
@@ -1689,22 +1871,32 @@ mod tests {
         assert!(!original.values().any(|spec| spec.contains('\u{202e}')));
         assert!(km.preset_bindings().is_empty() && km.plugin_bindings().is_empty());
         assert_eq!(km.effective_key("rate_photo_2"), "2");
-        assert_eq!(km.find_conflict(image, "2", "rate_photo_2"), None);
-        assert!(!km.force_set_binding("retired_action", image, "2".into()));
-        assert!(km.force_set_binding("rate_photo_2", image, "2".into()));
+        assert_eq!(conflicts(&km, "rate_photo_2", "2", MAC), []);
+        assert!(!bind(&mut km, "retired_action", Replace(None), "2"));
+        assert!(bind(&mut km, "rate_photo_2", Replace(None), "2"));
         km.reset_binding("rate_photo_2");
         assert_eq!(Keymap::load_from(&file).overrides, original);
 
-        assert!(!km.set_binding("plugin:demo\u{202e}:cmd", "m".into()));
-        assert!(!km.set_binding("plugin:demo:cmd", "m\u{202e}".into()));
+        assert!(!bind(
+            &mut km,
+            "plugin:demo\u{202e}:cmd",
+            Replace(None),
+            "m"
+        ));
+        assert!(!bind(
+            &mut km,
+            "plugin:demo:cmd",
+            Replace(None),
+            "m\u{202e}"
+        ));
 
         for (target, conflict) in [
             ("preset:photo", ConflictTarget::Preset("photo".into())),
             ("plugin:demo:cmd", ConflictTarget::Plugin("demo:cmd".into())),
         ] {
-            km.set_binding(target, "2".into());
+            bind(&mut km, target, Replace(None), "2");
             assert_eq!(km.effective_key("rate_photo_2"), "");
-            assert_eq!(km.find_conflict(image, "2", "rate_photo_2"), Some(conflict));
+            assert_eq!(conflicts(&km, "rate_photo_2", "2", MAC), [conflict]);
             km.reset_binding(target);
             assert_eq!(km.effective_key("rate_photo_2"), "2");
         }
@@ -1743,10 +1935,12 @@ mod tests {
                         continue;
                     }
                     assert!(!key.is_empty(), "missing key for {}", entry.id);
-                    assert_eq!(
-                        km.find_conflict_for_os(entry.context, &key, entry.id, is_macos),
-                        None
-                    );
+                    let expected = if entry.id == "quit" && is_macos && key == "secondary-q" {
+                        vec![ConflictTarget::Reserved("os_quit")]
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(conflicts(&km, entry.id, &key, is_macos), expected);
                     if !safe_while_typing(&canonicalize_for_host(&key, is_macos).unwrap(), is_macos)
                     {
                         for &ctx in entry.gpui_contexts_for_os(&key, is_macos) {
@@ -1822,8 +2016,8 @@ mod tests {
                 let physical = key.replace("secondary", primary);
                 assert_eq!(reserved_for_os(&physical, is_macos), Some(action));
                 assert_eq!(
-                    km.find_conflict_for_os("Viewport", &physical, "zoom_in", is_macos),
-                    Some(ConflictTarget::Reserved(action)),
+                    conflicts(&km, "zoom_in", &physical, is_macos),
+                    [ConflictTarget::Reserved(action)],
                 );
             }
             assert_eq!(
@@ -1835,17 +2029,17 @@ mod tests {
                 .insert("take_screenshot".into(), "secondary-?".into());
             let query = format!("{primary}-shift-/");
             assert_eq!(
-                km.find_conflict_for_os("Workspace", &query, "plugin:iris.guides:thirds", is_macos),
-                Some(ConflictTarget::Action("take_screenshot")),
+                conflicts(&km, "plugin:iris.guides:thirds", &query, is_macos),
+                [ConflictTarget::Action("take_screenshot")],
             );
             assert!(
-                km.find_conflict_for_os(
-                    "Workspace",
-                    &format!("{primary}-/"),
+                conflicts(
+                    &km,
                     "plugin:iris.guides:thirds",
-                    is_macos,
+                    &format!("{primary}-/"),
+                    is_macos
                 )
-                .is_none()
+                .is_empty()
             );
             assert_eq!(
                 canonicalize_for_host("arrowleft", is_macos),
@@ -1971,21 +2165,26 @@ mod tests {
         let mut km = Keymap::load_from(&file);
         // Photo left/right navigation participates in conflict detection against image-only actions.
         assert_eq!(
-            km.find_conflict("Viewport && media == image", "left", "toggle_filmstrip"),
-            Some(ConflictTarget::Action("photo_prev"))
+            conflicts(&km, "toggle_filmstrip", "left", MAC),
+            [ConflictTarget::Action("photo_prev")]
         );
         // `zoom_in` spans both video and image scopes, so `left` conflicts with video `seek_back`.
         assert_eq!(
-            km.find_conflict("Viewport && media == image", "left", "zoom_in"),
-            Some(ConflictTarget::Action("seek_back"))
+            conflicts(&km, "zoom_in", "left", MAC),
+            [
+                ConflictTarget::Action("seek_back"),
+                ConflictTarget::Action("photo_prev")
+            ]
         );
         // Video `left` does not conflict with photo `left` (disjoint media scopes).
-        assert!(
-            km.find_conflict("Viewport && media == image", "left", "photo_prev")
-                .is_none()
-        );
+        assert!(conflicts(&km, "photo_prev", "left", MAC).is_empty());
 
-        km.set_binding("plugin:iris.guides:thirds", "shift-g".into());
+        bind(
+            &mut km,
+            "plugin:iris.guides:thirds",
+            Replace(None),
+            "shift-g",
+        );
         let reloaded = Keymap::load_from(&file);
         assert_eq!(
             reloaded.plugin_bindings(),
@@ -2044,7 +2243,7 @@ mod tests {
         );
         assert_eq!(km.scheme, KeymapScheme::IrisDefault);
         km.set_scheme(KeymapScheme::MpvClassic);
-        km.set_binding("toggle_favorite", "shift-f".into());
+        bind(&mut km, "toggle_favorite", Replace(None), "shift-f");
         let err = km
             .save_to(&file)
             .expect_err("write-blocked keymap must reject direct save_to");
@@ -2053,26 +2252,352 @@ mod tests {
     }
 
     #[test]
-    fn frame_forward_space_only_takes_the_video_part_of_pause() {
-        let video = "Viewport && media == video";
-        let audio = "Viewport && media == audio";
-        let image = "Viewport && media == image";
+    fn explicit_pause_key_survives_narrower_recording_import_and_reset() {
+        use super::{SCOPE_AUDIO, SCOPE_DOCUMENT, SCOPE_IMAGE, SCOPE_VIDEO};
+        let dir = TestDir::new("explicit-pause-key");
+        for source in [BindingSource::Primary, BindingSource::Extra] {
+            let file = dir.join(format!("{source:?}.json"));
+            let mut km = Keymap::load_from(&file);
+            let (initial, imported, kept) = match source {
+                BindingSource::Primary => (
+                    r#"{"scheme":"iris_default","overrides":{"toggle_pause":"p"}}"#,
+                    r#"{"scheme":"iris_default","overrides":{"toggle_pause":"p","frame_forward":"p"}}"#,
+                    vec![],
+                ),
+                BindingSource::Extra => (
+                    r#"{"scheme":"iris_default","overrides":{},"extra_bindings":{"toggle_pause":["p"]}}"#,
+                    r#"{"scheme":"iris_default","overrides":{"frame_forward":"p"},"extra_bindings":{"toggle_pause":["p"]}}"#,
+                    vec!["space"],
+                ),
+                _ => unreachable!(),
+            };
+            km.import_json(initial).unwrap();
+            let BindingResult::Conflict(shown) = km.record_binding(
+                "frame_forward",
+                &Replace(Some(".".into())),
+                "p",
+                MAC,
+                &Default::default(),
+            ) else {
+                panic!("expected a partial transfer")
+            };
+            assert_eq!(shown.affected().len(), 1);
+            let pause = &shown.affected()[0];
+            assert_eq!(pause.target, ConflictTarget::Action("toggle_pause"));
+            assert_eq!(pause.source, source);
+            assert!(!pause.removed);
+            assert_eq!(pause.lost_scope, SCOPE_VIDEO);
+            assert_eq!(pause.retained_scope, SCOPE_AUDIO | SCOPE_DOCUMENT);
+            assert_eq!(pause.other_keys, kept);
+            assert_eq!(
+                km.confirm_binding(&shown, &Default::default()),
+                BindingResult::Applied
+            );
+            let mut from_json = Keymap::default();
+            from_json.import_json(imported).unwrap();
+            for mut map in [km, Keymap::load_from(&file), from_json] {
+                assert_eq!(
+                    map.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO),
+                    kept
+                );
+                for scope in [SCOPE_AUDIO, SCOPE_DOCUMENT] {
+                    assert!(
+                        map.effective_keys_in_scope("toggle_pause", scope)
+                            .iter()
+                            .any(|key| key == "p")
+                    );
+                }
+                assert_eq!(
+                    map.effective_keys_in_scope("toggle_slideshow", SCOPE_IMAGE),
+                    ["p"]
+                );
+                assert_eq!(
+                    map.effective_keys_in_scope("frame_forward", SCOPE_VIDEO),
+                    ["p"]
+                );
+                assert!(map.reset_binding("frame_forward"));
+                assert!(
+                    map.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO)
+                        .iter()
+                        .any(|key| key == "p")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incomparable_custom_scopes_show_the_entire_slot_that_will_be_removed() {
+        use super::{SCOPE_AUDIO, SCOPE_DOCUMENT, SCOPE_VIDEO};
         let mut km = Keymap::default();
-        assert!(km.add_binding("toggle_pause", "alt-7".into()));
-        assert!(km.force_replace_binding("frame_forward", video, ".", "space".into()));
+        km.import_json(
+            r#"{
+            "scheme":"iris_default","overrides":{"toggle_pause":"alt-7"},
+            "extra_bindings":{"toggle_pause":["alt-8"]}
+        }"#,
+        )
+        .unwrap();
+        // Zoom is video/photo and Pause is video/audio/document. The file has
+        // no order metadata to resolve their overlap after a reload.
+        let BindingResult::Conflict(shown) =
+            km.record_binding("zoom_in", &Add, "alt-7", MAC, &Default::default())
+        else {
+            panic!("expected explicit loss")
+        };
+        assert_eq!(shown.affected().len(), 1);
+        let slot = &shown.affected()[0];
+        assert_eq!(slot.source, BindingSource::Primary);
+        assert!(slot.removed);
+        assert_eq!(slot.lost_scope, SCOPE_VIDEO | SCOPE_AUDIO | SCOPE_DOCUMENT);
+        assert_eq!(slot.retained_scope, 0);
+        assert_eq!(slot.other_keys, ["alt-8"]);
+        assert_eq!(km.effective_keys("toggle_pause"), ["alt-7", "alt-8"]);
         assert_eq!(
-            km.find_conflict(video, "space", ""),
-            Some(ConflictTarget::Action("frame_forward"))
+            km.confirm_binding(&shown, &Default::default()),
+            BindingResult::Applied
+        );
+        assert_eq!(km.effective_keys("toggle_pause"), ["alt-8"]);
+        assert_eq!(km.effective_keys("zoom_in"), ["=", "alt-7"]);
+    }
+
+    #[test]
+    fn conflicting_explicit_imports_keep_uncontested_scopes_and_allow_resolution() {
+        use super::{SCOPE_AUDIO, SCOPE_IMAGE, SCOPE_VIDEO};
+        let mut km = Keymap::default();
+        km.import_json(r#"{
+            "scheme":"iris_default",
+            "overrides":{"toggle_pause":"alt-7","zoom_in":"alt-7","preset:cinema":"space","plugin:demo:play":"space"}
+        }"#).unwrap();
+        let saved = km.export_json().unwrap();
+        assert!(
+            km.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO)
+                .is_empty()
+        );
+        assert!(
+            km.effective_keys_in_scope("zoom_in", SCOPE_VIDEO)
+                .is_empty()
         );
         assert_eq!(
-            km.find_conflict(audio, "space", ""),
-            Some(ConflictTarget::Action("toggle_pause"))
+            km.effective_keys_in_scope("toggle_pause", SCOPE_AUDIO),
+            ["alt-7"]
         );
         assert_eq!(
-            km.find_conflict(image, "space", ""),
-            Some(ConflictTarget::Action("photo_advance"))
+            km.effective_keys_in_scope("zoom_in", SCOPE_IMAGE),
+            ["alt-7"]
         );
-        assert_eq!(km.find_conflict(video, "space", "frame_forward"), None);
+        assert!(km.preset_bindings().is_empty() && km.plugin_bindings().is_empty());
+        assert!(km.effective_keys("photo_advance").is_empty());
+        assert_eq!(
+            km.for_available_targets(|id| id != "plugin:demo:play")
+                .preset_bindings(),
+            [("cinema", "space")]
+        );
+        let BindingResult::Conflict(shown) =
+            km.record_binding("preset:cinema", &Add, "space", MAC, &Default::default())
+        else {
+            panic!("reclaiming a hidden assignment must require confirmation")
+        };
+        assert_eq!(shown.affected().len(), 1);
+        assert_eq!(
+            shown.affected()[0].target,
+            ConflictTarget::Plugin("demo:play".into())
+        );
+        assert!(shown.affected()[0].removed);
+        assert_eq!(km.export_json().unwrap(), saved);
+        assert_eq!(
+            km.confirm_binding(&shown, &Default::default()),
+            BindingResult::Applied
+        );
+        assert_eq!(km.preset_bindings(), [("cinema", "space")]);
+        assert!(!km.is_overridden("plugin:demo:play"));
+        assert!(km.extra_bindings.is_empty());
+        assert!(km.reset_binding("zoom_in"));
+        assert_eq!(
+            km.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO),
+            ["alt-7"]
+        );
+    }
+
+    #[test]
+    fn unavailable_dynamic_slots_release_their_claims_without_touching_saved_keys() {
+        use super::{SCOPE_ALL, SCOPE_IMAGE, SCOPE_VIDEO};
+        let mut km = Keymap::default();
+        km.import_json(
+            r#"{
+            "scheme":"iris_default","overrides":{"plugin:demo:play":"space","preset:cinema":"m"},
+            "extra_bindings":{"plugin:demo:play":["alt-9"],"preset:cinema":["alt-8"]}
+        }"#,
+        )
+        .unwrap();
+        let saved = km.export_json().unwrap();
+        for _ in 0..2 {
+            let active = km.for_available_targets(|_| true);
+            assert!(active.effective_keys("toggle_pause").is_empty());
+            assert_eq!(active.key_hint_string("toggle_mute", SCOPE_ALL, MAC), None);
+            let inactive = km.for_available_targets(|_| false);
+            assert!(inactive.plugin_bindings().is_empty());
+            assert!(inactive.preset_bindings().is_empty());
+            assert_eq!(
+                inactive.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO),
+                ["space"]
+            );
+            assert_eq!(
+                inactive.effective_keys_in_scope("photo_advance", SCOPE_IMAGE),
+                ["space"]
+            );
+            assert_eq!(
+                inactive
+                    .key_hint_string("toggle_mute", SCOPE_ALL, MAC)
+                    .as_deref(),
+                Some("M")
+            );
+            assert_eq!(km.export_json().unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn disabling_a_plugin_exposes_new_defaults_that_require_a_fresh_confirmation() {
+        let mut km = Keymap::default();
+        km.import_json(r#"{"scheme":"iris_default","overrides":{"plugin:demo:play":"space"}}"#)
+            .unwrap();
+        let original = km.clone();
+        let BindingResult::Conflict(first) =
+            km.record_binding("open_settings", &Add, "space", MAC, &Default::default())
+        else {
+            panic!("expected plugin owner")
+        };
+        assert_eq!(first.affected().len(), 1);
+        assert_eq!(
+            first.affected()[0].target,
+            ConflictTarget::Plugin("demo:play".into())
+        );
+        let disabled = ["plugin:demo:play".to_string()].into_iter().collect();
+        let BindingResult::Conflict(revised) = km.confirm_binding(&first, &disabled) else {
+            panic!("newly visible defaults were skipped")
+        };
+        assert_eq!(km, original);
+        let [pause, photo, plugin] = revised.affected() else {
+            panic!("expected all three owners")
+        };
+        assert_eq!(pause.target, ConflictTarget::Action("toggle_pause"));
+        assert_eq!(photo.target, ConflictTarget::Action("photo_advance"));
+        assert_eq!(plugin.target, ConflictTarget::Plugin("demo:play".into()));
+        assert!(plugin.inactive && plugin.removed);
+        assert_eq!(
+            km.confirm_binding(&revised, &disabled),
+            BindingResult::Applied
+        );
+        assert!(km.plugin_bindings().is_empty());
+        assert!(km.effective_keys("toggle_pause").is_empty());
+        assert!(km.effective_keys("photo_advance").is_empty());
+        assert!(km.reset_binding("open_settings"));
+        assert_eq!(km.effective_keys("toggle_pause"), ["space"]);
+        assert_eq!(km.effective_keys("photo_advance"), ["space"]);
+    }
+
+    #[test]
+    fn imported_os_shortcuts_stay_portable_without_claiming_the_system_entry() {
+        use super::SCOPE_ALL;
+        let dir = TestDir::new("os-reserved");
+        let file = dir.join("keymap.json");
+        for (mac, key) in [
+            (true, "secondary-w"),
+            (true, "secondary-q"),
+            (true, "cmd-h"),
+            (true, "secondary-m"),
+            (false, "alt-f4"),
+        ] {
+            let mut km = Keymap::load_from(&file);
+            km.import_json(&format!(
+                r#"{{
+                "scheme":"iris_default","overrides":{{"new_window":"{key}","preset:study":"{key}"}},
+                "extra_bindings":{{"new_window":["alt-9"],"plugin:demo:cmd":["alt-8","{key}"]}}
+            }}"#
+            ))
+            .unwrap();
+            let mut loaded = Keymap::load_from(&file);
+            assert_eq!(loaded.overrides["new_window"], key);
+            assert_eq!(loaded.overrides["preset:study"], key);
+            assert_eq!(loaded.extra_bindings["plugin:demo:cmd"], [key]);
+            assert_eq!(
+                loaded.effective_keys_for_os("new_window", SCOPE_ALL, mac),
+                ["alt-9"]
+            );
+            assert_eq!(
+                loaded
+                    .for_available_targets(|_| false)
+                    .effective_keys_for_os("new_window", SCOPE_ALL, !mac),
+                [key, "alt-9"]
+            );
+            assert_eq!(loaded.custom_target_keys("plugin:demo:cmd", mac), ["alt-8"]);
+            assert!(loaded.custom_target_keys("preset:study", mac).is_empty());
+            let BindingResult::Conflict(fixed) =
+                loaded.record_binding("new_window", &Add, key, mac, &Default::default())
+            else {
+                panic!("system chord was not reserved")
+            };
+            assert!(!fixed.can_override());
+            assert_eq!(
+                loaded.confirm_binding(&fixed, &Default::default()),
+                BindingResult::Conflict(fixed)
+            );
+            assert_eq!(loaded, km);
+            if key == "secondary-q" {
+                assert_eq!(
+                    loaded.key_hint_string("quit", SCOPE_ALL, true).as_deref(),
+                    Some("⌘Q")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_shortcut_hints_survive_unbinding_the_editable_entry() {
+        use super::SCOPE_ALL;
+        let mut km = Keymap::default();
+        for (id, mac, windows) in [
+            ("toggle_info", "⌘I", Some("Ctrl+I")),
+            ("open_palette", "⇧⌘P", Some("Ctrl+Shift+P")),
+            ("quit", "⌘Q", None),
+        ] {
+            assert!(km.unbind(id));
+            assert!(km.effective_keys(id).is_empty());
+            assert_eq!(
+                km.key_hint_string(id, SCOPE_ALL, true).as_deref(),
+                Some(mac)
+            );
+            assert_eq!(km.key_hint_string(id, SCOPE_ALL, false).as_deref(), windows);
+        }
+        assert_eq!(
+            km.key_hint_string("reset_appearance", SCOPE_ALL, true)
+                .as_deref(),
+            Some("⌥⇧⌘R")
+        );
+        assert_eq!(
+            km.key_hint_string("exit_fullscreen", SCOPE_ALL, false)
+                .as_deref(),
+            Some("Esc")
+        );
+    }
+
+    #[test]
+    fn frame_forward_space_only_takes_the_video_part_of_pause() {
+        let mut km = Keymap::default();
+        assert!(bind(&mut km, "toggle_pause", Add, "alt-7"));
+        assert!(bind(
+            &mut km,
+            "frame_forward",
+            Replace(Some(".".into())),
+            "space"
+        ));
+        assert_eq!(
+            km.effective_keys_in_scope("frame_forward", super::SCOPE_VIDEO),
+            ["space"]
+        );
+        assert_eq!(
+            km.effective_keys_in_scope("photo_advance", super::SCOPE_IMAGE),
+            ["space"]
+        );
+        assert_eq!(conflicts(&km, "frame_forward", "space", MAC), []);
         assert_eq!(
             km.effective_keys_in_scope("toggle_pause", super::SCOPE_VIDEO),
             ["alt-7"]
@@ -2096,8 +2621,8 @@ mod tests {
         );
         assert!(km.reset_binding("frame_forward"));
         assert_eq!(
-            km.find_conflict(video, "space", ""),
-            Some(ConflictTarget::Action("toggle_pause"))
+            km.effective_keys_in_scope("toggle_pause", super::SCOPE_VIDEO),
+            ["space", "alt-7"]
         );
         assert_eq!(km.effective_keys("frame_forward"), ["."]);
         assert_eq!(km.effective_keys("toggle_pause"), ["space", "alt-7"]);
@@ -2114,12 +2639,12 @@ mod tests {
         assert_eq!(km.effective_key("toggle_loop"), "");
 
         // The custom loop binding hides mute in both of its scopes.
-        assert!(km.force_set_binding("toggle_loop", "Viewport && media == video", "m".into()));
+        assert!(bind(&mut km, "toggle_loop", Replace(None), "m"));
         assert_eq!(km.effective_key("toggle_loop"), "m");
         assert_eq!(km.effective_key("toggle_mute"), "");
 
         // Cannot force-override reserved shortcuts.
-        assert!(!km.force_set_binding("toggle_loop", "Workspace", "escape".into()));
+        assert!(!bind(&mut km, "toggle_loop", Replace(None), "escape"));
 
         km.set_scheme(KeymapScheme::Iina);
         let exported = km.export_json().expect("export json");
@@ -2134,7 +2659,7 @@ mod tests {
         assert!(km2.reset_binding("toggle_loop"));
         assert_eq!(km2.effective_key("toggle_mute"), "m");
         assert!(km2.unbind("toggle_mute"));
-        assert!(km2.force_set_binding("toggle_loop", "Viewport", "m".into()));
+        assert!(bind(&mut km2, "toggle_loop", Replace(None), "m"));
         assert!(km2.reset_binding("toggle_loop"));
         assert_eq!(km2.effective_key("toggle_mute"), "");
 
@@ -2203,8 +2728,7 @@ mod tests {
         }
         let old = std::fs::read(&path).unwrap();
         let before = km.clone();
-        assert!(!km.set_binding("toggle_loop", "m".into()));
-        assert!(!km.force_set_binding("toggle_loop", "Workspace", "m".into()));
+        assert!(!bind(&mut km, "toggle_loop", Replace(None), "m"));
         assert_eq!(km, before);
         let too_large = bundle(exact + 1);
         assert!(too_large.len() < super::MAX_KEYMAP_JSON_BYTES);
@@ -2223,7 +2747,7 @@ mod tests {
         let target = dir.join("keymap.json");
         let mut km = Keymap::load_from(&target);
         km.set_scheme(KeymapScheme::MpvClassic);
-        km.set_binding("toggle_favorite", "shift-f".into());
+        bind(&mut km, "toggle_favorite", Replace(None), "shift-f");
         let prior_scheme = km.scheme;
         let prior_overrides = km.overrides.clone();
 
@@ -2256,7 +2780,7 @@ mod tests {
         let dir = TestDir::new("keymap-late-corrupt");
         let path = dir.join("keymap.json");
         let mut km = Keymap::load_from(&path);
-        km.set_binding("toggle_favorite", "shift-f".into());
+        bind(&mut km, "toggle_favorite", Replace(None), "shift-f");
         assert!(!km.is_write_blocked());
 
         // Corrupt the on-disk file AFTER startup load -> save must NOT overwrite and must latch block.
@@ -2269,7 +2793,12 @@ mod tests {
 
         // Late corruption discovered during `import_json` immediately returns `WriteBlocked`.
         let mut live_import = Keymap::load_from(&dir.join("keymap-late-import.json"));
-        live_import.set_binding("toggle_favorite", "shift-f".into());
+        bind(
+            &mut live_import,
+            "toggle_favorite",
+            Replace(None),
+            "shift-f",
+        );
         std::fs::write(dir.join("keymap-late-import.json"), future_json).unwrap();
         assert!(matches!(
             live_import.import_json(r#"{"scheme":"mpv_classic","overrides":{}}"#),
@@ -2282,7 +2811,7 @@ mod tests {
         );
 
         // Subsequent mutations remain blocked.
-        km.set_binding("toggle_loop", "m".into());
+        bind(&mut km, "toggle_loop", Replace(None), "m");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
 
         // Duplicate keys on disk also fail closed at load_from.
@@ -2333,11 +2862,8 @@ mod tests {
         assert!(!km.is_overridden("hold_speed_boost"));
 
         // Under IrisDefault, `d` has no conflict in video/audio scope and binds cleanly.
-        assert_eq!(
-            km.find_conflict(entry.context, "d", "hold_speed_boost"),
-            None
-        );
-        assert!(km.set_binding("hold_speed_boost", "d".into()));
+        assert_eq!(conflicts(&km, "hold_speed_boost", "d", MAC), []);
+        assert!(bind(&mut km, "hold_speed_boost", Replace(None), "d"));
         assert_eq!(km.effective_key("hold_speed_boost"), "d");
         assert!(km.is_overridden("hold_speed_boost"));
 
@@ -2351,8 +2877,8 @@ mod tests {
             ..Keymap::default()
         };
         assert_eq!(
-            pot_km.find_conflict(entry.context, "d", "hold_speed_boost"),
-            Some(ConflictTarget::Action("frame_back"))
+            conflicts(&pot_km, "hold_speed_boost", "d", MAC),
+            [ConflictTarget::Action("frame_back")]
         );
 
         // Unbinding or resetting an action with no scheme default removes the override cleanly.
@@ -2360,7 +2886,7 @@ mod tests {
         assert_eq!(km.effective_key("hold_speed_boost"), "");
         assert!(!km.is_overridden("hold_speed_boost"));
 
-        assert!(km.set_binding("hold_speed_boost", "shift-d".into()));
+        assert!(bind(&mut km, "hold_speed_boost", Replace(None), "shift-d"));
         assert!(km.reset_binding("hold_speed_boost"));
         assert_eq!(km.effective_key("hold_speed_boost"), "");
         assert!(!km.is_overridden("hold_speed_boost"));
@@ -2381,8 +2907,8 @@ mod tests {
             assert_eq!(km.effective_key("toggle_stats_hud"), "shift-i");
             for is_macos in [true, false] {
                 assert_eq!(
-                    km.find_conflict_for_os(entry.context, "shift-i", entry.id, is_macos),
-                    None,
+                    conflicts(&km, entry.id, "shift-i", is_macos),
+                    [],
                     "toggle_stats_hud conflict in {scheme:?} (macos={is_macos})"
                 );
                 assert_eq!(
@@ -2404,7 +2930,7 @@ mod tests {
             ("ui_size_up", "alt-9", KeymapScheme::MpvClassic),
         ] {
             let mut km = Keymap::default();
-            assert!(km.add_binding(action, extra.into()));
+            assert!(bind(&mut km, action, Add, extra));
             let original = km.effective_keys(action);
             assert_eq!(original.len(), 2);
             assert!(km.set_scheme(temporary));
@@ -2416,7 +2942,12 @@ mod tests {
             // Exercise replacement on the temporary scheme before switching back.
             let mut edited = Keymap::load_from(&file);
             assert_eq!(edited.scheme, temporary);
-            assert!(edited.replace_binding(action, extra, "alt-5".into()));
+            assert!(bind(
+                &mut edited,
+                action,
+                Replace(Some(extra.into())),
+                "alt-5"
+            ));
             assert_eq!(Keymap::load_from(&file).effective_keys(action), ["alt-5"]);
 
             assert!(imported.set_scheme(KeymapScheme::IrisDefault));
@@ -2427,7 +2958,7 @@ mod tests {
             assert_eq!(Keymap::load_from(&file).effective_keys(action), original);
 
             for key in ["alt-7", "alt-8", "alt-6"] {
-                assert!(km.add_binding(action, key.into()));
+                assert!(bind(&mut km, action, Add, key));
             }
             km.save_to(&file).unwrap();
             assert_eq!(
@@ -2442,15 +2973,25 @@ mod tests {
         let dir = TestDir::new("keymap-stale-replacement");
         let file = dir.join("keymap.json");
         let mut km = Keymap::load_from(&file);
-        let video = "Viewport && media == video";
-        assert!(km.set_binding("seek_back", "alt-9".into()));
+
+        assert!(bind(&mut km, "seek_back", Replace(None), "alt-9"));
         assert_eq!(
-            km.find_conflict(video, "a", "seek_back"),
-            Some(ConflictTarget::Action("cycle_audio"))
+            conflicts(&km, "seek_back", "a", MAC),
+            [ConflictTarget::Action("cycle_audio")]
         );
         assert!(km.reset_binding("seek_back"));
-        assert!(!km.replace_binding("seek_back", "alt-9", "alt-8".into()));
-        assert!(!km.force_replace_binding("seek_back", video, "alt-9", "a".into()));
+        assert!(!bind(
+            &mut km,
+            "seek_back",
+            Replace(Some("alt-9".into())),
+            "alt-8"
+        ));
+        assert!(!bind(
+            &mut km,
+            "seek_back",
+            Replace(Some("alt-9".into())),
+            "a"
+        ));
         assert_eq!(km.effective_keys("seek_back"), ["left"]);
         assert_eq!(km.effective_keys("cycle_audio"), ["a"]);
         assert_eq!(Keymap::load_from(&file), km);
@@ -2459,28 +3000,40 @@ mod tests {
     #[test]
     fn reclaiming_a_shadowed_scheme_default_persists_the_recorded_binding() {
         let dir = TestDir::new("keymap-reclaim-default");
-        let video = "Viewport && media == video";
+
         for replace in [false, true] {
             let file = dir.join(if replace { "replace.json" } else { "add.json" });
             let mut km = Keymap::load_from(&file);
-            assert!(km.add_binding("seek_forward", "d".into()));
+            assert!(bind(&mut km, "seek_forward", Add, "d"));
             if replace {
-                assert!(km.add_binding("frame_back", "alt-7".into()));
+                assert!(bind(&mut km, "frame_back", Add, "alt-7"));
             }
             assert!(km.set_scheme(KeymapScheme::PotPlayer));
             assert_eq!(
-                km.find_conflict(video, "d", "frame_back"),
-                Some(ConflictTarget::Action("seek_forward"))
+                conflicts(&km, "frame_back", "d", MAC),
+                [ConflictTarget::Action("seek_forward")]
             );
             if replace {
                 assert_eq!(km.effective_keys("frame_back"), ["alt-7"]);
-                assert!(km.force_replace_binding("frame_back", video, "alt-7", "d".into()));
+                assert!(bind(
+                    &mut km,
+                    "frame_back",
+                    Replace(Some("alt-7".into())),
+                    "d"
+                ));
             } else {
                 assert!(km.effective_keys("frame_back").is_empty());
-                assert!(km.force_add_binding("frame_back", video, "d".into()));
+                assert!(bind(&mut km, "frame_back", Add, "d"));
             }
             let mut reloaded = Keymap::load_from(&file);
-            assert_eq!(reloaded.effective_keys("seek_forward"), ["right"]);
+            assert_eq!(
+                reloaded.effective_keys_in_scope("seek_forward", super::SCOPE_VIDEO),
+                ["right"]
+            );
+            assert_eq!(
+                reloaded.effective_keys_in_scope("seek_forward", super::SCOPE_AUDIO),
+                ["right", "d"]
+            );
             assert_eq!(reloaded.effective_keys("frame_back"), ["d"]);
             assert!(reloaded.set_scheme(KeymapScheme::IrisDefault));
             if replace {
@@ -2511,7 +3064,7 @@ mod tests {
         assert!(!km.export_json().unwrap().contains("extra_bindings"));
 
         // 2. Add secondary binding `d` to `seek_forward` (`[right, d]`) and `a` to `seek_back`.
-        assert!(km.add_binding("seek_forward", "d".into()));
+        assert!(bind(&mut km, "seek_forward", Add, "d"));
         assert_eq!(km.effective_keys("seek_forward"), vec!["right", "d"]);
         assert_eq!(km.effective_key("seek_forward"), "right");
         assert!(km.is_overridden("seek_forward"));
@@ -2519,42 +3072,42 @@ mod tests {
         assert_eq!(km.custom_target_count(), 2);
 
         // Duplicate or reserved extra bindings are ignored/rejected cleanly.
-        assert!(km.add_binding("seek_forward", "ArrowRight".into()));
+        assert!(bind(&mut km, "seek_forward", Add, "ArrowRight"));
         assert_eq!(km.effective_keys("seek_forward"), vec!["right", "d"]);
-        assert!(!km.add_binding("seek_forward", "escape".into()));
-        assert!(!km.add_binding("seek_forward", "secondary-i".into()));
+        assert!(!bind(&mut km, "seek_forward", Add, "escape"));
+        assert!(!bind(&mut km, "seek_forward", Add, "secondary-i"));
 
         // Enforce MAX_BINDINGS_PER_ACTION = 4 cap.
-        assert!(km.add_binding("seek_forward", "alt-d".into()));
-        assert!(km.add_binding("seek_forward", "shift-d".into()));
+        assert!(bind(&mut km, "seek_forward", Add, "alt-d"));
+        assert!(bind(&mut km, "seek_forward", Add, "shift-d"));
         assert_eq!(
             km.effective_keys("seek_forward").len(),
             super::MAX_BINDINGS_PER_ACTION
         );
-        assert!(!km.add_binding("seek_forward", "ctrl-alt-d".into()));
+        assert!(!bind(&mut km, "seek_forward", Add, "ctrl-alt-d"));
 
         // 3. Conflict detection checks BOTH primary and extra bindings across actions, presets, plugins.
-        let video = "Viewport && media == video";
+
         assert_eq!(
-            km.find_conflict(video, "d", "toggle_mute"),
-            Some(ConflictTarget::Action("seek_forward"))
+            conflicts(&km, "toggle_mute", "d", MAC),
+            [ConflictTarget::Action("seek_forward")]
         );
         assert_eq!(
-            km.find_conflict(video, "shift-d", "toggle_mute"),
-            Some(ConflictTarget::Action("seek_forward"))
+            conflicts(&km, "toggle_mute", "shift-d", MAC),
+            [ConflictTarget::Action("seek_forward")]
         );
-        assert!(km.add_binding("preset:cinema", "alt-1".into()));
-        assert!(km.add_binding("preset:cinema", "alt-2".into()));
+        assert!(bind(&mut km, "preset:cinema", Add, "alt-1"));
+        assert!(bind(&mut km, "preset:cinema", Add, "alt-2"));
         assert_eq!(
             km.preset_bindings(),
             vec![("cinema", "alt-1"), ("cinema", "alt-2")]
         );
         assert_eq!(
-            km.find_conflict("Workspace", "alt-2", "toggle_mute"),
-            Some(ConflictTarget::Preset("cinema".into()))
+            conflicts(&km, "toggle_mute", "alt-2", MAC),
+            [ConflictTarget::Preset("cinema".into())]
         );
-        assert!(km.add_binding("plugin:iris.guides:thirds", "alt-3".into()));
-        assert!(km.add_binding("plugin:iris.guides:thirds", "alt-4".into()));
+        assert!(bind(&mut km, "plugin:iris.guides:thirds", Add, "alt-3"));
+        assert!(bind(&mut km, "plugin:iris.guides:thirds", Add, "alt-4"));
         assert_eq!(
             km.plugin_bindings(),
             vec![
@@ -2563,8 +3116,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            km.find_conflict("Workspace", "alt-4", "toggle_mute"),
-            Some(ConflictTarget::Plugin("iris.guides:thirds".into()))
+            conflicts(&km, "toggle_mute", "alt-4", MAC),
+            [ConflictTarget::Plugin("iris.guides:thirds".into())]
         );
 
         // 4. Disk save/load and export/import JSON round-trip preserve `extra_bindings`.
@@ -2600,29 +3153,46 @@ mod tests {
         assert_eq!(km.effective_keys("seek_forward"), vec!["d", "shift-d"]);
 
         // Replacing a specific extra slot updates in-place; replacing with primary deduplicates.
-        assert!(km.replace_binding("seek_forward", "shift-d", "right".into()));
+        assert!(bind(
+            &mut km,
+            "seek_forward",
+            Replace(Some("shift-d".into())),
+            "right"
+        ));
         assert_eq!(km.effective_keys("seek_forward"), vec!["d", "right"]);
-        assert!(km.replace_binding("seek_forward", "right", "d".into()));
+        assert!(bind(
+            &mut km,
+            "seek_forward",
+            Replace(Some("right".into())),
+            "d"
+        ));
         assert_eq!(km.effective_keys("seek_forward"), vec!["d"]);
         assert!(!km.extra_bindings.contains_key("seek_forward"));
 
-        // 6. `force_add_binding` steals from another target's extra OR primary slot cleanly!
-        // Steal `alt-2` (extra) from `preset:cinema` -> `preset:cinema` keeps `alt-1`!
-        assert!(km.force_add_binding("seek_forward", video, "alt-2".into()));
+        // 6. Confirmed additions take over only the selected extra or primary slot.
+        // A narrower claim leaves the preset extra active outside audio/video.
+        assert!(bind(&mut km, "seek_forward", Add, "alt-2"));
         assert_eq!(km.effective_keys("seek_forward"), vec!["d", "alt-2"]);
-        assert_eq!(km.effective_keys("preset:cinema"), vec!["alt-1"]);
-        // Steal `alt-3` (primary) from `plugin:iris.guides:thirds` -> promotes `alt-4` to primary!
-        assert!(km.force_add_binding("seek_forward", video, "alt-3".into()));
+        assert_eq!(
+            km.effective_keys_in_scope("preset:cinema", super::SCOPE_VIDEO),
+            ["alt-1"]
+        );
+        assert_eq!(
+            km.effective_keys_in_scope("preset:cinema", super::SCOPE_IMAGE),
+            ["alt-1", "alt-2"]
+        );
+        // The same rule applies to plugin primaries.
+        assert!(bind(&mut km, "seek_forward", Add, "alt-3"));
         assert_eq!(
             km.effective_keys("seek_forward"),
             vec!["d", "alt-2", "alt-3"]
         );
         assert_eq!(
-            km.effective_keys("plugin:iris.guides:thirds"),
-            vec!["alt-4"]
+            km.effective_keys_in_scope("plugin:iris.guides:thirds", super::SCOPE_VIDEO),
+            ["alt-4"]
         );
         // A custom extra can also shadow the sole scheme default of another action.
-        assert!(km.force_add_binding("seek_forward", video, "m".into()));
+        assert!(bind(&mut km, "seek_forward", Add, "m"));
         assert_eq!(
             km.effective_keys("seek_forward"),
             vec!["d", "alt-2", "alt-3", "m"]
@@ -2717,10 +3287,7 @@ mod tests {
             };
             assert_eq!(km.effective_key("photo_trash"), "delete");
             for is_macos in [true, false] {
-                assert_eq!(
-                    km.find_conflict_for_os(entry.context, "delete", "photo_trash", is_macos),
-                    None
-                );
+                assert_eq!(conflicts(&km, "photo_trash", "delete", is_macos), []);
                 assert_eq!(
                     entry.gpui_contexts_for_os("delete", is_macos),
                     &["Viewport && media == image"]

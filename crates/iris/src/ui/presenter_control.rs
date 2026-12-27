@@ -1391,8 +1391,14 @@ mod tests {
                 &Keystroke::parse(key).unwrap(),
             )
         };
-        assert!(km.force_add_binding("open_prev", "Viewport", "alt-p".into()));
-        assert!(km.force_set_binding("photo_next", "Viewport && media == image", "pageup".into()));
+        km.import_json(
+            r#"{
+            "scheme":"iris_default",
+            "overrides":{"photo_next":"pageup"},
+            "extra_bindings":{"open_prev":["alt-p"]}
+        }"#,
+        )
+        .unwrap();
         assert_eq!(
             resolve(&km, Kind::Photo, "pageup"),
             Some(PresenterNavKey::StepPhoto(1))
@@ -1469,7 +1475,15 @@ mod tests {
         );
 
         // Custom overrides and extra bindings (including host primary modifier) are honored.
-        assert!(keymap.add_binding("fullscreen_display_1", "alt-9".into()));
+        keymap
+            .import_json(
+                r#"{
+            "scheme":"iris_default",
+            "overrides":{"open_next":"alt-]"},
+            "extra_bindings":{"fullscreen_display_1":["alt-9"],"open_prev":["secondary-pageup"]}
+        }"#,
+            )
+            .unwrap();
         assert_eq!(
             resolve(&keymap, Some(Kind::Video), "alt-9"),
             Some(PresenterNavKey::FullscreenDisplay(0))
@@ -1479,12 +1493,10 @@ mod tests {
         } else {
             "ctrl-pageup"
         };
-        assert!(keymap.add_binding("open_prev", primary_prev.into()));
         assert_eq!(
             resolve(&keymap, Some(Kind::Video), primary_prev),
             Some(PresenterNavKey::StepMedia(-1))
         );
-        assert!(keymap.set_binding("open_next", "alt-]".into()));
         assert_eq!(
             resolve(&keymap, Some(Kind::Video), "alt-]"),
             Some(PresenterNavKey::StepMedia(1))

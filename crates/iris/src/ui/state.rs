@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use gpui::{Pixels, Point, RenderImage, ScrollHandle, SharedString, Task};
 use iris_app::{FitWindowRect, ShortcutRecordMode};
-use iris_core::keymap::{ActionCategory, ConflictTarget};
+use iris_core::keymap::{ActionCategory, ShortcutConflict};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
@@ -705,20 +705,7 @@ pub(super) const RESET_ALL_SHORTCUTS: &str = "reset-all-shortcuts";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RecordingShortcut {
     pub(super) target_id: String,
-    pub(super) context_pred: String,
     pub(super) mode: ShortcutRecordMode,
-}
-
-/// Structured shortcut recording conflict kept alive until dismissed or resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ShortcutConflictInfo {
-    pub(super) message: String,
-    pub(super) target_id: String,
-    pub(super) context_pred: String,
-    pub(super) mode: ShortcutRecordMode,
-    pub(super) canonical: String,
-    pub(super) display: String,
-    pub(super) conflict_target: ConflictTarget,
 }
 
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
@@ -757,7 +744,7 @@ pub(super) struct OverlayState {
     pub(super) dialog_in_settings: bool,
     pub(super) dialog_error: Option<SharedString>,
     pub(super) recording_shortcut: Option<RecordingShortcut>,
-    pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
+    pub(super) shortcut_conflict: Option<ShortcutConflict>,
     pub(super) pending_confirm: Option<(String, Instant)>,
     pub(super) pending_confirm_task: Option<Task<()>>,
     pub(super) thumbnail_status: Option<crate::platform::thumbnails::Status>,
@@ -908,7 +895,7 @@ impl OverlayState {
                 .or_else(|| {
                     self.shortcut_conflict
                         .as_ref()
-                        .map(|c| c.target_id.as_str())
+                        .map(ShortcutConflict::target_id)
                 });
             if target.is_none_or(target_exists) {
                 return false;
@@ -3242,11 +3229,25 @@ mod tests {
         assert_eq!(classify_form_key("unknown"), FormKeyScope::Other("unknown"));
     }
 
+    fn pending_shortcut(target: &str) -> super::ShortcutConflict {
+        use iris_core::keymap::{BindingResult, Keymap, ShortcutRecordMode};
+        let result = Keymap::default().record_binding(
+            target,
+            &ShortcutRecordMode::Add,
+            "a",
+            false,
+            &Default::default(),
+        );
+        let BindingResult::Conflict(conflict) = result else {
+            panic!("shortcut should conflict with cycle_audio")
+        };
+        conflict
+    }
+
     #[test]
     fn keymap_changes_cancel_pending_shortcut_edits_only() {
-        use super::{RESET_ALL_SHORTCUTS, RecordingShortcut, ShortcutConflictInfo};
+        use super::{RESET_ALL_SHORTCUTS, RecordingShortcut};
         use iris_app::ShortcutRecordMode;
-        use iris_core::keymap::ConflictTarget;
 
         let mut ov = OverlayState::default();
         let now = Instant::now();
@@ -3254,18 +3255,9 @@ mod tests {
         assert!(!ov.confirm_or_arm(RESET_ALL_SHORTCUTS, now, ttl));
         let rec = RecordingShortcut {
             target_id: "seek_back".into(),
-            context_pred: "Viewport && media == video".into(),
             mode: ShortcutRecordMode::Replace(Some("alt-9".into())),
         };
-        ov.shortcut_conflict = Some(ShortcutConflictInfo {
-            message: "conflict".into(),
-            target_id: rec.target_id.clone(),
-            context_pred: rec.context_pred.clone(),
-            mode: rec.mode.clone(),
-            canonical: "a".into(),
-            display: "A".into(),
-            conflict_target: ConflictTarget::Action("cycle_audio"),
-        });
+        ov.shortcut_conflict = Some(pending_shortcut(&rec.target_id));
         ov.recording_shortcut = Some(rec);
         assert!(ov.reconcile_shortcut_edits(true, |_| true));
         assert!(ov.recording_shortcut.is_none());
@@ -3278,13 +3270,11 @@ mod tests {
 
     #[test]
     fn removing_an_unbound_preset_cancels_recording_and_detached_conflict() {
-        use super::{RecordingShortcut, ShortcutConflictInfo};
+        use super::RecordingShortcut;
         use iris_app::ShortcutRecordMode;
-        use iris_core::keymap::ConflictTarget;
 
         let rec = RecordingShortcut {
             target_id: "preset:cinema".into(),
-            context_pred: "Workspace".into(),
             mode: ShortcutRecordMode::Add,
         };
         let mut ov = OverlayState {
@@ -3297,39 +3287,21 @@ mod tests {
         assert!(ov.recording_shortcut.is_none());
 
         // Locate stopped recording, but the conflict still offers an override.
-        ov.shortcut_conflict = Some(ShortcutConflictInfo {
-            message: "conflict".into(),
-            target_id: rec.target_id,
-            context_pred: rec.context_pred,
-            mode: rec.mode,
-            canonical: "a".into(),
-            display: "A".into(),
-            conflict_target: ConflictTarget::Action("cycle_audio"),
-        });
+        ov.shortcut_conflict = Some(pending_shortcut(&rec.target_id));
         assert!(!ov.reconcile_shortcut_edits(false, |_| false));
         assert!(ov.shortcut_conflict.is_none());
     }
 
     #[test]
     fn asymmetric_overlay_teardown_clears_transient_inputs_confirm_and_conflicts() {
-        use super::{ShortcutConflictInfo, settings_keys};
+        use super::settings_keys;
         use crate::ui::kit::text_buffer::TextInputState;
-        use iris_app::ShortcutRecordMode;
-        use iris_core::keymap::ConflictTarget;
 
         let mut ov = OverlayState::default();
         let mut buf = TextInputBuffers::default();
         ov.open_settings_with_inputs(Some(super::SettingsTab::Shortcuts), &mut buf);
         ov.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
-        ov.shortcut_conflict = Some(ShortcutConflictInfo {
-            message: "conflict".into(),
-            target_id: "a".into(),
-            context_pred: "Workspace".into(),
-            mode: ShortcutRecordMode::Add,
-            canonical: "space".into(),
-            display: "Space".into(),
-            conflict_target: ConflictTarget::Reserved("Esc"),
-        });
+        ov.shortcut_conflict = Some(pending_shortcut("seek_back"));
         ov.palette_index = 4;
         buf.palette_input = TextInputState::with_text("old");
         buf.form_fields.insert(

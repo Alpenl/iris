@@ -5,6 +5,7 @@ use iris_app::{
     AuditCapabilityGroup, DiagnosticSource, RegistryKind, RuntimeReason, RuntimeState,
     SafeModeReason,
 };
+use iris_core::keymap::{self, AffectedBinding, BindingSource};
 use iris_core::locale::UiLocale;
 
 use crate::ui::state::PluginsView;
@@ -518,25 +519,99 @@ l10n!(pub(in crate::ui) diag_empty_logs => ("暂无该插件日志或错误记�
 
 pub(in crate::ui) const fn shortcut_scope_label(
     loc: UiLocale,
-    has_v: bool,
-    has_a: bool,
-    has_i: bool,
+    mask: u8,
     is_viewport: bool,
 ) -> &'static str {
-    match (has_v, has_a, has_i) {
-        (true, false, true) => loc.pick("视频/看图", "Video/Photo"),
-        (true, true, false) => loc.pick("视频/音频", "Video/Audio"),
-        (true, false, false) => loc.pick("视频", "Video"),
-        (false, false, true) => loc.pick("看图", "Photo"),
+    use keymap::{SCOPE_AUDIO, SCOPE_DOCUMENT, SCOPE_IMAGE, SCOPE_VIDEO};
+    const AV: u8 = SCOPE_VIDEO | SCOPE_AUDIO;
+    const AV_DOCUMENT: u8 = AV | SCOPE_DOCUMENT;
+    const VISUAL: u8 = SCOPE_VIDEO | SCOPE_IMAGE;
+    match mask {
+        VISUAL => loc.pick("视频/看图", "Video/Photo"),
+        AV => loc.pick("视频/音频", "Video/Audio"),
+        AV_DOCUMENT => loc.pick("视频/音频/文档", "Video/Audio/Document"),
+        SCOPE_VIDEO => loc.pick("视频", "Video"),
+        SCOPE_IMAGE => loc.pick("看图", "Photo"),
         _ if is_viewport => loc.pick("视口", "Viewport"),
         _ => loc.pick("全局", "Global"),
     }
 }
 
+fn affected_scope(loc: UiLocale, mask: u8) -> String {
+    if mask == keymap::SCOPE_ALL {
+        return loc.pick("全部范围", "all contexts").into();
+    }
+    [
+        (keymap::SCOPE_VIDEO, loc.pick("视频", "video")),
+        (keymap::SCOPE_AUDIO, loc.pick("音频", "audio")),
+        (keymap::SCOPE_IMAGE, loc.pick("图片", "photos")),
+        (keymap::SCOPE_DOCUMENT, loc.pick("文档", "documents")),
+        (keymap::SCOPE_IDLE, loc.pick("空窗口", "empty windows")),
+    ]
+    .into_iter()
+    .filter_map(|(bit, label)| (mask & bit != 0).then_some(label))
+    .collect::<Vec<_>>()
+    .join(loc.pick("、", ", "))
+}
+
+pub(in crate::ui) fn shortcut_impact(
+    loc: UiLocale,
+    item: &AffectedBinding,
+    name: &str,
+    is_macos: bool,
+) -> String {
+    let slot = match item.source {
+        BindingSource::Fixed => return name.into(),
+        BindingSource::Primary => loc.pick("自定义主键", "custom primary"),
+        BindingSource::Extra => loc.pick("附加键", "extra key"),
+        BindingSource::Scheme => loc.pick("方案默认键", "scheme default"),
+    };
+    let mut parts = vec![name.to_owned()];
+    if item.removed {
+        parts.push(match loc {
+            UiLocale::ZhHans => format!("移除整个{slot}"),
+            UiLocale::En => format!("Remove {slot} entirely"),
+        });
+    } else {
+        parts.push(slot.to_owned());
+    }
+    if item.lost_scope != 0 {
+        let scope = affected_scope(loc, item.lost_scope);
+        parts.push(match loc {
+            UiLocale::ZhHans => format!("{scope}中失效"),
+            UiLocale::En => format!("Reassigned in {scope}"),
+        });
+    }
+    if item.retained_scope != 0 {
+        let scope = affected_scope(loc, item.retained_scope);
+        parts.push(match loc {
+            UiLocale::ZhHans => format!("{scope}中保留"),
+            UiLocale::En => format!("Kept in {scope}"),
+        });
+    }
+    if !item.other_keys.is_empty() {
+        let keys = item
+            .other_keys
+            .iter()
+            .map(|key| keymap::format_keystroke_display(key, is_macos))
+            .collect::<Vec<_>>()
+            .join(loc.pick("、", ", "));
+        parts.push(match loc {
+            UiLocale::ZhHans => format!("另保留 {keys}"),
+            UiLocale::En => format!("Also keeps {keys}"),
+        });
+    }
+    parts.join(" · ")
+}
+
 l10n_fmt! {
-    shortcut_conflict_msg(display: &str, other: &str) => (
-        "无法绑定 {display}：与「{other}」冲突",
-        "Cannot bind {display}: conflicts with \"{other}\""
+    shortcut_conflict_msg(display: &str, target: &str, count: usize) => (
+        "将 {display} 绑定给「{target}」会影响以下 {count} 项",
+        "Assigning {display} to “{target}” changes {count} binding(s)"
+    ),
+    shortcut_reserved_msg(display: &str) => (
+        "{display} 是固定快捷键，请选择其他按键",
+        "{display} is reserved. Choose another key."
     ),
     shortcut_bound_toast(display: &str) => ("已绑定快捷键 · {display}", "Shortcut bound · {display}"),
     keymap_imported_toast(count: usize) => (
@@ -568,7 +643,12 @@ l10n! {
         add_shortcut_binding_tip => ("添加按键绑定", "Add key binding");
         remove_shortcut_binding_tip => ("移除该按键绑定", "Remove this key binding");
         unbound_shortcut_toast => ("已解绑该快捷键", "Unbound shortcut");
-        override_conflict_btn => ("覆盖原绑定", "Override Existing");
+        override_conflict_btn => ("确认改键", "Confirm reassignment");
+        shortcut_conflicts_changed => ("按键用途已变化，请重新确认", "The affected bindings have changed. Review them again.");
+        shortcut_inactive_target => ("已保存，当前不可用", "Saved, currently unavailable");
+        fixed_shortcuts_heading => ("固定快捷键（修改下方按键后仍可用）", "Fixed shortcuts remain available after editing other bindings");
+        fixed_shortcut_exit => ("返回或退出全屏", "Go back or exit fullscreen");
+        fixed_shortcut_appearance => ("恢复默认外观", "Reset appearance");
         locate_conflict_btn => ("定位冲突项", "Locate Conflict");
         dismiss_btn => ("知道了", "Dismiss");
     }

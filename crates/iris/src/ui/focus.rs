@@ -1531,7 +1531,6 @@ mod tests {
                 .capture(&mut inputs, false, false, true, false);
             overlays.recording_shortcut = Some(crate::ui::state::RecordingShortcut {
                 target_id: "toggle_pause".into(),
-                context_pred: String::new(),
                 mode: iris_app::ShortcutRecordMode::Replace(None),
             });
             assert!(
