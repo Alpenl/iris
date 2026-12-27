@@ -231,6 +231,12 @@ impl WindowShell {
             Native(mode) => mode,
         };
         self.dismiss_detached_menu();
+        if self
+            .detached_window(key, cx)
+            .is_some_and(|handle| self.text_inputs.clear_form_in_window(handle.window_id()))
+        {
+            self.chrome.pending_focus_reconcile = true;
+        }
         self.panels.deck.entries.retain(|(k, _)| *k != key);
         self.panels.menu = None;
         if mode == Browse {

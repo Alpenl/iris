@@ -178,7 +178,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.text_inputs.active_form_key.as_deref() != Some(DOCUMENT_PAGE_FIELD)
+        if self.text_inputs.active_form_key() != Some(DOCUMENT_PAGE_FIELD)
             || !self.text_inputs.form_focused_here(window)
         {
             return false;

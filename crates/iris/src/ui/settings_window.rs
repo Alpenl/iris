@@ -176,7 +176,7 @@ impl Render for SettingsWindow {
         let m = model.read(cx);
         let inputs = &m.text_inputs;
         if (inputs.form_focus.is_focused(window)
-            && (!inputs.form_belongs_here(window) || inputs.active_form_key.is_none()))
+            && (!inputs.form_belongs_here(window) || inputs.active_form_key().is_none()))
             || (inputs.recorder_focus.is_focused(window) && m.overlays.recording_shortcut.is_none())
         {
             model.update(cx, |m, cx| m.reconcile_input_focus(window, cx));

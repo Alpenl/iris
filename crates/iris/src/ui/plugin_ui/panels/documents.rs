@@ -109,7 +109,7 @@ impl Document {
         if self.editor_mounted.get() && self.owns_editor_field(key) {
             // A caption bar disappears when focus moves to another field.
             // An overlay can temporarily clear the form slot and restore it.
-            let active = shell.text_inputs.active_form_key.as_deref();
+            let active = shell.text_inputs.active_form_key();
             return self.key == key || active.is_none_or(|active| active == key);
         }
         self.searching(shell) && self.search_keys().iter().any(|k| k == key)
@@ -253,7 +253,7 @@ impl WindowShell {
         let docs=self.panels.docs.values().map(|d|{
  let f=&self.text_inputs.form_fields[&d.key];let a=f.area.as_ref().unwrap();
  let rect=a.scroll.image_rect.get().map(|r|[f32::from(r.origin.x),r.origin.y.into(),r.size.width.into(),r.size.height.into()]).unwrap_or_default();
- format!(r#"{{{},"preview":{},"source":{},"toolbar":{:?},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.diagnostics(),d.preview.show,a.source_mode,d.toolbar.get(),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key.as_ref()==Some(&d.key),a.scroll.bounds.get())
+ format!(r#"{{{},"preview":{},"source":{},"toolbar":{:?},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.diagnostics(),d.preview.show,a.source_mode,d.toolbar.get(),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key()==Some(&d.key),a.scroll.bounds.get())
  }).collect::<Vec<_>>().join(",");
         eprintln!(
             r#"[iris/control] panel-state {{"native":[{native}],"panels":[{panels}],"docs":[{docs}],"page":{},"confirm":{}}}"#,
@@ -434,7 +434,7 @@ impl WindowShell {
                 .chain([d.caption_key(), d.reader_key(), d.key])
             {
                 self.text_inputs.form_fields.remove(&key);
-                if self.text_inputs.active_form_key.as_ref() == Some(&key) {
+                if self.text_inputs.active_form_key() == Some(&key) {
                     self.text_inputs.clear_active_form();
                     self.chrome.pending_focus_reconcile = true;
                 }
@@ -491,21 +491,21 @@ impl WindowShell {
         media: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(key) = self.text_inputs.active_form_key.as_ref()
+        if let Some(key) = self.text_inputs.active_form_key()
             && let Some((&id, _)) = self
                 .panels
                 .docs
                 .iter()
-                .find(|(_, d)| &d.key == key && d.info.markdown.is_some_and(|m| m.time_links))
+                .find(|(_, d)| d.key == key && d.info.markdown.is_some_and(|m| m.time_links))
         {
             self.note_seek(id, ms, media, cx);
         }
     }
     pub(in crate::ui) fn document_edited(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.text_inputs.active_form_key.as_ref() else {
+        let Some(key) = self.text_inputs.active_form_key() else {
             return;
         };
-        let Some((&id, _)) = self.panels.docs.iter().find(|(_, d)| &d.key == key) else {
+        let Some((&id, _)) = self.panels.docs.iter().find(|(_, d)| d.key == key) else {
             return;
         };
         self.update_limits();
@@ -633,7 +633,7 @@ impl WindowShell {
         if !self.panel_visible(mount) {
             return;
         }
-        let active = self.text_inputs.active_form_key.as_ref();
+        let active = self.text_inputs.active_form_key();
         let editor = self
             .panels
             .docs
@@ -643,7 +643,7 @@ impl WindowShell {
                     && d.mount() == Some(mount)
                     && matches!(d.info.content, Content::Editor { .. })
             })
-            .max_by_key(|d| Some(&d.key) == active)
+            .max_by_key(|d| Some(d.key.as_str()) == active)
             .and_then(|d| {
                 let f = self.text_inputs.form_fields.get(&d.key)?;
                 d.selection = Some(f.selected_range.clone());
@@ -946,8 +946,7 @@ pub(super) fn document_actions(
                         if !doc.show_editor(width)
                             && shell
                                 .text_inputs
-                                .active_form_key
-                                .as_deref()
+                                .active_form_key()
                                 .is_some_and(|key| doc.owns_editor_field(key))
                         {
                             shell.text_inputs.clear_active_form();
@@ -1093,7 +1092,7 @@ pub(in crate::ui) fn text_area(
         .and_then(|f| f.area.as_ref())
         .is_some_and(|a| a.overflow);
     let fill = matches!(height, iris_api::TextAreaHeight::Fill);
-    let slash = (shell.text_inputs.active_form_key.as_ref() == Some(&key))
+    let slash = (shell.text_inputs.active_form_key() == Some(&key))
         .then(|| shell.text_inputs.form_fields.get(&key)?.slash_menu())
         .flatten();
     let mut spec = TextFieldSpec::form(

@@ -322,7 +322,7 @@ impl FocusTarget {
             // The overlay can still own its local handle after another native
             // window claimed the shared form slot. Do not reclaim that slot.
             Self::Form(key)
-                if inputs.active_form_key.is_none()
+                if inputs.active_form_key().is_none()
                     && inputs.form_fields.contains_key(key)
                     && field_visible(key) =>
             {
@@ -368,15 +368,12 @@ impl OverlayFocus {
         for_trusted: bool,
     ) {
         let target = if search && inputs.search_open {
-            inputs.search_input.marked_range = None;
+            inputs.search_input.finish_composition();
             FocusTarget::Search
         } else if palette {
-            inputs.palette_input.marked_range = None;
+            inputs.palette_input.finish_composition();
             FocusTarget::Palette
-        } else if form && let Some(key) = inputs.active_form_key.take() {
-            if let Some(field) = inputs.form_fields.get_mut(&key) {
-                field.marked_range = None;
-            }
+        } else if form && let Some(key) = inputs.take_active_form() {
             FocusTarget::Form(key)
         } else {
             FocusTarget::Viewport
@@ -453,11 +450,10 @@ pub(in crate::ui) mod settings_keys {
             buffers.form_fields.remove(*key);
         }
         if buffers
-            .active_form_key
-            .as_deref()
+            .active_form_key()
             .is_some_and(|k| k.starts_with(PREFIX))
         {
-            buffers.active_form_key = None;
+            buffers.clear_active_form();
         }
     }
 
@@ -465,12 +461,8 @@ pub(in crate::ui) mod settings_keys {
         for key in FONT_DRAFTS {
             buffers.form_fields.remove(*key);
         }
-        if buffers
-            .active_form_key
-            .as_deref()
-            .is_some_and(is_font_draft)
-        {
-            buffers.active_form_key = None;
+        if buffers.active_form_key().is_some_and(is_font_draft) {
+            buffers.clear_active_form();
             true
         } else {
             false
@@ -816,7 +808,7 @@ pub(super) enum PluginFormLayer {
 impl PluginFormLayer {
     pub(super) fn sidebar(buffers: &TextInputBuffers, owns_form: bool) -> Self {
         if owns_form
-            && buffers.active_form_key.as_deref().is_some_and(|key| {
+            && buffers.active_form_key().is_some_and(|key| {
                 matches!(classify_form_key(key), FormKeyScope::SidebarPlugin { .. })
             })
         {
@@ -961,8 +953,7 @@ impl OverlayState {
                 .iter()
                 .any(|key| buffers.form_fields.contains_key(*key))
                 || buffers
-                    .active_form_key
-                    .as_deref()
+                    .active_form_key()
                     .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::Settings(_)));
             if has_transient {
                 settings_keys::clear_transient(buffers);
@@ -976,11 +967,10 @@ impl OverlayState {
         }
         if self.dialog.is_none()
             && buffers
-                .active_form_key
-                .as_deref()
+                .active_form_key()
                 .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::BuiltinDialog(_)))
         {
-            buffers.active_form_key = None;
+            buffers.clear_active_form();
         }
     }
 
@@ -1247,11 +1237,10 @@ impl OverlayState {
         self.dialog_error = None;
         self.dialog_in_settings = false;
         if buffers
-            .active_form_key
-            .as_deref()
+            .active_form_key()
             .is_some_and(|key| dialog.has_input(key))
         {
-            buffers.active_form_key = None;
+            buffers.clear_active_form();
         }
         true
     }
@@ -1266,8 +1255,8 @@ impl OverlayState {
         }
 
         if let Some(key) = buffers
-            .active_form_key
-            .clone()
+            .active_form_key()
+            .map(str::to_owned)
             .filter(|k| matches!(classify_form_key(k), FormKeyScope::Settings(_)))
         {
             if settings_keys::is_transient(&key)
@@ -1280,7 +1269,7 @@ impl OverlayState {
                     self.reset_settings_scroll();
                 }
             }
-            buffers.active_form_key = None;
+            buffers.clear_active_form();
             EscapeStep::BlurSidebarForm
         } else if buffers
             .form_fields
@@ -1361,7 +1350,7 @@ impl OverlayState {
                     buffers.clear_modal_fields();
                     EscapeStep::CancelPluginModal
                 } else if plugin_form == PluginFormLayer::Sidebar {
-                    buffers.active_form_key = None;
+                    buffers.clear_active_form();
                     EscapeStep::BlurSidebarForm
                 } else if buffers.search_open && !buffers.search_input.is_empty() {
                     buffers.search_input.clear();
@@ -2504,16 +2493,16 @@ mod tests {
         let mut buffers = TextInputBuffers::default();
         overlays.open_dialog(BuiltinDialog::OpenUrl);
         overlays.dialog_error = Some("invalid".into());
-        buffers.active_form_key = Some("url".into());
+        buffers.select_form("url".into(), None);
         assert!(overlays.close_dialog(&mut buffers));
         assert!(overlays.dialog_error.is_none());
-        assert!(buffers.active_form_key.is_none());
+        assert!(buffers.active_form_key().is_none());
         assert!(!overlays.close_dialog(&mut buffers));
 
         overlays.open_dialog(BuiltinDialog::JumpToTime);
-        buffers.active_form_key = Some("sb:plugin:query".into());
+        buffers.select_form("sb:plugin:query".into(), None);
         assert!(overlays.close_dialog(&mut buffers));
-        assert_eq!(buffers.active_form_key.as_deref(), Some("sb:plugin:query"));
+        assert_eq!(buffers.active_form_key(), Some("sb:plugin:query"));
     }
 
     #[test]

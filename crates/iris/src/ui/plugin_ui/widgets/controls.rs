@@ -559,7 +559,7 @@ impl WidgetCx<'_> {
             format!("{count}/{limit}")
         };
         let mut actions = hstack(4.).flex_wrap().min_w_0();
-        if shell.text_inputs.active_form_key.as_deref() == Some(&key) && state.is_some() {
+        if shell.text_inputs.active_form_key() == Some(&key) && state.is_some() {
             for insertion in [Some("👍"), Some("❤️"), Some("😂"), None] {
                 // GPUI 0.3 implements show_character_palette only on macOS.
                 if insertion.is_none() && !crate::platform::IS_MACOS {
@@ -592,7 +592,7 @@ impl WidgetCx<'_> {
                         self.model,
                         move |shell, _, window, cx| {
                             if !shell.is_form_key_visible(&field)
-                                || shell.text_inputs.active_form_key.as_deref() != Some(&field)
+                                || shell.text_inputs.active_form_key() != Some(&field)
                                 || shell.plugins().window().content_owner(&pid).as_deref()
                                     != Some(owner.as_str())
                                 || !shell.text_inputs.owns_text_area(&pid, &owner)

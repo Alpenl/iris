@@ -211,9 +211,8 @@ impl Preview {
 impl WindowShell {
     fn leave_preview_field(&mut self) {
         for key in [FIELD, AREA] {
-            if self.text_inputs.active_form_key.as_deref() == Some(key) {
-                self.text_inputs.active_form_key = None;
-                self.text_inputs.reset_text_interaction();
+            if self.text_inputs.active_form_key() == Some(key) {
+                self.text_inputs.clear_active_form();
             }
             if let Some(field) = self.text_inputs.form_fields.get_mut(key) {
                 field.marked_range = None;
@@ -297,8 +296,7 @@ impl WindowShell {
             || (field
                 && self
                     .text_inputs
-                    .active_form_key
-                    .as_deref()
+                    .active_form_key()
                     .and_then(|key| self.text_inputs.form_fields.get(key))
                     .is_some_and(|f| f.marked_range.is_some()))
         {
