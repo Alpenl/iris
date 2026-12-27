@@ -4,6 +4,7 @@
 mod appearance;
 mod dialogs;
 mod drop_target;
+mod pdf;
 mod photo;
 pub(super) mod photo_transfer;
 pub(crate) mod pipe;
@@ -33,6 +34,7 @@ pub(super) use dialogs::{
     system_locale_tag,
 };
 pub(super) use drop_target::install_external_drop_target;
+pub(super) use pdf::render_pdf_page;
 pub(crate) use photo::{PhotoPixels, decode_photo, decode_photo_bytes};
 pub(crate) use smtc::MediaKeyBridge;
 pub(crate) use subclass::{

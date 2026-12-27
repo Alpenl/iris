@@ -316,7 +316,7 @@ impl WindowManager {
             let mut entries = Vec::with_capacity(windows.len());
             for (ix, w) in windows.iter().enumerate() {
                 if let Some(shell) = w.shell.upgrade() {
-                    let occ = shell.read(cx).app.window_occupancy();
+                    let occ = shell.read(cx).window_occupancy();
                     entries.push(format!(
                         "{{\"index\":{ix},\"id\":{},\"occupancy\":\"{occ:?}\"}}",
                         w.id

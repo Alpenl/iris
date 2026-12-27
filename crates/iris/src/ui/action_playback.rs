@@ -124,6 +124,10 @@ impl WindowShell {
         {
             self.pause_dispatches += 1;
         }
+        if self.document_viewer.is_open() {
+            self.toggle_document_playback(cx);
+            return;
+        }
         if self.photo_animated() {
             self.toggle_photo_animation(cx);
             return;
@@ -712,7 +716,11 @@ impl WindowShell {
     }
 
     pub(super) fn next_item(&mut self, _: &OpenNextMedia, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(1, true, cx);
+        if self.document_viewer.is_open() {
+            self.next_document_page(cx);
+        } else {
+            self.step(1, true, cx);
+        }
     }
 
     pub(super) fn prev_item(
@@ -721,6 +729,10 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.step(-1, true, cx);
+        if self.document_viewer.is_open() {
+            self.previous_document_page(cx);
+        } else {
+            self.step(-1, true, cx);
+        }
     }
 }
