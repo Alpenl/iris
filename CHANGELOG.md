@@ -4,6 +4,12 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Keep audio pause and photo navigation on Space when assigning it to video frame stepping. Resetting the binding restores the video default.
+- Resize constrained panels from their visible edge. Cancelling a drag preserves the saved sizes and which side gets space first.
+- Keep a reopened plugin form waiting for its own reply, even when a previous submission finishes late.
+- Preserve personal preferences when editing settings in another window, including across preset changes, backups and restarts.
+- Apply the same update policy after a restore as after a change in Settings. A cancelled task can no longer replace the status of a newer check.
+
 - Open large folders with shared filename prefixes faster and spend less time saving and reopening playlists with long local paths.
 - Insert or remove large batches of playlist items faster while keeping the current track, pending selection and shuffle order in place. Switching tracks also reuses the unchanged favorites list.
 - Keep repeated episode ranges selectable, and respect photo filters when choosing what to show after moving a photo to Trash.
