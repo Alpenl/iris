@@ -86,7 +86,7 @@ impl Plugin {
                         if source_id != catalog::RECOMMEND_SOURCE_ID {
                             Ok(vec![source_error(request_id, "未知的皮皮搞笑内容源", SourceErrorKind::Config, None)])
                         } else if let Some(folder_id) = folder_id {
-                            if folder_id.starts_with("comments:") {
+                            if folder_id.starts_with("comments:") || folder_id.starts_with("comment:") {
                                 Self::begin_comments_page(host, state, request_id, folder_id, page)
                             } else {
                                 Self::begin_post_page(host, state, request_id, folder_id)
