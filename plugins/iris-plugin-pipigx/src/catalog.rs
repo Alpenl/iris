@@ -1,0 +1,256 @@
+//! Anonymous recommendation-feed parser for the Pipi Gaoxiao Android API.
+use iris_plugin_sdk::{
+    api::{RemoteResource, SourceEntryKind, v2::source::{SourceEntry, SourcePage}},
+    serde_json::Value,
+};
+
+pub const RECOMMEND_SOURCE_ID: &str = "recommend";
+
+pub fn recommend_request(session_id: &str, cursor: Option<&str>) -> String {
+    // The Android client uses the same endpoint for the first page and subsequent
+    // scrolling. "up" refreshes the feed; "down" requests more items in the same session.
+    let direction = if cursor.is_some() { "down" } else { "up" };
+    let c_types = if session_id.is_empty() {
+        vec![211, 213, 1, 2, 111, 101, 103, 104, 105, 215, 401, 501, 220, 27]
+    } else {
+        vec![211, 213, 1, 2, 111, 101, 103, 104, 105, 215, 401, 501, 27]
+    };
+    iris_plugin_sdk::serde_json::json!({
+        "filter": "all",
+        "auto": 0,
+        "tab": "recommend",
+        "direction": direction,
+        "c_types": c_types,
+        "session_id": session_id,
+        "mode": "youth",
+        "audio": 0,
+        "buss_name": "global_rec",
+        "scenes_type": "recommend"
+    }).to_string()
+}
+
+pub fn parse_recommend_page(raw: &Value, cursor: Option<&str>) -> Result<SourcePage, String> {
+    let code = raw.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        let message = raw.get("message")
+            .or_else(|| raw.pointer("/data/message"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("皮皮搞笑推荐接口暂时无法返回内容");
+        return Err(format!("{message}（接口代码 {code}）"));
+    }
+
+    let data = raw.get("data").unwrap_or(raw);
+    let cards = data.get("jsonArray")
+        .or_else(|| data.get("posts"))
+        .or_else(|| data.get("list"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "推荐接口返回的数据结构暂未识别（缺少 jsonArray）".to_owned())?;
+
+    let mut entries = Vec::with_capacity(cards.len().min(60));
+    for card in cards.iter().take(60) {
+        if let Some(entry) = parse_post_card(card) {
+            entries.push(entry);
+        }
+    }
+
+    let next_cb = data.get("nextCb")
+        .or_else(|| data.get("next_cb"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let more = data.get("more").and_then(Value::as_i64).unwrap_or(0);
+    let next_page = next_cb.map(|token| {
+        // Keep the upstream continuation token opaque. The Android client drives
+        // the next request by direction/session; Iris only needs a stable page cursor.
+        format!("down:{token}")
+    }).or_else(|| (more > 0).then(|| format!("down:{}", cursor.unwrap_or("first"))));
+
+    Ok(SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: RECOMMEND_SOURCE_ID.to_owned(),
+        folder_id: None,
+        parent_id: None,
+        title: "皮皮搞笑 · 推荐".to_owned(),
+        entries,
+        next_page,
+        authenticated: false,
+        auth_hint: Some("当前以匿名方式浏览公开内容；点赞、关注、评论等账号功能暂未启用。".to_owned()),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    })
+}
+
+fn parse_post_card(card: &Value) -> Option<SourceEntry> {
+    let id = first_id(card, &["id", "pid", "post_id", "postId"])?;
+    let mid = card.pointer("/member/id")
+        .or_else(|| card.pointer("/member/mid"))
+        .or_else(|| card.get("mid"))
+        .and_then(id_string)
+        .unwrap_or_default();
+
+    let content = first_text(card, &["content", "title", "description"]);
+    let author = card.pointer("/member/nick_name")
+        .or_else(|| card.pointer("/member/nickName"))
+        .or_else(|| card.pointer("/member/name"))
+        .or_else(|| card.pointer("/author/name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("皮友");
+    let display_title = if content.is_empty() {
+        format!("皮皮搞笑帖子 {id}")
+    } else {
+        clip(&content, 120)
+    };
+
+    let imgs = card.get("imgs").and_then(Value::as_array);
+    let videos = card.get("videos").and_then(Value::as_object);
+    let is_video = videos.is_some_and(|v| !v.is_empty())
+        || imgs.is_some_and(|list| list.iter().any(|img| {
+            img.get("video").is_some_and(|v| {
+                v.as_bool() == Some(true) || v.as_i64() == Some(1) || v.as_str() == Some("1")
+            })
+        }));
+    let has_images = imgs.is_some_and(|v| !v.is_empty());
+    let kind = if is_video {
+        SourceEntryKind::Video
+    } else if has_images {
+        SourceEntryKind::Photo
+    } else {
+        // Text-only posts are listed as folders for a future detail/comments view.
+        SourceEntryKind::Folder
+    };
+
+    let thumbnail = imgs.and_then(|list| list.first()).and_then(|img| {
+        let image_id = first_id(img, &["id", "image_id", "img_id"])?;
+        let path = if is_video {
+            format!("https://file.ippzone.com/img/frame/id/{image_id}")
+        } else {
+            format!("https://file.ippzone.com/img/view/id/{image_id}")
+        };
+        Some(RemoteResource {
+            url: path,
+            headers: vec![("Referer".into(), "https://h5.ippzone.com/".into())],
+            origin_grant: None,
+        })
+    });
+
+    let likes = number_text(card.get("likes").or_else(|| card.get("up")));
+    let comments = number_text(card.get("reviews").or_else(|| card.get("review_count")));
+    let views = number_text(card.get("view_num").or_else(|| card.get("viewNumber")));
+    let mut meta = vec![author.to_owned()];
+    if let Some(v) = views { meta.push(format!("{v} 浏览")); }
+    if let Some(v) = likes { meta.push(format!("{v} 赞")); }
+    if let Some(v) = comments { meta.push(format!("{v} 评论")); }
+
+    Some(SourceEntry {
+        playback_id: None,
+        details: None,
+        id: format!("post:{id}:{mid}"),
+        name: display_title,
+        kind,
+        size: None,
+        modified_secs: card.get("ct").and_then(Value::as_u64),
+        duration: None,
+        subtitle: Some(meta.join(" · ")),
+        variants: Vec::new(),
+        thumbnail,
+        badge: if is_video { Some("视频".to_owned()) } else if has_images { Some("图集".to_owned()) } else { Some("文字".to_owned()) },
+        description: (!content.is_empty()).then_some(content),
+        watched_ratio: None,
+        actions: Vec::new(),
+        playable_folder: false,
+    })
+}
+
+fn first_id(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| value.get(*key).and_then(id_string))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn id_string(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned).or_else(|| {
+        value.as_u64().map(|n| n.to_string())
+    })
+}
+
+fn first_text(value: &Value, keys: &[&str]) -> String {
+    keys.iter().find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn number_text(value: Option<&Value>) -> Option<String> {
+    let n = value?.as_u64()?;
+    Some(if n >= 10_000 {
+        format!("{:.1}万", n as f64 / 10_000.0)
+    } else {
+        n.to_string()
+    })
+}
+
+fn clip(text: &str, max_chars: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut result = cleaned.chars().take(max_chars).collect::<String>();
+    if cleaned.chars().count() > max_chars {
+        result.push('…');
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_recommend_page, recommend_request};
+    use iris_plugin_sdk::serde_json::json;
+
+    #[test]
+    fn builds_android_compatible_anonymous_recommend_request() {
+        let initial = recommend_request("iris-window-7", None);
+        let value: serde_json::Value = serde_json::from_str(&initial).unwrap();
+        assert_eq!(value["filter"], "all");
+        assert_eq!(value["direction"], "up");
+        assert_eq!(value["tab"], "recommend");
+        assert_eq!(value["session_id"], "iris-window-7");
+        let next = recommend_request("iris-window-7", Some("down:opaque"));
+        let value: serde_json::Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(value["direction"], "down");
+    }
+
+    #[test]
+    fn parses_feed_posts_and_opaque_continuation() {
+        let raw = json!({
+            "code": 0,
+            "data": {
+                "nextCb": "opaque-cursor",
+                "jsonArray": [{
+                    "id": 123,
+                    "type": 2,
+                    "content": "测试推荐帖子",
+                    "mid": 42,
+                    "member": { "id": 42, "nick_name": "皮友" },
+                    "imgs": [{ "id": 9001 }],
+                    "videos": {},
+                    "likes": 12000,
+                    "reviews": 9
+                }]
+            }
+        });
+        let page = parse_recommend_page(&raw, None).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, "post:123:42");
+        assert_eq!(page.entries[0].name, "测试推荐帖子");
+        assert_eq!(page.next_page.as_deref(), Some("down:opaque-cursor"));
+        assert_eq!(page.entries[0].kind, iris_plugin_sdk::api::SourceEntryKind::Photo);
+    }
+
+    #[test]
+    fn reports_unrecognized_feed_envelope_instead_of_returning_empty_success() {
+        let raw = json!({ "code": 0, "data": { "unexpected": [] } });
+        assert!(parse_recommend_page(&raw, None).is_err());
+    }
+}
