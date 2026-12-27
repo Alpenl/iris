@@ -57,6 +57,14 @@ pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>
 }
 
 pub fn parse_share_response(raw: &Value, requested_pid: &str) -> Result<ParsedPost, String> {
+    let parsed = parse_post_response(raw, requested_pid)?;
+    if parsed.media.is_empty() {
+        return Err("帖子没有找到可播放的视频或可显示的图片".to_owned());
+    }
+    Ok(parsed)
+}
+
+pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPost, String> {
     let post = raw
         .pointer("/data/post")
         .ok_or_else(|| api_error(raw).unwrap_or_else(|| "接口响应中缺少帖子内容".to_owned()))?;
@@ -130,10 +138,6 @@ pub fn parse_share_response(raw: &Value, requested_pid: &str) -> Result<ParsedPo
                 });
             }
         }
-    }
-
-    if media.is_empty() {
-        return Err("帖子没有找到可播放的视频或可显示的图片".to_owned());
     }
 
     Ok(ParsedPost {
