@@ -953,7 +953,7 @@ pub(crate) enum EventOrigin {
         preset: Option<crate::actor::component::PresetDispatch>,
         installation: String,
         digest: [u8; 32],
-        cancel: iris_base::net::http_client::HttpCancel,
+        request_scope: crate::scope::EventRequest,
     },
 }
 
@@ -961,6 +961,7 @@ impl EventOrigin {
     fn modal_submission(&self) -> Option<std::sync::Weak<()>> {
         match self {
             Self::Modal { submission, .. } => Some(submission.clone()),
+            Self::Bound { request_scope, .. } => request_scope.modal_submission().cloned(),
             _ => None,
         }
     }

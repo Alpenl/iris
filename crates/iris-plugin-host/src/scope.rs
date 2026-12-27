@@ -61,14 +61,25 @@ pub(crate) enum EventRequest {
     /// Deliver an origin decision even after its source was cancelled.
     /// Follow-up tasks still respect the source's cancellation token.
     Receipt(HttpCancel),
-    Modal(std::sync::Weak<()>),
+    Modal {
+        submission: std::sync::Weak<()>,
+        // A dependency receipt also belongs to a revocable delivery.
+        cancel: Option<HttpCancel>,
+    },
 }
 
 impl EventRequest {
+    pub(crate) fn modal_submission(&self) -> Option<&std::sync::Weak<()>> {
+        match self {
+            Self::Modal { submission, .. } => Some(submission),
+            _ => None,
+        }
+    }
+
     pub(crate) fn token(&self) -> Option<&HttpCancel> {
         match self {
             Self::Work(token) | Self::Receipt(token) => Some(token),
-            Self::Modal(_) => None,
+            Self::Modal { cancel, .. } => cancel.as_ref(),
         }
     }
 
@@ -77,7 +88,7 @@ impl EventRequest {
     }
 
     pub(crate) fn blocks_delivery(&self) -> bool {
-        matches!(self, Self::Work(cancel) if cancel.is_cancelled())
+        !matches!(self, Self::Receipt(_)) && self.is_cancelled()
     }
 }
 

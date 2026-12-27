@@ -28,10 +28,11 @@ use super::{
     },
 };
 pub use effects::{
-    ActionKind, EnhancementOutcome, EnhancementRequest, OverlayStep, POLL_ACTION_LIMIT,
-    POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES,
-    ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut, ReadyOverlayUpdate,
-    ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, TimelineLease, WindowAction,
+    ActionKind, ActionOrigin, EnhancementOutcome, EnhancementRequest, OverlayStep,
+    POLL_ACTION_LIMIT, POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, REMOTE_THUMB_LEASE_BYTES,
+    REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut,
+    ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, TimelineLease,
+    WindowAction,
 };
 use iris_api::v2::{
     Capability, ComponentSlotSpec, ErrorCode, Generation, HostCommand, HostEvent, Id,
@@ -474,7 +475,7 @@ impl WindowSession {
                 preset: None,
                 installation: installed.installation_id.clone(),
                 digest: installed.digest,
-                cancel: usage.cancel.clone(),
+                request_scope: crate::scope::EventRequest::Work(usage.cancel.clone()),
             },
         )?;
         // Replace only on admission. Dropping the old use also fences a reply
@@ -1044,20 +1045,29 @@ impl WindowSession {
     /// Neither text nor a receipt carries click authority. Bind both ends before enqueueing.
     pub fn send_delivery(
         &self,
-        sender: &Binding,
+        sender: &ActionOrigin,
         recipient: &crate::Installed,
         event: HostEvent<serde_json::Value>,
     ) -> Result<iris_base::rt::CancelToken, ErrorCode> {
-        if !matches!(
-            event,
-            HostEvent::DependencyAvailability { .. }
-                | HostEvent::ReceiveText { .. }
-                | HostEvent::DeliveryResult { .. }
-        ) {
-            return Err(ErrorCode::Denied);
-        }
+        use crate::scope::EventRequest;
         let cancel = iris_base::rt::CancelToken::default();
-        sender.link_request(&cancel)?;
+        let request_scope = match &event {
+            HostEvent::DependencyAvailability { .. } | HostEvent::DeliveryResult { .. }
+                if recipient == &sender.binding.installed =>
+            {
+                match &sender.submission {
+                    Some(submission) => EventRequest::Modal {
+                        submission: submission.clone(),
+                        cancel: Some(cancel.clone()),
+                    },
+                    None => EventRequest::Work(cancel.clone()),
+                }
+            }
+            // Only the sending plugin can acknowledge its own submission.
+            HostEvent::ReceiveText { .. } => EventRequest::Work(cancel.clone()),
+            _ => return Err(ErrorCode::Denied),
+        };
+        sender.binding.link_request(&cancel)?;
         if let Some(binding) = self.binding(&recipient.plugin_id) {
             binding.link_request(&cancel)?;
         }
@@ -1068,7 +1078,7 @@ impl WindowSession {
                 preset: None,
                 installation: recipient.installation_id.clone(),
                 digest: recipient.digest,
-                cancel: cancel.clone(),
+                request_scope,
             },
         )?;
         Ok(cancel)

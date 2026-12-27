@@ -351,8 +351,6 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let pid = action.plugin_id().to_owned();
-        let modal_reply = action.is_modal_reply();
-        let binding = action.binding().clone();
         if matches!(action.kind, ActionKind::CycleAspect) {
             action.kind = ActionKind::Player(iris_core::player::Command::SetAspect(
                 ctx.player.state().aspect.next(),
@@ -377,6 +375,7 @@ impl PluginController {
             }
             _ => None,
         };
+        let origin = action.origin;
         match action.kind {
             ActionKind::Player(cmd) => {
                 if let Some((key, owner)) = automation {
@@ -547,7 +546,7 @@ impl PluginController {
                         items
                             .into_iter()
                             .map(|entry| {
-                                super::QueuedSourceEntry::from_command(self, &binding, entry)
+                                super::QueuedSourceEntry::from_command(self, &origin.binding, entry)
                             })
                             .collect::<Result<Vec<_>, _>>()
                     });
@@ -575,7 +574,7 @@ impl PluginController {
                 }
             }
             ActionKind::ShowToast { message } => {
-                if modal_reply
+                if origin.is_modal_reply()
                     && self.window.active_modal().is_some_and(|(p, _)| p == pid)
                     && self.modal.fail_submission_for(&pid, Some(&message))
                 {
@@ -594,16 +593,16 @@ impl PluginController {
             ActionKind::CheckDependency {
                 request_id,
                 dependency,
-            } => self.check_dependency(&binding, request_id, &dependency),
+            } => self.check_dependency(&origin, request_id, &dependency),
             ActionKind::DeliverText {
                 request_id,
                 dependency,
                 text,
-            } => self.request_delivery(binding, request_id, &dependency, text, &mut out),
+            } => self.request_delivery(origin, request_id, &dependency, text, &mut out),
             ActionKind::ResolveDelivery {
                 delivery_id,
                 outcome,
-            } => self.resolve_delivery(&binding, delivery_id, outcome),
+            } => self.resolve_delivery(&origin.binding, delivery_id, outcome),
             ActionKind::CopyToClipboard { text } => {
                 out.effects.push(PluginSideEffect::CopyToClipboard { text });
             }

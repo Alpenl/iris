@@ -121,10 +121,14 @@ pub(crate) struct Update {
 }
 impl Update {
     pub(crate) fn modal_submission(&self) -> Option<&std::sync::Weak<()>> {
-        match self.request_scope.as_ref()? {
-            EventRequest::Modal(submission) => Some(submission),
-            _ => None,
-        }
+        self.request_scope.as_ref()?.modal_submission()
+    }
+
+    pub(crate) fn modal_scope(&self) -> Option<EventRequest> {
+        self.request_scope
+            .as_ref()
+            .filter(|scope| scope.modal_submission().is_some())
+            .cloned()
     }
 
     pub(crate) fn is_scoped_to(&self, cancel: &HttpCancel) -> bool {

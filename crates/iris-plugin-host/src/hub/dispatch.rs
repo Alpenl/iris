@@ -517,7 +517,7 @@ impl Worker {
             t.checkpoint(crate::actor::component::Checkpoint::Dispatch, window);
         }
         if matches!(&origin,crate::hub::EventOrigin::Component(t) if !t.eligible())
-            || matches!(&origin,crate::hub::EventOrigin::Bound{cancel,..} if cancel.is_cancelled())
+            || matches!(&origin,crate::hub::EventOrigin::Bound{request_scope,..} if request_scope.is_cancelled())
         {
             return Err((ErrorCode::Cancelled, request));
         }
@@ -704,7 +704,14 @@ impl Worker {
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
-                (user_initiated, Some(EventRequest::Modal(submission)), None)
+                (
+                    user_initiated,
+                    Some(EventRequest::Modal {
+                        submission,
+                        cancel: None,
+                    }),
+                    None,
+                )
             }
             crate::hub::EventOrigin::Component(turn) => {
                 let installed = control.installed();
@@ -742,15 +749,15 @@ impl Worker {
                 preset,
                 installation,
                 digest,
-                cancel,
+                request_scope,
             } => {
-                if cancel.is_cancelled()
+                if request_scope.is_cancelled()
                     || installation != control.installed().installation_id
                     || digest != control.installed().digest
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
-                (false, Some(EventRequest::Work(cancel)), preset)
+                (false, Some(request_scope), preset)
             }
         };
         if let HostEvent::WorkbenchRegionRequest { duration, .. } = &event
@@ -938,7 +945,7 @@ impl Worker {
                     source_cancel
                         .cloned()
                         .map(EventRequest::Receipt)
-                        .or_else(|| update.modal_submission().cloned().map(EventRequest::Modal))
+                        .or_else(|| update.modal_scope())
                 };
                 let result = match command {
                     _ if (matches!(

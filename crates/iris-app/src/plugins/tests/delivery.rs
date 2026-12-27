@@ -63,7 +63,7 @@ fn delivery_confirms_once_wakes_receiver_and_never_retries_timeout() {
             .unwrap();
         let mut out = PluginBatchOutcome::default();
         rig.ctrl
-            .request_delivery(sender, Id(4), "test.notes", text.into(), &mut out);
+            .request_delivery(sender.into(), Id(4), "test.notes", text.into(), &mut out);
         out.effects
     };
     assert!(matches!(
@@ -237,8 +237,13 @@ fn native_notes_require_an_exact_declaration_and_fresh_consent_for_each_write() 
         .unwrap();
     let ask = |rig: &mut AppRig, target| {
         let mut out = PluginBatchOutcome::default();
-        rig.ctrl
-            .request_delivery(writer.clone(), Id(7), target, "note".into(), &mut out);
+        rig.ctrl.request_delivery(
+            writer.clone().into(),
+            Id(7),
+            target,
+            "note".into(),
+            &mut out,
+        );
         out.effects
     };
     assert!(ask(&mut rig, "iris.other").is_empty());

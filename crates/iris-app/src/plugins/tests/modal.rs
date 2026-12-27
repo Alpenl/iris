@@ -509,3 +509,93 @@ fn covered_modal_receives_its_update_without_interfering_with_the_foreground_sub
     assert_eq!(pid, ASYNC_PLUGIN);
     assert_eq!(rig.ctrl.modal().status(modal).unwrap().text, "Saved");
 }
+
+fn dependency_modal_rig() -> AppRig {
+    use super::{HostCommand, Id, support::wasm_zip};
+    use serde_json::json;
+
+    let manifest = json!({
+        "id": ASYNC_PLUGIN, "name": "Notes form", "version": "0.1.0",
+        "api_version": iris_api::PLUGIN_API_VERSION, "protocol": 2, "abi": 2,
+        "entry": "plugin.wasm", "permissions": [Capability::UiModal, Capability::UiStatus],
+        "commands": [{"id":"open_mdl","title":"Open"}],
+        "dependencies": [{"id":"iris.notes","min_version":"0.1.0","feature":"Notes",
+            "contract":{"id":"notes.append","version":1}}]
+    });
+    let open = json!({"command":"open_modal","modal":{"id":"connect","title":"Connect"}});
+    let marked = |marker: &str, command: serde_json::Value| {
+        json!({"ok":[command,{"command":"set_statuses","badges":[{"id":"delivery","text":marker}]}]}).to_string()
+    };
+    let check = HostCommand::CheckDependency {
+        request_id: Id(7),
+        dependency: "iris.notes".into(),
+    };
+    let send = HostCommand::DeliverText {
+        request_id: Id(8),
+        dependency: "iris.notes".into(),
+        text: "draft".into(),
+    };
+    let wat = build_routed_wat(
+        &[
+            (b"open_mdl", &json!({"ok":[open]}).to_string()),
+            (b"checkdep", &json!({"ok":[check]}).to_string()),
+            (b"sendtext", &json!({"ok":[send]}).to_string()),
+            (b"availabi", &marked("checked", open.clone())),
+            (b"complete", &marked("sent", open)),
+            (
+                b"rejected",
+                &marked("stale", json!({"command":"close_modal","id":"connect"})),
+            ),
+        ],
+        r#"{"ok":[]}"#,
+    );
+    let mut rig = AppRig::new("dependency-modal");
+    rig.install_zip(ASYNC_PLUGIN, &wasm_zip(manifest, &wat));
+    open_connect(&mut rig, ASYNC_PLUGIN);
+    rig
+}
+
+fn submit_for_delivery(rig: &mut AppRig) -> super::Id {
+    assert!(submit(rig, None, "sendtext"));
+    let mut id = None;
+    wait_until("delivery awaiting user confirmation", || {
+        id = rig
+            .poll(Instant::now())
+            .effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                super::PluginSideEffect::ConfirmDelivery { id, .. } => Some(id),
+                _ => None,
+            });
+        id.is_some()
+    });
+    id.unwrap()
+}
+
+#[test]
+fn dependency_modal_current_receipts_acknowledge_their_submission() {
+    let mut rig = dependency_modal_rig();
+    assert!(submit(&mut rig, None, "checkdep"));
+    delivered(&mut rig, "checked");
+    assert!(!rig.ctrl.modal().is_submitting(ASYNC_PLUGIN, "connect"));
+    let id = submit_for_delivery(&mut rig);
+    rig.ctrl.confirm_delivery(id, true, |text| {
+        assert_eq!(text, "draft");
+        iris_api::v2::DeliveryOutcome::Completed
+    });
+    delivered(&mut rig, "sent");
+    assert!(!rig.ctrl.modal().is_submitting(ASYNC_PLUGIN, "connect"));
+}
+
+#[test]
+fn dependency_modal_old_delivery_cannot_close_a_reopened_submission() {
+    let mut rig = dependency_modal_rig();
+    let id = submit_for_delivery(&mut rig);
+    close_connect(&mut rig);
+    open_connect(&mut rig, ASYNC_PLUGIN);
+    assert!(submit(&mut rig, None, "pending"));
+    rig.ctrl.confirm_delivery(id, false, |_| unreachable!());
+    delivered(&mut rig, "stale");
+    assert!(rig.ctrl.window().active_modal().is_some());
+    assert!(rig.ctrl.modal().is_submitting(ASYNC_PLUGIN, "connect"));
+}
