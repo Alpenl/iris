@@ -71,22 +71,22 @@ pub(super) struct Highlights {
 }
 
 impl WindowShell {
-    pub(super) fn wants_stream_levels(&self) -> bool {
+    pub(super) fn wants_stream_levels(&mut self) -> bool {
+        let duration = self.playback_view().state().duration;
         self.settings().timeline_curve
             && self.workbench_seekable()
             && !self.settings().privacy_mode
             && self.playback_view().current().is_none()
-            && self
-                .plugins()
-                .timeline_ranges()
-                .is_none_or(|(h, _)| !h.iter().any(|s| s.intensity > 0))
-            && self.plugins().window().timeline_activity().is_empty()
+            && self.plugin_timeline_curve(duration).is_none()
     }
 
     pub(super) fn sample_stream_levels(&mut self) {
+        if !self.wants_stream_levels() {
+            return;
+        }
         let view = self.playback_view();
         let st = view.state();
-        if st.buffering || st.paused || st.ended || !self.wants_stream_levels() {
+        if st.buffering || st.paused || st.ended {
             return;
         }
         let Some(frame) = view.audio_analysis_frame() else {

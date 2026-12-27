@@ -187,17 +187,13 @@ impl WindowShell {
             && !st.paused
             && !st.ended
             && !st.buffering;
+        let timeline = playing
+            && st.audio_parameters.supports_analysis(Mode::Levels)
+            && self.wants_stream_levels();
+        let st = self.playback_view().state();
         let mut state = self.workbench_ui.media.borrow_mut();
         state.sync_identity(self.media_identity());
         let view_mode = state.demand(playing, &st.audio_parameters);
-        let mode = if playing
-            && self.wants_stream_levels()
-            && st.audio_parameters.supports_analysis(Mode::Levels)
-        {
-            view_mode.max(Mode::Levels)
-        } else {
-            view_mode
-        };
         let mut wake = (view_mode != Mode::Off).then_some(Duration::from_millis(80));
         if playing
             && state.text_visible()
@@ -209,10 +205,8 @@ impl WindowShell {
         {
             wake = Some(wake.map_or(next, |old| old.min(next)));
         }
-        if state.running != mode {
-            state.running = mode;
-            self.app.set_audio_analysis_mode(mode);
-        }
+        state.running = view_mode;
+        self.app.set_audio_analysis_mode(view_mode, timeline);
         let Some(delay) = wake else {
             state.wake = None;
             return;
