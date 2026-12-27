@@ -830,7 +830,8 @@ impl WindowShell {
         }
         // The close button may have blurred the editor before the prompt
         // captured focus. Resume only an editor mounted in this native window.
-        if self.text_inputs.active_form_key().is_none()
+        if !self.text_inputs.is_any_focused(window)
+            && self.text_inputs.active_form_key().is_none()
             && let Some(panel) = self.visible_field_panel(&key)
             && match self.detached_owner(panel) {
                 None => self.is_player_window(window),

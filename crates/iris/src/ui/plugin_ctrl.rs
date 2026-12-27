@@ -170,9 +170,14 @@ impl WindowShell {
         self.has_host_consent() || self.has_trusted_workbench_modal()
     }
 
+    // Both prompts are painted above plugin forms. Leave any pending focus
+    // request intact until the last covering prompt has gone away.
+    pub(super) fn prompt_covers_forms(&self) -> bool {
+        self.has_trusted_modal() || self.has_document_confirmation()
+    }
+
     pub(super) fn has_active_modal(&self) -> bool {
-        self.has_trusted_modal()
-            || self.has_document_confirmation()
+        self.prompt_covers_forms()
             || self.overlays.palette_open
             || (self.overlays.dialog.is_some() && !self.overlays.dialog_in_settings)
             || self.has_floating_plugin_modal()
@@ -1054,10 +1059,8 @@ impl WindowShell {
     }
 
     pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_trusted_modal() {
+        if self.prompt_covers_forms() {
             self.overlays.close_app_menu();
-            // Keep plugin focus pending. All trusted prompts take focus in
-            // reconcile_input_focus, including those opened by the workbench.
             return;
         }
         if !self.app.plugins_mut().modal_mut().take_focus_pending() {

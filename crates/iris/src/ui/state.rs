@@ -343,8 +343,8 @@ pub(super) struct OverlayFocus {
     // Settings inputs covered by a built-in dialog or the shortcut recorder.
     covered_settings_field: Option<String>,
     // Any overlay input (Settings, BuiltinDialog, PluginModal, or Palette) covered
-    // when a trusted security prompt temporarily takes focus.
-    covered_by_trusted: Option<FocusTarget>,
+    // when a higher prompt temporarily takes focus.
+    covered_by_prompt: Option<FocusTarget>,
 }
 
 impl OverlayFocus {
@@ -355,12 +355,12 @@ impl OverlayFocus {
     pub(super) fn needs_capture(
         &self,
         blocking: bool,
-        trusted: bool,
+        prompt: bool,
         overlay_focused: bool,
     ) -> bool {
-        // A trusted prompt can arrive over Settings, BuiltinDialog, PluginModal, or
+        // A higher prompt can arrive over Settings, BuiltinDialog, PluginModal, or
         // Palette while the outer overlay already owns the original focus target.
-        blocking && (!self.active() || (trusted && !overlay_focused))
+        blocking && (!self.active() || (prompt && !overlay_focused))
     }
 
     pub(super) fn capture(
@@ -369,7 +369,7 @@ impl OverlayFocus {
         search: bool,
         palette: bool,
         form: bool,
-        for_trusted: bool,
+        for_prompt: bool,
     ) {
         let target = if search && inputs.search_open {
             inputs.search_input.finish_composition();
@@ -384,11 +384,11 @@ impl OverlayFocus {
         };
         if self.origin.is_none() {
             self.origin = Some(target);
-        } else if for_trusted {
+        } else if for_prompt {
             match target {
-                FocusTarget::Palette => self.covered_by_trusted = Some(FocusTarget::Palette),
+                FocusTarget::Palette => self.covered_by_prompt = Some(FocusTarget::Palette),
                 FocusTarget::Form(key) if classify_form_key(&key).belongs_to_modal_overlay() => {
-                    self.covered_by_trusted = Some(FocusTarget::Form(key));
+                    self.covered_by_prompt = Some(FocusTarget::Form(key));
                 }
                 _ => {}
             }
@@ -402,18 +402,18 @@ impl OverlayFocus {
     pub(super) fn release(
         &mut self,
         blocking: bool,
-        trusted: bool,
+        prompt: bool,
         covering_settings: bool,
         owns_handle: bool,
         focused_field: Option<&str>,
     ) -> Option<FocusTarget> {
         let target = if !blocking {
-            self.covered_by_trusted = None;
+            self.covered_by_prompt = None;
             self.covered_settings_field = None;
             self.origin.take()
-        } else if !trusted && self.covered_by_trusted.is_some() {
-            self.covered_by_trusted.take()
-        } else if !trusted && !covering_settings {
+        } else if !prompt && self.covered_by_prompt.is_some() {
+            self.covered_by_prompt.take()
+        } else if !prompt && !covering_settings {
             self.covered_settings_field.take().map(FocusTarget::Form)
         } else {
             None

@@ -2625,10 +2625,10 @@ impl Render for IrisWindow {
         self.model.update(cx, |m, _| m.sync_page_surface());
         let (updated_title, needs_focus_reconcile, needs_exclusive_pull) = {
             let m = self.model.read(cx);
-            let has_trusted_modal = m.has_trusted_modal();
+            let prompt = m.prompt_covers_forms();
             let reconcile = m.chrome.pending_focus_reconcile
-                || (!has_trusted_modal && m.plugins().modal().focus_pending())
-                || (has_trusted_modal && m.text_inputs.is_any_focused(window))
+                || (!prompt && m.plugins().modal().focus_pending())
+                || (prompt && m.text_inputs.is_any_focused(window))
                 || (m.text_inputs.form_focus.is_focused(window)
                     && (!m.text_inputs.form_belongs_here(window)
                         || m.text_inputs
