@@ -1,7 +1,7 @@
 use super::{Build, InitKeyMap, RESOURCE_LIMIT, ROOT, append, attribute, logical};
 use iris_api::v2::{
     ErrorCode,
-    stream::{HlsKey, HlsTrack, ResourceKind, ResourceSpan, TrackKind, VirtualHls},
+    stream::{HlsKey, HlsTrack, ResourceKind, TrackKind, VirtualHls},
 };
 use std::collections::BTreeMap;
 
@@ -190,7 +190,7 @@ fn render_track(
         track.sequence.0,
         track.discontinuity_sequence.0
     );
-    let mut init: Option<(&ResourceSpan, Option<&HlsKey>)> = None;
+    let mut init = None;
     let mut key: Option<&HlsKey> = None;
     for (seg_idx, segment) in track.segments.iter().enumerate() {
         if segment.duration_ms.0 == 0 {
@@ -199,16 +199,18 @@ fn render_track(
         if segment.discontinuity {
             append(&mut text, "#EXT-X-DISCONTINUITY\n")?;
         }
-        let seg_init_key = segment
-            .init
-            .as_ref()
-            .and_then(|_| init_keys.and_then(|m| m.get(&(track.id.clone(), seg_idx))));
-        let desired_init = segment.init.as_ref().map(|span| (span, seg_init_key));
+        // A converted MAP has an explicit key state, including cleartext.
+        // A guest MAP inherits the segment key only when the MAP is emitted.
+        let desired_init = segment.init.as_ref().map(|span| {
+            let captured = init_keys.map(|keys| keys.get(&(track.id.clone(), seg_idx)));
+            (span, captured)
+        });
         if init != desired_init {
-            let Some((new, req_init_key)) = desired_init else {
+            let Some((new, captured)) = desired_init else {
                 return Err(ErrorCode::Unsupported);
             };
-            emit_key(&mut text, &mut key, req_init_key, build)?;
+            let map_key = captured.unwrap_or(segment.key.as_ref());
+            emit_key(&mut text, &mut key, map_key, build)?;
             let url = build.span(new, &[ResourceKind::Init])?;
             append(&mut text, &format!("#EXT-X-MAP:URI=\"{url}\""))?;
             if let Some(range) = &new.range {
@@ -218,7 +220,7 @@ fn render_track(
                 )?;
             }
             append(&mut text, "\n")?;
-            init = Some((new, req_init_key));
+            init = desired_init;
         }
         emit_key(&mut text, &mut key, segment.key.as_ref(), build)?;
         let kinds: &[ResourceKind] = if track.kind == TrackKind::Subtitle {

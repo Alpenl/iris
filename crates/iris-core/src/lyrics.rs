@@ -37,14 +37,12 @@ impl Lyrics {
             return None;
         }
         let text = normalize_lyrics_text(text);
-        let timed = if text.contains("-->") {
-            parse_cues(&text)
+        let timed = if text.contains("-->")
+            && let Some(cues) = parse_cues(&text)
+        {
+            cue_lines(cues)?
         } else {
-            None
-        };
-        let timed = match timed {
-            Some(cues) => cues,
-            None => parse_lrc(&text)?,
+            parse_lrc(&text)?
         };
         if !timed.is_empty() {
             let lines = settle(timed);
@@ -316,7 +314,7 @@ struct RawCue {
     text: String,
 }
 
-fn parse_cues(text: &str) -> Option<Vec<LyricLine>> {
+fn parse_cues(text: &str) -> Option<Vec<RawCue>> {
     let mut cues = Vec::new();
     let mut raw = text.lines();
     while let Some(line) = raw.next() {
@@ -340,39 +338,49 @@ fn parse_cues(text: &str) -> Option<Vec<LyricLine>> {
         }
         cues.push(RawCue {
             start,
-            end: end.max(start),
+            end,
             text: joined,
         });
     }
-    if cues.is_empty() {
-        return None;
-    }
+    (!cues.is_empty()).then_some(cues)
+}
+
+fn cue_lines(mut cues: Vec<RawCue>) -> Option<Vec<LyricLine>> {
+    cues.retain(|cue| cue.end > cue.start && !cue.text.is_empty());
     cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut lines = Vec::with_capacity(cues.len() * 2);
-    let mut active_end: Option<f64> = None;
-    for cue in cues {
-        if let Some(end) = active_end
-            && cue.start >= end
-        {
-            lines.push(LyricLine {
-                start: end,
-                text: String::new(),
-            });
-            active_end = None;
+    let mut remaining = MAX_LYRICS_BYTES;
+    // The latest start wins. Simultaneous lines (e.g. translations) share
+    // the display until each ends. An older group can become visible again.
+    let mut groups = cues.chunk_by(|a, b| a.start == b.start).peekable();
+    let mut active: Vec<Vec<&RawCue>> = Vec::new();
+    let mut at = cues.first()?.start;
+    while at.is_finite() {
+        if let Some(group) = groups.next_if(|group| group[0].start == at) {
+            active.push(group.iter().collect());
         }
-        if !cue.text.is_empty() {
-            active_end = Some(active_end.map_or(cue.end, |prev| prev.max(cue.end)));
+        let mut next = groups.peek().map_or(f64::INFINITY, |group| group[0].start);
+        let mut text = String::new();
+        while let Some(group) = active.last_mut() {
+            group.retain(|cue| cue.end > at);
+            if group.is_empty() {
+                active.pop();
+                continue;
+            }
+            for cue in group {
+                next = next.min(cue.end);
+                // Repeatedly resuming a long line must not amplify a small input without bound.
+                remaining =
+                    remaining.checked_sub(cue.text.len() + usize::from(!text.is_empty()))?;
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&cue.text);
+            }
+            break;
         }
-        lines.push(LyricLine {
-            start: cue.start,
-            text: cue.text,
-        });
-    }
-    if let Some(end) = active_end {
-        lines.push(LyricLine {
-            start: end,
-            text: String::new(),
-        });
+        lines.push(LyricLine { start: at, text });
+        at = next;
     }
     Some(lines)
 }
@@ -611,16 +619,16 @@ mod tests {
     }
 
     #[test]
-    fn lrc_containing_arrow_and_overlapping_subtitle_cues_parse_without_blanking() {
-        // 1. LRC with `-->` in metadata/lyrics must still parse as timed LRC, not plain text.
+    fn lrc_containing_arrow_is_still_timed() {
         let lrc_with_arrow = "[ti:Arrow Song]\r\n[by:JP --> CN]\r\n[00:01.00]Past --> Future\r\n[00:08.50]Next line\r\n";
         assert_eq!(
             timed(lrc_with_arrow),
             owned(&[(1.0, "Past --> Future"), (8.5, "Next line")])
         );
+    }
 
-        // 2. Overlapping and nested SRT/WebVTT cues must not insert a spurious empty interlude
-        //    at cue1.end (10.0s) or nested.end (8.0s) while another cue remains active.
+    #[test]
+    fn overlapping_subtitles_restore_the_active_speaker_when_a_nested_cue_ends() {
         let overlapping_srt = "\
 1\n00:00:01,000 --> 00:00:10,000\nSpeaker A\n\n\
 2\n00:00:03,000 --> 00:00:20,000\nSpeaker B\n\n\
@@ -633,17 +641,40 @@ mod tests {
                 (1.0, "Speaker A"),
                 (3.0, "Speaker B"),
                 (4.0, "Nested Ad-lib"),
+                (8.0, "Speaker B"),
                 (20.0, ""),
                 (30.0, "After Interlude"),
             ])
         );
-        // At t=12s (after cue 1 ended at 10s, while cue 2 is still active until 20s),
-        // the active lyric is non-empty rather than an empty interlude sentinel.
         let Lyrics::Timed(lines) = &parsed else {
             panic!("expected timed");
         };
-        assert!(!lines[parsed.line_at(12.0).unwrap()].text.is_empty());
+        for t in [8., 9., 12., 19.] {
+            assert_eq!(lines[parsed.line_at(t).unwrap()].text, "Speaker B");
+        }
         assert_eq!(lines[parsed.line_at(22.0).unwrap()].text, "");
         assert_eq!(lines[parsed.line_at(31.0).unwrap()].text, "After Interlude");
+    }
+
+    #[test]
+    fn vtt_restores_only_live_lines_and_switches_once_at_shared_boundaries() {
+        let vtt = "WEBVTT\n\n\
+            00:04.000 --> 00:06.000\naside\n\n\
+            00:01.000 --> 00:12.000\nA\n\n\
+            00:01.000 --> 00:05.000\ntranslation\n\n\
+            00:06.000 --> 00:07.000\nB\n\n\
+            00:08.000 --> 00:08.000\nempty interval\n\n\
+            00:09.000 --> 00:10.000\n<i></i>\n";
+        assert_eq!(
+            timed(vtt),
+            owned(&[(1., "A\ntranslation"), (4., "aside"), (6., "B"), (7., "A")])
+        );
+    }
+
+    #[test]
+    fn resumed_subtitles_obey_the_expanded_text_limit() {
+        let long = "A".repeat(MAX_LYRICS_BYTES / 2);
+        let vtt = format!("00:01.000 --> 00:08.000\n{long}\n\n00:03.000 --> 00:04.000\nB\n");
+        assert!(Lyrics::parse(&vtt).is_none());
     }
 }

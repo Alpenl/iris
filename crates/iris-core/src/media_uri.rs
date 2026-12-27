@@ -838,7 +838,7 @@ fn valid_file_url_tail(path: &str) -> bool {
     true
 }
 
-fn starts_with_known_scheme(s: &str) -> bool {
+pub(crate) fn starts_with_known_scheme(s: &str) -> bool {
     [
         "file://",
         "http://",

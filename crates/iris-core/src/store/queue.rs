@@ -15,7 +15,7 @@ use crate::bounded_json::{self, BoundedJsonError};
 use crate::catalog::{PlayQueue, QueueItem, QueueOrder};
 use crate::fs_util;
 use crate::library::Kind;
-use crate::media_uri::{MediaUri, has_malformed_percent_escape};
+use crate::media_uri::{MediaUri, has_malformed_percent_escape, starts_with_known_scheme};
 use crate::photo::FileVersion;
 use crate::playlist::{is_forbidden_export_char, sanitize_single_line_title};
 use crate::write_guard::WriteGuard;
@@ -367,7 +367,8 @@ fn validate_persisted_queue(
         if raw.uri.is_empty()
             || raw.uri.len() > MAX_URI_BYTES
             || raw.title.len() > MAX_TITLE_BYTES
-            || has_malformed_percent_escape(&raw.uri)
+            // The serializer preserves literal '%' in plain relative filenames.
+            || (has_malformed_percent_escape(&raw.uri) && starts_with_known_scheme(&raw.uri))
             || has_forbidden_encoded_uri_char(&raw.uri)
             || raw.title.chars().any(is_forbidden_export_char)
         {
@@ -597,6 +598,32 @@ mod tests {
     use crate::media_uri::MediaUri;
     use crate::test_util::TestDir;
     use std::path::PathBuf;
+
+    #[test]
+    fn relative_filenames_with_literal_percent_roundtrip_without_blocking_the_queue() {
+        let dir = TestDir::new("queue-literal-percent");
+        let path = dir.join("queue.json");
+        let mut store = QueueStore::load_from(&path);
+        let mut queue = PlayQueue::new();
+        for name in [
+            "intro.mp4",
+            "clips/100%.mp4",
+            "./100% sample.mp4",
+            "bad%ZZ.mp4",
+            "literal%20.mp4",
+        ] {
+            queue.push(QueueItem::new(
+                MediaUri::Local(name.into()),
+                name,
+                Kind::Video,
+            ));
+        }
+        assert_eq!(store.sync_from_queue(&queue), Ok(true));
+        crate::store::validate_queue_json_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let reopened = QueueStore::load_from(&path);
+        assert!(!reopened.is_write_blocked());
+        assert_eq!(reopened.items(), queue.items());
+    }
 
     #[test]
     fn roundtrips_mixed_items_order_and_excludes_session_only_tokenized_urls() {
@@ -1048,6 +1075,10 @@ mod tests {
             (
                 "plugin-bidi-uri",
                 br#"{"version":1,"order":"sequential","items":[{"uri":"iris-plugin://plugin/source/%E2%80%AEentry","title":"Bidi","kind":"video"}]}"#.to_vec(),
+            ),
+            (
+                "malformed-file-escape",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"FiLe:///clips/bad%ZZ.mp4","title":"BadEscape","kind":"video"}]}"#.to_vec(),
             ),
             (
                 "malformed-percent-escape",

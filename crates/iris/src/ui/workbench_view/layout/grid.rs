@@ -91,6 +91,16 @@ fn resolve_collection_visit_and_scroll(
 const LIST_GAP: f32 = 6.0;
 const LIST_VIRTUALIZE_THRESHOLD: usize = 64;
 
+fn list_window(total: usize, stride: f32, height: f32, scroll_y: f32) -> std::ops::Range<usize> {
+    const PREFETCH: usize = 8;
+    // A shorter collection or a taller viewport can leave the old scroll offset past the end.
+    let max_y = (spacer_height(total, stride, LIST_GAP) - height).max(0.0);
+    let top = scroll_y.max(0.0).min(max_y);
+    let first = (top / stride).floor() as usize;
+    let end = ((top + height) / stride).ceil() as usize;
+    first.saturating_sub(PREFETCH)..end.saturating_add(PREFETCH).min(total)
+}
+
 pub(super) fn render_list(
     ctx: &LayoutNodeCtx<'_>,
     node: &ViewNode,
@@ -110,6 +120,7 @@ pub(super) fn render_list(
     let bind = *bind;
     let model = ctx.model;
     let t = ctx.rctx.tokens;
+    let height = ctx.allocated_h.max(120.0);
     let fixed_row_h = list_item_height(item_tpl, ctx.allocated_w, t);
     let (visit_id, list_scroll, _) =
         resolve_collection_visit_and_scroll(ctx, "list", id, bind, source.as_ref(), None, cx);
@@ -122,17 +133,12 @@ pub(super) fn render_list(
                 && let Some(row_h) = fixed_row_h
             {
                 let stride = (row_h + LIST_GAP).max(1.0);
-                let scroll_y = (-f32::from(list_scroll.offset().y)).max(0.0);
-                let vis = ((ctx.allocated_h.max(120.0) / stride).ceil() as usize).clamp(1, 64);
-                let prefetch = 8usize;
-                let first = (scroll_y / stride).floor().max(0.0) as usize;
-                let s = first.saturating_sub(prefetch).min(total);
-                let e = (first + vis + prefetch).min(total);
+                let range = list_window(total, stride, height, -f32::from(list_scroll.offset().y));
                 (
-                    s,
-                    e,
-                    spacer_height(s, stride, LIST_GAP),
-                    spacer_height(total.saturating_sub(e), stride, LIST_GAP),
+                    range.start,
+                    range.end,
+                    spacer_height(range.start, stride, LIST_GAP),
+                    spacer_height(total - range.end, stride, LIST_GAP),
                     Some(row_h),
                 )
             } else {
@@ -175,7 +181,7 @@ pub(super) fn render_list(
         }
     };
 
-    let item_alloc_h = pinned_row_h.unwrap_or(40.0);
+    let item_alloc_h = pinned_row_h.unwrap_or(height);
     let mut rows: Vec<AnyElement> = Vec::with_capacity(items.len());
     for (offset, it) in items.iter().enumerate() {
         let idx = start_idx + offset;
@@ -209,7 +215,7 @@ pub(super) fn render_list(
         .min_w(px(0.))
         .min_h(px(0.))
         .w_full()
-        .max_h(px(ctx.allocated_h.max(120.0)))
+        .max_h(px(height))
         .overflow_y_scroll()
         .track_scroll(&list_scroll)
         .flex()
@@ -709,27 +715,8 @@ fn list_item_height(node: &ViewNode, width: f32, t: ThemeTokens) -> Option<f32> 
             shape: Some(ButtonShape::Circle { radius, .. }),
             ..
         } => Some(*radius * 2.0),
-        ViewNode::Button {
-            image: None,
-            shape: None,
-            icon,
-            ..
-        } => {
-            let content_h =
-                (f32::from(t.text_sm) * 1.5)
-                    .ceil()
-                    .max(if icon.is_some() { 15.0 } else { 0.0 });
-            Some(content_h + 14.0)
-        }
-        ViewNode::Text {
-            value, font_size, ..
-        } => {
-            if value.as_deref().is_some_and(|s| s.contains('\n')) {
-                return None;
-            }
-            let sz = font_size.unwrap_or(14.0);
-            Some((sz * 1.5).ceil())
-        }
+        // Text and auto-sized button labels wrap after binding and localization.
+        ViewNode::Text { .. } | ViewNode::Button { .. } => None,
         ViewNode::Flow {
             direction,
             compact_below,
@@ -791,6 +778,16 @@ fn spacer_height(rows: usize, stride: f32, gap: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_window_covers_tall_viewports_partial_rows_and_stale_offsets() {
+        let stride = 21.0 + LIST_GAP;
+        assert_eq!(list_window(200, stride, 2160., 0.), 0..88);
+        assert_eq!(list_window(200, stride, 2160., 270.5), 2..99);
+        assert_eq!(list_window(200, stride, 900., 0.), 0..42);
+        assert_eq!(list_window(200, stride, 2160., 10_000.), 111..200);
+        assert_eq!(list_window(65, stride, 2160., 10_000.), 0..65);
+    }
 
     #[test]
     fn virtual_poster_extent_is_constant_across_500_items() {
@@ -867,17 +864,30 @@ mod tests {
         // When 2 * 80 + 20 = 180 > inner_w (200 - 40 = 160), row wraps onto multiple lines -> None.
         assert_eq!(list_item_height(&two_card_row, 200.0, t), None);
 
-        // Multi-line static Text nodes opt out of fixed-height virtualization.
-        let multiline_text = ViewNode::Text {
+        let text = |value, bind| ViewNode::Text {
             id: None,
-            bind: None,
-            value: Some("line 1\nline 2".into()),
+            bind,
+            value,
             message_key: None,
             format: None,
             center: None,
             foreground: None,
             font_size: Some(14.0),
         };
-        assert_eq!(list_item_height(&multiline_text, 300.0, t), None);
+        for node in [
+            text(Some("line 1\nline 2".into()), None),
+            text(
+                Some("第二十四集 海边小镇上的最后一趟火车 从起点到终点的特别篇".into()),
+                None,
+            ),
+            text(None, Some(ViewBinding::ItemName)),
+        ] {
+            assert_eq!(list_item_height(&node, 160.0, t), None);
+        }
+        let mut button = poster_btn("label");
+        if let ViewNode::Button { image, .. } = &mut button {
+            *image = None;
+        }
+        assert_eq!(list_item_height(&button, 160.0, t), None);
     }
 }
