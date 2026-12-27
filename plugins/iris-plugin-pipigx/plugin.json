@@ -1,9 +1,9 @@
 {
   "id": "community.pipigx",
   "name": "皮皮搞笑",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "ecco2005",
-  "description": "皮皮搞笑匿名推荐流、帖子解析与 Iris 原生播放。搜索、话题、帖子详情和评论功能持续开发中。",
+  "description": "皮皮搞笑匿名推荐流、帖子搜索、图集浏览与 Iris 原生播放；话题和评论功能持续开发中。",
   "protocol": 2,
   "abi": 2,
   "api_version": "0.1.8",
@@ -87,7 +87,7 @@
       "id": "recommend",
       "name": "皮皮搞笑 · 推荐",
       "subtitle": "匿名浏览推荐视频、图集和公开帖子",
-      "supports_search": false
+      "supports_search": true
     }
   ]
 }
