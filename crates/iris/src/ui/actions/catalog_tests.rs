@@ -335,3 +335,11 @@ fn focused_editors_widgets_gallery_and_recorder_keep_their_keys() {
         assert!(ExitFullscreen.partial_eq(resolve(cx, &gallery, "escape")[0].action()));
     });
 }
+
+#[test]
+fn plugin_menu_dispatch_requires_the_same_live_installation() {
+    let command = MenuPluginCommand::new("demo", "run", "first");
+    assert!(command.matches_owner(Some("first")));
+    assert!(!command.matches_owner(None));
+    assert!(!command.matches_owner(Some("replacement")));
+}

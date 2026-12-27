@@ -206,6 +206,29 @@ pub(super) struct TriggerPluginCommand {
     pub(super) command_id: String,
 }
 
+/// A displayed command belongs to one installation even if the plugin and
+/// command IDs are reused after replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MenuPluginCommand {
+    plugin_id: String,
+    command_id: String,
+    installation: String,
+}
+
+impl MenuPluginCommand {
+    pub(super) fn new(plugin_id: &str, command_id: &str, installation: &str) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            command_id: command_id.into(),
+            installation: installation.into(),
+        }
+    }
+
+    fn matches_owner(&self, owner: Option<&str>) -> bool {
+        owner == Some(self.installation.as_str())
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = iris, no_json)]
 pub(super) struct ActivatePreset {
@@ -679,6 +702,28 @@ impl WindowShell {
             .iter()
             .any(|cmd| cmd.id == command_id)
             .then_some(installation.installation_id.as_str())
+    }
+
+    pub(super) fn menu_plugin_command(
+        &self,
+        plugin_id: &str,
+        command_id: &str,
+    ) -> Option<(MenuPluginCommand, Option<SharedString>)> {
+        let installation = self.live_command_owner(plugin_id, command_id)?;
+        let command = MenuPluginCommand::new(plugin_id, command_id, installation);
+        let key = self.key_hint(&format!("plugin:{plugin_id}:{command_id}"));
+        Some((command, key))
+    }
+
+    pub(super) fn invoke_menu_plugin_command(
+        &mut self,
+        command: MenuPluginCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if command.matches_owner(self.live_command_owner(&command.plugin_id, &command.command_id)) {
+            self.invoke_plugin_command(&command.plugin_id, &command.command_id, window, cx);
+        }
     }
 
     fn photo_primary_action(&self) -> PhotoPrimaryAction {
