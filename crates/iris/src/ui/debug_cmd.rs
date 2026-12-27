@@ -777,12 +777,10 @@ impl WindowShell {
         );
     }
 
-    fn debug_dump_interaction(&self, window: &Window) {
-        // Do not dump media paths, clipboard data or user-entered text.
-        let focused_chars = self
-            .text_inputs
-            .active_form_key
-            .as_ref()
+    // Do not dump media paths, clipboard data or user-entered text.
+    fn debug_focused_chars(&self, window: &Window) -> String {
+        self.text_inputs
+            .active_form_key()
             .filter(|_| {
                 self.text_inputs.form_focused_here(window)
                     && platform::is_disposable_devtools_profile(std::env::var_os)
@@ -791,7 +789,22 @@ impl WindowShell {
             .map_or_else(
                 || "null".to_owned(),
                 |field| field.text().chars().count().to_string(),
-            );
+            )
+    }
+
+    pub(super) fn debug_panel_input(&self, window: &Window) {
+        eprintln!(
+            r#"[iris/control] panel-window {{"active":{},"inline":{},"field":{},"chars":{},"add":{}}}"#,
+            window.is_window_active(),
+            self.is_active_plugin_modal_inline(),
+            json_bounds(self.text_inputs.focused_form_bounds(window)),
+            self.debug_focused_chars(window),
+            json_bounds(self.chrome.probes.add_source.get()),
+        );
+    }
+
+    fn debug_dump_interaction(&self, window: &Window) {
+        let focused_chars = self.debug_focused_chars(window);
         let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
         let image = self.active().image;
         let width_index = self
@@ -1231,6 +1244,27 @@ impl WindowShell {
                 };
                 eprintln!("[iris/control] profile {dispatched}");
             }
+            "shortcut-guard" if disposable_profile() => {
+                let count = self
+                    .overlays
+                    .shortcut_conflict
+                    .as_ref()
+                    .map_or(0, |c| c.affected().len());
+                eprintln!("[iris/control] shortcut-guard {count}");
+            }
+            "preset-guard" if disposable_profile() => {
+                let shown = match self.trusted_modals.top() {
+                    Some(super::workbench_view::TrustedModal::PresetStreamGuard(prompt)) => {
+                        prompt.affected().len()
+                    }
+                    _ => 0,
+                };
+                eprintln!(
+                    "[iris/control] preset-guard {} {} {shown}",
+                    self.settings().active_preset == "default",
+                    self.app.active_playing_plugin_ids().len()
+                );
+            }
             "update-state"
                 if disposable_profile() && std::env::var_os("IRIS_TEST_UPDATER_PORT").is_some() =>
             {
@@ -1363,10 +1397,41 @@ impl WindowShell {
                     self.debug_media_views()
                 );
             }
+            "workbench-navigation" if disposable_profile() => {
+                // Only host-generated visit numbers, counts and row positions.
+                // No media identity, filter, title or query leaves the window.
+                let pages = self
+                    .app
+                    .active_custom_workbench()
+                    .and_then(|wb| wb.pages.get(""));
+                let num = |n: Option<usize>| n.map_or_else(|| "null".to_owned(), |i| i.to_string());
+                let visits = self.plugins().catalog_visits().ordered_visits().into_iter().map(|v| {
+                    let selected = num(v.selected_entry_id.as_ref().and_then(|key| v.entry_index(key)));
+                    let focus = num(v.focus_entry_id.as_ref().and_then(|key| v.entry_index(key)));
+                    let anchor = num(v.scroll_anchor_entry_id.as_ref().and_then(|key| v.entry_index(key)));
+                    format!(r#"{{"id":{},"n":{},"selected":{selected},"focus":{focus},"anchor":{anchor}}}"#,
+                            v.visit_id, v.entries.len())
+                }).collect::<Vec<_>>().join(",");
+                let current = pages.and_then(|s| s.current()?.visit_id);
+                let focus = self
+                    .workbench_ui
+                    .catalog_focus_position(window)
+                    .map_or_else(|| "null".to_owned(), |(v, i)| format!("[{v},{i}]"));
+                let offset = self
+                    .workbench_ui
+                    .page_scroll_y()
+                    .map_or_else(|| "null".to_owned(), |y| y.to_string());
+                eprintln!(
+                    r#"[iris/control] workbench-navigation {{"current":{},"back":{},"forward":{},"focus":{focus},"y":{offset},"visits":[{visits}]}}"#,
+                    current.map_or_else(|| "null".to_owned(), |i| i.to_string()),
+                    pages.map_or(0, |s| s.back_stack().len()),
+                    pages.map_or(0, |s| s.forward_stack().len()),
+                );
+            }
             "workbench-catalog" => {
                 // Expose only counts and episode numbers. Do not log the query,
                 // filter values, titles, plugin-provided ids or remote locations.
-                let visit = self.plugins().catalog_visits.active_visit();
+                let visit = self.plugins().catalog_visits().active_visit();
                 let playlist = self.app.playlist_view();
                 let playing = playlist
                     .anchor()
