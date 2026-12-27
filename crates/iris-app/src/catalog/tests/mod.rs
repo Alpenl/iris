@@ -1,6 +1,5 @@
 mod fencing_queue;
 mod persistence;
-mod support;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -19,11 +18,11 @@ use iris_core::store::Store;
 use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
-use self::support::{FakePlayer, TempDir, build_routed_wat, package_zip, wait_until};
 use super::{CatalogController, CatalogCounts, DirRow, StepOptions};
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, SourceBrowseParams,
 };
+use crate::test_support::{FakePlayer, TempDir, build_routed_wat, package_zip, wait_until};
 
 pub(super) struct CatalogRig {
     dir: TempDir,
@@ -1356,7 +1355,7 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     let now = Instant::now();
     let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
     let (mut plugins, _wake) = PluginController::open_window(host, &[], "graphite", now);
-    let mut player = support::FakePlayer::default();
+    let mut player = FakePlayer::default();
     let settings = Settings::default();
     let mut catalog = CatalogController::with_stores(
         LocationStore::load_from(&dir.0.join("locations.json")),
@@ -2058,7 +2057,7 @@ fn remove_trashed_local_photo_updates_directory_and_advances_next_prev_or_idle()
         Some(&p1),
     );
     rig.catalog
-        .set_local_directory(local_dir2, &rig.plugins, Some(&u1), Some(&p1));
+        .set_local_directory(local_dir2.clone(), &rig.plugins, Some(&u1), Some(&p1));
     let target = rig.catalog.store().annotation_target().unwrap();
     let snapshot = target
         .transact(
@@ -2078,7 +2077,24 @@ fn remove_trashed_local_photo_updates_directory_and_advances_next_prev_or_idle()
         hide_rejected: true,
         ..Default::default()
     };
+    // Filtering after browsing away also applies to the captured playing folder.
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(rig.dir.0.clone()),
+            ..Default::default()
+        },
+        &rig.plugins,
+        Some(&u1),
+        Some(&p1),
+    );
     rig.catalog.set_photo_filter(filter, Some(&u1));
+    let out = rig
+        .catalog
+        .remove_trashed_local_photo(&p1, &rig.plugins, Some(&u1), Some(&p1), true);
+    assert_eq!(out.next_photo.as_ref(), Some(&u3));
+
+    rig.catalog
+        .set_local_directory(local_dir2, &rig.plugins, Some(&u1), Some(&p1));
     assert_eq!(rig.catalog.photo_uris(), &[u1.clone(), u3.clone()]);
 
     // Trashing `01.jpg` while `02.jpg` is hidden advances straight to `03.jpg`.
@@ -2094,7 +2110,27 @@ fn remove_trashed_local_photo_updates_directory_and_advances_next_prev_or_idle()
             .remove_trashed_local_photo(&p2, &rig.plugins, Some(&u3), Some(&p3), false);
     assert_eq!(out.next_photo, None);
     assert!(out.catalog_changed);
-    assert_eq!(rig.catalog.photo_uris(), &[u3]);
+    assert_eq!(rig.catalog.photo_uris(), std::slice::from_ref(&u3));
+
+    // A rejected photo can still be on screen when the filter is enabled.
+    // Removing it must use its unfiltered queue position, even in shuffle.
+    for order in [super::QueueOrder::Sequential, super::QueueOrder::Shuffle] {
+        rig.catalog.clear_queue();
+        for uri in [&u2, &u3] {
+            rig.catalog
+                .push_queue_item(iris_core::catalog::QueueItem::new(
+                    uri.clone(),
+                    "photo",
+                    Kind::Photo,
+                ));
+        }
+        rig.catalog.set_queue_order(order);
+        let out =
+            rig.catalog
+                .remove_trashed_local_photo(&p2, &rig.plugins, Some(&u2), Some(&p2), true);
+        assert_eq!(out.next_photo.as_ref(), Some(&u3));
+    }
+    rig.catalog.clear_queue();
 }
 
 #[test]

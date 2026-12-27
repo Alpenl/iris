@@ -4,6 +4,10 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Insert or remove large batches of playlist items faster while keeping the current track, pending selection and shuffle order in place. Switching tracks also reuses the unchanged favorites list.
+- Keep repeated episode ranges selectable, and respect photo filters when choosing what to show after moving a photo to Trash.
+- End a photo preview when its shortcut modifier is released and wait for the current window to attach before enabling plugin component controls.
+
 - Keep the requested display through the first Windows fullscreen transition, including DPI changes (#460).
 
 - Choose a 24-hour fullscreen clock with minutes or seconds in Appearance settings. It is off by default (#457).

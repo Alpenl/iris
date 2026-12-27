@@ -131,7 +131,7 @@ impl SlideshowState {
         if self.remaining.is_empty() {
             let seed = RandomState::new().hash_one(self.generation);
             self.remaining =
-                iris_core::catalog::build_shuffle_plan_avoiding_last(photos.len(), seed, current);
+                iris_core::catalog::build_shuffle_round(photos.len(), seed, current, -1);
         }
         if changed {
             self.remaining.retain(|i| Some(*i) != current);

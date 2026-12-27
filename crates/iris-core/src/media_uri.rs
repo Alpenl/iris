@@ -1,5 +1,6 @@
 //! Four-primitive unified media addressing (`Local`, `Archive`, `HttpUrl`, `Plugin`).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -97,42 +98,21 @@ fn push_file_url_segment(seg: &[u8], buf: &mut [u8], pos: &mut usize) -> bool {
             }
             buf[*pos] = b;
             *pos += 1;
-        } else if !push_bytes(
-            &[
-                b'%',
-                HEX_UPPER[(b >> 4) as usize],
-                HEX_UPPER[(b & 0x0F) as usize],
-            ],
-            buf,
-            pos,
-        ) {
+        } else if matches!(b, 0 | b'\\')
+            || !push_bytes(
+                &[
+                    b'%',
+                    HEX_UPPER[(b >> 4) as usize],
+                    HEX_UPPER[(b & 0x0F) as usize],
+                ],
+                buf,
+                pos,
+            )
+        {
             return false;
         }
     }
     true
-}
-
-#[cfg(unix)]
-#[inline]
-fn fast_unix_file_tail(path: &Path) -> Option<&str> {
-    let raw = path.to_str()?;
-    let bytes = raw.as_bytes();
-    if bytes.first() != Some(&b'/') || bytes.contains(&0) || bytes.contains(&b'\\') {
-        return None;
-    }
-    if bytes.len() == 1 {
-        return Some("");
-    }
-    if bytes[1] == b'/' || bytes.last() == Some(&b'/') {
-        return None;
-    }
-    let tail = &raw[1..];
-    for seg in tail.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return None;
-        }
-    }
-    Some(tail)
 }
 
 #[cfg(windows)]
@@ -172,7 +152,7 @@ fn fast_windows_disk_tail(path: &Path) -> Option<(u8, &str)> {
 fn write_fast_local_file_uri(path: &Path, buf: &mut [u8]) -> Option<usize> {
     #[cfg(unix)]
     {
-        let tail = fast_unix_file_tail(path)?;
+        let tail = path.to_str()?.strip_prefix('/')?;
         let mut pos = 0;
         if tail.is_empty() {
             push_bytes(b"file:///", buf, &mut pos).then_some(pos)
@@ -180,8 +160,11 @@ fn write_fast_local_file_uri(path: &Path, buf: &mut [u8]) -> Option<usize> {
             if !push_bytes(b"file://", buf, &mut pos) {
                 return None;
             }
+            // Validate each component as we write it. Ambiguous paths must
+            // still use the lossless encoder, including parent directories.
             for seg in tail.split('/') {
-                if !push_bytes(b"/", buf, &mut pos)
+                if matches!(seg, "" | "." | "..")
+                    || !push_bytes(b"/", buf, &mut pos)
                     || !push_file_url_segment(seg.as_bytes(), buf, &mut pos)
                 {
                     return None;
@@ -370,33 +353,88 @@ impl MediaUri {
         }
     }
 
+    fn local_uri<'a>(path: &'a Path, buf: &'a mut [u8]) -> Cow<'a, str> {
+        if let Some(len) = write_fast_local_file_uri(path, buf) {
+            return Cow::Borrowed(std::str::from_utf8(&buf[..len]).expect("ASCII file URI"));
+        }
+        Cow::Owned(Self::encode_local_path(path))
+    }
+
+    fn encode_local_path(path: &Path) -> String {
+        #[cfg(windows)]
+        let normalized = path
+            .to_str()
+            .is_some_and(|s| s.starts_with(r"\\?\"))
+            .then(|| crate::library::windows_unverbatim_path(path))
+            .flatten();
+        #[cfg(windows)]
+        let path = normalized.as_deref().unwrap_or(path);
+        if path.is_absolute()
+            && !path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            && let Ok(url) = Url::from_file_path(path)
+            && url
+                .path()
+                .strip_prefix('/')
+                .is_some_and(valid_file_url_tail)
+            && Self::decode_local_file_url(&url).as_deref() == Some(path)
+        {
+            return url.into();
+        }
+        if let Some(raw) = path.to_str()
+            && !path.is_absolute()
+            && !starts_with_known_scheme(raw)
+        {
+            return raw.to_owned();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let encoded =
+                percent_encoding::percent_encode(path.as_os_str().as_bytes(), COMPONENT_ENCODE_SET);
+            format!("iris-local:{encoded}")
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            if let Some(raw) = path.to_str() {
+                format!(
+                    "iris-local:{}",
+                    utf8_percent_encode(raw, COMPONENT_ENCODE_SET)
+                )
+            } else {
+                let bytes: Vec<u8> = path
+                    .as_os_str()
+                    .encode_wide()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let mut encoded = String::from("iris-local-windows:");
+                URL_SAFE_NO_PAD.encode_string(bytes, &mut encoded);
+                encoded
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            format!(
+                "iris-local:{}",
+                utf8_percent_encode(&path.to_string_lossy(), COMPONENT_ENCODE_SET)
+            )
+        }
+    }
+
     /// Invokes `f` with the canonical URI string for `path`, formatting onto a stack buffer
     /// when possible without allocating a [`PathBuf`] or [`Url`].
     pub(crate) fn with_local_path_uri_str<R>(path: &Path, f: impl FnOnce(&str) -> R) -> R {
-        const STACK_CAP: usize = 1024;
-        let mut buf = [0u8; STACK_CAP];
-        if let Some(len) = write_fast_local_file_uri(path, &mut buf) {
-            let s = std::str::from_utf8(&buf[..len]).expect("ASCII file URI");
-            return f(s);
-        }
-        let owned = MediaUri::from(path).to_uri_string();
-        f(&owned)
+        let mut buf = [0u8; 1024];
+        f(&Self::local_uri(path, &mut buf))
     }
 
     /// Invokes `f` with the canonical [`Self::to_uri_string`] representation, using a stack
     /// buffer to avoid heap allocation for common local paths and HTTP URLs.
     pub(crate) fn with_uri_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
-        const STACK_CAP: usize = 1024;
         match self {
-            MediaUri::Local(path) => {
-                let mut buf = [0u8; STACK_CAP];
-                if let Some(len) = write_fast_local_file_uri(path, &mut buf) {
-                    let s = std::str::from_utf8(&buf[..len]).expect("ASCII file URI");
-                    return f(s);
-                }
-                let owned = self.to_uri_string();
-                f(&owned)
-            }
+            MediaUri::Local(path) => Self::with_local_path_uri_str(path, f),
             MediaUri::HttpUrl(url) => f(url.trim_end_matches([' ', '\t', '\r', '\n'])),
             MediaUri::Archive { .. } | MediaUri::Plugin { .. } => {
                 let owned = self.to_uri_string();
@@ -408,78 +446,10 @@ impl MediaUri {
     /// Serializes this [`MediaUri`] into a canonical string representation that roundtrips via [`MediaUri::parse`].
     pub fn to_uri_string(&self) -> String {
         match self {
-            MediaUri::Local(path) => {
-                let mut buf = [0u8; 512];
-                if let Some(len) = write_fast_local_file_uri(path, &mut buf)
-                    && let Ok(s) = std::str::from_utf8(&buf[..len])
-                {
-                    return s.to_owned();
-                }
-                #[cfg(windows)]
-                let normalized = path
-                    .to_str()
-                    .is_some_and(|s| s.starts_with(r"\\?\"))
-                    .then(|| crate::library::windows_unverbatim_path(path))
-                    .flatten();
-                #[cfg(windows)]
-                let path = normalized.as_deref().unwrap_or(path);
-                if path.is_absolute()
-                    && !path
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                    && let Ok(url) = Url::from_file_path(path)
-                    && url
-                        .path()
-                        .strip_prefix('/')
-                        .is_some_and(valid_file_url_tail)
-                    && Self::decode_local_file_url(&url).as_deref() == Some(path)
-                {
-                    return url.into();
-                }
-                if let Some(raw) = path.to_str()
-                    && !path.is_absolute()
-                    && !starts_with_known_scheme(raw)
-                {
-                    return raw.to_owned();
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::ffi::OsStrExt;
-                    let encoded = percent_encoding::percent_encode(
-                        path.as_os_str().as_bytes(),
-                        COMPONENT_ENCODE_SET,
-                    );
-                    format!("iris-local:{encoded}")
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::ffi::OsStrExt;
-                    if let Some(raw) = path.to_str() {
-                        format!(
-                            "iris-local:{}",
-                            utf8_percent_encode(raw, COMPONENT_ENCODE_SET)
-                        )
-                    } else {
-                        let bytes: Vec<u8> = path
-                            .as_os_str()
-                            .encode_wide()
-                            .flat_map(u16::to_le_bytes)
-                            .collect();
-                        let mut encoded = String::from("iris-local-windows:");
-                        URL_SAFE_NO_PAD.encode_string(bytes, &mut encoded);
-                        encoded
-                    }
-                }
-                #[cfg(not(any(unix, windows)))]
-                {
-                    format!(
-                        "iris-local:{}",
-                        utf8_percent_encode(&path.to_string_lossy(), COMPONENT_ENCODE_SET)
-                    )
-                }
-            }
+            MediaUri::Local(path) => Self::local_uri(path, &mut [0; 512]).into_owned(),
             MediaUri::Archive { archive, entry } => {
-                let archive_uri = MediaUri::Local(archive.clone()).to_uri_string();
+                let mut buf = [0; 512];
+                let archive_uri = Self::local_uri(archive, &mut buf);
                 if archive_uri.is_empty() || entry.is_empty() {
                     return String::new();
                 }
@@ -1057,26 +1027,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fast_unix_uri_and_with_uri_str_match_reference_url_encoding() {
-        for sample in [
-            "/",
-            "/a",
-            "/a/",
-            "/Users/alpen/Movies/Season_01/Episode-042.~test.mkv",
-            "/Users/alpen/.hidden/file..mkv",
-            "/a//b",
-            "/a/./b",
-            "/a/../b",
-            "/a/.",
-            "/a/..",
-            "/tmp/with space/file.mp4",
-            "/tmp/中文/视频.mkv",
-            "relative/clip.mp4",
+        for (sample, representable) in [
+            ("/", true),
+            ("/a", true),
+            ("/a/", false),
+            ("/Users/alpen/Movies/Season_01/Episode-042.~test.mkv", true),
+            ("/Users/alpen/.hidden/file..mkv", true),
+            ("/a//b", false),
+            ("/a/./b", false),
+            ("/a/../b", false),
+            ("/a/.", false),
+            ("/a/..", false),
+            ("/tmp/with space/file.mp4", true),
+            ("/tmp/中文/视频.mkv", true),
+            ("/a/zero\0byte", false),
+            ("/a/back\\slash", false),
+            ("relative/clip.mp4", false),
         ] {
             let uri = MediaUri::Local(PathBuf::from(sample));
             let fast = uri.to_uri_string();
             let borrowed = uri.with_uri_str(str::to_owned);
             assert_eq!(fast, borrowed, "with_uri_str mismatch for {sample:?}");
-            if super::fast_unix_file_tail(Path::new(sample)).is_some() {
+            let direct = super::write_fast_local_file_uri(Path::new(sample), &mut [0; 1024]);
+            assert_eq!(direct.is_some(), representable, "{sample:?}");
+            if representable {
                 let ref_url = url::Url::from_file_path(sample).unwrap();
                 assert_eq!(fast, ref_url.as_str(), "{sample:?}");
                 assert_eq!(
@@ -1088,6 +1062,11 @@ mod tests {
                     Some(Path::new(sample))
                 );
             }
+        }
+        for len in [511, 512, 513, 1023, 1024, 1025, 4096] {
+            let uri = MediaUri::Local(PathBuf::from(format!("/{}", "a".repeat(len - 8))));
+            assert_eq!(uri.with_uri_str(str::to_owned), uri.to_uri_string());
+            assert_eq!(MediaUri::parse(&uri.to_uri_string()), uri);
         }
         // Verify all 128 ASCII chars in plugin URI components match `to_uri_string`.
         for b in 0u8..128 {

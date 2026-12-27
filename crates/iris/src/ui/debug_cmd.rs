@@ -1293,7 +1293,7 @@ impl WindowShell {
                     visit.is_some_and(|v| v.is_exhausted() && !v.loading()),
                     visit.and_then(|v| v.jump).unwrap_or(0),
                     playing.unwrap_or(0),
-                    playlist.episode_segments().count(),
+                    playlist.episode_segments().len(),
                 );
             }
             "workbench-subtitle" => {

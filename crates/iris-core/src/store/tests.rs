@@ -414,6 +414,36 @@ fn record_pruning_retains_favorites_and_just_edited_progress() {
     assert_eq!(records.len(), MAX_RECORDS);
     assert!(records.contains_key("a-favorite.mp4"));
     assert!(records.contains_key("a-new.mp4"));
+    assert!(!records.contains_key("clip-0000.mp4"));
+    assert!(!records.contains_key("clip-0001.mp4"));
+    assert!(records.contains_key("clip-0002.mp4"));
+}
+
+#[test]
+fn favorite_snapshot_tracks_membership_and_preserves_canonical_disk_order() {
+    let dir = TestDir::new("store-favorite-snapshot");
+    let mut store = Store::load_from_dir(dir.path());
+    let first = MediaUri::parse("a.mp4");
+    let last = MediaUri::parse("z.mp4");
+    assert!(store.toggle_favorite(&last));
+    assert!(store.toggle_favorite(&first));
+    let snapshot = std::sync::Arc::clone(store.favorites());
+    assert_eq!(&*snapshot, &[first.clone(), last.clone()]);
+    assert!(store.remember(&first, 20., 100., false));
+    assert!(std::sync::Arc::ptr_eq(store.favorites(), &snapshot));
+    assert_eq!(store.resume_path(Path::new("a.mp4")), 20.);
+    assert!(store.remove_favorite(&first));
+    assert_eq!(&**store.favorites(), std::slice::from_ref(&last));
+    assert_eq!(snapshot.len(), 2);
+    let rows = std::fs::read_to_string(dir.join("records.tsv")).unwrap();
+    assert_eq!(
+        rows.lines()
+            .map(|line| line.split_once('\t').unwrap().0)
+            .collect::<Vec<_>>(),
+        [hex_str("a.mp4"), hex_str("z.mp4")]
+    );
+    assert!(store.remove_favorite(&last));
+    assert!(store.favorites().is_empty());
 }
 
 #[test]

@@ -555,10 +555,7 @@ impl CatalogController {
         items: Vec<QueueItem>,
         player_idle: bool,
     ) -> (usize, Option<QueueItem>) {
-        let first = items.first().cloned();
-        let added = self.queue.extend(items);
-        let auto_open = if player_idle { first } else { None };
-        (added, auto_open)
+        self.insert_queue_items(items, None, player_idle)
     }
 
     pub(crate) fn insert_queue_items(
@@ -576,13 +573,8 @@ impl CatalogController {
             },
             None => start,
         };
-        let (added, first) = self.extend_queue_with_idle_check(items, idle);
-        if at < start {
-            for offset in 0..added {
-                self.place_queue_before(start + offset, at + offset);
-            }
-        }
-        (added, first)
+        let first = if idle { items.first().cloned() } else { None };
+        (self.queue.insert_before(at, items), first)
     }
 
     pub fn extend_queue_from_catalog(&mut self, plugins: &PluginController) -> usize {
@@ -621,24 +613,34 @@ impl CatalogController {
     }
 
     pub fn remove_queue_at(&mut self, index: usize) -> Option<QueueItem> {
-        let item = self.queue.remove_at(index)?;
-        let metadata = self.queue_metadata.remove(&item.uri);
+        self.remove_queue_indices(&[index]).pop()
+    }
+
+    pub(crate) fn remove_queue_indices(&mut self, indices: &[usize]) -> Vec<QueueItem> {
+        let removed = self.queue.remove_indices(indices);
+        if removed.is_empty() {
+            return removed;
+        }
         if self.queue.is_empty() {
             self.queue_return = None;
             self.queue_played.clear();
             self.queue_metadata.clear();
-        } else if let Some(ret) = &mut self.queue_return
-            && ret.removed.is_none()
-            && self.queue.cursor() == Some(&item.uri)
-        {
-            // Removing the row does not stop the active or loading stream.
-            // A later insertion of this URI belongs to a different occurrence.
-            ret.removed = Some(super::PlayedQueueItem {
-                item: item.clone(),
-                metadata,
-            });
+        } else {
+            for item in &removed {
+                let metadata = self.queue_metadata.remove(&item.uri);
+                if let Some(ret) = &mut self.queue_return
+                    && ret.removed.is_none()
+                    && self.queue.cursor() == Some(&item.uri)
+                {
+                    // Playback outlives the row. Re-adding its URI creates a new occurrence.
+                    ret.removed = Some(super::PlayedQueueItem {
+                        item: item.clone(),
+                        metadata,
+                    });
+                }
+            }
         }
-        Some(item)
+        removed
     }
 
     pub fn clear_queue(&mut self) {
@@ -653,11 +655,11 @@ impl CatalogController {
     }
 
     /// Place the item immediately before an anchor in both the base list and this round.
-    /// Used by drops onto a queue row and by Previous restoring a consumed item.
+    /// Previous restores a consumed item before the current row.
     pub(crate) fn place_queue_before(&mut self, from: usize, before: usize) {
-        if let Some(shuf) = self.queue_shuffle_index()
-            && let Some(source) = shuf.slot_of(from)
-            && let Some(target) = shuf.slot_of(before)
+        if self.queue.order() == QueueOrder::Shuffle
+            && let Some(source) = self.queue.slot_of(from)
+            && let Some(target) = self.queue.slot_of(before)
         {
             self.queue
                 .move_slot(source, target - usize::from(source < target));
@@ -790,21 +792,34 @@ impl CatalogController {
             && (self.queue.cursor() == Some(uri) || self.queue.owns_or_anchored(uri))
     }
 
-    pub(crate) fn current_queue_index(&self, current: &MediaUri) -> Option<usize> {
-        // Native drops and pending photo navigation can identify a path
-        // without a queue selection. Plugin occurrences require confirmation.
-        if self
+    /// Queue ownership and the confirmed base index for display. A removed
+    /// occurrence, a pending cut-in or an idle queue can be active without a row.
+    pub(crate) fn queue_playback(&self, current: Option<&MediaUri>) -> (bool, Option<usize>) {
+        let Some(uri) = current else {
+            return (!self.queue.is_empty(), None);
+        };
+        if self.queue.is_empty()
+            || (self.queue_return.is_none()
+                && self.selected_source.as_ref().is_some_and(|s| &s.uri == uri))
+        {
+            return (false, None);
+        }
+        let cursor = self.queue.cursor();
+        let Some(index) = self.queue.current_position(uri) else {
+            let active = self.queue.has_removal_gap(uri)
+                || (self.queue_return.is_some() && cursor == Some(uri));
+            return (active, None);
+        };
+        // Native drops may identify a path before selection. Plugin rows need confirmation.
+        let confirmed = !self
             .queue_return
             .as_ref()
             .is_some_and(|ret| ret.awaiting_load)
-            || match self.queue.cursor() {
-                Some(uri) => uri != current,
-                None => matches!(current, MediaUri::Plugin { .. }),
-            }
-        {
-            return None;
-        }
-        self.queue.current_position(current)
+            && match cursor {
+                Some(selected) => selected == uri,
+                None => !matches!(uri, MediaUri::Plugin { .. }),
+            };
+        (true, confirmed.then_some(index))
     }
 
     pub fn queue_order(&self) -> QueueOrder {
@@ -822,12 +837,7 @@ impl CatalogController {
     /// Returns `true` when the persisted `PlayQueue` owns or anchors the active media item
     /// (or when idle with a non-empty queue).
     pub fn is_queue_active(&self, current: Option<&MediaUri>) -> bool {
-        !self.queue.is_empty()
-            && current.is_none_or(|u| {
-                self.is_queue_interruption(u)
-                    || (self.selected_source.as_ref().is_none_or(|s| &s.uri != u)
-                        && self.queue.owns_or_anchored(u))
-            })
+        self.queue_playback(current).0
     }
 
     pub fn can_step_media(
@@ -1170,7 +1180,7 @@ impl CatalogController {
         }
     }
 
-    fn take_played_item(&mut self, index: usize) -> super::PlayedQueueItem {
+    pub(super) fn take_played_item(&mut self, index: usize) -> super::PlayedQueueItem {
         if let Some(ret) = self.queue_return.as_mut()
             && index < ret.played_base
         {

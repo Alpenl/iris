@@ -19,13 +19,13 @@ use iris_core::playlist::PlaylistError;
 use iris_core::store::{QueueStoreError, Store};
 
 use super::CatalogRig;
-use super::support::{LoopbackMediaServer, build_routed_wat, wait_until};
 use crate::catalog::{
     CatalogController, DirectStreamTarget, OpenMediaBatchAction, PlaylistExportOutcome, StepAction,
     StepOptions, can_step_queue, export_queue_to_m3u8_file, load_playlist_from_path,
     parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
 };
 use crate::plugins::{PluginContext, ResolveEntryParams, SourceBrowseParams};
+use crate::test_support::{LoopbackMediaServer, build_routed_wat, wait_until};
 
 /// Model the native open completing between navigation gestures.
 fn confirmed_queue_step(rig: &mut CatalogRig, cur: &MediaUri, opts: StepOptions) -> StepAction {
@@ -1172,6 +1172,10 @@ fn queue_import_reports_unsaved_changes_and_recovers_after_removal() {
         app.catalog.queue_save_error(),
         Some(QueueStoreError::QuotaExceeded)
     );
+    assert_eq!(
+        app.catalog.save_queue(),
+        Err(QueueStoreError::QuotaExceeded)
+    );
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!app.catalog.is_queue_write_blocked());
     assert!(app.catalog.sync_queue_privacy(true));
@@ -1183,6 +1187,7 @@ fn queue_import_reports_unsaved_changes_and_recovers_after_removal() {
     );
     app.catalog.remove_queue_at(limit);
     assert_eq!(app.catalog.save_queue(), Ok(true));
+    assert_eq!(app.catalog.save_queue(), Ok(false));
     assert_eq!(app.catalog.queue_save_error(), None);
     assert_eq!(
         iris_core::store::QueueStore::load_from(&path).items().len(),
@@ -2072,11 +2077,21 @@ fn refresh_shared_stores_invalidates_favorites_cache_for_rescan() {
     );
     assert!(rig.catalog.begin_favorite_scan().is_none());
 
+    let snapshot = std::sync::Arc::clone(rig.catalog.store().favorites());
+    rig.catalog.rebuild_rows(&rig.plugins, Some(&u1), Some(&f1));
+    assert!(std::sync::Arc::ptr_eq(
+        &snapshot,
+        rig.catalog.store().favorites()
+    ));
+    assert!(rig.catalog.begin_favorite_scan().is_none());
+
     // Sibling window writes a second favorite directly to the shared app-data store on disk.
     let mut peer_store = Store::load_from_dir(&rig.data_dir());
     assert!(peer_store.toggle_favorite(&u2));
 
     assert!(rig.catalog.refresh_shared_stores());
+    assert_eq!(&*snapshot, std::slice::from_ref(&u1));
+    assert_eq!(rig.catalog.store().favorites().len(), 2);
     let job2 = rig
         .catalog
         .begin_favorite_scan()

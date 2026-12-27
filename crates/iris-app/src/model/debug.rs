@@ -1,26 +1,19 @@
+#![cfg(any(debug_assertions, feature = "devtools"))]
+
 //! Narrow `IRIS_CONTROL` diagnostic snapshot and debug-command forwarding APIs
 //! on [`super::AppModel`], gated strictly behind `#[cfg(any(debug_assertions, feature = "devtools"))]`.
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::catalog::{MediaFilter, SidebarMode};
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::keymap::KeymapScheme;
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::player::AspectMode;
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::settings::{DockStyle, OnEof, Side, WindowFrame};
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_plugin_host::PluginInfo;
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use serde::Serialize;
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use super::AppModel;
-#[cfg(any(debug_assertions, feature = "devtools"))]
 use crate::playback::SessionPort;
 
 /// Parses a `filter <arg>` `IRIS_CONTROL` command token into a [`MediaFilter`].
-#[cfg(any(debug_assertions, feature = "devtools"))]
 pub fn parse_debug_filter(arg: &str) -> MediaFilter {
     match arg {
         "video" => MediaFilter::Video,
@@ -32,7 +25,6 @@ pub fn parse_debug_filter(arg: &str) -> MediaFilter {
 }
 
 /// Read-only headless diagnostic snapshot for `[iris/control] state ...`.
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DebugStateSnapshot<'a> {
     pub time_pos: f64,
@@ -55,7 +47,6 @@ pub struct DebugStateSnapshot<'a> {
 }
 
 /// Read-only headless diagnostic snapshot for `[iris/control] ui` and `ui_json`.
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DebugUiSnapshot<'a> {
     pub seek_step: f64,
@@ -77,7 +68,6 @@ pub struct DebugUiSnapshot<'a> {
 }
 
 /// Finite rectangle serialized in `IRIS_CONTROL` JSON diagnostics.
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct DebugRect {
     pub x: f32,
@@ -86,7 +76,6 @@ pub struct DebugRect {
     pub h: f32,
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 impl DebugRect {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Option<Self> {
         [x, y, w, h]
@@ -96,14 +85,12 @@ impl DebugRect {
     }
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct DebugWindowSize {
     pub w: f32,
     pub h: f32,
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct DebugShellJson {
     pub frameless: bool,
@@ -117,7 +104,6 @@ pub struct DebugShellJson {
     pub dock_margin: Option<f32>,
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DebugColorsJson {
     pub window_bg: String,
@@ -133,7 +119,6 @@ pub struct DebugColorsJson {
     pub line_strong: String,
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct DebugBoundsJson {
     pub settings: Option<DebugRect>,
@@ -147,7 +132,6 @@ pub struct DebugBoundsJson {
     pub app_menu: Option<DebugRect>,
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DebugToolbarButtonJson<'a> {
     pub plugin_id: &'a str,
@@ -156,7 +140,6 @@ pub struct DebugToolbarButtonJson<'a> {
     pub bounds: Option<DebugRect>,
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DebugPluginsJson<'a> {
     pub toolbar_total: usize,
@@ -171,7 +154,6 @@ pub struct DebugPluginsJson<'a> {
     pub timed_cues: usize,
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct DebugSizesJson {
     pub text_xs: f32,
@@ -189,7 +171,6 @@ pub struct DebugSizesJson {
 }
 
 /// Typed `IRIS_CONTROL` `ui_json` payload serialized directly via `serde_json`.
-#[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DebugUiJson<'a> {
     pub theme_id: &'a str,
@@ -212,24 +193,20 @@ pub struct DebugUiJson<'a> {
     pub sizes: DebugSizesJson,
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 impl DebugUiJson<'_> {
     pub fn to_json_string(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
     }
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 pub fn debug_json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 pub fn debug_json_rect(rect: Option<DebugRect>) -> String {
     serde_json::to_string(&rect).unwrap_or_else(|_| "null".to_owned())
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 fn sorted_installed_plugin_ids(plugins: &[PluginInfo]) -> Vec<String> {
     let mut ids: Vec<String> = plugins
         .iter()
@@ -241,7 +218,6 @@ fn sorted_installed_plugin_ids(plugins: &[PluginInfo]) -> Vec<String> {
     ids
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
 impl<S: SessionPort> AppModel<S> {
     /// Applies a `filter <arg>` debug command to the catalog.
     pub fn debug_apply_filter(&mut self, arg: &str) -> MediaFilter {
@@ -303,7 +279,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 }
 
-#[cfg(all(test, any(debug_assertions, feature = "devtools")))]
+#[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};

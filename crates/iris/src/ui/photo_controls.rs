@@ -23,11 +23,7 @@ pub(super) struct Reference {
 /// instead of clobbering the user's mutation on key-up).
 #[derive(Clone, Debug)]
 pub(super) struct PhotoPeek {
-    key: String,
-    requires_shift: bool,
-    requires_control: bool,
-    requires_alt: bool,
-    requires_platform: bool,
+    pub(super) key: iris_core::keymap::HeldKey,
     saved: ImageView,
     orientation: OrientationTransform,
     viewport_snapshot: ([f64; 2], f64),
@@ -35,77 +31,22 @@ pub(super) struct PhotoPeek {
     expected_fits_width: bool,
 }
 
-fn unshifted_us_symbol(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "!" => "1",
-        "@" => "2",
-        "#" => "3",
-        "$" => "4",
-        "%" => "5",
-        "^" => "6",
-        "&" => "7",
-        "*" => "8",
-        "(" => "9",
-        ")" => "0",
-        "_" => "-",
-        "+" => "=",
-        "{" => "[",
-        "}" => "]",
-        "|" => "\\",
-        ":" => ";",
-        "\"" => "'",
-        "<" => ",",
-        ">" => ".",
-        "?" => "/",
-        "~" => "`",
-        _ => return None,
-    })
-}
-
 impl PhotoPeek {
     fn from_keystroke(
-        binding: &Keystroke,
+        binding: Keystroke,
         saved: ImageView,
         peeking: ImageView,
         orientation: OrientationTransform,
         viewport_snapshot: ([f64; 2], f64),
     ) -> Self {
-        let shifted_symbol = unshifted_us_symbol(&binding.key).is_some()
-            || binding.key.chars().any(char::is_uppercase);
         Self {
-            key: binding.key.clone(),
-            requires_shift: binding.modifiers.shift || shifted_symbol,
-            requires_control: binding.modifiers.control,
-            requires_alt: binding.modifiers.alt,
-            requires_platform: binding.modifiers.platform,
+            key: super::held_key(binding),
             saved,
             orientation,
             viewport_snapshot,
             expected_zoom: peeking.zoom,
             expected_fits_width: peeking.fits_width(),
         }
-    }
-
-    pub(super) fn matches_key_up(&self, released_key: &str) -> bool {
-        if released_key.eq_ignore_ascii_case(&self.key) {
-            return true;
-        }
-        if unshifted_us_symbol(&self.key)
-            .is_some_and(|base| released_key.eq_ignore_ascii_case(base))
-            || unshifted_us_symbol(released_key)
-                .is_some_and(|base| self.key.eq_ignore_ascii_case(base))
-        {
-            return true;
-        }
-        let lower = released_key.to_ascii_lowercase();
-        (self.requires_shift && lower == "shift")
-            || (self.requires_control && matches!(lower.as_str(), "control" | "ctrl"))
-            || (self.requires_alt && matches!(lower.as_str(), "alt" | "option"))
-            || (self.requires_platform
-                && matches!(
-                    lower.as_str(),
-                    "platform" | "cmd" | "super" | "win" | "meta"
-                ))
     }
 
     /// Reconciles the peek baseline against the live view after a viewport or
@@ -139,11 +80,7 @@ impl PhotoPeek {
     #[cfg(test)]
     pub(super) fn test_stub(key: &str, saved: ImageView) -> Self {
         Self {
-            key: key.to_owned(),
-            requires_shift: false,
-            requires_control: false,
-            requires_alt: false,
-            requires_platform: false,
+            key: iris_core::keymap::HeldKey::bare(key),
             saved,
             orientation: OrientationTransform::IDENTITY,
             viewport_snapshot: ([800., 600.], 1.0),
@@ -270,7 +207,10 @@ impl WindowShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.photos.has_peek() || !self.photo_interactive() || !self.image_geometry_ready() {
+        if self.photos.peek_key().is_some()
+            || !self.photo_interactive()
+            || !self.image_geometry_ready()
+        {
             return;
         }
         let os = cx.platform_info().os;
@@ -302,7 +242,7 @@ impl WindowShell {
         let (viewport, _) = self.image_geometry();
         let scale = self.photo_backing_scale();
         self.photos.set_peek(PhotoPeek::from_keystroke(
-            &binding,
+            binding,
             previous,
             self.active().image,
             orientation,
@@ -325,7 +265,7 @@ impl WindowShell {
     }
 
     pub(super) fn reconcile_photo_peek(&mut self) {
-        if !self.photos.has_peek() {
+        if self.photos.peek_key().is_none() {
             return;
         }
         let current = self.active().image;
@@ -364,28 +304,40 @@ mod tests {
     fn photo_peek_matches_shifted_symbols_and_modifier_releases() {
         let shifted = Keystroke::parse("shift-z").unwrap();
         let peek = PhotoPeek::from_keystroke(
-            &shifted,
+            shifted,
             ImageView::default(),
             ImageView::default(),
             OrientationTransform::IDENTITY,
             ([800., 600.], 1.),
         );
-        assert!(peek.matches_key_up("z"));
-        assert!(peek.matches_key_up("Z"));
-        assert!(peek.matches_key_up("shift"));
-        assert!(!peek.matches_key_up("control"));
+        assert!(peek.key.matches_key_up("z"));
+        assert!(peek.key.matches_key_up("Z"));
+        assert!(peek.key.matches_key_up("shift"));
+        assert!(!peek.key.matches_key_up("control"));
 
         let bang = Keystroke::parse("!").unwrap();
         let peek_bang = PhotoPeek::from_keystroke(
-            &bang,
+            bang,
             ImageView::default(),
             ImageView::default(),
             OrientationTransform::IDENTITY,
             ([800., 600.], 1.),
         );
-        assert!(peek_bang.matches_key_up("!"));
-        assert!(peek_bang.matches_key_up("1"));
-        assert!(peek_bang.matches_key_up("shift"));
+        assert!(peek_bang.key.matches_key_up("!"));
+        assert!(peek_bang.key.matches_key_up("1"));
+        assert!(peek_bang.key.matches_key_up("shift"));
+        assert!(
+            peek_bang
+                .key
+                .matches_modifiers_released(false, false, false, false)
+        );
+        let space = PhotoPeek::test_stub("space", ImageView::default());
+        assert!(space.key.matches_key_up(" "));
+        assert!(
+            !space
+                .key
+                .matches_modifiers_released(false, false, false, false)
+        );
     }
 
     #[test]
@@ -393,7 +345,7 @@ mod tests {
         let mut peeking = ImageView::default();
         peeking.toggle_actual_size([800., 600.], [3200., 2400.], 1.0);
         let mut peek = PhotoPeek::from_keystroke(
-            &Keystroke::parse("z").unwrap(),
+            Keystroke::parse("z").unwrap(),
             ImageView::default(),
             peeking,
             OrientationTransform::IDENTITY,

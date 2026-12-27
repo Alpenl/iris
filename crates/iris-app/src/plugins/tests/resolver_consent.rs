@@ -12,9 +12,7 @@ use iris_api::v2::{
 use iris_api::{CommandSpec, SourceEntryKind, UiThemeSpec};
 use iris_plugin_host::{REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES};
 
-use super::support::{
-    AppRig, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until,
-};
+use super::{AppRig, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until};
 use crate::plugins::{
     MAX_REMOTE_THUMB_CONCURRENT, OpenUrlOutcome, PluginContext, PluginSideEffect,
     QUOTA_RETRY_COOLDOWN, REVIEW_EXPIRY, SOURCE_TIMEOUT, ThumbnailCache, can_seek_skip_range,

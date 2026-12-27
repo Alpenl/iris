@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use iris_core::keymap::HeldKey;
 use iris_core::library::{self, Kind};
 use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
 use iris_core::player::{
@@ -22,8 +23,7 @@ use super::ports::{
     controlled_state_key_for_command,
 };
 use super::speed_boost::{
-    HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostState,
-    SpeedBoostTrigger,
+    SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostState, SpeedBoostTrigger,
 };
 use super::state::{PlaybackClaimState, PlaybackOrchestrator, SpeedShortcutRamp};
 
@@ -537,7 +537,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     fn engage_temporary_speed_boost(
         &mut self,
         trigger: SpeedBoostTrigger,
-        key: HeldBoostKey,
+        key: HeldKey,
         rate: HoldSpeedBoostRate,
     ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
         self.speed_ramp = None;
@@ -565,7 +565,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn on_seek_forward_key_down(
         &mut self,
         hold_right_enabled: bool,
-        hold_key: Option<HeldBoostKey>,
+        hold_key: Option<HeldKey>,
     ) -> SpeedBoostInputOutcome {
         let Some(key) = hold_key.filter(|_| hold_right_enabled) else {
             if !hold_right_enabled
@@ -634,7 +634,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Handles a keyboard `hold_speed_boost` press (0ms immediate engage when actively playing).
     pub fn on_hold_speed_boost_key_down(
         &mut self,
-        key: HeldBoostKey,
+        key: HeldKey,
         rate: HoldSpeedBoostRate,
     ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
         match self.temp_speed_boost.state() {

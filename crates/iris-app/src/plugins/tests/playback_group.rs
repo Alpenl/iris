@@ -208,7 +208,7 @@ fn playlist_buttons_preview_the_committed_shuffle_round_without_advancing_it() {
     let (_server, mut rig) = loaded_group();
     let current = rig.player.uri.as_ref();
     let plan = rig.ctrl.stream.playlist_shuffle.clone();
-    assert_eq!(plan.order(), &[0, 2, 1]);
+    assert_eq!(&plan.order()[..], &[0, 2, 1]);
     let unavailable =
         Some(serde_json::from_value(json!({"unavailable_reason":"missing"})).unwrap());
     rig.ctrl.stream.playlist[1].details = unavailable;

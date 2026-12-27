@@ -367,6 +367,80 @@ fn punctuation_equivalent(key: &str, from: &str, to: &'static str) -> Option<&'s
     to.get(i..i + 1)
 }
 
+/// Physical key and required modifiers for hold-to-boost and photo peek.
+/// GPUI may report the shifted glyph on press and the base key on release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldKey {
+    pub key: String,
+    shift: bool,
+    control: bool,
+    alt: bool,
+    platform: bool,
+}
+
+impl HeldKey {
+    pub fn bare(key: impl Into<String>) -> Self {
+        Self::from_parts(key, false, false, false, false)
+    }
+
+    pub fn from_parts(
+        key: impl Into<String>,
+        shift: bool,
+        control: bool,
+        alt: bool,
+        platform: bool,
+    ) -> Self {
+        let key = key.into();
+        let shift = shift
+            || punctuation_equivalent(&key, SHIFTED_KEYS, UNSHIFTED_KEYS).is_some()
+            || (key.chars().count() == 1 && key.chars().any(char::is_uppercase));
+        Self {
+            key,
+            shift,
+            control,
+            alt,
+            platform,
+        }
+    }
+
+    pub const fn has_modifiers(&self) -> bool {
+        self.shift || self.control || self.alt || self.platform
+    }
+
+    pub fn matches_key_up(&self, raw: &str) -> bool {
+        fn base(key: &str) -> Cow<'_, str> {
+            if key == " " {
+                return Cow::Borrowed("space");
+            }
+            if let Some(unshifted) = punctuation_equivalent(key, SHIFTED_KEYS, UNSHIFTED_KEYS) {
+                return Cow::Borrowed(unshifted);
+            }
+            normalize_key_cow(key).unwrap_or(Cow::Borrowed(key))
+        }
+        base(&self.key) == base(raw)
+            || (!raw.contains('-')
+                && parse_mod_flags(Some(raw)).is_some_and(|m| {
+                    (self.shift && m.shift)
+                        || (self.control && m.ctrl)
+                        || (self.alt && m.alt)
+                        || (self.platform && m.cmd)
+                }))
+    }
+
+    pub const fn matches_modifiers_released(
+        &self,
+        shift: bool,
+        control: bool,
+        alt: bool,
+        platform: bool,
+    ) -> bool {
+        (self.shift && !shift)
+            || (self.control && !control)
+            || (self.alt && !alt)
+            || (self.platform && !platform)
+    }
+}
+
 /// Converts a portable shortcut into GPUI's keybinding spelling. GPUI reports the
 /// shifted glyph and clears Shift for these keys, even with other modifiers held.
 pub fn gpui_binding(spec: &str) -> Option<String> {
@@ -2459,6 +2533,49 @@ mod tests {
         assert!(!km.has_overrides());
         assert!(km.extra_bindings.is_empty());
         assert!(km.overrides.is_empty());
+    }
+
+    #[test]
+    fn held_key_matches_aliases_shifted_symbols_and_modifiers() {
+        use super::HeldKey;
+        let right = HeldKey::bare("right");
+        assert!(right.matches_key_up("right"));
+        assert!(right.matches_key_up("ArrowRight"));
+        assert!(!right.matches_key_up("left"));
+        assert!(HeldKey::bare("space").matches_key_up(" "));
+        assert!(HeldKey::bare("enter").matches_key_up("Return"));
+        assert!(HeldKey::from_parts("k", false, false, false, true).matches_key_up("command"));
+        assert!(!HeldKey::from_parts("ArrowRight", false, false, false, false).has_modifiers());
+        for glyph in super::SHIFTED_KEYS.chars() {
+            let symbol = glyph.to_string();
+            let base =
+                super::punctuation_equivalent(&symbol, super::SHIFTED_KEYS, super::UNSHIFTED_KEYS)
+                    .unwrap();
+            let held = HeldKey::from_parts(&symbol, false, false, false, false);
+            assert!(held.matches_key_up(base) && held.matches_key_up("shift"));
+            assert!(HeldKey::bare(base).matches_key_up(&symbol));
+        }
+        assert!(!right.matches_modifiers_released(false, false, false, false));
+
+        let shifted = HeldKey::from_parts("d", true, false, false, false);
+        assert!(shifted.matches_key_up("d"));
+        assert!(shifted.matches_key_up("D"));
+        assert!(shifted.matches_key_up("shift"));
+        assert!(!shifted.matches_key_up("control"));
+        assert!(shifted.matches_modifiers_released(false, false, false, false));
+        assert!(!shifted.matches_modifiers_released(true, false, false, false));
+
+        let bang = HeldKey::from_parts("!", false, false, false, false);
+        assert!(bang.matches_key_up("!"));
+        assert!(bang.matches_key_up("1"));
+        assert!(bang.matches_key_up("shift"));
+        assert!(bang.matches_modifiers_released(false, false, false, false));
+
+        let chord = HeldKey::from_parts("d", false, true, false, false);
+        assert!(chord.matches_key_up("ctrl"));
+        assert!(chord.matches_key_up("control"));
+        assert!(chord.matches_modifiers_released(false, false, false, false));
+        assert!(!chord.matches_modifiers_released(false, true, false, false));
     }
 
     #[test]

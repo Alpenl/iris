@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use gpui::{Context, Keystroke, Modifiers, PathPromptOptions, Window};
 use iris_app::{
-    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, PendingSubtitle, PlaybackActionOutcome,
-    SpeedBoostCancelReason, SpeedBoostInputOutcome,
+    HOLD_RIGHT_SPEED_BOOST_DELAY, PendingSubtitle, PlaybackActionOutcome, SpeedBoostCancelReason,
+    SpeedBoostInputOutcome,
 };
+use iris_core::keymap::HeldKey;
 use iris_core::library::{self, Kind};
 use iris_core::player::SubtitleSlot;
 use iris_core::settings::OnEof;
@@ -150,7 +151,7 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
-    fn seek_forward_allows_hold_key(&self, key: &HeldBoostKey) -> bool {
+    fn seek_forward_allows_hold_key(&self, key: &HeldKey) -> bool {
         !key.has_modifiers()
             && self
                 .keymap()
@@ -174,7 +175,7 @@ impl WindowShell {
         } else {
             iris_core::keymap::unmodified_single_key(&action.key)
         }
-        .map(HeldBoostKey::bare);
+        .map(HeldKey::bare);
         match self
             .app
             .playback_mut()
@@ -272,13 +273,7 @@ impl WindowShell {
         else {
             return;
         };
-        let key = HeldBoostKey::from_parts(
-            binding.key,
-            binding.modifiers.shift,
-            binding.modifiers.control,
-            binding.modifiers.alt,
-            binding.modifiers.platform,
-        );
+        let key = super::held_key(binding);
         let rate = self.settings().hold_speed_boost_rate;
         let (outcome, err) = self
             .app
