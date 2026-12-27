@@ -590,8 +590,19 @@ fn episodes(
         let start = active_seg as usize * EPISODE_SEGMENT;
         pos_range = start..(start + EPISODE_SEGMENT).min(total_entries);
     }
+    let (scroll, _) = shell.workbench_ui.collection_scroll(
+        ctx.rctx.element_id("episodes", ctx.path),
+        Some(id),
+        None,
+        shell.plugins().catalog_visits(),
+    );
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    if !ctx.rctx.in_slot() {
+        *shell.workbench_ui.page_scroll.borrow_mut() = Some(scroll.clone());
+    }
     let mut cells = div()
         .id(("episodes", id as usize))
+        .track_scroll(&scroll)
         .w_full()
         .min_h_0()
         .flex_1()
@@ -640,6 +651,16 @@ fn episodes(
                         w,
                         cx,
                     );
+                },
+            )
+            .when_some(
+                shell.workbench_ui.catalog_focus.as_ref().filter(|row| {
+                    row.visit == id && row.key == entry.key && entry.entry.is_playable()
+                }),
+                |button, row| {
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    row.position.set(Some(i));
+                    button.track_focus(&row.handle)
                 },
             )
             .min_w(px(44.))

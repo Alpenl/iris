@@ -642,27 +642,12 @@ impl CatalogVisitManager {
         true
     }
 
-    /// Switches the active catalog tab without mutating other tabs' state.
-    pub fn activate_visit(&mut self, visit_id: u64) -> bool {
-        if !self.visits.contains_key(&visit_id) {
-            return false;
-        }
-        self.active_visit_id = Some(visit_id);
-        true
-    }
-
     pub const fn active_visit_id(&self) -> Option<u64> {
         self.active_visit_id
     }
 
     pub fn active_visit(&self) -> Option<&CatalogVisit> {
         self.active_visit_id.and_then(|id| self.visits.get(&id))
-    }
-
-    /// A bound page keeps its provider even if a sibling activates another
-    /// tab. An evicted visit must not fall through to the active provider.
-    pub fn page_visit(&self, bound: Option<u64>) -> Option<&CatalogVisit> {
-        self.visit(bound.or(self.active_visit_id)?)
     }
 
     pub fn visit(&self, visit_id: u64) -> Option<&CatalogVisit> {
@@ -1056,6 +1041,13 @@ impl PluginController {
         {
             return Err(ErrorCode::StaleHandle);
         }
+        // Pin identity even if a newly attached provider has not published
+        // this source yet. Its error and Retry still belong to this page.
+        let v = self
+            .catalog_visits
+            .visit_mut(id)
+            .ok_or(ErrorCode::StaleHandle)?;
+        v.provider_digest = Some(digest);
         let target = v.browse_target()?;
         let ready = self.window.is_ready(&pid);
         if ready
@@ -1067,11 +1059,6 @@ impl PluginController {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        let v = self
-            .catalog_visits
-            .visit_mut(id)
-            .ok_or(ErrorCode::StaleHandle)?;
-        v.provider_digest = Some(digest);
         if !ready || (cursor.is_some() && v.view.is_none()) {
             if cursor.take().is_some()
                 && self.catalog_visits.on_stale_cursor_evicted(id)
@@ -1601,13 +1588,13 @@ mod tests {
             "Source B Ep 1"
         );
         assert!(mgr.visit(tab_b).unwrap().find_entry(&key_a).is_none());
-        assert_eq!(mgr.page_visit(None).unwrap().visit_id, tab_b);
-        let page = mgr.page_visit(Some(tab_a)).unwrap();
+        assert_eq!(mgr.active_visit().unwrap().visit_id, tab_b);
+        let page = mgr.visit(tab_a).unwrap();
         assert_eq!(page.provider_installation_id, "inst-a");
         assert_eq!(page.find_entry(&key_a).unwrap().entry.name, "Source A Ep 1");
         assert!(mgr.close_visit(tab_a));
-        assert!(mgr.page_visit(Some(tab_a)).is_none());
-        assert_eq!(mgr.page_visit(None).unwrap().visit_id, tab_b);
+        assert!(mgr.visit(tab_a).is_none());
+        assert_eq!(mgr.active_visit().unwrap().visit_id, tab_b);
     }
 
     #[test]
