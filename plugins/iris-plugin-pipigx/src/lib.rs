@@ -65,10 +65,10 @@ impl Plugin {
                 }
                 match *body {
                     HostEvent::ResolveUrl { request_id, url } => {
-                        self.begin_resolve(host, state, request_id, url)
+                        Self::begin_resolve(host, state, request_id, url)
                     }
                     HostEvent::Completed { operation_id, result, .. } => {
-                        self.complete(host, state, operation_id, result)
+                        Self::complete(host, state, operation_id, result)
                     }
                     _ => Ok(Vec::new()),
                 }
@@ -78,7 +78,6 @@ impl Plugin {
     }
 
     fn begin_resolve<H: Host>(
-        &self,
         host: &mut H,
         state: &mut WindowState,
         request_id: Id,
@@ -121,7 +120,6 @@ impl Plugin {
     }
 
     fn complete<H: Host>(
-        &self,
         host: &mut H,
         state: &mut WindowState,
         operation_id: Id,
@@ -195,7 +193,7 @@ impl Plugin {
                         if let Some(stream) = pending.stream.take() {
                             host.close(stream);
                         }
-                        return Ok(self.finish_post(pending));
+                        return Ok(Self::finish_post(pending));
                     }
                     let stream = pending.stream.ok_or(ErrorCode::StaleHandle)?;
                     match host.submit(&Task::HttpRead { handle: stream, len: READ_CHUNK_BYTES }) {
@@ -224,7 +222,7 @@ impl Plugin {
         }
     }
 
-    fn finish_post(&self, pending: PendingRequest) -> Vec<HostCommand> {
+    fn finish_post(pending: PendingRequest) -> Vec<HostCommand> {
         let value: Value = match iris_plugin_sdk::serde_json::from_slice(&pending.body) {
             Ok(value) => value,
             Err(_) => {
