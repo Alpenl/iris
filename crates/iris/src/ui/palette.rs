@@ -3,6 +3,7 @@
 //! `browsable_media_sources()`, pinned bookmarks, recent media, and plugin commands using `kit::text_field`.
 
 use std::cell::OnceCell;
+use std::hash::{Hash, Hasher};
 
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -20,7 +21,7 @@ use super::WindowShell;
 use super::actions::{MenuPluginCommand, ShortcutTrigger, shortcut_trigger};
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{badge_pill, ellipsis_text, hstack};
+use super::kit::{badge_pill, ellipsis_text, hstack, stable_ui_hash};
 use super::nav::ListCursor;
 use super::state::{ActiveOverlayLayer, BuiltinDialog, MenuSelection, SettingsTab};
 use super::strings::actions::{action_category_label, action_search_keywords, action_title};
@@ -73,6 +74,30 @@ enum PaletteTarget {
     AddSource(MenuPluginCommand),
 }
 
+impl Hash for PaletteTarget {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Action(id) | Self::Theme(id) | Self::ActivatePreset(id) => id.hash(state),
+            Self::Host(id) => id.hash(state),
+            Self::UiSize(size) => std::mem::discriminant(size).hash(state),
+            Self::SidebarMode(mode) => std::mem::discriminant(mode).hash(state),
+            Self::SavePreset | Self::PinLocation => {}
+            Self::BrowsePluginSource {
+                plugin_id,
+                source_id,
+            } => (plugin_id, source_id).hash(state),
+            Self::Bookmark(bookmark) => bookmark.hash(state),
+            Self::RecentMedia { uri, title } => (uri, title).hash(state),
+            Self::Chapter(index) => index.hash(state),
+            Self::SeekSeconds(seconds) => seconds.to_bits().hash(state),
+            Self::OpenNotes(media) => media.hash(state),
+            Self::OpenPanel(plugin, panel) => (plugin, panel).hash(state),
+            Self::Plugin(command) | Self::AddSource(command) => command.hash(state),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PaletteEntry {
     title: String,
@@ -113,7 +138,7 @@ impl PaletteEntry {
 
 #[inline]
 fn palette_entry_element_id(entry: &PaletteEntry) -> SharedString {
-    SharedString::from(format!("pal-row:{:?}", entry.target))
+    SharedString::from(format!("pal-row:{:016x}", stable_ui_hash(&entry.target)))
 }
 
 fn palette_selected_index(
@@ -1389,9 +1414,41 @@ mod tests {
             palette_entry_element_id(&first),
             palette_entry_element_id(&second)
         );
+        let relabeled = PaletteEntry::new("打开", "Host", first.target.clone());
         assert_eq!(
-            palette_entry_element_id(&first).as_ref(),
-            "pal-row:Action(\"open_file\")"
+            palette_entry_element_id(&first),
+            palette_entry_element_id(&relabeled)
+        );
+    }
+
+    #[test]
+    fn palette_ids_keep_private_targets_opaque_and_distinct() {
+        let id = |target| {
+            let row = palette_entry_element_id(&PaletteEntry::new("row", "badge", target));
+            let key = row.strip_prefix("pal-row:").unwrap();
+            assert_eq!(key.len(), 16);
+            assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+            row
+        };
+        let media = |token: &str| PaletteTarget::RecentMedia {
+            uri: MediaUri::HttpUrl(format!("https://private.invalid/stream?token={token}")),
+            title: Some("private title".into()),
+        };
+        assert_ne!(id(media("one")), id(media("two")));
+        let command = MenuPluginCommand::new("private-plugin", "run", "installation");
+        let plugin = id(PaletteTarget::Plugin(command.clone()));
+        assert_ne!(plugin, id(PaletteTarget::AddSource(command)));
+        assert_ne!(
+            plugin,
+            id(PaletteTarget::Plugin(MenuPluginCommand::new(
+                "other-plugin",
+                "run",
+                "installation"
+            )))
+        );
+        assert_ne!(
+            id(PaletteTarget::SeekSeconds(0.0625)),
+            id(PaletteTarget::SeekSeconds(0.125))
         );
     }
 
