@@ -592,8 +592,8 @@ fn updater_policy_from_settings_backup_or_portable_import_cancels_the_same_live_
         assert_eq!(app.settings().auto_update, AutoDownload);
         let mut updater = UpdaterController::loopback(port, app.settings().auto_update);
         let mut rx = updater.take_receiver().unwrap();
-        assert!(updater.check_for_updates(false, now));
-        assert!(!updater.check_for_updates(true, now));
+        assert!(updater.check_for_updates(None, now));
+        assert!(!updater.check_for_updates(Some(1), now));
         let mut connection = None;
         wait_until_app("one local update check", || {
             connection = listener.accept().ok().map(|(stream, _)| stream);
@@ -702,7 +702,7 @@ fn updater_policy_from_settings_backup_or_portable_import_cancels_the_same_live_
         let startup = StartupWorkbench::from_paths(settings, target.join("keymap.json"));
         assert_eq!(startup.settings().auto_update, Off);
         let mut restarted = UpdaterController::loopback(port, startup.settings().auto_update);
-        assert!(!restarted.check_for_updates(false, now));
+        assert!(!restarted.check_for_updates(None, now));
     }
 }
 

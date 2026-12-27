@@ -494,6 +494,10 @@ fn stage_update_transaction(
         payload_sha256,
         deleted_rel_paths,
     } = prepare_payload(&stage_dir, &archive_path)?;
+    // Platform signature checks and directory hashing can outlive cancellation.
+    if cancel.is_cancelled() {
+        return Err(StageError::Cancelled.into());
+    }
 
     let marker = ReadyMarker {
         version: spec.version.to_owned(),
@@ -1867,6 +1871,63 @@ mod tests {
             super::classify_download_error(&err),
             super::UpdaterErrorKind::DownloadCancelled
         );
+    }
+
+    #[test]
+    fn cancellation_during_payload_preparation_does_not_publish_ready_marker() {
+        use std::io::{BufRead, BufReader};
+
+        let root =
+            std::env::temp_dir().join(format!("iris-updater-cancel-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/setup.exe", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nMZ")
+                .unwrap();
+        });
+        let sha = super::hex_encode(digest(&SHA256, b"MZ").as_ref());
+        let cancel = CancelToken::new();
+        let err = super::stage_update_transaction(
+            &super::StageTransactionSpec {
+                updates_root: &root,
+                version: "0.0.5",
+                file_name: "setup.exe",
+                raw_url: &url,
+                download_sha256: &sha,
+                marker_sha256: &sha,
+                declared_size: Some(2),
+                staged_kind: super::TargetAssetKind::WindowsSetupExe,
+                used_delta: false,
+                allow_loopback_http: true,
+            },
+            &cancel,
+            &mut |_, _| {},
+            |_, archive| {
+                super::verify_pe_executable_magic(archive)?;
+                cancel.cancel();
+                Ok(super::StagedPayload {
+                    payload_rel: "setup.exe".into(),
+                    payload_sha256: sha.clone(),
+                    deleted_rel_paths: Vec::new(),
+                })
+            },
+        )
+        .expect_err("a cancelled payload cannot be marked ready");
+        server.join().unwrap();
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::DownloadCancelled
+        );
+        assert!(!root.join("v0.0.5/ready.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

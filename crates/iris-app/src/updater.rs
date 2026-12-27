@@ -200,12 +200,28 @@ pub fn format_relaunch_error(loc: UiLocale, err: &anyhow::Error) -> String {
     }
 }
 
+/// A manual result belongs to its requesting window even after focus moves.
+/// A background announcement goes to the most recently focused live window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdaterToast {
+    initiator: Option<u64>,
+    message: String,
+    is_error: bool,
+}
+
+impl UpdaterToast {
+    pub fn for_window(&self, window_id: u64, is_mru: bool) -> Option<(String, bool)> {
+        let recipient = self.initiator.map_or(is_mru, |id| id == window_id);
+        recipient.then(|| (self.message.clone(), self.is_error))
+    }
+}
+
 /// Domain delta produced when an [`UpdaterEvent`] updates [`UpdaterController`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdaterTransition {
     pub titlebar_visible_changed: bool,
     pub state_changed: bool,
-    pub toast: Option<(String, bool)>,
+    pub toast: Option<UpdaterToast>,
 }
 
 impl UpdaterTransition {
@@ -248,8 +264,8 @@ enum RelaunchState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActiveJob {
     id: u64,
-    /// Only a download started by policy is revoked on a switch to notify-only.
-    automatic_download: bool,
+    /// None for a scheduled check or a download started by policy.
+    initiator: Option<u64>,
 }
 
 pub struct UpdaterController {
@@ -331,11 +347,11 @@ impl UpdaterController {
         match mode {
             AutoUpdateMode::Off => self.shutdown(),
             AutoUpdateMode::NotifyOnly
-                if self.active_job.is_some_and(|job| job.automatic_download) =>
+                if self.active_job.is_some_and(|job| job.initiator.is_none()) =>
             {
-                self.active_job = None;
-                self.handle.shutdown();
                 if let UpdaterState::Downloading { info, .. } = &self.state {
+                    self.active_job = None;
+                    self.handle.shutdown();
                     self.state = UpdaterState::Available {
                         info: info.clone(),
                         replacement: UpdaterReplacementCapability::InPlace,
@@ -353,18 +369,19 @@ impl UpdaterController {
             ) =>
             {
                 if mode == AutoUpdateMode::AutoDownload {
-                    self.start_download(false);
+                    self.start_download(None);
                 }
             }
             _ => {
-                self.check_for_updates(false, now);
+                self.check_for_updates(None, now);
             }
         }
         true
     }
 
     /// Manual checks bypass the schedule, including when automatic updates are off.
-    pub fn check_for_updates(&mut self, manual: bool, now: Instant) -> bool {
+    pub fn check_for_updates(&mut self, initiator: Option<u64>, now: Instant) -> bool {
+        let manual = initiator.is_some();
         if self.is_busy() || (!manual && matches!(self.state, UpdaterState::ReadyToRestart { .. }))
         {
             return false;
@@ -380,10 +397,7 @@ impl UpdaterController {
         let Some(id) = self.handle.start_check(manual) else {
             return false;
         };
-        self.active_job = Some(ActiveJob {
-            id,
-            automatic_download: false,
-        });
+        self.active_job = Some(ActiveJob { id, initiator });
         if !manual {
             self.last_auto_check = Some(now);
         }
@@ -391,11 +405,12 @@ impl UpdaterController {
     }
 
     /// Explicit download or retry requested by a user.
-    pub fn download_available(&mut self) -> bool {
-        self.start_download(true)
+    pub fn download_available(&mut self, initiator: u64) -> bool {
+        self.start_download(Some(initiator))
     }
 
-    fn start_download(&mut self, manual: bool) -> bool {
+    fn start_download(&mut self, initiator: Option<u64>) -> bool {
+        let manual = initiator.is_some();
         if self.is_busy() {
             return false;
         }
@@ -424,10 +439,7 @@ impl UpdaterController {
         let Some(id) = self.handle.start_download(info.clone(), manual) else {
             return false;
         };
-        self.active_job = Some(ActiveJob {
-            id,
-            automatic_download: !manual,
-        });
+        self.active_job = Some(ActiveJob { id, initiator });
         self.state = UpdaterState::downloading(info.clone());
         true
     }
@@ -439,9 +451,9 @@ impl UpdaterController {
             job_id,
             state: next,
         } = event;
-        if self.active_job.map(|job| job.id) != Some(job_id) {
+        let Some(job) = self.active_job.filter(|job| job.id == job_id) else {
             return UpdaterTransition::default();
-        }
+        };
         if !matches!(
             next,
             UpdaterState::Checking { .. } | UpdaterState::Downloading { .. }
@@ -452,7 +464,8 @@ impl UpdaterController {
         if self.mode == AutoUpdateMode::AutoDownload
             && matches!(self.state, UpdaterState::Available { .. })
         {
-            self.start_download(false);
+            // The policy owns this new download even when a user initiated discovery.
+            self.start_download(None);
         }
         let loc = self.locale;
         let toast = match &self.state {
@@ -537,7 +550,11 @@ impl UpdaterController {
         };
 
         UpdaterTransition {
-            toast,
+            toast: toast.map(|(message, is_error)| UpdaterToast {
+                initiator: job.initiator,
+                message,
+                is_error,
+            }),
             ..UpdaterTransition::between(&previous, &self.state)
         }
     }
@@ -758,11 +775,11 @@ mod tests {
         wait_for_app_updater_idle();
         let mut ctrl = offline_controller(AutoUpdateMode::Off);
         let t0 = Instant::now();
-        assert!(!ctrl.check_for_updates(false, t0));
+        assert!(!ctrl.check_for_updates(None, t0));
         assert!(ctrl.set_mode(AutoUpdateMode::AutoDownload, t0));
         wait_for_app_updater_idle();
         assert!(
-            !ctrl.check_for_updates(true, t0),
+            !ctrl.check_for_updates(Some(1), t0),
             "the terminal event is still queued"
         );
         let info = test_release();
@@ -802,7 +819,9 @@ mod tests {
         });
         assert!(delta.titlebar_visible_changed);
         assert!(delta.state_changed);
-        assert!(delta.toast.is_some());
+        let announcement = delta.toast.unwrap();
+        assert!(announcement.for_window(2, true).is_some());
+        assert!(announcement.for_window(1, false).is_none());
 
         let stale = ctrl.prepare_relaunch().unwrap();
         assert!(ctrl.prepare_relaunch().is_err());
@@ -883,7 +902,7 @@ mod tests {
         }
         wait_for_app_updater_idle();
         assert!(
-            ctrl.download_available(),
+            ctrl.download_available(1),
             "retry must schedule a new download"
         );
         ctrl.shutdown();
@@ -891,12 +910,58 @@ mod tests {
         ctrl.relaunch = RelaunchState::Relaunching;
         assert!(ctrl.is_busy());
         assert!(ctrl.prepare_relaunch().is_err());
-        assert!(!ctrl.check_for_updates(true, t0));
-        assert!(!ctrl.download_available());
+        assert!(!ctrl.check_for_updates(Some(1), t0));
+        assert!(!ctrl.download_available(1));
         ctrl.shutdown();
         assert!(ctrl.is_busy());
         std::fs::remove_dir_all(staging_dir).unwrap();
         wait_for_app_updater_idle();
+    }
+
+    #[test]
+    fn manual_updater_results_stay_with_the_requesting_window_after_focus_or_close() {
+        let _serial = APP_UPDATER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ctrl = offline_controller(AutoUpdateMode::NotifyOnly);
+        let mut rx = ctrl.take_receiver().unwrap();
+        let now = Instant::now();
+        let (a, b) = (11, 22);
+        assert!(ctrl.check_for_updates(Some(a), now));
+        assert!(!ctrl.check_for_updates(Some(b), now));
+        wait_for_app_updater_idle();
+        let check_id = ctrl.active_job.unwrap().id;
+        let available = UpdaterState::Available {
+            info: test_release(),
+            replacement: ReplacementCapability::InPlace,
+        };
+        let result = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: check_id,
+            state: available.clone(),
+        });
+        assert_eq!(ctrl.state(), &available);
+        let toast = result.toast.unwrap();
+        assert!(toast.for_window(a, false).is_some());
+        // B has focus, or is the only window still alive after closing A.
+        assert!(toast.for_window(b, true).is_none());
+
+        // The window explicitly requesting the download owns its separate receipt.
+        assert!(ctrl.download_available(b));
+        assert!(!ctrl.download_available(a));
+        wait_for_app_updater_idle();
+        let mut receipts = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let Some(toast) = ctrl.apply_event(event).toast {
+                receipts.push(toast);
+            }
+        }
+        assert!(matches!(
+            ctrl.state(),
+            UpdaterState::Error { manual: true, .. }
+        ));
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].for_window(a, true).is_none());
+        assert!(matches!(receipts[0].for_window(b, false), Some((_, true))));
     }
 
     #[test]
@@ -909,7 +974,7 @@ mod tests {
         let now = Instant::now();
         let mut ctrl = offline_controller(AutoDownload);
         let mut rx = ctrl.take_receiver().unwrap();
-        assert!(ctrl.check_for_updates(false, now));
+        assert!(ctrl.check_for_updates(None, now));
         let check = ctrl.active_job.unwrap();
         assert!(ctrl.set_mode(NotifyOnly, now));
         assert!(!ctrl.set_mode(NotifyOnly, now));
@@ -925,21 +990,21 @@ mod tests {
         });
         assert!(alert.toast.is_some());
         assert!(!ctrl.is_busy());
-        assert!(!ctrl.check_for_updates(false, now + AUTO_CHECK_INTERVAL / 2));
+        assert!(!ctrl.check_for_updates(None, now + AUTO_CHECK_INTERVAL / 2));
         assert!(ctrl.set_mode(AutoDownload, now));
         let download = ctrl.active_job.unwrap();
-        assert!(download.id > check.id && download.automatic_download);
+        assert!(download.id > check.id && download.initiator.is_none());
         assert!(!ctrl.set_mode(AutoDownload, now));
-        assert!(!ctrl.download_available());
+        assert!(!ctrl.download_available(1));
         assert_eq!(ctrl.active_job, Some(download));
         assert!(ctrl.set_mode(NotifyOnly, now));
         assert_eq!(ctrl.state(), &available);
         assert!(!ctrl.is_busy());
 
         // A click is an explicit download even if auto-download is enabled later.
-        assert!(ctrl.download_available());
+        assert!(ctrl.download_available(1));
         let manual = ctrl.active_job.unwrap();
-        assert!(manual.id > download.id && !manual.automatic_download);
+        assert!(manual.id > download.id && manual.initiator == Some(1));
         assert!(ctrl.set_mode(AutoDownload, now));
         assert!(ctrl.set_mode(NotifyOnly, now));
         assert_eq!(ctrl.active_job, Some(manual));
@@ -961,7 +1026,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(ctrl.download_available());
+        assert!(ctrl.download_available(1));
         assert!(ctrl.active_job.unwrap().id > manual.id);
         ctrl.shutdown();
     }
@@ -985,7 +1050,7 @@ mod tests {
             ),
             (test_release(), ReplacementCapability::InPlace, true),
         ] {
-            assert!(ctrl.check_for_updates(true, now));
+            assert!(ctrl.check_for_updates(Some(1), now));
             let check_id = ctrl.active_job.unwrap().id;
             ctrl.set_mode(AutoUpdateMode::AutoDownload, now);
             wait_for_app_updater_idle();
@@ -994,14 +1059,14 @@ mod tests {
                 state: UpdaterState::Available { info, replacement },
             });
             if eligible {
-                assert!(ctrl.active_job.unwrap().automatic_download);
+                assert_eq!(ctrl.active_job.unwrap().initiator, None);
                 assert!(ctrl.active_job.unwrap().id > check_id);
                 assert!(matches!(ctrl.state(), UpdaterState::Downloading { .. }));
                 assert!(delta.toast.is_none());
             } else {
                 assert!(matches!(ctrl.state(), UpdaterState::Available { .. }));
                 assert!(!ctrl.is_busy());
-                assert!(!ctrl.download_available());
+                assert!(!ctrl.download_available(1));
             }
         }
         wait_for_app_updater_idle();
@@ -1022,7 +1087,7 @@ mod tests {
         wait_for_app_updater_idle();
         let mut ctrl = offline_controller(AutoUpdateMode::NotifyOnly);
         let t0 = Instant::now();
-        assert!(ctrl.check_for_updates(true, t0));
+        assert!(ctrl.check_for_updates(Some(1), t0));
         let job1 = ctrl.active_job.expect("job 1 active").id;
         let delta = ctrl.apply_event(UpdaterEvent::StateChanged {
             job_id: job1,
@@ -1060,7 +1125,7 @@ mod tests {
 
         // Starting Job #2 advances the active ID; stale Job #1 UpToDate/Error buffered in `rx`
         // BEFORE draining must still be dropped instead of overwriting Job #2.
-        assert!(ctrl.check_for_updates(true, t0));
+        assert!(ctrl.check_for_updates(Some(1), t0));
         let job2 = ctrl.active_job.expect("job 2 active").id;
         assert!(job2 > job1);
 
@@ -1111,7 +1176,10 @@ mod tests {
             },
         });
         assert!(spawn_err.state_changed);
-        assert!(matches!(spawn_err.toast, Some((_, true))));
+        assert!(matches!(
+            spawn_err.toast.unwrap().for_window(1, false),
+            Some((_, true))
+        ));
         assert!(matches!(
             ctrl.state(),
             UpdaterState::Error {
@@ -1121,7 +1189,7 @@ mod tests {
         ));
         wait_for_app_updater_idle();
         ctrl.set_locale(iris_core::locale::UiLocale::En);
-        assert!(ctrl.check_for_updates(true, t0));
+        assert!(ctrl.check_for_updates(Some(1), t0));
         let job3 = ctrl.active_job.unwrap().id;
         let success = ctrl.apply_event(UpdaterEvent::StateChanged {
             job_id: job3,
@@ -1131,7 +1199,7 @@ mod tests {
             },
         });
         assert_eq!(
-            success.toast,
+            success.toast.unwrap().for_window(1, false),
             Some(("Already up to date (v0.0.10)".into(), false))
         );
         ctrl.shutdown();
@@ -1150,13 +1218,13 @@ mod tests {
 
         // Job #1 runs to completion and buffers Checking + Error(CheckFailed) in `rx`,
         // without the UI having drained `rx` yet.
-        assert!(ctrl.check_for_updates(true, t0));
+        assert!(ctrl.check_for_updates(Some(1), t0));
         let job1 = ctrl.active_job.expect("job 1 active").id;
         wait_for_app_updater_idle();
 
         // User resets (e.g. AutoUpdateMode::Off) and immediately starts manual Job #2 before `rx` drains.
         assert!(ctrl.set_mode(AutoUpdateMode::Off, t0));
-        assert!(ctrl.check_for_updates(true, t0));
+        assert!(ctrl.check_for_updates(Some(1), t0));
         let job2 = ctrl.active_job.expect("job 2 active").id;
         assert!(job2 > job1);
         wait_for_app_updater_idle();

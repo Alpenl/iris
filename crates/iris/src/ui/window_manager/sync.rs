@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use gpui::App;
+use iris_app::updater::UpdaterToast;
 use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent};
 
 use super::placement::{resolve_playback_claim_winner, select_macos_now_playing_owner};
@@ -319,9 +320,7 @@ impl WindowManager {
             return periodic_check_when_empty(mgr.shutting_down_app, mgr.pending_opens);
         }
         let now = Instant::now();
-        cx.global_mut::<Self>()
-            .updater
-            .check_for_updates(false, now);
+        cx.global_mut::<Self>().updater.check_for_updates(None, now);
         if cx.global::<Self>().plugin_updater.is_none() {
             return PeriodicCheckOutcome::Next(AUTO_CHECK_INTERVAL);
         }
@@ -353,14 +352,16 @@ impl WindowManager {
         }
     }
 
-    fn mirror_app_updater_state(toast: Option<(String, bool)>, cx: &mut App) {
+    fn mirror_app_updater_state(toast: Option<UpdaterToast>, cx: &mut App) {
         let Some(mgr) = cx.try_global::<Self>().filter(|mgr| !mgr.shutting_down_app) else {
             return;
         };
         let next_state = mgr.updater.state().clone();
         let windows = Self::live_windows(cx);
         for (ix, win) in windows.into_iter().enumerate() {
-            let toast = if ix == 0 { toast.clone() } else { None };
+            let toast = toast
+                .as_ref()
+                .and_then(|toast| toast.for_window(win.id, ix == 0));
             let state = next_state.clone();
             if let Some(shell) = win.shell.upgrade() {
                 shell.update(cx, |shell, cx| {
@@ -377,7 +378,7 @@ impl WindowManager {
         let started = cx
             .global_mut::<Self>()
             .updater
-            .check_for_updates(true, Instant::now());
+            .check_for_updates(Some(source_id), Instant::now());
         let windows = Self::live_windows(cx);
         if let Some(shell) = windows
             .iter()
@@ -402,7 +403,10 @@ impl WindowManager {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let started = cx.global_mut::<Self>().updater.download_available();
+        let started = cx
+            .global_mut::<Self>()
+            .updater
+            .download_available(source_id);
         let windows = Self::live_windows(cx);
         if started {
             Self::mirror_app_updater_state(None, cx);
