@@ -165,17 +165,13 @@ fn normalized_host_binding(spec: &str) -> Option<String> {
 /// Resolves display-fullscreen and prev/next navigation shortcuts against the parent shell's
 /// active [`Keymap`], honoring scheme defaults (e.g. `PageUp`/`PageDown`, `Shift+,`/`.`,
 /// `Ctrl/Cmd+Left/Right`) and user overrides (#324, #347).
-fn presenter_nav_key(
-    keymap: &Keymap,
-    media_kind: Option<Kind>,
-    key: &Keystroke,
-) -> Option<PresenterNavKey> {
+fn presenter_nav_key(keymap: &Keymap, scope: u8, key: &Keystroke) -> Option<PresenterNavKey> {
     let mods = key.modifiers;
     let typed =
         normalize_gpui_keystroke(&key.key, mods.platform, mods.control, mods.alt, mods.shift)?;
     let matches_action = |action: &str| {
         keymap
-            .effective_keys(action)
+            .effective_keys_in_scope(action, scope)
             .iter()
             .any(|spec| normalized_host_binding(spec).as_deref() == Some(typed.as_str()))
     };
@@ -191,13 +187,11 @@ fn presenter_nav_key(
     if matches_action("open_next") {
         return Some(PresenterNavKey::StepMedia(1));
     }
-    if media_kind == Some(Kind::Photo) {
-        if matches_action("photo_prev") {
-            return Some(PresenterNavKey::StepPhoto(-1));
-        }
-        if matches_action("photo_next") {
-            return Some(PresenterNavKey::StepPhoto(1));
-        }
+    if matches_action("photo_prev") {
+        return Some(PresenterNavKey::StepPhoto(-1));
+    }
+    if matches_action("photo_next") {
+        return Some(PresenterNavKey::StepPhoto(1));
     }
     None
 }
@@ -581,7 +575,7 @@ impl PresenterControlWindow {
     fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let nav = self.parent_shell(cx).and_then(|shell| {
             let s = shell.read(cx);
-            presenter_nav_key(s.keymap(), s.playback_view().kind(), &ev.keystroke)
+            presenter_nav_key(s.keymap(), s.shortcut_scope(), &ev.keystroke)
         });
         if let Some(nav) = nav {
             match nav {
@@ -1298,6 +1292,7 @@ impl Render for PresenterControlWindow {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::actions::media_shortcut_scope;
     use gpui::{Bounds, DisplayId, Keystroke, point, px, size};
     use iris_core::keymap::{Keymap, KeymapScheme};
     use iris_core::library::Kind;
@@ -1387,9 +1382,48 @@ mod tests {
     }
 
     #[test]
+    fn presenter_nav_respects_media_claims_extras_and_reset() {
+        let mut km = Keymap::default();
+        let resolve = |km: &Keymap, kind, key: &'static str| {
+            presenter_nav_key(
+                km,
+                media_shortcut_scope(Some(kind)),
+                &Keystroke::parse(key).unwrap(),
+            )
+        };
+        assert!(km.force_add_binding("open_prev", "Viewport", "alt-p".into()));
+        assert!(km.force_set_binding("photo_next", "Viewport && media == image", "pageup".into()));
+        assert_eq!(
+            resolve(&km, Kind::Photo, "pageup"),
+            Some(PresenterNavKey::StepPhoto(1))
+        );
+        assert_eq!(
+            resolve(&km, Kind::Video, "pageup"),
+            Some(PresenterNavKey::StepMedia(-1))
+        );
+        assert_eq!(
+            resolve(&km, Kind::Photo, "alt-p"),
+            Some(PresenterNavKey::StepMedia(-1))
+        );
+        assert!(km.reset_binding("photo_next"));
+        assert_eq!(
+            resolve(&km, Kind::Photo, "pageup"),
+            Some(PresenterNavKey::StepMedia(-1))
+        );
+        assert_eq!(
+            resolve(&km, Kind::Photo, "right"),
+            Some(PresenterNavKey::StepPhoto(1))
+        );
+    }
+
+    #[test]
     fn presenter_nav_keys_respect_keymap_schemes_and_custom_bindings() {
         let resolve = |keymap: &Keymap, kind: Option<Kind>, key: &'static str| {
-            presenter_nav_key(keymap, kind, &Keystroke::parse(key).unwrap())
+            presenter_nav_key(
+                keymap,
+                media_shortcut_scope(kind),
+                &Keystroke::parse(key).unwrap(),
+            )
         };
         let mut keymap = Keymap::default();
 

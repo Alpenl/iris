@@ -345,13 +345,13 @@ impl UpdaterController {
         }
         self.mode = mode;
         match mode {
-            AutoUpdateMode::Off => self.shutdown(),
+            AutoUpdateMode::Off => self.cancel_and_reset(),
             AutoUpdateMode::NotifyOnly
                 if self.active_job.is_some_and(|job| job.initiator.is_none()) =>
             {
                 if let UpdaterState::Downloading { info, .. } = &self.state {
                     self.active_job = None;
-                    self.handle.shutdown();
+                    self.handle.cancel();
                     self.state = UpdaterState::Available {
                         info: info.clone(),
                         replacement: UpdaterReplacementCapability::InPlace,
@@ -682,16 +682,22 @@ impl UpdaterController {
         }
     }
 
-    /// Revoke the current job before joining it. Queued progress, terminal events
-    /// and a pending relaunch verification cannot restore a cancelled request.
-    pub fn shutdown(&mut self) {
+    /// Invalidate queued events and verification immediately, even if the
+    /// worker is finishing a blocking platform operation.
+    fn cancel_and_reset(&mut self) {
         self.active_job = None;
-        self.handle.shutdown();
+        self.handle.cancel();
         self.last_auto_check = None;
         if !matches!(self.relaunch, RelaunchState::Relaunching) {
             self.relaunch = RelaunchState::Idle;
         }
         self.state = UpdaterState::Idle;
+    }
+
+    /// Only application shutdown waits for the singleton worker to exit.
+    pub fn shutdown(&mut self) {
+        self.cancel_and_reset();
+        self.handle.shutdown();
     }
 }
 
@@ -1120,11 +1126,8 @@ mod tests {
         assert!(!stale.state_changed);
         assert_eq!(*ctrl.state(), UpdaterState::Idle);
 
-        // Wait for the cancelled singleton AppUpdater worker thread to unwind before re-checking.
-        wait_for_app_updater_idle();
-
-        // Starting Job #2 advances the active ID; stale Job #1 UpToDate/Error buffered in `rx`
-        // BEFORE draining must still be dropped instead of overwriting Job #2.
+        // Request the next check immediately, even if the old worker is still exiting.
+        // Buffered terminal events for job 1 must never overwrite job 2.
         assert!(ctrl.check_for_updates(Some(1), t0));
         let job2 = ctrl.active_job.expect("job 2 active").id;
         assert!(job2 > job1);

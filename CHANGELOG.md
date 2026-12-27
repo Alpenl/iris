@@ -4,11 +4,11 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
-- Keep audio pause and photo navigation on Space when assigning it to video frame stepping. Resetting the binding restores the video default.
+- Keep audio pause and photo navigation on Space when assigning it to video frame stepping. Resetting the binding restores the video default. Presenter controls now follow the same media-specific navigation keys as the player.
 - Resize constrained panels from their visible edge. Cancelling a drag preserves the saved sizes and which side gets space first.
 - Keep a reopened plugin form waiting for its own reply, even when a previous submission finishes late.
-- Preserve personal preferences when editing settings in another window, including across preset changes, backups and restarts.
-- Apply the same update policy after a restore as after a change in Settings. A cancelled task can no longer replace the status of a newer check.
+- Preserve personal preferences across windows, preset changes, backups and restarts. Edits in another window no longer clear the local preset’s modified indicator. After another window switches presets, Iris remembers manual resizes and excludes the old preset’s temporary size.
+- Apply the same update policy after a restore as after a change in Settings. Changing policy no longer waits for a cancelled download to finish verification. A new manual check can follow immediately without losing its result.
 
 ## [v0.0.63] — 2026-12-27
 

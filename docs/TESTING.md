@@ -7,10 +7,13 @@
 | 操作和入口 | Rust 测试过滤词 | 观察值与对照 |
 |---|---|---|
 | 视频改键，切音频、图片，再重置 | `frame_forward_space` | 录制确认和导入后，视频逐帧，音频仍暂停，图片仍翻页。重置后重读磁盘，视频空格恢复暂停。另验文本输入焦点。 |
+| 主窗口与[投屏控制台](../crates/iris/src/ui/presenter_control.rs)的导航 | `nav_respects_media_claims` | 图片下一张改绑 PageUp 后，图片前进、视频后退。附加的 Alt+P 仍可后退，重置后图片 PageUp 也恢复后退。 |
 | [受限面板](../crates/iris/src/ui/plugin_ui/panels.rs)拖小、取消、放大 | `constrained_panel_shrink`、`panel_resize_`、`floating_resize_` | 两种分配顺序都检查单侧宽度、画面宽度、落盘和目标丢失。有效拖动释放后采用可见尺寸还是偏好差量仍待产品确认。 |
 | 同名[插件表单](../crates/iris-app/src/plugins/tests/modal.rs)重开并再次提交 | `late_submission_cannot`、`dependency_modal_` | Wasm 返回的独立状态标记证明旧结果已送达。新表单仍等自己的响应，有效响应可完成。接收文本的插件独立维护自己的表单。 |
 | [同值倍速接管](../crates/iris-app/src/model/tests/wave3.rs)和[照片评分](../crates/iris-app/src/model/tests/photo_edits.rs) | `ownership_manual_same_value`、`failed_manual_takeover`、`on_media_changed_resets`、`rating_receipt_after_opening` | 1.5 倍手动接管后拒绝自动改为 1.75 倍，另验失败和换媒体。A 评分，切到 C 后收到成功，只保存 A，撤销仍停在 C。留在 A 则只前进到 B。 |
 | [偏好写入](../crates/iris-core/src/preset/runtime.rs)与[跨窗接收](../crates/iris/src/ui/window_manager/sync.rs) | `secondary_edits_`、`global_memory_multi_window_a3`、`serial_locale_`、`importing_privacy_settings`、`sibling_reverting_compact` | 核对本窗值、个人基线、备份、重试、重启和两种关窗顺序。已准备好的旧图片在切换隐私及往返后送达均无效，之后新的打开可完成。 |
+| 另一窗口切换预设或修改快进步长 | `peer_preset_switch_cannot`、`peer_edit_keeps_local` | A 开小窗置顶，B 直接或经默认切到精听学习。未手调的 640×360 不落盘，手调的 960×540 能保留。B 只改步长时，A 手动取消置顶的修改标记仍在。 |
+| [更新线程](../crates/iris-updater/src/tests.rs)取消后立即手动检查 | `cancelled_worker_accepts_one_successor` | 用通道暂缓旧任务返回，确认取消和下一次请求已经返回。重复点击只接收一次，撤销排队的检查后只发出最后一次请求的事件。 |
 | [更新策略](../crates/iris-app/src/updater.rs)与[原生窗口](../crates/iris/src/ui/settings/updates.rs) | `updater_policy_from_settings_backup`、`updater_uses_current_policy`、`switching_off_revokes`、`manual_updater_results` | 仅一次启动和取消，迟到进度及结束事件均不能恢复任务。保留显式检查、下载与策略任务的区别，手动提示只给发起窗。 |
 
 ```sh

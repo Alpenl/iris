@@ -473,7 +473,25 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     bindings
 }
 
+pub(super) fn media_shortcut_scope(kind: Option<iris_core::library::Kind>) -> u8 {
+    use iris_core::library::Kind;
+    match kind {
+        Some(Kind::Video) => keymap::SCOPE_VIDEO,
+        Some(Kind::Audio) => keymap::SCOPE_AUDIO,
+        Some(Kind::Photo) => keymap::SCOPE_IMAGE,
+        None => keymap::SCOPE_IDLE,
+    }
+}
+
 impl WindowShell {
+    pub(super) fn shortcut_scope(&self) -> u8 {
+        if self.document_viewer.is_open() {
+            keymap::SCOPE_DOCUMENT
+        } else {
+            media_shortcut_scope(self.viewport_media_kind())
+        }
+    }
+
     /// Returns the live formatted shortcut label for `action_id` under the active `Keymap`.
     pub(in crate::ui) fn key_hint(&self, action_id: &str) -> Option<SharedString> {
         let action_id = if action_id == "toggle_pause" && self.photo_animated() {
@@ -481,20 +499,9 @@ impl WindowShell {
         } else {
             action_id
         };
-        use iris_core::library::Kind;
-        let scope = if self.document_viewer.is_open() {
-            keymap::SCOPE_DOCUMENT
-        } else {
-            match self.viewport_media_kind() {
-                Some(Kind::Video) => keymap::SCOPE_VIDEO,
-                Some(Kind::Audio) => keymap::SCOPE_AUDIO,
-                Some(Kind::Photo) => keymap::SCOPE_IMAGE,
-                None => keymap::SCOPE_IDLE,
-            }
-        };
         self.app
             .workbench()
-            .key_hint_string(action_id, scope, platform::IS_MACOS)
+            .key_hint_string(action_id, self.shortcut_scope(), platform::IS_MACOS)
             .map(SharedString::from)
     }
 
@@ -912,6 +919,39 @@ mod tests {
             assert!(km.reset_binding("frame_forward"));
             check(&km, &TogglePause);
         });
+    }
+
+    #[test]
+    fn player_nav_respects_media_claims_extras_and_reset() {
+        use iris_core::library::Kind;
+        let mut km = Keymap::default();
+        assert!(km.force_add_binding("open_prev", "Viewport", "alt-p".into()));
+        assert!(km.force_set_binding("photo_next", "Viewport && media == image", "pageup".into()));
+        let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
+        assert_viewport_key(&bindings, "pageup", Some(Kind::Photo), false, &NextPhoto);
+        assert_viewport_key(
+            &bindings,
+            "pageup",
+            Some(Kind::Video),
+            false,
+            &OpenPreviousMedia,
+        );
+        assert_viewport_key(
+            &bindings,
+            "alt-p",
+            Some(Kind::Photo),
+            false,
+            &OpenPreviousMedia,
+        );
+        assert!(km.reset_binding("photo_next"));
+        let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
+        assert_viewport_key(
+            &bindings,
+            "pageup",
+            Some(Kind::Photo),
+            false,
+            &OpenPreviousMedia,
+        );
     }
 
     #[test]

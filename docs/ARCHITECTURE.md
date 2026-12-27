@@ -77,6 +77,7 @@ crates/
 
 1. `WorkbenchController.settings` 是本窗当前值，`PresetRuntime` 保存个人基线、预设覆盖和 `settings.conf` 的写入状态。发起窗先算出新值，再把本次赋值应用到当前值和个人基线。音量和静音成组更新，插件只修改指定 ID。只有实际修改的字段脱离预设。重试保存、关窗和备份导出都从个人基线出发。
 2. `WindowManager::sync_workbench` 在下一笔编辑前将已接受的 `WorkbenchSyncSnapshot` 交给所有在用的同配置窗口。接收方保留本窗的实际音量、速度、侧栏开合、置顶和几何状态，逐次处理隐私切换，不回写或转发快照。原生窗口与插件通知可延后，回调读取当前值。创建副窗时继承最新偏好，不继承发起窗的预设前来源。普通关窗同步最后的保存结果和写保护。整体退出时只由最近活跃的窗口写入共享偏好与允许记忆的窗口几何。
+   同一预设内，其他窗口的编辑保留本窗最初由预设设置的字段和用户随后改过的字段。其他窗口切换预设时，本窗解除旧预设对窗口尺寸的控制。仍显示的临时尺寸只用于排除退出时的误存，手动调整后的尺寸可正常记忆。
 3. 普通保存遇到 I/O 失败时，本次修改仍生效。设置页显示重试入口，后续修改和退出也会重试。读盘或解析失败，或导入后无法还原原件时，按 Fail-Closed 保护受影响的文件（保留磁盘原件、阻断写回）。编辑成功与写盘成功分别判断。
 4. 备份导入在配置目录持有 `.iris-profile-restore.lock`，写入首个文件前先保存私有撤销记录 `.iris-profile-restore`。记录按设置、快捷键、书签、预设四个固定位置绑定目标，保存原始字节或原先缺失的状态，以及待写内容的摘要。导入逐项校验实际内容，删除记录才算提交。只有提交后才应用新的内存状态。普通保存、退出与书签保存也受同一把锁和未完成记录约束。
 5. 导入时退出进程后，启动代码在读取配置、应用快捷键、加载插件和处理系统最近记录之前先尝试恢复。已经还原的文件可重复核对。目标改变、内容与原件及导入结果都不符，或记录损坏时，保留现场并停止启动。不要把记录作为缓存清理。记录仅用于本机恢复，含原始配置，不应上传到诊断报告。
@@ -386,7 +387,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | `PluginSocketPump` | `iris-plugin-socket` | 每类 4 / 插件 | 每类 16（WS + TCP 共 32） | `Ledger` 超限拒绝；读写槽单路互斥 | `Socket::close` / `NetworkGrant` 吊销触发 `CancelToken` + `mio::Waker`，`Activity` 归零 |
 | `PluginRelayListener` | `iris-plugin-relay` | 4 / 插件 | 12 | `Ledger` `Resource::Relay` 超限拒绝 | `Relay::stop` 取消会话并唤醒 `mio::Poll`，`Relay::is_quiescent` 确认强引用归零 |
 | `PluginRelayWorker` | `iris-plugin-range` | 8 / 中继 | 32 | 超限或起线程失败立即回 `503 Busy` | 子 `CancelToken` 绑定回环 `TcpStream`，Range 结束或取消后递减活跃计数退出 |
-| `AppUpdater` | `iris-updater` | 1 | 1 | `WouldBlock` 合并重复检查与下载请求 | 后台检查或流式校验解压完成后自动退出；关窗时触发 `CancelToken` 中断在途下载 |
+| `AppUpdater` | `iris-updater` | 1 | 1 | `WouldBlock` 合并重复检查与下载请求 | 策略取消立即通知 `CancelToken`。旧任务收尾时，同一线程最多接续一个有效请求。应用退出时等待线程结束 |
 | `PluginUpdater` | `iris-plugin-updater` | 1 / `PluginUpdaterHandle` | `PluginUpdaterHandle` 数（生产经 `WindowManager` 单例为 1） | 按句柄经 `SharedUpdaterQueue::worker_running` 串行执行安装拉取、社区目录与更新巡检，结果路由至发起窗口/MRU 窗口 | 按需启动执行 GitHub Release 清单解析与流式 `SHA-256` 校验，应用退出触发 `CancelToken` 中断退出 |
 | `VideoPreviewWorker` | `iris-video-preview` | 1 / `VideoPreviewService` | `VideoPreviewService` 数 | 单无头 `libmpv` 工作线程；悬停请求合并为最新槽位并抢占缩略图队列，缩略图待解队列与双 LRU 缓存均有界 | `VideoPreviewService::drop` 触发 `CancelToken` 与条件变量唤醒并同步 `join` |
 
@@ -433,6 +434,8 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 ### 应用更新与插件更新
 
 应用进程只有一个 `UpdaterController`，由 `WindowManager` 持有。设置页、备份恢复和便携导入提交偏好后，从同一个入口应用更新策略。窗口只发起操作和读取 `UpdaterState`。检查和下载各有独立任务编号，检查结束时按最新策略决定是否下载。切到仅提醒会撤销策略发起的下载，关闭更新会撤销当前任务。再次收到相同的关闭策略时，保留用户后来主动发起的检查。过期编号的进度和终态均丢弃。手动操作的完成提示只发给仍在的发起窗。
+
+撤销任务时，前台立即更新状态并发出取消信号。若平台校验尚未返回，用户可立即请求下一次检查。更新线程完成旧任务的清理后执行新请求，期间重复请求不会再启动线程。只有应用退出才同步等待在途任务完成。
 
 Windows 目录增量与便携更新交接时，由与 `iris.exe` 同目录分发的独立原生 Rust 助手 `iris-updater.exe` 复制至更新缓存目录后脱离执行（避免调用隐藏 PowerShell，也支持原地替换 `iris-updater.exe` 自身）。目录增量更新在缓存命中和交接时核对删除清单；替换助手等待旧进程退出后，按启动时传入的长度和 SHA-256 核验并使用同一份内存快照，无删除项时跳过清单文件。
 

@@ -959,23 +959,35 @@ impl Keymap {
     /// omitting empty/reserved entries, deduplicated on the host OS, and capped at
     /// [`MAX_BINDINGS_PER_ACTION`].
     pub fn effective_keys(&self, target_id: &str) -> Vec<String> {
-        self.effective_keys_for_os(target_id, cfg!(target_os = "macos"))
+        self.effective_keys_in_scope(target_id, SCOPE_ALL)
     }
 
-    fn effective_keys_for_os(&self, target_id: &str, is_macos: bool) -> Vec<String> {
+    /// Resolve both the primary and extra bindings for a live input surface.
+    /// Editors and GPUI registration need the union across surfaces instead.
+    pub fn effective_keys_in_scope(&self, target_id: &str, scope: u8) -> Vec<String> {
+        self.effective_keys_for_os(target_id, scope, cfg!(target_os = "macos"))
+    }
+
+    fn effective_keys_for_os(&self, target_id: &str, scope: u8, is_macos: bool) -> Vec<String> {
         let mut keys = Vec::new();
-        push_unique_host_key(
-            &mut keys,
-            self.primary_key_raw(target_id, is_macos),
-            is_macos,
-            str::to_owned,
-        );
-        if let Some(extras) = self.extra_bindings.get(target_id) {
-            for spec in extras {
-                push_unique_host_key(&mut keys, spec, is_macos, str::to_owned);
-            }
+        for spec in self.key_specs_in_scope(target_id, scope, is_macos) {
+            push_unique_host_key(&mut keys, spec, is_macos, str::to_owned);
         }
         keys
+    }
+
+    fn key_specs_in_scope(
+        &self,
+        id: &str,
+        scope: u8,
+        is_macos: bool,
+    ) -> impl Iterator<Item = &str> {
+        let active = scope == SCOPE_ALL || override_scope(id).is_none_or(|mask| mask & scope != 0);
+        let primary = active.then(|| self.primary_key_in_scope(id, scope, is_macos));
+        let extras = self.extra_bindings.get(id).filter(|_| active);
+        primary
+            .into_iter()
+            .chain(extras.into_iter().flatten().map(String::as_str))
     }
 
     /// Returns the primary display key for `action_id` (first active binding, or `""`).
@@ -987,17 +999,7 @@ impl Keymap {
     /// when the scheme's primary is only available on a different surface.
     pub fn effective_key_in_scope(&self, action_id: &str, scope: u8) -> String {
         let is_macos = cfg!(target_os = "macos");
-        if override_scope(action_id).is_some_and(|mask| mask & scope == 0) {
-            return String::new();
-        }
-        std::iter::once(self.primary_key_in_scope(action_id, scope, is_macos))
-            .chain(
-                self.extra_bindings
-                    .get(action_id)
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
-            )
+        self.key_specs_in_scope(action_id, scope, is_macos)
             .find(|spec| {
                 !spec.is_empty()
                     && canonicalize_for_host(spec, is_macos)
@@ -1177,7 +1179,7 @@ impl Keymap {
         is_macos: bool,
     ) -> Option<bool> {
         let needle = canonicalize_for_host(&clean, is_macos)?;
-        let existing = before.effective_keys_for_os(target, is_macos);
+        let existing = before.effective_keys_for_os(target, SCOPE_ALL, is_macos);
         if existing
             .iter()
             .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle))
@@ -1603,12 +1605,9 @@ impl Keymap {
                 continue;
             }
             if self
-                .effective_keys_for_os(entry.id, is_macos)
+                .effective_keys_for_os(entry.id, target_mask, is_macos)
                 .iter()
-                .any(|key| {
-                    canonicalize_for_host(key, is_macos).as_ref() == Some(&needle)
-                        && self.binding_scope_for_os(entry, key, is_macos) & target_mask != 0
-                })
+                .any(|key| canonicalize_for_host(key, is_macos).as_ref() == Some(&needle))
             {
                 return Some(ConflictTarget::Action(entry.id));
             }
@@ -2074,6 +2073,18 @@ mod tests {
             Some(ConflictTarget::Action("photo_advance"))
         );
         assert_eq!(km.find_conflict(video, "space", "frame_forward"), None);
+        assert_eq!(
+            km.effective_keys_in_scope("toggle_pause", super::SCOPE_VIDEO),
+            ["alt-7"]
+        );
+        assert_eq!(
+            km.effective_keys_in_scope("toggle_pause", super::SCOPE_AUDIO),
+            ["space", "alt-7"]
+        );
+        assert!(
+            km.effective_keys_in_scope("toggle_pause", super::SCOPE_IMAGE)
+                .is_empty()
+        );
         assert_eq!(km.effective_keys("toggle_pause"), ["space", "alt-7"]);
         assert_eq!(
             km.effective_key_in_scope("toggle_pause", super::SCOPE_VIDEO),

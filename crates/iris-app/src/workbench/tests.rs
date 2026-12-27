@@ -1458,6 +1458,95 @@ fn sibling_reverting_compact_does_not_make_its_size_a_personal_preference() {
 }
 
 #[test]
+fn peer_edit_keeps_local_preset_modification_until_reapplied() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("local-modified");
+    let mut a =
+        StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json")).workbench;
+    let mut b = a.clone_for_secondary_window().workbench;
+    let compact = a.presets().get("compact").cloned().unwrap();
+    a.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    a.set_always_on_top(false).unwrap();
+    assert!(a.is_preset_modified());
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    assert!(!b.is_preset_modified());
+    b.set_seek_step(7.0);
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    assert!(!a.settings().always_on_top_mode.should_pin(false));
+    assert!(a.is_preset_modified());
+    assert!(
+        !a.clone_for_secondary_window()
+            .workbench
+            .is_preset_modified()
+    );
+    a.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
+    assert!(a.settings().always_on_top_mode.should_pin(false));
+    assert_eq!(a.settings().seek_step, 7.0);
+    assert!(!a.is_preset_modified());
+}
+
+#[test]
+fn peer_preset_switch_cannot_reclaim_a_previous_window_size() {
+    use iris_core::preset::PresetLayout;
+
+    let original = (1280., 720.);
+    let compact_size = (640., 360.);
+    let resized = (960., 540.);
+    let layout = |size| PresetLayout {
+        window_size: Some(size),
+        ..PresetLayout::default()
+    };
+    for via_default in [true, false] {
+        let setup = || {
+            let dir = TempWorkbenchDir::new("peer-study");
+            let path = dir.join("settings.conf");
+            Settings {
+                window_width: Some(original.0),
+                window_height: Some(original.1),
+                ..Settings::default()
+            }
+            .save_to(&path)
+            .unwrap();
+            let mut a =
+                StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+            let mut b = a.clone_for_secondary_window().workbench;
+            let compact = a.presets().get("compact").cloned().unwrap();
+            let study = b.presets().get("study").cloned().unwrap();
+            a.switch_to_resolved_preset("compact", Some(&compact), layout(original));
+            b.apply_sync_snapshot(&a.export_sync_snapshot());
+            if via_default {
+                b.switch_to_resolved_preset("default", None, PresetLayout::default());
+                a.apply_sync_snapshot(&b.export_sync_snapshot());
+            }
+            b.switch_to_resolved_preset("study", Some(&study), PresetLayout::default());
+            a.apply_sync_snapshot(&b.export_sync_snapshot());
+            assert!(!a.preset_owns_window_size());
+            assert!(!a.is_preset_modified());
+            (dir, a)
+        };
+        // A closing window must exclude the old temporary size but accept a real resize.
+        for (actual, expected) in [(compact_size, original), (resized, resized)] {
+            let (dir, mut a) = setup();
+            a.persist_shutdown_baseline(Some(WindowStateSnapshot {
+                normal_size: Some(actual),
+                ..WindowStateSnapshot::default()
+            }));
+            let disk = Settings::load_from(&dir.join("settings.conf"));
+            assert_eq!(disk.window_width.zip(disk.window_height), Some(expected));
+        }
+        let (_dir, mut a) = setup();
+        let next = a.switch_to_resolved_preset("default", None, layout(resized));
+        assert_eq!(next.changes.window_resize, None);
+        assert_eq!(
+            a.settings().window_width.zip(a.settings().window_height),
+            Some(resized)
+        );
+    }
+}
+
+#[test]
 fn local_resize_after_a_peer_revert_survives_the_next_preset_switch() {
     use iris_core::preset::PresetLayout;
 

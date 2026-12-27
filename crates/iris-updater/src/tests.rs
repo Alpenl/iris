@@ -2309,6 +2309,77 @@ fn direct_download_rejects_noncanonical_release_versions_before_staging() {
 }
 
 #[test]
+fn cancelled_worker_accepts_one_successor_before_staging_returns() {
+    use iris_base::rt::{ThreadRole, live_threads};
+    use std::sync::mpsc;
+
+    let _serial = APP_UPDATER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    wait_for_app_updater_idle();
+    let (handle, mut events) = UpdaterHandle::new(UpdaterConfig {
+        // A manual check gets a deterministic terminal result without network access.
+        current_version: "invalid".into(),
+        latest_json_url: String::new(),
+        github_api_latest_url: String::new(),
+        updates_root: None,
+        install_target: InstallTargetKind::Unsupported {
+            reason: crate::FallbackReason::UnsupportedPlatform,
+        },
+        platform_target: None,
+        allow_loopback_http: false,
+        manifest_keys: Vec::new(),
+    });
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let first = handle
+        .start_job(
+            UpdaterState::Checking { manual: false },
+            super::UpdaterErrorKind::SpawnCheckThread,
+            None,
+            false,
+            move |_, cancel, _| {
+                entered.send(()).unwrap();
+                // Simulate platform verification that cannot observe cancellation yet.
+                let released = blocked.recv_timeout(timeout).is_ok();
+                done.send((released, cancel.is_cancelled())).unwrap();
+                UpdaterState::Idle
+            },
+        )
+        .unwrap();
+    started.recv_timeout(timeout).unwrap();
+    assert!(
+        matches!(events.try_recv(), Ok(UpdaterEvent::StateChanged { job_id, .. }) if job_id == first)
+    );
+
+    handle.cancel();
+    assert!(!handle.is_busy());
+    let second = handle.start_check(true).unwrap();
+    assert!(handle.is_busy());
+    assert_eq!(handle.start_check(true), None);
+    handle.cancel();
+    let third = handle.start_check(true).unwrap();
+    assert!(first < second && second < third);
+    assert_eq!(live_threads(ThreadRole::AppUpdater), 1);
+    assert!(finished.try_recv().is_err());
+    assert!(events.try_recv().is_err());
+
+    release.send(()).unwrap();
+    assert_eq!(finished.recv_timeout(timeout).unwrap(), (true, true));
+    wait_for_app_updater_idle();
+    assert!(matches!(events.try_recv(), Ok(UpdaterEvent::StateChanged {
+        job_id, state: UpdaterState::Checking { manual: true },
+    }) if job_id == third));
+    assert!(matches!(events.try_recv(), Ok(UpdaterEvent::StateChanged {
+        job_id, state: UpdaterState::Error { kind: super::UpdaterErrorKind::InvalidCurrentVersion, manual: true, .. },
+    }) if job_id == third));
+    assert!(events.try_recv().is_err());
+    assert!(!handle.is_busy());
+}
+
+#[test]
 fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
     let _serial = APP_UPDATER_TEST_LOCK
         .lock()

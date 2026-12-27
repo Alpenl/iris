@@ -44,8 +44,7 @@ impl TransientFields {
     }
 }
 
-/// Overrides still in effect here. Window-local overrides can outlive a
-/// sibling's switch back to the default preset.
+/// Revert and modification tracking for the current preset only.
 #[derive(Clone, Debug, PartialEq)]
 struct ActivePresetRevert {
     initial_mask: u64,
@@ -73,6 +72,9 @@ pub struct PresetRuntime {
     baseline: Settings,
     plugin_capture_baseline: Vec<String>,
     active: Option<ActivePresetRevert>,
+    /// A peer retired the preset without resizing this window. Exclude that
+    /// temporary size from shutdown persistence until the user resizes.
+    retired_window_size: Option<(f32, f32)>,
     settings_path: Option<PathBuf>,
     write_guard: WriteGuard,
     save_pending: bool,
@@ -269,6 +271,7 @@ impl PresetRuntime {
             plugin_capture_baseline: baseline.disabled_plugins.clone(),
             baseline,
             active: None,
+            retired_window_size: None,
             settings_path,
             write_guard: WriteGuard::new(write_block),
             save_pending: false,
@@ -278,12 +281,6 @@ impl PresetRuntime {
 
     pub fn baseline(&self) -> &Settings {
         &self.baseline
-    }
-
-    fn shared_preset(&self) -> Option<&ActivePresetRevert> {
-        self.active
-            .as_ref()
-            .filter(|_| self.baseline.active_preset != "default")
     }
 
     /// A secondary window starts with the effective preset but has no previous
@@ -299,8 +296,15 @@ impl PresetRuntime {
             active.previous_directory_open = settings.directory_open;
             active.previous_pin = settings.always_on_top_mode;
             active.transient = TransientFields::default();
+            // Starting unpinned is local initialization, not an edit of the donor.
+            for bit in WINDOW_LOCAL_BITS {
+                if !field_matches(bit, settings, &active.applied) {
+                    active.active_mask &= !bit;
+                }
+            }
+            active.initial_mask = (active.initial_mask & !WINDOW_LOCAL_MASK)
+                | (active.active_mask & WINDOW_LOCAL_MASK);
         }
-        runtime.sync_external_runtime(self, settings);
         runtime
     }
 
@@ -318,14 +322,36 @@ impl PresetRuntime {
             }
         }
         let prev_local_speed = self.baseline.speed.or(source.baseline.speed).unwrap_or(1.0);
+        let same_preset = self.baseline.active_preset == source.baseline.active_preset;
         self.baseline = source.baseline.clone();
         self.plugin_capture_baseline = source.plugin_capture_baseline.clone();
 
-        // A peer can end the shared preset without resizing this window. Only
-        // this window's existing revert state can own its local fields.
-        let shared = source.shared_preset();
-        let Some(mut local) = self.active.take() else {
-            self.active = shared.map(|src| ActivePresetRevert {
+        // A remote switch applies no local layout. Retire the old revert state
+        // even on a direct switch between two non-default presets.
+        if (!same_preset || source.active.is_none())
+            && let Some(previous) = self.active.take()
+            && previous.active_mask & mask::WIN_SIZE != 0
+        {
+            self.retired_window_size = previous
+                .applied
+                .window_width
+                .zip(previous.applied.window_height);
+        }
+        let Some(src) = &source.active else {
+            return;
+        };
+        if let Some(local) = &mut self.active {
+            // Keep the original local claims separately from the ones the user
+            // has released. A peer's unrelated edit must not clear "Modified".
+            local.initial_mask =
+                (local.initial_mask & WINDOW_LOCAL_MASK) | (src.initial_mask & !WINDOW_LOCAL_MASK);
+            local.active_mask =
+                (local.active_mask & WINDOW_LOCAL_MASK) | (src.active_mask & !WINDOW_LOCAL_MASK);
+            copy_masked_fields(!WINDOW_LOCAL_MASK, &mut local.applied, &src.applied);
+            local.initial_plugins.clone_from(&src.initial_plugins);
+            local.plugin_overrides.clone_from(&src.plugin_overrides);
+        } else {
+            self.active = Some(ActivePresetRevert {
                 initial_mask: src.initial_mask & !WINDOW_LOCAL_MASK,
                 active_mask: src.active_mask & !WINDOW_LOCAL_MASK,
                 applied: src.applied.clone(),
@@ -342,34 +368,7 @@ impl PresetRuntime {
                 initial_plugins: src.initial_plugins.clone(),
                 plugin_overrides: src.plugin_overrides.clone(),
             });
-            return;
-        };
-        local.active_mask &= WINDOW_LOCAL_MASK;
-        for bit in WINDOW_LOCAL_BITS {
-            if !field_matches(bit, local_active_settings, &local.applied) {
-                local.active_mask &= !bit;
-            }
         }
-        local.initial_mask = local.active_mask;
-        if let Some(src) = shared {
-            local.initial_mask |= src.initial_mask & !WINDOW_LOCAL_MASK;
-            local.active_mask |= src.active_mask & !WINDOW_LOCAL_MASK;
-            copy_masked_fields(!WINDOW_LOCAL_MASK, &mut local.applied, &src.applied);
-            local.initial_plugins.clone_from(&src.initial_plugins);
-            local.plugin_overrides.clone_from(&src.plugin_overrides);
-        } else if local.active_mask != 0 {
-            local.previous_layout = PresetLayout {
-                window_size: local.previous_layout.window_size,
-                speed: prev_local_speed,
-                ..PresetLayout::default()
-            };
-            local.transient = TransientFields::default();
-            local.initial_plugins.clear();
-            local.plugin_overrides.clear();
-        } else {
-            return;
-        }
-        self.active = Some(local);
     }
 
     /// Applies shutdown-only fields (optional window geometry/mode) directly onto
@@ -452,23 +451,19 @@ impl PresetRuntime {
 
     /// Returns `true` while the active preset still owns `window_width`/`window_height`.
     pub fn owns_window_size(&self) -> bool {
-        self.shared_preset()
+        self.active
+            .as_ref()
             .is_some_and(|active| active.active_mask & mask::WIN_SIZE != 0)
     }
 
     /// A peer reverting the preset releases automatic sizing, but the unchanged
     /// temporary dimensions still must not replace the user's remembered size.
     pub fn can_remember_window_size(&self, (width, height): (f32, f32)) -> bool {
-        let Some(active) = self
-            .active
-            .as_ref()
-            .filter(|a| a.active_mask & mask::WIN_SIZE != 0)
-        else {
-            return true;
-        };
-        self.shared_preset().is_none()
-            && !(opt_f32_matches(active.applied.window_width, Some(width), 1.0)
-                && opt_f32_matches(active.applied.window_height, Some(height), 1.0))
+        !self.owns_window_size()
+            && !self.retired_window_size.is_some_and(|(w, h)| {
+                opt_f32_matches(Some(w), Some(width), 1.0)
+                    && opt_f32_matches(Some(h), Some(height), 1.0)
+            })
     }
 
     /// Replaces the personal baseline once all selected backup sections were saved.
@@ -488,6 +483,7 @@ impl PresetRuntime {
         self.baseline = imported.clone();
         self.plugin_capture_baseline = imported.disabled_plugins.clone();
         self.active = None;
+        self.retired_window_size = None;
     }
 
     /// Resets `active_preset` to `"default"` on both `active_settings` and `baseline` and persists.
@@ -495,6 +491,7 @@ impl PresetRuntime {
         active_settings.active_preset = "default".into();
         self.baseline.active_preset = "default".into();
         self.active = None;
+        self.retired_window_size = None;
         self.persist_baseline();
     }
 
@@ -648,11 +645,10 @@ impl PresetRuntime {
         // Actual bounds arrive at preset switch and shutdown. A resize after a
         // peer's revert releases the local size before choosing the next layout.
         if let Some((width, height)) = current_layout.window_size
+            && self.retired_window_size.is_some()
             && self.can_remember_window_size((width, height))
-            && let Some(local) = &mut self.active
-            && local.active_mask & mask::WIN_SIZE != 0
         {
-            local.active_mask &= !mask::WIN_SIZE;
+            self.retired_window_size = None;
             active_settings.window_width = Some(width);
             active_settings.window_height = Some(height);
         }
@@ -902,7 +898,7 @@ impl PresetRuntime {
     /// Returns `true` when a non-default preset is active and at least one field owned by it
     /// has since been manually edited by the user.
     pub fn is_modified(&self, active_settings: &Settings) -> bool {
-        self.shared_preset().is_some_and(|active| {
+        self.active.as_ref().is_some_and(|active| {
             active.active_mask != active.initial_mask
                 || ALL_BITS.iter().any(|&bit| {
                     active.initial_mask & bit != 0
