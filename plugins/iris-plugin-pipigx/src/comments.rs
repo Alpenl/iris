@@ -95,10 +95,7 @@ pub fn parse_comments_page(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let more = data.get("more").and_then(Value::as_i64).unwrap_or(0);
-    let next_page = next_cursor.or_else(|| {
-        (more > 0).then(|| format!("continue:{}", cursor.unwrap_or("first")))
-    });
+    let next_page = next_cursor;
 
     Ok(SourcePage {
         siblings: Vec::new(),
