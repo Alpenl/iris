@@ -27,6 +27,7 @@ pub struct ParsedPost {
 
 pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>), String> {
     let parsed = Url::parse(shared_url).map_err(|_| "分享链接格式无效".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") { return Err("分享链接协议无效".to_owned()); }
     let host = parsed.host_str().ok_or_else(|| "分享链接缺少域名".to_owned())?;
     if !(host == "ippzone.com"
         || host.ends_with(".ippzone.com")
