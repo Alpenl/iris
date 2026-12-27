@@ -317,6 +317,20 @@ mod tests {
         first.save("中文\n# Heading").unwrap();
         assert!(second.save("overwritten").is_err());
         assert_eq!(open().unwrap().saved.as_deref(), Some("中文\n# Heading"));
+        let draft = TextInputState::document("修改后的草稿".into(), false, 128);
+        std::fs::write(&path, "外部修改").unwrap();
+        assert_eq!(
+            first.save(draft.text()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部修改");
+        assert_eq!(first.saved.as_deref(), Some("中文\n# Heading"));
+        assert_eq!(draft.text(), "修改后的草稿");
+        // Once the conflict is resolved the same editor can retry, without
+        // rebuilding the draft or changing its saved baseline on failure.
+        std::fs::write(&path, "中文\n# Heading").unwrap();
+        first.save(draft.text()).unwrap();
+        assert_eq!(open().unwrap().saved.as_deref(), Some("修改后的草稿"));
         std::fs::write(&path, [0xff]).unwrap();
         assert!(open().is_err());
         assert!(first.save("overwritten").is_err());

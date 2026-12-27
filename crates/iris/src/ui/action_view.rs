@@ -935,6 +935,10 @@ impl WindowShell {
                 }
                 return;
             }
+            Some(ActiveOverlayLayer::DocumentConfirmation) => {
+                self.cancel_document_close(window, cx);
+                return;
+            }
             Some(ActiveOverlayLayer::WorkbenchEntryMenu) => {
                 self.close_entry_menu(window, cx);
                 return;

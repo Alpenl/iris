@@ -96,8 +96,7 @@ pub(in crate::ui) struct PanelWorkspace {
     native_bounds: [native::NativeBounds; 2],
     menu: Option<PanelKey>,
     page: page::Page,
-    confirm: Option<Id>,
-    closing: Option<Id>,
+    confirm: Option<Rc<documents::CloseRequest>>,
 }
 pub(in crate::ui) struct Drag {
     id: PanelKey,
@@ -760,6 +759,9 @@ fn detached_content(
             .bg(ThemeTokens::of(cx).panel)
             .font_family(ui_font)
             .text_color(ThemeTokens::of(cx).text)
+            .capture_key_down(model_listener(model, |shell, event, window, cx| {
+                shell.capture_document_prompt_key(event, window, cx);
+            }))
             .when(matches!(id, Native(_)), |d| {
                 d.track_focus(&focus)
                     .child(div().absolute().size(px(0.)).track_focus(&overlay))

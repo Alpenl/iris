@@ -324,6 +324,7 @@ impl WindowShell {
             has_host_consent: self.has_host_consent(),
             has_trusted_workbench_modal: !self.trusted_modals.is_empty(),
             has_workbench_entry_menu: self.workbench_ui.entry_menu.is_some(),
+            has_document_confirmation: self.has_document_confirmation(),
             has_floating_plugin_modal: self.has_floating_plugin_modal(),
             has_builtin_dialog: self.overlays.dialog.is_some() && !self.overlays.dialog_in_settings,
             palette_open: self.overlays.palette_open,
@@ -476,6 +477,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.capture_document_prompt_key(event, window, cx) {
+            self.pending_key_action = None;
+            return;
+        }
         if let Some(binding) = self.pending_key_action.take() {
             if !event.is_held {
                 window.dispatch_action(binding.action().boxed_clone(), cx);
@@ -3011,7 +3016,7 @@ impl Render for IrisWindow {
                 ))
             })
             // Layer 3: modal shells mounted in strict `ActiveOverlayLayer` order
-            // (`Palette < BuiltinDialog < FloatingPluginModal < Trusted`).
+            // (`Palette < BuiltinDialog < FloatingPluginModal < DocumentConfirmation < Trusted`).
             .when(palette_open, |d| {
                 d.child(palette::render_command_palette(&self.model, window, cx))
             })

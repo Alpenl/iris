@@ -172,6 +172,7 @@ impl WindowShell {
 
     pub(super) fn has_active_modal(&self) -> bool {
         self.has_trusted_modal()
+            || self.has_document_confirmation()
             || self.overlays.palette_open
             || (self.overlays.dialog.is_some() && !self.overlays.dialog_in_settings)
             || self.has_floating_plugin_modal()
