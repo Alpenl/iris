@@ -190,6 +190,15 @@ impl PluginController {
             return out;
         }
         let report = self.window.submit_modal(&pid, &modal.id, values, action);
+        // A synchronous enqueue failure belongs to this call. Later failures
+        // must identify the submission, not just the plugin.
+        if report
+            .notices
+            .iter()
+            .any(|notice| matches!(notice, iris_plugin_host::Notice::Error { .. }))
+        {
+            self.modal.fail_submission_for(&pid, None);
+        }
         out.merge(self.apply_poll_report(&mut ctx, report, now));
         out
     }

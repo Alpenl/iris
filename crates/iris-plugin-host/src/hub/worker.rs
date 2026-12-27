@@ -732,9 +732,21 @@ impl Worker {
         window: Id,
         plugin: &str,
         request: Option<Arc<RequestTicket>>,
+        submission: Option<std::sync::Weak<()>>,
         error: ErrorCode,
         suppress_stale_or_cancelled: bool,
     ) {
+        if let Some(submission) = submission {
+            self.push_window_notice(
+                window,
+                Notice::ModalError {
+                    plugin: plugin.to_owned(),
+                    submission,
+                    code: error,
+                },
+            );
+            return;
+        }
         let req_id = if let Some(req) = request {
             let Some(win) = self.active_window(window) else {
                 req.cancel.cancel();
@@ -789,7 +801,14 @@ impl Worker {
         };
 
         for send in pending_sends {
-            self.fail_pending_request(send.window, id, send.request, error, false);
+            self.fail_pending_request(
+                send.window,
+                id,
+                send.request,
+                send.origin.modal_submission(),
+                error,
+                false,
+            );
         }
 
         if let Some(record) = record_opt {
@@ -919,7 +938,14 @@ impl Worker {
             (inst_id, pending)
         };
         for send in pending_sends {
-            self.fail_pending_request(send.window, id, send.request, error, false);
+            self.fail_pending_request(
+                send.window,
+                id,
+                send.request,
+                send.origin.modal_submission(),
+                error,
+                false,
+            );
         }
         if let Some(inst_id) = &inst_id {
             self.shared.subtitle_transfers.revoke_installation(inst_id);
@@ -983,6 +1009,7 @@ impl Worker {
                 remaining.push_back(send);
                 continue;
             }
+            let submission = send.origin.modal_submission();
             let result = self.send_attached(
                 id,
                 super::dispatch::AttachedSend {
@@ -996,7 +1023,7 @@ impl Worker {
                 },
             );
             if let Err(error) = result {
-                self.fail_pending_request(send.window, id, send.request, error, true);
+                self.fail_pending_request(send.window, id, send.request, submission, error, true);
             }
         }
         if let Some(plugin) = self.plugins.get_mut(id) {
@@ -2027,6 +2054,37 @@ mod state_machine_tests {
     }
 
     #[test]
+    fn rejected_modal_send_preserves_its_submission_in_the_error_notice() {
+        let mut rig = HubRig::new("rejected-modal-send");
+        let generation = Generation::default();
+        let inbox = rig.open_window(Id(1), generation);
+        let submission = Arc::new(());
+        rig.worker.command(Command::Send {
+            queue_revision: 0,
+            window: Id(1),
+            plugin: "vendor.absent".into(),
+            event: Box::new(HostEvent::ModalSubmit {
+                id: "connect".into(),
+                values: Default::default(),
+                action: None,
+            }),
+            generation,
+            request: None,
+            origin: crate::hub::EventOrigin::Modal {
+                binding: std::sync::Weak::new(),
+                submission: Arc::downgrade(&submission),
+                user_initiated: true,
+            },
+            wake_if_dormant: true,
+            attachment: None,
+        });
+        assert!(matches!(inbox.lock().notices.pop_front(),
+            Some(Notice::ModalError { submission: owner, code: ErrorCode::StaleHandle, .. })
+                if owner.ptr_eq(&Arc::downgrade(&submission))));
+        assert!(inbox.lock().notices.is_empty());
+    }
+
+    #[test]
     fn rejected_source_send_releases_its_ticket_before_plugin_cleanup() {
         let mut rig = HubRig::new("rejected-source-send");
         let generation = Generation::default();
@@ -2095,8 +2153,14 @@ mod state_machine_tests {
         });
         assert!(matches!(inbox.lock().notices.pop_front(),
             Some(Notice::Error { request: Some(id), code: ErrorCode::Cancelled, .. }) if id == request_id));
-        rig.worker
-            .fail_pending_request(Id(1), plugin, Some(ticket), ErrorCode::Backpressure, true);
+        rig.worker.fail_pending_request(
+            Id(1),
+            plugin,
+            Some(ticket),
+            None,
+            ErrorCode::Backpressure,
+            true,
+        );
         assert!(inbox.lock().notices.is_empty());
         assert_eq!(
             rig.resources.ledger.used(Some(owner), Resource::Handle),
@@ -2197,6 +2261,7 @@ mod state_machine_tests {
             Id(1),
             "vendor.source",
             Some(cancelled),
+            None,
             ErrorCode::Backpressure,
             true,
         );

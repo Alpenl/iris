@@ -282,6 +282,11 @@ pub enum Notice {
         request: Id,
         error: SourceError,
     },
+    ModalError {
+        plugin: String,
+        submission: std::sync::Weak<()>,
+        code: ErrorCode,
+    },
     Error {
         plugin: Option<String>,
         request: Option<Id>,
@@ -377,6 +382,7 @@ impl Notice {
             | Self::GithubEscalated { .. }
             | Self::GithubPolicyUpdated(_)
             | Self::SourceError { .. }
+            | Self::ModalError { .. }
             | Self::Error { .. } => true,
             Self::Commands(_)
             | Self::Page { .. }
@@ -949,4 +955,13 @@ pub(crate) enum EventOrigin {
         digest: [u8; 32],
         cancel: iris_base::net::http_client::HttpCancel,
     },
+}
+
+impl EventOrigin {
+    fn modal_submission(&self) -> Option<std::sync::Weak<()>> {
+        match self {
+            Self::Modal { submission, .. } => Some(submission.clone()),
+            _ => None,
+        }
+    }
 }

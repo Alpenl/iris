@@ -284,15 +284,16 @@ impl PluginController {
         } else if dirty.theme {
             self.refresh_theme_summary();
         }
-        if dirty.modal
-            || (active_modal_replied
-                && self
-                    .window
-                    .active_modal()
-                    .is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id)))
-        {
-            self.modal.on_presentation(self.window.active_modal());
-            out.domain.modal_changed = true;
+        if dirty.modal || active_modal_replied {
+            let active = self.window.active_modal();
+            let pending =
+                active.is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id));
+            // A timer or independent action can refresh the draft while its
+            // submission is still running. Only its own reply may unlock it.
+            out.domain.modal_changed = dirty.modal || (active_modal_replied && pending);
+            if out.domain.modal_changed && (!pending || active_modal_replied) {
+                self.modal.on_presentation(active);
+            }
         }
         for action in actions {
             if action.is_live(self.window.generation()) {
@@ -680,6 +681,20 @@ impl PluginController {
                 request,
                 error,
             } => self.handle_source_error_notice(ctx.active_source, &plugin, request, error),
+            Notice::ModalError {
+                plugin,
+                submission,
+                code,
+            } => {
+                if submission.strong_count() == 0 {
+                    return PluginBatchOutcome::default();
+                }
+                let changed = self.modal.fail_submission_for(&plugin, None);
+                let mut out =
+                    self.handle_error_notice(ctx.active_source, Some(plugin), None, code, None);
+                out.domain.modal_changed = changed;
+                out
+            }
             Notice::Error {
                 plugin,
                 request,
@@ -1423,11 +1438,7 @@ impl PluginController {
                 out.merge(err_out);
                 matched
             }
-            (Some(pid), None) => {
-                out.domain.modal_changed = self.modal.fail_submission_for(pid, None);
-                false
-            }
-            (None, None) => false,
+            (_, None) => false,
         };
         if should_fallback_error_toast(matched_source, code) {
             let fallback = self.locale.pick("插件", "Plugin");

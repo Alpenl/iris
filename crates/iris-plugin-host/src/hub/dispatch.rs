@@ -169,6 +169,7 @@ impl Worker {
                 wake_if_dormant,
                 attachment,
             } => {
+                let submission = origin.modal_submission();
                 let result = self.send(
                     &plugin,
                     WindowSend {
@@ -185,7 +186,7 @@ impl Worker {
                 if let Err((error, req_back)) = result {
                     // Stale/cancelled non-request events (e.g. a Tick or StateChanged
                     // racing with Advance) are expected and should not toast errors.
-                    self.fail_pending_request(window, &plugin, req_back, error, true);
+                    self.fail_pending_request(window, &plugin, req_back, submission, error, true);
                 }
             }
             Command::Activate {
@@ -280,6 +281,7 @@ impl Worker {
                         send.window,
                         &plugin,
                         send.request,
+                        send.origin.modal_submission(),
                         ErrorCode::Cancelled,
                         false,
                     );
@@ -1115,7 +1117,20 @@ impl Worker {
                             } else {
                                 request
                             };
-                        self.error(window, Some(plugin.into()), request, error, None);
+                        if request.is_none()
+                            && let Some(owner) = update.modal_submission()
+                        {
+                            self.fail_pending_request(
+                                window,
+                                plugin,
+                                None,
+                                Some(owner.clone()),
+                                error,
+                                false,
+                            );
+                        } else {
+                            self.error(window, Some(plugin.into()), request, error, None);
+                        }
                     }
                 }
             }

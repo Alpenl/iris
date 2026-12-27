@@ -63,8 +63,8 @@ pub struct PollReport {
     pub effects: Vec<ReadyEffect>,
     pub notices: Vec<Notice>,
     pub dirty: DirtySlots,
-    /// The active slot presented its form again. Identical content can complete
-    /// a submission without invalidating the view or changing modal ordering.
+    /// The active submission was acknowledged or its form was replaced.
+    /// Identical content can acknowledge a submission without changing the view.
     pub active_modal_replied: bool,
     pub status_changed: bool,
 }
@@ -864,6 +864,8 @@ impl WindowSession {
                 continue;
             }
             let id = &batch.binding.installed.plugin_id;
+            let submission = batch.update.modal_submission();
+            let foreground = submission.and_then(|_| self.modal_order_in_slots());
             let state = self
                 .slots
                 .entry(id.clone())
@@ -874,7 +876,6 @@ impl WindowSession {
             let is_selected_theme = self.selected_theme.as_deref() == Some(id.as_str());
             // Judge the entire reply before CloseModal releases its own form.
             // Other contributions in a late reply (status, sidebar, etc.) remain independent.
-            let submission = batch.update.modal_submission();
             let stale_form = submission.is_some_and(|owner| owner.strong_count() == 0);
             for index in batch.indices {
                 let command = &batch.update.commands[index];
@@ -911,17 +912,25 @@ impl WindowSession {
                 if state.receive_collection(current_generation, command, &mut report.dirty) {
                     continue;
                 }
-                if let HostCommand::OpenModal { .. } = command {
-                    // OpenModal also acknowledges submission. Identical replies from the
-                    // active slot count, without promoting a duplicate background modal.
-                    report.active_modal_replied |=
-                        submission.is_some() && prior_modal == Some(state.modal_order);
-                    self.modal_order = self.modal_order.saturating_add(1);
+                let mut order = self.modal_order;
+                if let HostCommand::OpenModal { modal } = command {
+                    if submission.is_some() && foreground != Some(state.modal_order) {
+                        // A different form opened while this one was submitting.
+                        // Update the covered form in place, without taking focus.
+                        order = state.modal_order;
+                    } else {
+                        // A close and reopen can both arrive in this poll.
+                        report.active_modal_replied |= submission.is_some()
+                            || (prior_modal == Some(state.modal_order)
+                                && state.modal().is_none_or(|previous| previous.id != modal.id));
+                        self.modal_order = self.modal_order.saturating_add(1);
+                        order = self.modal_order;
+                    }
                 }
                 if !state.apply(
                     &batch.update,
                     index,
-                    self.modal_order,
+                    order,
                     is_selected_theme,
                     &mut report.dirty,
                     |region_id, media_gen| {
