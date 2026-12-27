@@ -469,6 +469,7 @@ impl WindowShell {
     fn handle_root_capture_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
+        rendered_guard: Option<&Arc<iris_app::PresetSwitchPrompt>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -512,7 +513,15 @@ impl WindowShell {
                 }
                 Some(ActiveOverlayLayer::TrustedWorkbenchModal) => {
                     if let Some(kind) = self.trusted_modals.top_kind() {
-                        self.confirm_top_trusted_modal(kind, window, cx);
+                        // An expanded guard needs a fresh keypress after
+                        // the revised list has reached this window's frame.
+                        if kind != workbench_view::TrustedModalKind::PresetStreamGuard
+                            || (!event.is_held
+                                && rendered_guard
+                                    .is_some_and(|p| self.trusted_modals.shows_preset_guard(p)))
+                        {
+                            self.confirm_top_trusted_modal(kind, window, cx);
+                        }
                         cx.stop_propagation();
                     }
                 }
@@ -2677,6 +2686,13 @@ impl Render for IrisWindow {
             m.settings().single_window,
         );
 
+        let rendered_guard = match (m.top_overlay_layer(), m.trusted_modals.top()) {
+            (
+                Some(ActiveOverlayLayer::TrustedWorkbenchModal),
+                Some(workbench_view::TrustedModal::PresetStreamGuard(prompt)),
+            ) => Some(Arc::clone(prompt)),
+            _ => None,
+        };
         let root = div()
             .id("root")
             .relative()
@@ -2689,10 +2705,9 @@ impl Render for IrisWindow {
                     .size(px(0.))
                     .track_focus(&m.text_inputs.overlay_focus),
             )
-            .capture_key_down(model_listener(
-                &self.model,
-                WindowShell::handle_root_capture_key_down,
-            ))
+            .capture_key_down(model_listener(&self.model, move |this, ev, window, cx| {
+                this.handle_root_capture_key_down(ev, rendered_guard.as_ref(), window, cx)
+            }))
             .on_key_down(model_listener(
                 &self.model,
                 WindowShell::handle_root_key_down,

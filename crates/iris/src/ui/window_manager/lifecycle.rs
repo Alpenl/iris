@@ -549,12 +549,12 @@ impl WindowManager {
         cx.quit();
     }
 
-    /// Collects plugin IDs currently actively streaming in sibling windows (excluding
-    /// `exclude_window_id`) for the global preset stream conflict guard.
-    pub(in crate::ui) fn peer_active_stream_plugins(
+    /// Collect fresh per-window stream identities at both preview and commit.
+    /// Two windows served by the same plugin are separate playback sessions.
+    pub(in crate::ui) fn peer_preset_streams(
         exclude_window_id: u64,
         cx: &App,
-    ) -> BTreeSet<String> {
+    ) -> BTreeSet<iris_app::PresetStream> {
         let mut active = BTreeSet::new();
         let Some(mgr) = cx.try_global::<Self>() else {
             return active;
@@ -564,7 +564,7 @@ impl WindowManager {
                 && win.is_live()
                 && let Some(shell) = win.shell.upgrade()
             {
-                active.extend(shell.read(cx).app.active_playing_plugin_ids());
+                active.extend(shell.read(cx).app.active_preset_streams());
             }
         }
         active

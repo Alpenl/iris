@@ -6,11 +6,13 @@
 //! `Enter` confirmation ALL dispatch strictly against `trusted_modals.top()`.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
 };
 use iris_api::v2::SubtitleTransferMode;
+use iris_app::{PresetSwitchPrompt, PresetSwitchRequest};
 use iris_core::locale::UiLocale;
 use iris_core::ownership::{AutomationOwner, ControlledStateKey};
 
@@ -48,19 +50,30 @@ pub(in crate::ui) enum TrustedModal {
     },
     SubtitleTransfer(SubtitleTransferPromptState),
     WorkbenchConsent(Box<iris_app::WorkbenchConsentPrompt>),
-    PresetStreamGuard {
-        preset_id: String,
-        affected_plugins: Vec<String>,
-    },
+    PresetStreamGuard(Arc<PresetSwitchPrompt>),
 }
 
 impl TrustedModal {
+    #[cfg(test)]
+    pub(in crate::ui) fn sample_preset_guard(plugins: &[&str]) -> Self {
+        Self::PresetStreamGuard(Arc::new(PresetSwitchPrompt {
+            request: PresetSwitchRequest::Activate("p1".into()),
+            target_name: "P1".into(),
+            changed: false,
+            streams: plugins
+                .iter()
+                .enumerate()
+                .map(|(i, pid)| (i as u64, (*pid).to_owned()))
+                .collect(),
+        }))
+    }
+
     pub(in crate::ui) const fn kind(&self) -> TrustedModalKind {
         match self {
             Self::AutomationConflict { .. } => TrustedModalKind::AutomationConflict,
             Self::SubtitleTransfer(_) => TrustedModalKind::SubtitleTransfer,
             Self::WorkbenchConsent(_) => TrustedModalKind::WorkbenchConsent,
-            Self::PresetStreamGuard { .. } => TrustedModalKind::PresetStreamGuard,
+            Self::PresetStreamGuard(_) => TrustedModalKind::PresetStreamGuard,
         }
     }
 
@@ -78,9 +91,9 @@ impl TrustedModal {
     fn should_keep_for_plugin(&self, keep_plugin: &mut impl FnMut(&str) -> bool) -> bool {
         match self {
             Self::WorkbenchConsent(prompt) => keep_plugin(&prompt.plugin_id),
-            Self::PresetStreamGuard {
-                affected_plugins, ..
-            } => affected_plugins.iter().all(|pid| keep_plugin(pid)),
+            Self::PresetStreamGuard(prompt) => {
+                prompt.affected().iter().all(|(_, pid)| keep_plugin(pid))
+            }
             Self::SubtitleTransfer(prompt) => !prompt.involves_any(|pid| !keep_plugin(pid)),
             Self::AutomationConflict {
                 active_owner,
@@ -186,12 +199,16 @@ impl TrustedModalStack {
         })
     }
 
-    pub(in crate::ui) fn take_preset_stream_guard(&mut self) -> Option<(String, Vec<String>)> {
+    pub(in crate::ui) fn shows_preset_guard(&self, prompt: &Arc<PresetSwitchPrompt>) -> bool {
+        matches!(self.top(), Some(TrustedModal::PresetStreamGuard(shown)) if Arc::ptr_eq(shown, prompt))
+    }
+
+    pub(in crate::ui) fn take_preset_stream_guard(&mut self) -> Option<Arc<PresetSwitchPrompt>> {
+        if self.top_kind() != Some(TrustedModalKind::PresetStreamGuard) {
+            return None;
+        }
         self.take_matching(TrustedModalKind::PresetStreamGuard, |m| match m {
-            TrustedModal::PresetStreamGuard {
-                preset_id,
-                affected_plugins,
-            } => Some((preset_id, affected_plugins)),
+            TrustedModal::PresetStreamGuard(prompt) => Some(prompt),
             _ => None,
         })
     }
@@ -242,9 +259,19 @@ impl TrustedModalStack {
     }
 
     /// Drops any modal referencing a plugin for which `keep_plugin(pid)` returns `false`.
-    pub(in crate::ui) fn prune_for_plugin(&mut self, mut keep_plugin: impl FnMut(&str) -> bool) {
-        self.entries
-            .retain(|entry| entry.should_keep_for_plugin(&mut keep_plugin));
+    pub(in crate::ui) fn prune_for_plugin(
+        &mut self,
+        mut keep_plugin: impl FnMut(&str) -> bool,
+    ) -> Option<Arc<PresetSwitchPrompt>> {
+        let mut dismissed = None;
+        self.entries.retain(|entry| {
+            let keep = entry.should_keep_for_plugin(&mut keep_plugin);
+            if !keep && let TrustedModal::PresetStreamGuard(prompt) = entry {
+                dismissed = Some(Arc::clone(prompt));
+            }
+            keep
+        });
+        dismissed
     }
 
     /// Drops prompts whose plugin digest or installation changed.
@@ -270,7 +297,7 @@ impl TrustedModalStack {
                     .as_deref()
                     .is_some_and(|(id, digest)| has_plugin_identity(&owner.plugin_id, id, *digest))
             }),
-            TrustedModal::PresetStreamGuard { .. } => true,
+            TrustedModal::PresetStreamGuard(_) => true,
         });
     }
 }
@@ -329,11 +356,8 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
             TrustedModal::WorkbenchConsent(prompt) => {
                 render_workbench_consent_modal(model, prompt, &chrome, cx)
             }
-            TrustedModal::PresetStreamGuard {
-                preset_id,
-                affected_plugins,
-            } => {
-                render_preset_stream_guard_modal(model, m, preset_id, affected_plugins, &chrome, cx)
+            TrustedModal::PresetStreamGuard(prompt) => {
+                render_preset_stream_guard_modal(model, m, prompt, &chrome, cx)
             }
         };
         return vec![modal];
@@ -349,51 +373,65 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
 fn render_preset_stream_guard_modal(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    preset_id: &str,
-    affected_plugins: &[String],
+    prompt: &Arc<PresetSwitchPrompt>,
     chrome: &ModalChrome,
     cx: &App,
 ) -> AnyElement {
     use super::super::super::strings::presets as p_str;
     let loc = chrome.loc;
     let t = chrome.tokens;
-    let preset_name = m
-        .app
-        .find_preset(preset_id)
-        .map(|p| p_str::preset_display_name(loc, &p))
-        .unwrap_or_else(|| preset_id.to_owned());
-    let affected_names: Vec<String> = affected_plugins
-        .iter()
-        .map(|pid| {
-            let name = m.plugins().display_name(pid);
-            if name == *pid {
-                pid.clone()
-            } else {
-                format!("{name} ({pid})")
-            }
-        })
-        .collect();
+    let count = prompt.affected().len();
+    let description = match &prompt.request {
+        PresetSwitchRequest::Save { .. } => {
+            p_str::stream_guard_save(loc, &prompt.target_name, count)
+        }
+        PresetSwitchRequest::Duplicate { name, .. } => {
+            p_str::stream_guard_duplicate(loc, name, count)
+        }
+        PresetSwitchRequest::Delete(_) => {
+            p_str::stream_guard_delete(loc, &prompt.target_name, count)
+        }
+        PresetSwitchRequest::Activate(_) | PresetSwitchRequest::Reapply => {
+            p_str::stream_guard_desc(loc, &prompt.target_name, count)
+        }
+    };
     let mut body = vstack(10.)
         .w_full()
         .min_w(px(0.))
+        .children(prompt.changed.then(|| {
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.danger)
+                .child(loc.pick(
+                    "播放来源已变化，请核对更新后的列表。",
+                    "Playback sources changed. Review the updated list.",
+                ))
+        }))
         .child(
             div()
                 .text_size(t.text_md)
                 .text_color(t.text)
-                .child(p_str::stream_guard_desc(
-                    loc,
-                    &preset_name,
-                    affected_names.len(),
-                )),
+                .child(description),
         )
         .child(section_label(p_str::stream_guard_plugins_heading(loc), t));
     let mut list_card = surface_card(6., t).min_w(px(0.)).border_color(t.danger);
-    for item in affected_names {
+    for (window_id, pid) in prompt.affected() {
+        let label = if *window_id == m.plugins().window().window_id().0 {
+            loc.pick("当前窗口", "This window").to_owned()
+        } else {
+            format!("{} {window_id}", loc.pick("窗口", "Window"))
+        };
+        let name = m.plugins().display_name(pid);
+        let item = if name == *pid {
+            pid.clone()
+        } else {
+            format!("{name} ({pid})")
+        };
         list_card = list_card.child(
             div()
                 .text_size(t.text_sm)
                 .text_color(t.text)
-                .child(format!("• {item}")),
+                .child(format!("{label} · {item}")),
         );
     }
     body = body
@@ -407,10 +445,20 @@ fn render_preset_stream_guard_modal(
                     "Cancelling keeps all active streams untouched across every window.",
                 )),
         );
-    let cancel: ModalCallback<WindowShell> =
-        Rc::new(|this, window, cx| this.cancel_preset_stream_guard(window, cx));
-    let confirm: ModalCallback<WindowShell> =
-        Rc::new(|this, window, cx| this.confirm_preset_stream_guard(window, cx));
+    // An old rendered button can arrive after a different prompt has
+    // replaced it, even with the same preset ID and button label.
+    let bind = |handler: fn(&mut WindowShell, &mut Window, &mut gpui::Context<WindowShell>)| -> ModalCallback<WindowShell> {
+        let expected = Arc::clone(prompt);
+        Rc::new(move |this, window, cx| {
+            if this.top_overlay_layer() == Some(crate::ui::state::ActiveOverlayLayer::TrustedWorkbenchModal)
+                && this.trusted_modals.shows_preset_guard(&expected)
+            {
+                handler(this, window, cx);
+            }
+        })
+    };
+    let cancel = bind(WindowShell::cancel_preset_stream_guard);
+    let confirm = bind(WindowShell::confirm_preset_stream_guard);
     trusted_modal_shell(
         model,
         ModalShellSpec::dialog(
@@ -999,16 +1047,32 @@ mod tests {
     }
 
     #[test]
+    fn preset_guard_buttons_and_keyboard_only_settle_the_displayed_request_once() {
+        let mut stack = TrustedModalStack::default();
+        stack.push(TrustedModal::sample_preset_guard(&["a"]));
+        let Some(TrustedModal::PresetStreamGuard(old)) = stack.top().cloned() else {
+            panic!("missing initial guard");
+        };
+        assert!(stack.shows_preset_guard(&old));
+        stack.push(TrustedModal::sample_preset_guard(&["a", "b"]));
+        assert!(!stack.shows_preset_guard(&old));
+        stack.push(sample_conflict("a", "b"));
+        assert!(stack.take_preset_stream_guard().is_none());
+        stack.take_automation_conflict().unwrap();
+        let current = stack.take_preset_stream_guard().expect("replacement");
+        assert_eq!(current.affected().len(), 2);
+        assert!(!stack.shows_preset_guard(&current));
+        assert!(stack.take_preset_stream_guard().is_none());
+    }
+
+    #[test]
     fn stack_maintains_strict_priority_lockstep_for_render_escape_and_enter() {
         let mut stack = TrustedModalStack::default();
         assert_eq!(stack.top_kind(), None);
 
         // Push in scrambled order; `top_kind()` must strictly reflect
         // AutomationConflict > SubtitleTransfer > WorkbenchConsent > PresetStreamGuard.
-        stack.push(TrustedModal::PresetStreamGuard {
-            preset_id: "p1".into(),
-            affected_plugins: vec!["plugin.p".into()],
-        });
+        stack.push(TrustedModal::sample_preset_guard(&["plugin.p"]));
         assert_eq!(stack.top_kind(), Some(TrustedModalKind::PresetStreamGuard));
 
         stack.push(TrustedModal::SubtitleTransfer(
@@ -1044,10 +1108,7 @@ mod tests {
     #[test]
     fn scoped_clears_only_drop_matching_modal_categories() {
         let mut stack = TrustedModalStack::default();
-        stack.push(TrustedModal::PresetStreamGuard {
-            preset_id: "p1".into(),
-            affected_plugins: vec!["plugin.p".into()],
-        });
+        stack.push(TrustedModal::sample_preset_guard(&["plugin.p"]));
         stack.push(TrustedModal::WorkbenchConsent(Box::new(sample_consent(
             "plugin.wb",
         ))));
@@ -1077,10 +1138,7 @@ mod tests {
         stack.push(TrustedModal::WorkbenchConsent(Box::new(sample_consent(
             "plugin.a",
         ))));
-        stack.push(TrustedModal::PresetStreamGuard {
-            preset_id: "preset.1".into(),
-            affected_plugins: vec!["plugin.b".into(), "plugin.c".into()],
-        });
+        stack.push(TrustedModal::sample_preset_guard(&["plugin.b", "plugin.c"]));
         stack.push(TrustedModal::SubtitleTransfer(
             SubtitleTransferPromptState::test_for_plugin("plugin.d"),
         ));

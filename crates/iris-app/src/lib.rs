@@ -39,8 +39,9 @@ pub use catalog::{
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
     AppModel, EffectiveShellConfig, GuardedPresetSwitchOutcome, HostAnnotationCompletion,
-    MediaOpenCommit, PhotoHistoryAction, PortableImportOutcome, PresetDeleteOutcome,
-    PresetSaveOutcome, PresetSwitchOutcome, ResetAppearanceOutcome, ThemeSelectError,
+    MediaOpenCommit, PhotoHistoryAction, PortableImportOutcome, PresetDeleteOutcome, PresetStream,
+    PresetSwitchOutcome, PresetSwitchPrompt, PresetSwitchRequest, ResetAppearanceOutcome,
+    ThemeSelectError,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{
@@ -98,7 +99,7 @@ pub use workbench::{
     BOTTOM_DRAWER_HEIGHT_RATIO, BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE,
     COMPACT_SIDEBAR_WINDOW_H, FIT_ASPECT_DEADBAND, FitWindowRect, InitialWindowMode,
     InitialWindowState, MIN_DOCKED_SIDEBAR_WINDOW_W, MIN_SIDE_DRAWER_WINDOW_W, MIN_WINDOW_SIZE,
-    NARROW_SIDEBAR_LAYOUT_W, PORTRAIT_ASPECT_RATIO, PersistMode, PresetDeleteStep, PresetSaveStep,
+    NARROW_SIDEBAR_LAYOUT_W, PORTRAIT_ASPECT_RATIO, PersistMode, PresetDeleteStep,
     PresetSwitchStep, ResizeEdge, SIDE_DRAWER_MAX_W, ShortcutRecordMode, ShortcutRecordOutcome,
     SidebarLayoutMode, SidebarWidthParams, StartupWorkbench, WindowFitAnchor, WindowStateSnapshot,
     WorkRect, WorkbenchController, WorkbenchDomainChanges, WorkbenchSyncSnapshot,

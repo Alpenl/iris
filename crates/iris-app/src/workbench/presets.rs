@@ -17,13 +17,6 @@ pub struct PresetSwitchStep {
     pub changes: WorkbenchDomainChanges,
 }
 
-/// Pure workbench state delta produced when saving current state as a new custom preset.
-#[derive(Clone, Debug)]
-pub struct PresetSaveStep {
-    pub saved_id: String,
-    pub saved_name: String,
-}
-
 /// Pure workbench state delta produced when deleting a custom preset.
 #[derive(Clone, Debug)]
 pub struct PresetDeleteStep {
@@ -93,40 +86,23 @@ impl WorkbenchController {
         })
     }
 
-    pub(crate) fn capture_and_save_custom_preset(
-        &mut self,
-        name: String,
+    pub(crate) fn capture_custom_preset(
+        &self,
+        name: &str,
         description: String,
         scope: PresetCaptureScope,
-        default_name: &str,
         layout_snap: &PresetLayout,
-    ) -> Result<PresetSaveStep, String> {
-        let clean_name = name.trim();
-        let final_name = if clean_name.is_empty() {
-            default_name.to_owned()
-        } else {
-            clean_name.to_owned()
-        };
-        let preset = PresetManager::capture_from_current(
+    ) -> WorkspacePreset {
+        PresetManager::capture_from_current(
             "",
-            &final_name,
+            name.trim(),
             description,
             scope,
             &self.settings,
             &self.preset_rt,
             layout_snap,
             None,
-        );
-        let saved_id = self.presets.save_custom(preset)?;
-        let saved_name = self
-            .presets
-            .get(&saved_id)
-            .map(|p| p.name.clone())
-            .unwrap_or(final_name);
-        Ok(PresetSaveStep {
-            saved_id,
-            saved_name,
-        })
+        )
     }
 
     pub(crate) fn update_custom_preset(
@@ -160,30 +136,6 @@ impl WorkbenchController {
         description: &str,
     ) -> Result<bool, String> {
         self.presets.rename_custom(id, name, description)
-    }
-
-    pub(crate) fn duplicate_preset_as_custom(
-        &mut self,
-        source: &WorkspacePreset,
-        new_name: &str,
-        locale: iris_core::locale::UiLocale,
-    ) -> Result<PresetSaveStep, String> {
-        let clean_name = new_name.trim();
-        let final_name = if clean_name.is_empty() {
-            format!("{} (Copy)", source.localized_name(locale))
-        } else {
-            clean_name.to_owned()
-        };
-        let saved_id = self.presets.duplicate_as_custom(source, &final_name)?;
-        let saved_name = self
-            .presets
-            .get(&saved_id)
-            .map(|p| p.name.clone())
-            .unwrap_or(final_name);
-        Ok(PresetSaveStep {
-            saved_id,
-            saved_name,
-        })
     }
 
     pub(crate) fn delete_custom_preset(

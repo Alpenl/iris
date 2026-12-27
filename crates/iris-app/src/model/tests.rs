@@ -80,6 +80,7 @@ struct MockAppSession {
     loaded: bool,
     kind: Option<Kind>,
     local_path: Option<PathBuf>,
+    plugin_uri: Option<MediaUri>,
     title: Option<String>,
     private_identity: bool,
     has_scoped: bool,
@@ -93,6 +94,17 @@ struct MockAppSession {
 }
 
 impl MockAppSession {
+    fn play_plugin_item(&mut self, plugin: &str, source: &str, entry: &str) {
+        self.loaded = true;
+        self.state.ended = false;
+        self.local_path = None;
+        self.plugin_uri = Some(MediaUri::Plugin {
+            plugin_id: plugin.into(),
+            source_id: source.into(),
+            entry_id: entry.into(),
+        });
+    }
+
     fn new(local_path: PathBuf, trace: Rc<RefCell<Vec<&'static str>>>) -> Self {
         Self {
             analysis: Default::default(),
@@ -108,6 +120,7 @@ impl MockAppSession {
             loaded: true,
             kind: Some(Kind::Video),
             local_path: Some(local_path),
+            plugin_uri: None,
             title: Some("Sample Clip".into()),
             private_identity: false,
             has_scoped: false,
@@ -154,7 +167,9 @@ impl SessionPort for MockAppSession {
     }
 
     fn current_media_uri(&self) -> Option<MediaUri> {
-        self.local_path.clone().map(MediaUri::Local)
+        self.plugin_uri
+            .clone()
+            .or_else(|| self.local_path.clone().map(MediaUri::Local))
     }
 
     fn current_title(&self) -> Option<&str> {
@@ -2680,6 +2695,31 @@ fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_p
     assert_eq!(np_update, Some(None));
 }
 
+fn save_test_preset(
+    app: &mut AppModel<MockAppSession>,
+    name: &str,
+    description: &str,
+    scope: iris_core::preset::PresetCaptureScope,
+    window_size: Option<(f32, f32)>,
+) -> String {
+    let result = app
+        .try_switch_preset_guarded(
+            &crate::PresetSwitchRequest::Save {
+                name: name.into(),
+                description: description.into(),
+                scope,
+            },
+            window_size,
+            &BTreeSet::new(),
+            Instant::now(),
+        )
+        .unwrap();
+    let crate::GuardedPresetSwitchOutcome::Switched(saved) = result else {
+        panic!("an unguarded save should activate its preset");
+    };
+    saved.active_preset_id
+}
+
 #[test]
 fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_baseline_revert() {
     use iris_core::preset::{PresetCaptureScope, plugin_preset_id};
@@ -2794,24 +2834,21 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
 
     // Save custom preset, tweak, update, rename, duplicate, and delete cleanly.
     let _ = app.workbench_mut().set_dock_style(DockStyle::Floating);
-    let saved = app
-        .save_current_as_preset(
-            "我的双行影院".into(),
-            "日常双行布局".into(),
-            PresetCaptureScope::default(),
-            "自定义预设",
-            Some((1280., 800.)),
-            now,
-        )
-        .expect("save custom preset");
-    assert_eq!(app.settings().active_preset, saved.saved_id);
+    let saved_id = save_test_preset(
+        &mut app,
+        "我的双行影院",
+        "日常双行布局",
+        PresetCaptureScope::default(),
+        Some((1280., 800.)),
+    );
+    assert_eq!(app.settings().active_preset, saved_id);
     assert!(!app.workbench().is_preset_modified());
 
     let _ = app.workbench_mut().set_seek_step(15.0);
     assert!(app.workbench().is_preset_modified());
     assert!(
         app.update_preset_from_current(
-            &saved.saved_id,
+            &saved_id,
             PresetCaptureScope::default(),
             Some((1280., 800.)),
         )
@@ -2822,21 +2859,28 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
 
     assert!(
         app.workbench_mut()
-            .rename_custom_preset(&saved.saved_id, "双行观影", "已更新说明")
+            .rename_custom_preset(&saved_id, "双行观影", "已更新说明")
             .unwrap()
     );
-    assert_eq!(app.find_preset(&saved.saved_id).unwrap().name, "双行观影");
+    assert_eq!(app.find_preset(&saved_id).unwrap().name, "双行观影");
 
     // `ResetAppearance` resets active preset back to `"default"`.
     let _ = app.reset_appearance(now);
     assert_eq!(app.settings().active_preset, "default");
 
-    let del = app
-        .delete_custom_preset(&saved.saved_id, Some((1280., 800.)), now)
+    let crate::GuardedPresetSwitchOutcome::Deleted(del) = app
+        .try_switch_preset_guarded(
+            &crate::PresetSwitchRequest::Delete(saved_id.clone()),
+            Some((1280., 800.)),
+            &BTreeSet::new(),
+            now,
+        )
         .unwrap()
-        .expect("delete custom");
-    assert_eq!(del.deleted_id, saved.saved_id);
-    assert!(app.find_preset(&saved.saved_id).is_none());
+    else {
+        panic!("delete custom");
+    };
+    assert_eq!(del.deleted_id, saved_id);
+    assert!(app.find_preset(&saved_id).is_none());
 }
 
 #[test]
@@ -2939,9 +2983,19 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     assert_eq!(sneaky.layout.as_ref().unwrap().always_on_top, None);
     assert!(sneaky.playback.is_none());
     // Programmatic `ActivatePreset` from a zero-permission plugin is rejected.
+    let (installation, digest) = app.plugins().plugin_identity("vendor.zero-perm").unwrap();
+    let installation = installation.to_owned();
+    let unauthorized = (installation.as_str(), digest);
     assert!(
-        app.apply_plugin_preset_request("vendor.zero-perm", true, Some((1280., 800.)), now,)
-            .is_none()
+        app.apply_plugin_preset_request(
+            "vendor.zero-perm",
+            unauthorized,
+            true,
+            &BTreeSet::new(),
+            Some((1280., 800.)),
+            now,
+        )
+        .is_none()
     );
     assert_eq!(app.settings().active_preset, "default");
 
@@ -2978,9 +3032,85 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
         let _ = app.poll_plugins(Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let _ = app
-        .switch_preset(&themed_id, Some((1280., 800.)), now)
-        .expect("switch to themed plugin preset");
+    // Even a plugin authorized to activate its own theme cannot borrow a
+    // user's pending decision to turn off a peer's temporarily enabled source.
+    assert!(
+        app.plugins()
+            .is_plugin_preset_authorized_for_programmatic_activation(
+                "vendor.nord-test",
+                &app.find_preset(&themed_id).unwrap()
+            )
+    );
+    let (installation, digest) = app.plugins().plugin_identity("vendor.nord-test").unwrap();
+    let installation = installation.to_owned();
+    let authorized = (installation.as_str(), digest);
+    let mut other_digest = digest;
+    other_digest[0] ^= 1;
+    for stale in [
+        ("removed-installation", digest),
+        (installation.as_str(), other_digest),
+    ] {
+        assert!(
+            app.apply_plugin_preset_request(
+                "vendor.nord-test",
+                stale,
+                true,
+                &BTreeSet::new(),
+                None,
+                now
+            )
+            .is_none()
+        );
+        assert_eq!(app.settings().active_preset, "default");
+    }
+    app.workbench
+        .set_plugin_enabled_preference("iris.webdav", false);
+    let temporary = wave3::save_stream_preset(&mut app, true);
+    app.switch_preset(&temporary, None, now).unwrap();
+    {
+        let mut peer = wave3::preset_peer(&dir, &app);
+        peer.playback
+            .session_mut()
+            .play_plugin_item("iris.webdav", "nas", "first");
+        let streams = peer.active_preset_streams();
+        let request = crate::PresetSwitchRequest::Activate(themed_id.clone());
+        let crate::GuardedPresetSwitchOutcome::NeedsConfirmation(prompt) = app
+            .try_switch_preset_guarded(&request, None, &streams, now)
+            .unwrap()
+        else {
+            panic!("expected consent for peer playback")
+        };
+        assert!(
+            app.apply_plugin_preset_request(
+                "vendor.nord-test",
+                authorized,
+                true,
+                &streams,
+                None,
+                now
+            )
+            .is_none()
+        );
+        assert!(
+            app.apply_plugin_preset_request(
+                "vendor.zero-perm",
+                unauthorized,
+                true,
+                &streams,
+                None,
+                now
+            )
+            .is_none()
+        );
+        assert_eq!(app.settings().active_preset, temporary);
+        assert!(matches!(
+            app.confirm_preset_switch(&prompt, Some((1280., 800.)), &streams, now),
+            Ok(crate::GuardedPresetSwitchOutcome::Switched(_))
+        ));
+    }
+    app.workbench
+        .set_plugin_enabled_preference("iris.webdav", true);
+    assert!(app.workbench.presets.delete_custom(&temporary).unwrap());
     assert_eq!(app.settings().theme_id, "plugin:vendor.nord-test");
     assert_eq!(app.settings().directory_side, Side::Right);
 
@@ -3062,17 +3192,14 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     assert_eq!(app.settings().theme_id, "nord");
 
     // Presets-only import deleting the currently active custom preset cleanly switches to default.
-    let saved = app
-        .save_current_as_preset(
-            "Temp Custom".into(),
-            String::new(),
-            PresetCaptureScope::default(),
-            "Custom",
-            Some((1280., 800.)),
-            now,
-        )
-        .expect("save temp custom");
-    assert_eq!(app.settings().active_preset, saved.saved_id);
+    let saved_id = save_test_preset(
+        &mut app,
+        "Temp Custom",
+        "",
+        PresetCaptureScope::default(),
+        Some((1280., 800.)),
+    );
+    assert_eq!(app.settings().active_preset, saved_id);
     let presets_only = BackupSelection {
         settings: false,
         keymap: false,
@@ -5567,19 +5694,8 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
         window_size: false,
         plugins: false,
     };
-    let saved = app
-        .save_current_as_preset(
-            "Boost Safe".into(),
-            String::new(),
-            scope,
-            "Boost Safe",
-            None,
-            now,
-        )
-        .expect("save preset while boosting");
-    let captured = app
-        .find_preset(&saved.saved_id)
-        .expect("saved preset present");
+    let saved_id = save_test_preset(&mut app, "Boost Safe", "", scope, None);
+    let captured = app.find_preset(&saved_id).expect("saved preset present");
     assert_eq!(captured.playback.as_ref().and_then(|p| p.speed), Some(1.25));
     // Saving switched onto the new preset (speed 1.25x), superseding the temporary boost.
     assert!(!app.playback().is_temporary_speed_boost_active());

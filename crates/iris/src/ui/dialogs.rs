@@ -212,7 +212,7 @@ impl WindowShell {
         }
     }
 
-    fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(BuiltinDialog::PortableConfigImport {
             mode: PortableImportPromptMode::Startup,
             candidate,
@@ -511,30 +511,15 @@ impl WindowShell {
                     self.notify_ui(cx);
                     return;
                 }
-                let win_size = self.current_window_size_for_preset(Some(w));
-                let default_name = p_str::default_new_preset_name(loc);
-                match self.app.save_current_as_preset(
-                    name,
-                    desc,
-                    scope,
-                    default_name,
-                    win_size,
-                    Instant::now(),
-                ) {
-                    Ok(saved) => {
-                        self.close_builtin_dialog(w, cx);
-                        self.apply_preset_switch_outcome(
-                            saved.switched,
-                            Some(w),
-                            cx,
-                            Some(p_str::saved_toast(loc, &saved.saved_name)),
-                        );
-                    }
-                    Err(_) => {
-                        self.overlays.dialog_error = Some(self.preset_save_error_message().into());
-                        self.notify_ui(cx);
-                    }
-                }
+                self.request_preset_change(
+                    iris_app::PresetSwitchRequest::Save {
+                        name,
+                        description: desc,
+                        scope,
+                    },
+                    Some(w),
+                    cx,
+                );
             }
             BuiltinDialog::PortableConfigImport { candidate, mode } => {
                 let was_privacy = self.settings().privacy_mode;

@@ -923,6 +923,7 @@ impl<S: SessionPort> AppModel<S> {
     /// active `UiTheme` plugins, dismisses plugin modals, clears active plugin theme selection,
     /// restores Graphite appearance + `"default"` preset, and pushes restored settings to playback.
     pub fn reset_appearance(&mut self, now: Instant) -> ResetAppearanceOutcome {
+        self.pending_preset_switch = None;
         self.exit_and_stash_custom_workbench(WorkbenchExitReason::ResetAppearance);
         let mut plugin_outcome = PluginBatchOutcome::default();
         if let Some(pid) =

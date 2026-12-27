@@ -121,6 +121,8 @@ pub enum PluginSideEffect {
     PluginUninstalled(String),
     ActivatePluginPreset {
         plugin_id: String,
+        installation: String,
+        digest: [u8; 32],
         active: bool,
     },
     SetAlwaysOnTop {

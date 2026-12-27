@@ -712,12 +712,22 @@ impl WindowShell {
                     );
                 });
             }
-            PluginSideEffect::ActivatePluginPreset { plugin_id, active } => {
+            PluginSideEffect::ActivatePluginPreset {
+                plugin_id,
+                installation,
+                digest,
+                active,
+            } => {
                 let win_size = self.current_window_size_for_preset(window.as_deref());
-                if let Some(switch_out) = self
-                    .app
-                    .apply_plugin_preset_request(&plugin_id, active, win_size, now)
-                {
+                let peers = WindowManager::peer_preset_streams(self.window_id, cx);
+                if let Some(switch_out) = self.app.apply_plugin_preset_request(
+                    &plugin_id,
+                    (&installation, digest),
+                    active,
+                    &peers,
+                    win_size,
+                    now,
+                ) {
                     let loc = self.ui_locale();
                     let name = self
                         .app
@@ -1424,7 +1434,9 @@ impl WindowShell {
             .plugins_mut()
             .catalog_visits
             .clear_for_plugin(plugin_id);
-        self.trusted_modals.prune_for_plugin(|pid| pid != plugin_id);
+        if let Some(prompt) = self.trusted_modals.prune_for_plugin(|pid| pid != plugin_id) {
+            self.app.cancel_preset_switch(&prompt);
+        }
     }
 
     fn reconcile_plugin_workbench_pending(&mut self, enabled_ids: Option<&[String]>) {
@@ -1450,8 +1462,12 @@ impl WindowShell {
                 )
             })
             .collect();
-        self.trusted_modals
-            .prune_for_plugin(|pid| live_plugins.iter().any(|(id, _)| id == pid));
+        if let Some(prompt) = self
+            .trusted_modals
+            .prune_for_plugin(|pid| live_plugins.iter().any(|(id, _)| id == pid))
+        {
+            self.app.cancel_preset_switch(&prompt);
+        }
         let plugins = self.app.plugins();
         self.trusted_modals.retain_matching_identities(
             |pid, digest| {
@@ -1926,10 +1942,7 @@ mod tests {
         stack.push(TrustedModal::WorkbenchConsent(Box::new(make_consent(
             "plugin.a",
         ))));
-        stack.push(TrustedModal::PresetStreamGuard {
-            preset_id: "preset.1".to_owned(),
-            affected_plugins: vec!["plugin.b".to_owned(), "plugin.c".to_owned()],
-        });
+        stack.push(TrustedModal::sample_preset_guard(&["plugin.b", "plugin.c"]));
         stack.push(TrustedModal::SubtitleTransfer(
             super::super::workbench_view::SubtitleTransferPromptState::test_for_plugin("plugin.d"),
         ));
