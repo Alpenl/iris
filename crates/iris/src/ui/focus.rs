@@ -29,7 +29,7 @@ impl WindowShell {
             .playback_mut()
             .cancel_temporary_speed_boost(iris_app::SpeedBoostCancelReason::SuppressUntilRelease);
         let settings = self.is_settings_window(window);
-        let for_trusted = !settings && self.has_trusted_modal();
+        let for_prompt = !settings && self.prompt_covers_forms();
         let ti = &mut self.text_inputs;
         let form_focused = ti.form_focused_here(window);
         self.overlays.focus_for(settings).capture(
@@ -37,7 +37,7 @@ impl WindowShell {
             ti.search_focus.is_focused(window),
             ti.palette_focus.is_focused(window),
             form_focused,
-            for_trusted,
+            for_prompt,
         );
         if ti.form_belongs_here(window) {
             ti.reset_text_interaction();
@@ -90,10 +90,10 @@ impl WindowShell {
         if blocking {
             self.cancel_edge_hover_dwell();
         }
-        let trusted = !settings && self.has_trusted_modal();
+        let prompt = !settings && self.prompt_covers_forms();
         if self.overlays.focus_for(settings).needs_capture(
             blocking,
-            trusted,
+            prompt,
             self.text_inputs.overlay_focus.is_focused(window),
         ) {
             self.begin_overlay_focus(window, cx);
@@ -110,8 +110,8 @@ impl WindowShell {
                 ti.form_fields.contains_key(key) && self.is_form_key_visible(key)
             });
         let recorder_focused = ti.recorder_focus.is_focused(window);
-        let recording = !trusted && self.overlays.is_recording(recorder_focused);
-        let palette_visible = self.overlays.palette_open && !trusted;
+        let recording = !prompt && self.overlays.is_recording(recorder_focused);
+        let palette_visible = self.overlays.palette_open && !prompt;
         let palette_invalid = ti.palette_focus.is_focused(window) && !palette_visible;
         let invalid = (ti.search_focus.is_focused(window) && !self.search_visible())
             || palette_invalid
@@ -131,7 +131,7 @@ impl WindowShell {
         };
         let target = self.overlays.focus_for(settings).release(
             blocking,
-            trusted,
+            prompt,
             covering_settings,
             owns_handle,
             focused_field,
