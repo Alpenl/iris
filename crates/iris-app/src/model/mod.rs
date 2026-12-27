@@ -47,8 +47,8 @@ pub use debug::{
 };
 pub use photo_edits::{HostAnnotationCompletion, PhotoHistoryAction};
 pub use presets_ops::{
-    GuardedPresetSwitchOutcome, PresetDeleteOutcome, PresetStream, PresetSwitchOutcome,
-    PresetSwitchPrompt, PresetSwitchRequest,
+    GuardedPresetSwitchOutcome, PresetDeleteOutcome, PresetPeerStops, PresetStream,
+    PresetSwitchOutcome, PresetSwitchPrompt, PresetSwitchRequest,
 };
 pub use workbench_ops::{
     EffectiveShellConfig, PortableImportOutcome, ResetAppearanceOutcome, ThemeSelectError,

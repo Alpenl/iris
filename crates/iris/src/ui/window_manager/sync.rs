@@ -32,6 +32,7 @@ fn periodic_check_when_empty(shutting_down: bool, pending_opens: usize) -> Perio
 #[derive(Clone, Debug)]
 pub(in crate::ui) enum PluginLifecycleBroadcast {
     Disabled(String),
+    PresetDisabled(std::sync::Arc<iris_app::PresetPeerStops>),
     Uninstalled(String),
     Reloaded(Vec<String>),
     ResetAppearance(Vec<String>),

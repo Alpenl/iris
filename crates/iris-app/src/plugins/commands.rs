@@ -1375,8 +1375,17 @@ impl PluginController {
             .opening
             .as_ref()
             .is_some_and(|opening| opening.request.uses_source(pid, sid));
-        // A retained playlist can belong to a different provider than the current cut-in.
-        let owner_matches = sid.is_none() && self.window.has_active_stream_for(pid);
+        // A disabled URL resolver may already have lost its host admission
+        // and metadata while the player still holds its scoped transport.
+        // A retained playlist alone never owns a different, local cut-in.
+        let owner_matches = sid.is_none()
+            && (self.window.has_active_stream_for(pid)
+                || (ctx.player.has_scoped_stream()
+                    && self
+                        .stream
+                        .stream_plugin
+                        .as_deref()
+                        .is_some_and(|owner| pid.is_none_or(|id| id == owner))));
         if uri_matches || meta_matches || opening_matches || owner_matches {
             out.merge(self.stop_active_playback_ref(ctx, now));
         }

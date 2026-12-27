@@ -1012,6 +1012,16 @@ impl WindowShell {
         }
         self.apply_plugin_outcome(outcome.plugin_outcome, window.as_deref_mut(), cx);
         self.apply_workbench_changes(outcome.workbench, window.as_deref_mut(), cx);
+        if let Some(stops) = outcome.peer_stops {
+            let source = self.window_id;
+            cx.defer(move |cx| {
+                WindowManager::broadcast_plugin_lifecycle(
+                    source,
+                    PluginLifecycleBroadcast::PresetDisabled(stops),
+                    cx,
+                );
+            });
+        }
         if !self.sidebar_is_visible() {
             self.catalog_ui.sidebar_kb_active = false;
         } else if self.catalog_ui.sidebar_kb_active {

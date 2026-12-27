@@ -69,8 +69,21 @@ pub struct PresetStream {
     plugin_id: String,
     installation: Option<PresetInstallation>,
     media: Id,
+    load: u64,
     session: Option<Id>,
     item: Option<(String, String)>,
+}
+
+/// Emitted only after the approved switch actually disables the provider.
+/// The receipt stays opaque outside the preset domain, including in logs.
+pub struct PresetPeerStops(Vec<PresetStream>);
+
+impl std::fmt::Debug for PresetPeerStops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresetPeerStops")
+            .field("count", &self.0.len())
+            .finish()
+    }
 }
 
 pub(super) struct PendingPresetSwitch {
@@ -96,6 +109,7 @@ pub struct PresetSwitchOutcome {
     pub active_preset_id: String,
     pub active_preset_name: String,
     pub cleared_sidebar_plugins: Vec<String>,
+    pub peer_stops: Option<Arc<PresetPeerStops>>,
     pub command_errors: Vec<anyhow::Error>,
     pub plugin_outcome: PluginBatchOutcome,
     pub workbench: WorkbenchDomainChanges,
@@ -341,6 +355,7 @@ impl<S: SessionPort> AppModel<S> {
             active_preset_id: self.workbench.settings.active_preset.clone(),
             active_preset_name: target_name,
             cleared_sidebar_plugins,
+            peer_stops: None,
             command_errors,
             plugin_outcome,
             workbench: step.changes,
@@ -398,29 +413,73 @@ impl<S: SessionPort> AppModel<S> {
             .into_iter()
             .map(|plugin_id| {
                 let session = window.active_stream_id(Some(&plugin_id));
-                // A live admission is stable across the opening -> loaded
-                // transition. A plugin URI without an admission still needs
-                // its source and item to distinguish replacements.
+                // Retain the media identity even with an admission. The host
+                // can revoke the admission before a paused peer processes
+                // the disable, while mpv still holds this exact item.
                 let item = match &item {
                     Some(MediaUri::Plugin {
                         plugin_id: owner,
                         source_id,
                         entry_id,
-                    }) if session.is_none() && owner == &plugin_id => {
-                        Some((source_id.clone(), entry_id.clone()))
-                    }
+                    }) if owner == &plugin_id => Some((source_id.clone(), entry_id.clone())),
                     _ => None,
                 };
                 PresetStream {
                     window: window.window_id().0,
                     installation: self.preset_installation(&plugin_id),
                     media: window.generation().media,
+                    load: self.playback.load_generation(),
                     session,
                     plugin_id,
                     item,
                 }
             })
             .collect()
+    }
+
+    /// Finish a sibling's confirmed disable without sending another enablement
+    /// command or writing preferences. A delayed event cannot stop a replacement
+    /// item, a new load of the same item, or a reinstalled provider.
+    pub fn apply_peer_preset_stops(
+        &mut self,
+        stops: &PresetPeerStops,
+        now: Instant,
+    ) -> Option<(String, PluginBatchOutcome)> {
+        let window = self.plugins.window();
+        let expected = stops.0.iter().find(|s| s.window == window.window_id().0)?;
+        let pid = &expected.plugin_id;
+        if !self.settings().disabled_plugins.contains(pid)
+            || expected.media != window.generation().media
+            || expected.load != self.playback.load_generation()
+        {
+            return None;
+        }
+        // Revocation removes the live binding and session. The installed
+        // package and the player's media identity still belong to this load.
+        let installed = self
+            .plugins
+            .list()
+            .iter()
+            .find(|p| p.id == *pid)?
+            .installed
+            .as_ref()?;
+        let owner = expected.installation.as_ref()?;
+        if installed.installation_id != owner.id || installed.digest != owner.digest {
+            return None;
+        }
+        let current = self
+            .active_preset_streams()
+            .into_iter()
+            .find(|s| s.plugin_id == *pid)?;
+        if current.item != expected.item
+            || (current.session.is_some() && current.session != expected.session)
+        {
+            return None;
+        }
+        let mut out = self
+            .with_plugin_ctx(|ctrl, mut ctx| ctrl.cleanup_playback(&mut ctx, Some(pid), None, now));
+        self.reconcile_plugin_outcome(&mut out);
+        Some((pid.clone(), out))
     }
 
     /// Use the same transition as the commit. Reverting an outgoing preset
@@ -574,13 +633,33 @@ impl<S: SessionPort> AppModel<S> {
             return Ok(Outcome::NeedsConfirmation(prompt));
         }
 
-        let switched = match request {
+        let local = self.plugins.window().window_id().0;
+        let mut peer_stops: Vec<_> = affected
+            .into_iter()
+            .filter(|s| {
+                s.window != local
+                    && s.installation.is_some()
+                    && s.installation == self.preset_installation(&s.plugin_id)
+            })
+            .collect();
+        let attach_stops = |switched: &mut PresetSwitchOutcome| {
+            peer_stops.retain(|s| switched.cleared_sidebar_plugins.contains(&s.plugin_id));
+            if !peer_stops.is_empty() {
+                switched.peer_stops = Some(Arc::new(PresetPeerStops(peer_stops)));
+            }
+        };
+        let mut switched = match request {
             Request::Activate(_) | Request::Reapply => {
                 self.switch_to_resolved_preset_inner(&target.id, Some(&target), window_size, now)
             }
             Request::Delete(id) => {
                 return Ok(match self.delete_custom_preset(id, window_size, now)? {
-                    Some(deleted) => Outcome::Deleted(Box::new(deleted)),
+                    Some(mut deleted) => {
+                        if let Some(switched) = &mut deleted.fallback_switch {
+                            attach_stops(switched);
+                        }
+                        Outcome::Deleted(Box::new(deleted))
+                    }
                     None => Outcome::Unavailable,
                 });
             }
@@ -595,6 +674,7 @@ impl<S: SessionPort> AppModel<S> {
                     .ok_or_else(|| "saved preset could not be activated".to_owned())?
             }
         };
+        attach_stops(&mut switched);
         Ok(Outcome::Switched(Box::new(switched)))
     }
 
@@ -767,6 +847,7 @@ impl<S: SessionPort> AppModel<S> {
                     active_preset_id: active_id,
                     active_preset_name: active_name,
                     cleared_sidebar_plugins: Vec::new(),
+                    peer_stops: None,
                     command_errors: Vec::new(),
                     plugin_outcome: browse_out,
                     workbench: WorkbenchDomainChanges::changed(),

@@ -1106,6 +1106,111 @@ fn preset_guard_rechecks_both_windows_and_same_plugin_source_changes() {
 }
 
 #[test]
+fn preset_guard_stops_only_confirmed_peer_loads_after_shared_disable() {
+    let dir = TempAppDir::new("preset-peer-stop");
+    let (mut app, _, _, media) = build_test_app_model(&dir, Rc::default());
+    let pid = "vendor.b";
+    install_automation_guest(
+        &mut app,
+        &dir,
+        pid,
+        "0.0.1",
+        make_dormant_wasm_zip(pid, "ping", &["notifications"]),
+    );
+    let target = save_stream_preset(&mut app, false);
+    let mut paused = preset_peer(&dir, &app);
+    let mut replaced = preset_peer(&dir, &app);
+    let mut local = preset_peer(&dir, &app);
+    for peer in [&mut paused, &mut replaced] {
+        wait_until_app("peer sees installation", || {
+            let _ = peer.poll_plugins(Instant::now());
+            peer.plugins().plugin_identity(pid).is_some()
+        });
+    }
+    paused.workbench.settings.window_width = Some(901.);
+    assert!(local.push_queue_item(QueueItem::new(MediaUri::Local(media), "Local", Kind::Video)));
+    let local_uri = local.playback.session().current_media_uri();
+    let now = Instant::now();
+    app.playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "one");
+    let initial = expect_prompt(app.try_switch_preset_guarded(
+        &Request::Activate(target),
+        None,
+        &BTreeSet::new(),
+        now,
+    ));
+    paused
+        .playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "two");
+    paused.playback.session_mut().state.paused = true;
+    replaced
+        .playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "three");
+    let mut peers = paused.active_preset_streams();
+    peers.extend(replaced.active_preset_streams());
+    let revised = expect_prompt(app.confirm_preset_switch(&initial, None, &peers, now));
+    assert_eq!(revised.affected().len(), 3);
+    assert!(app.playback.session().is_loaded() && paused.playback.session().is_loaded());
+    let Guard::Switched(switched) = app
+        .confirm_preset_switch(&revised, None, &peers, now)
+        .unwrap()
+    else {
+        panic!("confirmed streams should be disabled");
+    };
+    assert!(!app.playback.session().is_loaded());
+    let stops = switched.peer_stops.expect("targeted peer cleanup");
+    let committed = preset_files(&dir);
+    // A disable requires the committed preference, even with a valid receipt.
+    assert!(paused.apply_peer_preset_stops(&stops, now).is_none());
+    let snapshot = app.export_workbench_sync_snapshot();
+    for peer in [&mut paused, &mut replaced, &mut local] {
+        peer.apply_workbench_sync_snapshot(&snapshot);
+        wait_until_app("shared provider disabled", || {
+            let _ = peer.poll_plugins(Instant::now());
+            peer.plugins()
+                .list()
+                .iter()
+                .any(|p| p.id == pid && !p.enabled)
+        });
+    }
+    assert_eq!(paused.settings().window_width, Some(901.));
+    assert!(paused.playback.session().state.paused);
+    let (stopped, out) = paused.apply_peer_preset_stops(&stops, now).unwrap();
+    assert_eq!(stopped, pid);
+    assert!(out.effects.contains(&PluginSideEffect::PlaybackStopped));
+    for effect in &out.effects {
+        paused.apply_plugin_media_side_effect(effect, now);
+    }
+    assert!(!paused.playback.session().is_loaded());
+    assert!(paused.active_playing_plugin_ids().is_empty());
+    assert!(paused.apply_peer_preset_stops(&stops, now).is_none());
+
+    // A delayed delivery may encounter a different item or a new load of the same URI.
+    replaced
+        .playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "four");
+    assert!(replaced.apply_peer_preset_stops(&stops, now).is_none());
+    replaced
+        .playback
+        .session_mut()
+        .play_plugin_item(pid, "songs", "three");
+    replaced.playback.commit_media_open_generation();
+    assert!(replaced.apply_peer_preset_stops(&stops, now).is_none());
+    assert!(replaced.playback.session().is_loaded());
+
+    assert!(local.apply_peer_preset_stops(&stops, now).is_none());
+    assert_eq!(local.playback.session().current_media_uri(), local_uri);
+    assert!(local.playback.session().is_loaded());
+    assert_eq!(local.catalog().queue().len(), 1);
+    assert_eq!(preset_files(&dir), committed);
+    app.shutdown_plugins();
+}
+
+#[test]
 fn preset_guard_rejects_replaced_and_removed_targets_even_when_the_stream_ends() {
     use iris_core::backup::BackupSelection;
     let dir = TempAppDir::new("preset-replacement");

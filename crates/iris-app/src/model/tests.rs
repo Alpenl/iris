@@ -448,6 +448,7 @@ impl SessionPort for MockAppSession {
         self.loaded = false;
         self.kind = None;
         self.local_path = None;
+        self.plugin_uri = None;
         self.title = None;
         self.has_scoped = false;
         Ok(())
@@ -457,6 +458,7 @@ impl SessionPort for MockAppSession {
         if self.has_scoped {
             self.has_scoped = false;
             self.local_path = None;
+            self.plugin_uri = None;
             self.loaded = false;
         }
     }
