@@ -171,6 +171,9 @@ fn normalized_host_binding(spec: &str) -> Option<String> {
 fn presenter_nav_key(keymap: &Keymap, scope: u8, key: &Keystroke) -> Option<PresenterNavKey> {
     use PresenterNavKey::*;
     let mods = key.modifiers;
+    if mods.function {
+        return None;
+    }
     let typed =
         normalize_gpui_keystroke(&key.key, mods.platform, mods.control, mods.alt, mods.shift)?;
     [
