@@ -24,14 +24,14 @@ use iris_core::safe_mode::{LaunchMode, SafeModeReason};
 use iris_core::settings::{OnEof, Settings};
 use iris_core::store::Store;
 use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
-use iris_updater::{UpdaterEvent, UpdaterState};
+use iris_updater::UpdaterState;
 
 use crate::catalog::CatalogController;
 use crate::playback::{PlaybackOrchestrator, PlaybackView, SessionPort, WindowShutdownCoordinator};
 use crate::plugins::{
     ActiveCustomWorkbench, PluginContext, PluginController, WorkbenchExitOutcome,
 };
-use crate::updater::{UpdaterController, UpdaterTransition};
+use crate::updater::UpdaterTransition;
 use crate::window_routing::WindowOccupancy;
 use crate::workbench::{
     StartupWorkbench, WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges,
@@ -64,7 +64,7 @@ pub struct AppModel<S = Session> {
     pub(crate) catalog: CatalogController,
     pub(crate) plugins: PluginController,
     pub(crate) workbench: WorkbenchController,
-    pub(crate) updater: UpdaterController,
+    updater_state: UpdaterState,
     pub(crate) launch_mode: LaunchMode,
     pub(crate) custom_workbench: Option<ActiveCustomWorkbench>,
     pub(crate) pending_workbench_exit: Option<WorkbenchExitOutcome>,
@@ -89,8 +89,7 @@ pub struct AppModel<S = Session> {
 
 impl AppModel<Session> {
     /// Opens a live window model sharing an app-level `Arc<PluginHost>` and singleton
-    /// `Arc<PluginUpdaterHandle>`. The per-window `UpdaterController` starts disabled
-    /// and receives mirrored [`UpdaterState`] updates from the app-level updater owner.
+    /// `Arc<PluginUpdaterHandle>`. The window displays a snapshot of the process updater.
     pub fn open_shared_window(
         session: Session,
         plugin_host: Arc<PluginHost>,
@@ -225,7 +224,7 @@ impl<S: SessionPort> AppModel<S> {
             catalog,
             plugins,
             workbench,
-            updater: UpdaterController::disabled(),
+            updater_state: UpdaterState::Idle,
             launch_mode,
             custom_workbench: None,
             pending_workbench_exit: None,
@@ -308,26 +307,18 @@ impl<S> AppModel<S> {
         self.playback.set_locale(locale);
         self.catalog.set_locale(locale);
         self.plugins.set_locale(locale);
-        self.updater.set_locale(locale);
         self.workbench.set_resolved_locale(locale);
         self.refresh_custom_workbench_locale();
     }
 
     pub fn updater_state(&self) -> &UpdaterState {
-        self.updater.state()
-    }
-
-    pub fn check_for_updates(&mut self, manual: bool, now: Instant) -> bool {
-        let mode = self.workbench.settings.auto_update;
-        self.updater.check_for_updates(manual, mode, now)
-    }
-
-    pub fn on_updater_event(&mut self, event: UpdaterEvent) -> UpdaterTransition {
-        self.updater.apply_event(event)
+        &self.updater_state
     }
 
     pub fn mirror_updater_state(&mut self, next: UpdaterState) -> UpdaterTransition {
-        self.updater.mirror_state(next)
+        let delta = UpdaterTransition::between(&self.updater_state, &next);
+        self.updater_state = next;
+        delta
     }
 
     pub fn clone_workbench_for_secondary_window(&self) -> StartupWorkbench {
@@ -463,9 +454,8 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    /// Phase 1a of two-phase native window shutdown: stops `WindowSession`, `PluginHost`, and background updater.
+    /// Phase 1a stops this window's plugin runtime.
     pub fn shutdown_plugins(&self) {
-        self.updater.shutdown();
         self.plugins.shutdown();
     }
 
@@ -593,16 +583,12 @@ impl<S: SessionPort> AppModel<S> {
             catalog,
             plugins,
             workbench,
-            updater,
             ..
         } = self;
         coordinator.run_once(
             disable_sleep_preventer,
             release_media_keys,
-            || {
-                updater.shutdown();
-                plugins.shutdown();
-            },
+            || plugins.shutdown(),
             || {
                 let progress = plugins.player_progress(playback.session());
                 catalog.flush_on_shutdown(

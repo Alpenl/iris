@@ -310,6 +310,24 @@ pub enum UpdaterState {
     },
 }
 
+impl UpdaterState {
+    /// The controller can display the accepted download before its first worker event arrives.
+    pub fn downloading(info: ReleaseUpdateInfo) -> Self {
+        let is_delta = info.delta.is_some();
+        let total_bytes = info
+            .delta
+            .as_ref()
+            .map(|d| d.size)
+            .or_else(|| info.asset.as_ref().and_then(|a| a.size));
+        Self::Downloading {
+            info,
+            downloaded_bytes: 0,
+            total_bytes,
+            is_delta,
+        }
+    }
+}
+
 /// Asynchronous event emitted by the `iris-updater` background worker thread.
 #[derive(Clone, Debug)]
 pub enum UpdaterEvent {
@@ -474,6 +492,7 @@ impl UpdaterHandle {
         let config = self.config.clone();
         let tx = self.tx.clone();
         let active_slot = self.active.clone();
+        let panic_retry = spawn_err_retry.clone();
 
         // Spawn before emitting `initial_state` (emitted first by the worker to keep FIFO order)
         // so `WouldBlock` never leaves the UI stuck in `Checking`/`Downloading`.
@@ -492,7 +511,21 @@ impl UpdaterHandle {
             let outcome = if cancel.is_cancelled() {
                 None
             } else {
-                Some(run(config, cancel.clone(), emitter))
+                // The controller reserves this ID until a terminal event arrives.
+                // An unwinding worker must release that reservation as well as its thread slot.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(config, cancel.clone(), emitter)
+                }));
+                Some(result.unwrap_or_else(|_| UpdaterState::Error {
+                    kind: if panic_retry.is_some() {
+                        UpdaterErrorKind::DownloadOrVerifyFailed
+                    } else {
+                        UpdaterErrorKind::CheckFailed
+                    },
+                    message: "update worker panicked".into(),
+                    retry_info: panic_retry,
+                    manual,
+                }))
             };
             let still_active = slot_guard.release_if_current();
             if let Some(outcome) = outcome
@@ -535,45 +568,34 @@ impl UpdaterHandle {
         }
     }
 
-    /// Starts a non-blocking release check (and optional background download + staging).
+    /// Checks for a release. The controller decides whether to download after discovery.
     /// Returns the monotonic `job_id` assigned to events for this request, or `None` if an
     /// update check or download is already in flight (or the singleton worker slot returned
     /// `WouldBlock`, in which case no event is emitted).
-    pub fn start_check(&self, manual: bool, auto_download: bool) -> Option<u64> {
+    pub fn start_check(&self, manual: bool) -> Option<u64> {
         self.start_job(
             UpdaterState::Checking { manual },
             UpdaterErrorKind::SpawnCheckThread,
             None,
             manual,
-            move |config, cancel, emitter| {
-                run_check_and_optional_download(&config, auto_download, manual, &cancel, &emitter)
-            },
+            move |config, cancel, _| run_check(&config, manual, &cancel),
         )
     }
 
     /// Starts downloading & staging an already-discovered [`ReleaseUpdateInfo`].
     /// Returns the monotonic `job_id` assigned to events for this request, or `None` if another
     /// update job is already active (or the singleton worker slot returned `WouldBlock`).
-    pub fn start_download(&self, info: ReleaseUpdateInfo) -> Option<u64> {
-        let is_delta = info.delta.is_some();
-        let total_bytes = info
-            .delta
-            .as_ref()
-            .map(|d| d.size)
-            .or_else(|| info.asset.as_ref().and_then(|a| a.size));
-        let initial = UpdaterState::Downloading {
-            info: info.clone(),
-            downloaded_bytes: 0,
-            total_bytes,
-            is_delta,
-        };
+    pub fn start_download(&self, info: ReleaseUpdateInfo, manual: bool) -> Option<u64> {
+        let initial = UpdaterState::downloading(info.clone());
         let retry_info = Some(info.clone());
         self.start_job(
             initial,
             UpdaterErrorKind::SpawnDownloadThread,
             retry_info,
-            true,
-            move |config, cancel, emitter| run_download_job(&config, info, true, &cancel, &emitter),
+            manual,
+            move |config, cancel, emitter| {
+                run_download_job(&config, info, manual, &cancel, &emitter)
+            },
         )
     }
 
@@ -624,13 +646,7 @@ impl Drop for UpdaterHandle {
     }
 }
 
-fn run_check_and_optional_download(
-    config: &UpdaterConfig,
-    auto_download: bool,
-    manual: bool,
-    cancel: &CancelToken,
-    emitter: &JobEmitter,
-) -> UpdaterState {
+fn run_check(config: &UpdaterConfig, manual: bool, cancel: &CancelToken) -> UpdaterState {
     let Some(current_ver) = parse_semver(&config.current_version) else {
         return UpdaterState::Error {
             kind: UpdaterErrorKind::InvalidCurrentVersion,
@@ -671,22 +687,6 @@ fn run_check_and_optional_download(
             replacement: replacement.require_manual(FallbackReason::UnsignedRelease),
         };
     }
-    if auto_download && replacement.can_replace_in_place() {
-        let is_delta = discovered.delta.is_some();
-        let total_bytes = discovered
-            .delta
-            .as_ref()
-            .map(|d| d.size)
-            .or_else(|| discovered.asset.as_ref().and_then(|a| a.size));
-        emitter.emit(UpdaterState::Downloading {
-            info: discovered.clone(),
-            downloaded_bytes: 0,
-            total_bytes,
-            is_delta,
-        });
-        return run_download_job(config, discovered, manual, cancel, emitter);
-    }
-
     UpdaterState::Available {
         info: discovered,
         replacement,

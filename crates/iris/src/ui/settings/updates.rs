@@ -1,8 +1,6 @@
 //! Software version & auto-update section of the About settings tab:
 //! one status row driven by [`UpdaterState`] plus the auto-update policy selector.
 
-use std::time::Instant;
-
 use gpui::{AnyElement, Entity, IntoElement, ParentElement, Styled};
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
@@ -202,19 +200,8 @@ pub(super) fn render_update_section(
                 t,
                 model,
                 |this, next_mode, _, cx| {
-                    let changed = this
-                        .app
-                        .set_auto_update_mode(next_mode, Instant::now());
-                    let should_sync_updater = changed.is_some() || next_mode == AutoUpdateMode::Off;
-                    if let Some(wb) = changed {
+                    if let Some(wb) = this.app.workbench_mut().set_auto_update_mode(next_mode) {
                         this.apply_workbench_changes(wb, None, cx);
-                    }
-                    if should_sync_updater {
-                        cx.defer(move |cx| {
-                            super::super::window_manager::WindowManager::on_auto_update_mode_changed(
-                                next_mode, cx,
-                            );
-                        });
                     }
                 },
             ),

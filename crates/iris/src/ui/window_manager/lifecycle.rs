@@ -1239,7 +1239,6 @@ impl WindowManager {
         let launch_mode = mgr.launch_mode;
         let plugin_host = Arc::clone(&mgr.plugin_host);
         let plugin_updater = mgr.plugin_updater.as_ref().map(Arc::clone);
-        let current_updater_state = mgr.updater.state().clone();
         let initial_gh_mirror = (!launch_mode.is_safe_mode())
             .then(|| {
                 mgr.windows
@@ -1305,7 +1304,8 @@ impl WindowManager {
                 if !is_secondary {
                     m.maybe_prompt_portable_import(window, cx);
                 }
-                let _ = m.app.mirror_updater_state(current_updater_state);
+                m.app
+                    .mirror_updater_state(cx.global::<Self>().updater.state().clone());
                 if let Some(mirror) = gh_mirror {
                     let _ = m.app.plugins_mut().apply_github_mirror(&mirror);
                 }

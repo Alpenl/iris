@@ -546,6 +546,167 @@ fn shared_test_window<S: SessionPort>(
 }
 
 #[test]
+fn updater_policy_from_settings_backup_or_portable_import_cancels_the_same_live_job_once() {
+    use std::io::{BufRead, BufReader, ErrorKind, Read};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use iris_core::backup::BackupSelection;
+    use iris_core::portable_import::probe_portable_import_in;
+    use iris_core::settings::AutoUpdateMode::{AutoDownload, Off};
+    use iris_updater::{UpdaterEvent, UpdaterState};
+
+    use crate::updater::{APP_UPDATER_TEST_LOCK, UpdaterController, UpdaterTransition};
+
+    let _serial = APP_UPDATER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let source = TempAppDir::new("updater-source");
+    let (mut template, _, _, _) = build_test_app_model(&source, Rc::default());
+    template.workbench_mut().set_auto_update_mode(Off).unwrap();
+    let selection = BackupSelection {
+        settings: true,
+        keymap: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let bundle = template
+        .export_profile_bundle_json("1.0.0", selection)
+        .unwrap();
+    let portable_source = TempAppDir::new("updater-portable");
+    template
+        .settings()
+        .save_to(&portable_source.join("settings.conf"))
+        .unwrap();
+
+    for entry in ["settings", "backup", "portable"] {
+        let target = TempAppDir::new(entry);
+        let (mut app, settings, _, _) = build_test_app_model(&target, Rc::default());
+        let peer_dir = TempAppDir::new("updater-peer");
+        let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+        peer.workbench = app.clone_workbench_for_secondary_window().workbench;
+        let now = Instant::now();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(app.settings().auto_update, AutoDownload);
+        let mut updater = UpdaterController::loopback(port, app.settings().auto_update);
+        let mut rx = updater.take_receiver().unwrap();
+        assert!(updater.check_for_updates(false, now));
+        assert!(!updater.check_for_updates(true, now));
+        let mut connection = None;
+        wait_until_app("one local update check", || {
+            connection = listener.accept().ok().map(|(stream, _)| stream);
+            connection.is_some()
+        });
+        let stream = connection.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = BufReader::new(stream);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert!(line.starts_with("GET /latest.json "));
+        loop {
+            line.clear();
+            assert!(request.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let event = rx.try_recv().unwrap();
+        let UpdaterEvent::StateChanged { job_id, .. } = &event;
+        let job_id = *job_id;
+        assert!(updater.apply_event(event).state_changed);
+        for window in [&mut app, &mut peer] {
+            window.mirror_updater_state(updater.state().clone());
+            assert_eq!(
+                window.updater_state(),
+                &UpdaterState::Checking { manual: false }
+            );
+        }
+
+        // Invalid input must leave the old preference and its real request intact.
+        assert!(
+            app.import_profile_bundle_bytes(b"invalid", selection, now)
+                .is_err()
+        );
+        assert!(
+            !updater.set_mode(
+                app.export_workbench_sync_snapshot()
+                    .active_settings
+                    .auto_update,
+                now
+            )
+        );
+        assert!(updater.is_busy());
+        let change = match entry {
+            "settings" => app.workbench_mut().set_auto_update_mode(Off).unwrap(),
+            "backup" => {
+                app.import_profile_bundle_bytes(bundle.as_bytes(), selection, now)
+                    .unwrap()
+                    .0
+                    .workbench
+            }
+            "portable" => {
+                let candidate =
+                    probe_portable_import_in(&portable_source.path, &target.path).unwrap();
+                app.import_portable_profile_from(&candidate, now, |_| {})
+                    .unwrap()
+                    .0
+                    .workbench
+            }
+            _ => unreachable!(),
+        };
+        assert!(change.changed);
+        let snapshot = app.export_workbench_sync_snapshot();
+        let mode = snapshot.active_settings.auto_update;
+        assert_eq!(mode, Off);
+        assert!(updater.set_mode(mode, now));
+        peer.apply_workbench_sync_snapshot(&snapshot);
+        assert!(!updater.set_mode(peer.settings().auto_update, now));
+        assert!(!updater.is_busy());
+        assert_eq!(updater.state(), &UpdaterState::Idle);
+        match request.read(&mut [0]) {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) => {}
+            read => panic!("{entry} left updater request {job_id} open: {read:?}"),
+        }
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        eprintln!("updater {entry}: started=1, cancelled=1, job={job_id}");
+        let late = UpdaterEvent::StateChanged {
+            job_id,
+            state: UpdaterState::UpToDate {
+                current_version: "0.0.1".into(),
+                manual: true,
+            },
+        };
+        assert_eq!(updater.apply_event(late), UpdaterTransition::default());
+        for window in [&mut app, &mut peer] {
+            window.mirror_updater_state(updater.state().clone());
+            assert_eq!(window.updater_state(), &UpdaterState::Idle);
+            assert_eq!(
+                window
+                    .clone_workbench_for_secondary_window()
+                    .settings()
+                    .auto_update,
+                Off
+            );
+        }
+        let startup = StartupWorkbench::from_paths(settings, target.join("keymap.json"));
+        assert_eq!(startup.settings().auto_update, Off);
+        let mut restarted = UpdaterController::loopback(port, startup.settings().auto_update);
+        assert!(!restarted.check_for_updates(false, now));
+    }
+}
+
+#[test]
 fn telemetry_gates_follow_the_profile_and_restores_cannot_reenable_uploads() {
     use crate::telemetry::TelemetryPolicy::{Activity, Diagnostics, Off};
     use iris_core::backup::BackupSelection;
@@ -1675,7 +1836,6 @@ fn untitled_plugin_media_uses_display_locale_without_inventing_source_metadata()
 #[test]
 fn locale_preference_resolves_and_propagates_across_controllers() {
     use iris_core::locale::{AppLocale, UiLocale};
-    use iris_updater::{UpdaterEvent, UpdaterState};
 
     let dir = TempAppDir::new("locale");
     let trace = Rc::new(RefCell::new(Vec::new()));
@@ -1702,18 +1862,6 @@ fn locale_preference_resolves_and_propagates_across_controllers() {
         Some("Speed · 1.50×")
     );
     assert_eq!(app.catalog().sidebar_header_title(), "Local Folder");
-    app.updater.set_active_job_id_for_test(Some(1));
-    let tr = app.on_updater_event(UpdaterEvent::StateChanged {
-        job_id: 1,
-        state: UpdaterState::UpToDate {
-            current_version: "0.0.10".into(),
-            manual: true,
-        },
-    });
-    assert_eq!(
-        tr.toast.as_ref().map(|(msg, _)| msg.as_str()),
-        Some("Already up to date (v0.0.10)")
-    );
 
     // Explicit ZhHans overrides en-US system tag and marks locale_changed.
     let changes = app.set_locale(AppLocale::ZhHans).expect("locale changed");

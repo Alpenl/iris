@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use gpui::App;
 use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent};
-use iris_core::settings::AutoUpdateMode;
 
 use super::placement::{resolve_playback_claim_winner, select_macos_now_playing_owner};
 use super::{STARTUP_UPDATE_CHECK_DELAY, WindowManager};
@@ -53,12 +52,20 @@ impl WindowManager {
             telemetry.configure(source.app.telemetry_policy());
         }
         mgr.updater.set_locale(source.ui_locale());
+        let mode_changed = mgr
+            .updater
+            .set_mode(source.settings().auto_update, Instant::now());
         let siblings: Vec<_> = mgr
             .windows
             .iter()
             .filter(|win| win.id != source.window_id && win.is_live())
             .filter_map(|win| win.shell.upgrade())
             .collect();
+        // Commit policy even in a single window. Mirroring reads the current
+        // state after the initiating shell is released.
+        if mode_changed {
+            cx.defer(|cx| Self::mirror_app_updater_state(None, cx));
+        }
         if siblings.is_empty() {
             return;
         }
@@ -311,17 +318,10 @@ impl WindowManager {
             let mgr = cx.global::<Self>();
             return periodic_check_when_empty(mgr.shutting_down_app, mgr.pending_opens);
         }
-        let (mode, now) = match windows.first().and_then(|w| w.shell.upgrade()) {
-            Some(shell) => (shell.read(cx).settings().auto_update, Instant::now()),
-            None => {
-                let mgr = cx.global::<Self>();
-                return periodic_check_when_empty(mgr.shutting_down_app, mgr.pending_opens);
-            }
-        };
-        let _ = cx
-            .global_mut::<Self>()
+        let now = Instant::now();
+        cx.global_mut::<Self>()
             .updater
-            .check_for_updates(false, mode, now);
+            .check_for_updates(false, now);
         if cx.global::<Self>().plugin_updater.is_none() {
             return PeriodicCheckOutcome::Next(AUTO_CHECK_INTERVAL);
         }
@@ -348,11 +348,16 @@ impl WindowManager {
             return;
         }
         let delta = cx.global_mut::<Self>().updater.apply_event(event);
-        Self::mirror_app_updater_state(delta.toast, cx);
+        if delta.state_changed || delta.toast.is_some() {
+            Self::mirror_app_updater_state(delta.toast, cx);
+        }
     }
 
     fn mirror_app_updater_state(toast: Option<(String, bool)>, cx: &mut App) {
-        let next_state = cx.global::<Self>().updater.state().clone();
+        let Some(mgr) = cx.try_global::<Self>().filter(|mgr| !mgr.shutting_down_app) else {
+            return;
+        };
+        let next_state = mgr.updater.state().clone();
         let windows = Self::live_windows(cx);
         for (ix, win) in windows.into_iter().enumerate() {
             let toast = if ix == 0 { toast.clone() } else { None };
@@ -366,20 +371,14 @@ impl WindowManager {
     }
 
     pub(in crate::ui) fn trigger_manual_update_check(source_id: u64, cx: &mut App) {
-        if !cx.has_global::<Self>() {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let windows = Self::live_windows(cx);
-        let mode = windows
-            .iter()
-            .find(|w| w.id == source_id)
-            .and_then(|w| w.shell.upgrade())
-            .map(|e| e.read(cx).settings().auto_update)
-            .unwrap_or_default();
         let started = cx
             .global_mut::<Self>()
             .updater
-            .check_for_updates(true, mode, Instant::now());
+            .check_for_updates(true, Instant::now());
+        let windows = Self::live_windows(cx);
         if let Some(shell) = windows
             .iter()
             .find(|w| w.id == source_id)
@@ -400,27 +399,13 @@ impl WindowManager {
     }
 
     pub(in crate::ui) fn trigger_update_download(source_id: u64, cx: &mut App) {
-        if !cx.has_global::<Self>() {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let (started, fallback_url) = {
-            let mgr = cx.global_mut::<Self>();
-            if mgr.updater.download_available() {
-                (true, None)
-            } else {
-                let url = match mgr.updater.state() {
-                    iris_app::UpdaterState::Available { info, .. } => Some(info.html_url.clone()),
-                    iris_app::UpdaterState::Error {
-                        retry_info: Some(info),
-                        ..
-                    } => Some(info.html_url.clone()),
-                    _ => None,
-                };
-                (false, url)
-            }
-        };
+        let started = cx.global_mut::<Self>().updater.download_available();
         let windows = Self::live_windows(cx);
         if started {
+            Self::mirror_app_updater_state(None, cx);
             if let Some(shell) = windows
                 .iter()
                 .find(|w| w.id == source_id)
@@ -438,8 +423,6 @@ impl WindowManager {
                     shell.notify_ui(cx);
                 });
             }
-        } else if let Some(url) = fallback_url {
-            cx.open_url(&url);
         }
     }
 
@@ -519,29 +502,6 @@ impl WindowManager {
                 }
             }
         }
-    }
-
-    pub(in crate::ui) fn on_auto_update_mode_changed(mode: AutoUpdateMode, cx: &mut App) {
-        if !cx.has_global::<Self>() {
-            return;
-        }
-        {
-            let mgr = cx.global_mut::<Self>();
-            match mode {
-                AutoUpdateMode::AutoDownload => {
-                    if !mgr.updater.download_available() {
-                        let _ = mgr.updater.check_for_updates(false, mode, Instant::now());
-                    }
-                }
-                AutoUpdateMode::NotifyOnly => {
-                    let _ = mgr.updater.check_for_updates(false, mode, Instant::now());
-                }
-                AutoUpdateMode::Off => {
-                    let _ = mgr.updater.cancel_and_reset();
-                }
-            }
-        }
-        Self::mirror_app_updater_state(None, cx);
     }
 
     // ---- Process-wide exclusive active playback & macOS Now Playing arbitration ----

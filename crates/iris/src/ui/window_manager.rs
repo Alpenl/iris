@@ -157,7 +157,7 @@ impl WindowManager {
         let (plugin_host, plugin_updater, gh_wake_rx) =
             Self::init_plugin_runtime(launch_mode, &startup.settings().disabled_plugins);
 
-        let mut updater = UpdaterController::live();
+        let mut updater = UpdaterController::live(startup.settings().auto_update);
         updater.set_locale(ui_locale);
         let updater_rx = updater.take_receiver();
 

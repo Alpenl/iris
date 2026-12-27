@@ -428,6 +428,22 @@ fn wait_for_terminal_state(rx: &mut UnboundedReceiver<UpdaterEvent>) -> UpdaterS
     panic!("updater did not reach a terminal state (last_state={last_state:?})");
 }
 
+fn check_then_stage(
+    handle: &UpdaterHandle,
+    rx: &mut UnboundedReceiver<UpdaterEvent>,
+) -> UpdaterState {
+    let check_id = handle.start_check(true).expect("start release check");
+    match wait_for_terminal_state(rx) {
+        UpdaterState::Available { info, replacement } if replacement.can_replace_in_place() => {
+            assert!(info.asset.is_some(), "only signed assets can be staged");
+            let download_id = handle.start_download(info, false).expect("start download");
+            assert!(download_id > check_id);
+            wait_for_terminal_state(rx)
+        }
+        state => state,
+    }
+}
+
 #[test]
 fn manifest_signature_requires_trusted_key_and_context() {
     let key = test_signing_key();
@@ -599,8 +615,7 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     let run = |config: UpdaterConfig| {
         wait_for_app_updater_idle();
         let (handle, mut rx) = UpdaterHandle::new(config);
-        assert!(handle.start_check(true, true).is_some());
-        let state = wait_for_terminal_state(&mut rx);
+        let state = check_then_stage(&handle, &mut rx);
         wait_for_app_updater_idle();
         state
     };
@@ -826,7 +841,7 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
         manifest_keys: Vec::new(),
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg);
-    let job1 = handle.start_check(true, false).expect("job 1 started");
+    let job1 = handle.start_check(true).expect("job 1 started");
     // Wait until the worker has connected so the AppUpdater thread slot is actively occupied.
     accepted_rx
         .recv_timeout(Duration::from_secs(5))
@@ -844,7 +859,7 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
     // still be winding down (`WouldBlock`): if `start_check` returns `None`, it must NOT emit
     // a spurious `Checking` event that wedges the UI.
     handle.shutdown();
-    if let Some(job2) = handle.start_check(true, false) {
+    if let Some(job2) = handle.start_check(true) {
         assert!(job2 > job1);
         handle.shutdown();
     } else {
@@ -1257,8 +1272,7 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         manifest_keys: vec![public_key(&key)],
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg.clone());
-    assert!(handle.start_check(true, true).is_some());
-    let state = wait_for_terminal_state(&mut rx);
+    let state = check_then_stage(&handle, &mut rx);
     match state {
         UpdaterState::ReadyToRestart { staged, .. } => {
             assert!(staged.used_delta);
@@ -1293,8 +1307,7 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
     let mut cfg_fallback = cfg;
     cfg_fallback.updates_root = Some(updates_fallback);
     let (handle2, mut rx2) = UpdaterHandle::new(cfg_fallback);
-    assert!(handle2.start_check(true, true).is_some());
-    let state2 = wait_for_terminal_state(&mut rx2);
+    let state2 = check_then_stage(&handle2, &mut rx2);
     match state2 {
         UpdaterState::ReadyToRestart { staged, .. } => {
             assert!(
@@ -2318,7 +2331,7 @@ fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg);
 
-    // 1. Worker panic must clear `active` via Drop guard instead of deadlocking future jobs.
+    // 1. Worker panic must release the worker slot and complete the controller's request.
     let job1 = handle
         .start_job_with_spawner(
             UpdaterState::Checking { manual: true },
@@ -2347,6 +2360,19 @@ fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
     assert!(matches!(
         rx.try_recv(),
         Ok(UpdaterEvent::StateChanged { job_id, .. }) if job_id == job1
+    ));
+
+    wait_for_app_updater_idle();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UpdaterEvent::StateChanged {
+            job_id,
+            state: UpdaterState::Error {
+                kind: super::UpdaterErrorKind::CheckFailed,
+                manual: true,
+                ..
+            },
+        }) if job_id == job1
     ));
 
     // 2. Subsequent job starts cleanly, and immediate shutdown -> respawn never hits WouldBlock.
@@ -2392,7 +2418,7 @@ fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
         delta: None,
     };
     let job3 = handle
-        .start_download(missing_asset_info)
+        .start_download(missing_asset_info, true)
         .expect("immediate respawn right after shutdown must not hit WouldBlock");
     assert!(job3 > job2);
     let state = wait_for_terminal_state(&mut rx);
