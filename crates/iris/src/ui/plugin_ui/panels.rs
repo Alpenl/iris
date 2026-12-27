@@ -98,9 +98,17 @@ pub(in crate::ui) struct PanelWorkspace {
     page: page::Page,
     confirm: Option<Rc<documents::CloseRequest>>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    Press,
+    Move,
+    Resize,
+    Click,
+}
+
 pub(in crate::ui) struct Drag {
     id: PanelKey,
-    resize: bool,
+    kind: DragKind,
     origin: Point<Pixels>,
     initial: PanelLayout,
     viewport: gpui::Size<Pixels>,
@@ -119,7 +127,11 @@ impl Drag {
     ) -> Self {
         Self {
             id,
-            resize: resize_from.is_some(),
+            kind: if resize_from.is_some() {
+                DragKind::Resize
+            } else {
+                DragKind::Press
+            },
             origin,
             viewport,
             scale_factor,
@@ -135,9 +147,12 @@ impl Drag {
         let dx = f32::from(delta.x);
         let dy = f32::from(delta.y);
         self.snap = None;
-        if self.resize {
+        if self.kind == DragKind::Resize {
             p.resize(dx, dy);
         } else if dx.abs() + dy.abs() > 8. {
+            // Returning to the press point cancels the move without turning
+            // it back into a click on a previously inactive tab.
+            self.kind = DragKind::Move;
             let x = f32::from(pos.x);
             let y = f32::from(pos.y);
             self.snap = snap_edge(
@@ -239,6 +254,21 @@ impl PanelWorkspace {
         drag.drag_to(pos);
     }
 
+    fn release_click(&mut self) -> bool {
+        let Some(drag) = self.drag.as_mut().filter(|d| d.kind == DragKind::Press) else {
+            return false;
+        };
+        drag.kind = DragKind::Click;
+        true
+    }
+
+    fn pending_click(&self) -> Option<PanelKey> {
+        self.drag
+            .as_ref()
+            .filter(|d| d.kind == DragKind::Click)
+            .map(|d| d.id)
+    }
+
     /// Use the space the frame actually obtained. A drag into a limit can
     /// have zero net movement. Never commit a target that is no longer drawn.
     fn finish_drag(
@@ -248,7 +278,8 @@ impl PanelWorkspace {
         let drag = self.drag.take()?;
         let mut p = drag.draft?;
         let rect = rects.iter().find(|rect| rect.key == drag.id)?;
-        if drag.resize {
+        let resize = drag.kind == DragKind::Resize;
+        if resize {
             p = p.with_visible_size(rect.width, rect.height);
             if p == drag.initial {
                 return None;
@@ -266,7 +297,7 @@ impl PanelWorkspace {
             p.mode = Placement::Docked;
             p.edge = edge;
         }
-        (p != drag.initial).then_some((drag.id, p, drag.resize))
+        (p != drag.initial).then_some((drag.id, p, resize))
     }
 
     /// A preview may temporarily claim space from the opposite side. Keep the
@@ -623,11 +654,27 @@ impl WindowShell {
             || window.is_fullscreen() != self.is_fullscreen()
         {
             self.cancel_panel_drag();
+            cx.stop_propagation();
             self.notify_ui(cx);
             return;
         }
         self.panels
             .update_drag(pos, window.viewport_size(), window.scale_factor());
+        if end && self.panels.release_click() {
+            // The window sees MouseUp during capture. Let GPUI perform the
+            // tab's hit test and click during bubble. A release off the tab
+            // gets no click, so discard its press after this dispatch too.
+            let shell = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = shell.update(cx, |shell, _| {
+                    if shell.panels.pending_click().is_some() {
+                        shell.cancel_panel_drag();
+                    }
+                });
+            });
+            return;
+        }
+        cx.stop_propagation();
         if !end || self.panels.drag.is_none() {
             self.notify_ui(cx);
             return;
@@ -974,7 +1021,14 @@ fn panel_body(
                     },
                 ))
                 .child(chip_button(k.element("select"), name, k == id, t).on_click(
-                    model_listener(model, move |s, _, _, cx| s.activate_panel(k, cx)),
+                    model_listener(model, move |s, event, _, cx| {
+                        if !matches!(event, gpui::ClickEvent::Mouse(_))
+                            || s.panels.pending_click() == Some(k)
+                        {
+                            s.activate_panel(k, cx);
+                        }
+                        cx.stop_propagation();
+                    }),
                 ));
             #[cfg(any(debug_assertions, feature = "devtools"))]
             let tab = match k {
@@ -1134,7 +1188,7 @@ fn panel_body(
         .panels
         .drag
         .as_ref()
-        .is_some_and(|d| d.resize && d.id == id);
+        .is_some_and(|d| d.kind == DragKind::Resize && d.id == id);
     let handle = (resizing_this
         || shell
             .panels
@@ -1517,6 +1571,60 @@ mod tests {
         assert!(!panels.can_resize(files, &switched, false));
         assert_eq!(panels.deck.get(other), Some(PanelLayout::new(Right)));
         assert_eq!(panels.deck.siblings(files), [list]);
+    }
+
+    #[test]
+    fn tab_click_survives_root_capture_only_for_the_original_unmoved_press() {
+        for (width, height, files, playlist) in [
+            (
+                480.,
+                320.,
+                PanelLayout {
+                    mode: Placement::Floating { x: 42., y: 32. },
+                    ..PanelLayout::new(Left)
+                },
+                PanelLayout::new(Right),
+            ),
+            (
+                1160.,
+                740.,
+                PanelLayout::new(Bottom),
+                PanelLayout::new(Bottom),
+            ),
+        ] {
+            let mut panels = PanelWorkspace::default();
+            let a = Native(Browse);
+            let b = Native(Playlist);
+            panels.deck.put(b, playlist);
+            panels.deck.put(a, files);
+            let origin = point(px(90.), px(180.));
+            let viewport = size(px(width), px(height));
+            let press = || Drag::new(b, playlist, origin, None, viewport, 2.);
+            for drift in [0., 8.] {
+                panels.drag = Some(press());
+                panels.update_drag(origin + point(px(drift), px(0.)), viewport, 2.);
+                assert!(panels.release_click());
+                assert_eq!(panels.pending_click(), Some(b));
+                assert!(!panels.release_click());
+                panels.cancel_drag();
+                let visible = panels.projected_deck().for_viewport(width, height);
+                assert!(panels.select_tab(b, &visible));
+                let switched = panels.projected_deck().for_viewport(width, height);
+                assert!(switched.active(b));
+                assert!(panels.select_tab(a, &switched));
+                assert_eq!(panels.deck.entries, [(b, playlist), (a, files)]);
+            }
+            panels.drag = Some(press());
+            panels.update_drag(origin + point(px(9.), px(0.)), viewport, 2.);
+            panels.update_drag(origin, viewport, 2.);
+            assert!(!panels.release_click());
+            assert!(panels.finish_drag(&[]).is_none());
+            panels.drag = Some(press());
+            panels.cancel_drag();
+            assert!(!panels.release_click());
+            assert!(panels.pending_click().is_none());
+            assert_eq!(panels.deck.entries, [(b, playlist), (a, files)]);
+        }
     }
 
     #[test]
