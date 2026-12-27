@@ -1267,9 +1267,10 @@ impl WindowShell {
     }
 
     pub(super) fn refresh_dynamic_bindings(&self, cx: &mut Context<Self>) {
-        let map = self.keymap();
+        // Conflicting saved targets can both be absent from the resolved
+        // bindings until the foreground window filters unavailable commands.
         if WindowManager::is_keymap_owner(self.window_id, cx)
-            && (!map.plugin_bindings().is_empty() || !map.preset_bindings().is_empty())
+            && self.keymap().dynamic_targets().next().is_some()
         {
             self.install_window_bindings(cx);
         }

@@ -651,6 +651,28 @@ def audio_series(session, expected):
 
 
 def check_catalog_navigation(binary, package, log):
+    """The same poster can open a series in its own Pages or in a parent Pages."""
+    result = check_catalog_windows(binary, package, log, home_page="home")
+    with tempfile.TemporaryDirectory(prefix="iris-nested-pages-") as folder:
+        nested = Path(folder) / package.name
+        with zipfile.ZipFile(package) as source, zipfile.ZipFile(nested, "w") as target:
+            for name in source.namelist():
+                content = source.read(name)
+                if name == "assets/series.json":
+                    view = json.loads(content)
+                    home = view["children"][0]
+                    check(home["id"] == "home", "expected virtual audio home")
+                    home["id"] = "library"
+                    view["children"][0] = {"kind": "pages", "id": "home", "start": "library",
+                                           "children": [home]}
+                    content = json.dumps(view).encode()
+                target.writestr(name, content)
+        # A nested home has two visible containers, so there is no single page ID.
+        result["nested"] = check_catalog_windows(binary, nested, log, home_page=None)
+    return result
+
+
+def check_catalog_windows(binary, package, log, *, home_page):
     """Back to the same item and scroll offset with an independent browse in a second player."""
     plugin = "example.virtual-audio"
     profile = tempfile.TemporaryDirectory(prefix="iris-navigation-")
@@ -667,16 +689,16 @@ def check_catalog_navigation(binary, package, log):
             def visit(index, entries):
                 session.resize(780, 400)
                 open_audio_workbench(session, plugin)
-                poster = button("home", "poster", index)
+                poster = button(home_page, "poster", index)
                 if index:
                     x = poster["x"] + poster["w"] / 2
                     y = poster["y"] + poster["h"] / 2
                     check(reply(session, f"wheel {x} {y} -4") == "ok", "scroll posters")
                     wait(nav, lambda r: r["y"] and r["y"] > 50, "poster page scrolled")
-                    wait(lambda: button("home", "poster", index),
+                    wait(lambda: button(home_page, "poster", index),
                          lambda b: b["y"] < poster["y"] - 50, "scrolled poster hit target")
                 origin = nav()
-                click(session, button("home", "poster", index))
+                click(session, button(home_page, "poster", index))
                 button("series", "back")
                 audio_series(session, entries)
                 detail = wait(nav, lambda n: n["current"] and n["back"] == 1, "series identity")
@@ -684,7 +706,7 @@ def check_catalog_navigation(binary, package, log):
 
             def back_to(index, offset, previous):
                 click(session, button("series", "back"))
-                button("home", "poster", index)
+                button(home_page, "poster", index)
                 restored = wait(nav, lambda n: n["back"] == 0 and n["forward"] == 1
                                 and n["focus"] and n["focus"][1] == index and n["y"] is not None
                                 and abs(n["y"] - offset) < 1, "restored focus and scroll position")
@@ -707,6 +729,7 @@ def check_catalog_navigation(binary, package, log):
             key(session, "enter")
             button("series", "back")
             audio_series(session, 1000)
+            check("fullscreen=false" in reply(session, "state"), "Enter reached the player")
             reopened = wait(nav, lambda n: n["back"] == 1 and n["forward"] == 0, "history branch")
             check(reopened["current"] and (reopened["current"] == detail_a or
                   detail_a not in {v["id"] for v in reopened["visits"]}), "unreferenced forward visit")
@@ -2351,6 +2374,27 @@ def check_photo_shortcuts(binary, log):
 
 def check_shortcut_scope(binary, log):
     """Load the saved keymap into real GPUI windows. The workbench tests drive recording/reset."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-dynamic-keys-")
+    with profile as folder:
+        root = Path(folder)
+        settings = root / "settings.conf"
+        settings.write_text("auto_update=off\n", encoding="utf-8")
+        keymap = root / "keymap.json"
+        saved = json.dumps({"scheme": "iris_default", "overrides": {
+            "preset:cinema": "space", "plugin:demo:play": "space"
+        }}).encode()
+        keymap.write_bytes(saved)
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            focus_test_window(session)
+            check(reply(session, "preset-guard") == "true 0 0", "expected the default preset")
+            key(session, "space")
+            wait(lambda: reply(session, "preset-guard"), lambda state: state == "false 0 0",
+                 "missing plugin releases Space to the cinema preset")
+            close_last_window(session, "dynamic shortcut")
+        check(re.search(r"(?m)^active_preset\s*=\s*cinema\s*$", settings.read_text(encoding="utf-8")),
+              "Space did not activate cinema")
+        check(keymap.read_bytes() == saved, "resolving a missing command rewrote the saved shortcuts")
+
     profile = tempfile.TemporaryDirectory(prefix="iris-keys-")
     with profile as root:
         root = Path(root)
@@ -2398,7 +2442,8 @@ def check_shortcut_scope(binary, log):
             wait(lambda: session.media_is_ready(second), bool, "next picture")
             check(interaction(session)["pause_dispatches"] == count + 2, "unexpected pause target")
             close_last_window(session, "shortcut scope")
-        return {"video_frame_seconds": after - before, "audio_toggles": 2, "photo": second.name}
+        return {"cold_start_preset": "cinema", "video_frame_seconds": after - before,
+                "audio_toggles": 2, "photo": second.name}
 
 
 def check_startup_recovery(binary):

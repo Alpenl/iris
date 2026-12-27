@@ -1993,6 +1993,7 @@ mod tests {
 
     #[test]
     fn download_open_stream_timeout_and_cancel_classify_strictly_without_post_deadline_retries() {
+        use super::UpdaterErrorKind::{DownloadCancelled, DownloadTimeout};
         use iris_base::rt::RetryPolicy;
         use std::time::{Duration, Instant};
 
@@ -2005,93 +2006,76 @@ mod tests {
         let part = dir.join("asset.zip.part");
         let sha = "a".repeat(64);
 
-        // 1. Stalled open_stream past deadline classifies as DownloadTimeout and does NOT retry.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let server_attempts = Arc::clone(&attempts);
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let server = thread::spawn(move || {
-            let Ok((_stream, _)) = listener.accept() else {
-                return;
-            };
-            server_attempts.fetch_add(1, Ordering::SeqCst);
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-        });
+        // The deadline can expire before connect. Never block in accept after
+        // the client has returned, and count every connection, including retries.
+        for (name, timeout, expected, connections) in [
+            ("expired", Duration::ZERO, DownloadTimeout, 0),
+            ("stalled", Duration::from_millis(500), DownloadTimeout, 1),
+            ("cancel", Duration::from_secs(5), DownloadCancelled, 1),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/{name}.zip", listener.local_addr().unwrap());
+            let cancel = CancelToken::new();
+            thread::scope(|scope| {
+                let client = scope.spawn(|| {
+                    super::stream_download_verified_with_policy(
+                        &super::VerifiedDownload {
+                            raw_url: &url,
+                            part_path: &part,
+                            expected_sha256: &sha,
+                            declared_asset_size: Some(16),
+                            allow_loopback_http: true,
+                        },
+                        &cancel,
+                        RetryPolicy {
+                            max_attempts: 3,
+                            timeout,
+                            backoff: Duration::from_millis(250),
+                        },
+                        &mut |_, _| {},
+                    )
+                    .expect_err("a server that sends no headers cannot succeed")
+                });
+                let end = Instant::now() + timeout + Duration::from_secs(1);
+                let mut stalled = Vec::new();
+                loop {
+                    let finished = client.is_finished();
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            if expected == DownloadCancelled {
+                                // Cancel after the request has reached the server.
+                                stream.set_nonblocking(false).unwrap();
+                                stream
+                                    .set_read_timeout(Some(Duration::from_secs(2)))
+                                    .unwrap();
+                                let mut method = [0; 3];
+                                stream.read_exact(&mut method).unwrap();
+                                assert_eq!(&method, b"GET");
+                                cancel.cancel();
+                            }
+                            stalled.push(stream);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if finished {
+                                break;
+                            }
+                            if Instant::now() >= end {
+                                cancel.cancel();
+                                panic!("{name} download did not finish");
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) => panic!("accept {name} download: {e}"),
+                    }
+                }
+                let err = client.join().unwrap();
+                assert_eq!(super::classify_download_error(&err), expected, "{name}");
+                assert_eq!(stalled.len(), connections, "{name}");
+            });
+        }
 
-        let url = format!("http://{addr}/slow.zip");
-        let started = Instant::now();
-        let err = super::stream_download_verified_with_policy(
-            &super::VerifiedDownload {
-                raw_url: &url,
-                part_path: &part,
-                expected_sha256: &sha,
-                declared_asset_size: Some(16),
-                allow_loopback_http: true,
-            },
-            &CancelToken::new(),
-            RetryPolicy {
-                max_attempts: 3,
-                timeout: Duration::from_millis(80),
-                backoff: Duration::from_millis(250),
-            },
-            &mut |_, _| {},
-        )
-        .expect_err("stalled headers must time out");
-        let _ = release_tx.send(());
-        server.join().unwrap();
-        assert_eq!(
-            super::classify_download_error(&err),
-            super::UpdaterErrorKind::DownloadTimeout
-        );
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert!(started.elapsed() < Duration::from_millis(500));
-
-        // 2. Cancelling while open_stream waits for headers classifies as DownloadCancelled.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let cancel = CancelToken::new();
-        let cancel_bg = cancel.clone();
-        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let server = thread::spawn(move || {
-            let Ok((_stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = accepted_tx.send(());
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
-        });
-        let canceller = thread::spawn(move || {
-            let _ = accepted_rx.recv_timeout(Duration::from_secs(5));
-            cancel_bg.cancel();
-        });
-        let url = format!("http://{addr}/cancel.zip");
-        let err = super::stream_download_verified_with_policy(
-            &super::VerifiedDownload {
-                raw_url: &url,
-                part_path: &part,
-                expected_sha256: &sha,
-                declared_asset_size: Some(16),
-                allow_loopback_http: true,
-            },
-            &cancel,
-            RetryPolicy {
-                max_attempts: 3,
-                timeout: Duration::from_secs(5),
-                backoff: Duration::from_millis(250),
-            },
-            &mut |_, _| {},
-        )
-        .expect_err("cancelled open_stream must fail with DownloadCancelled");
-        let _ = done_tx.send(());
-        canceller.join().unwrap();
-        server.join().unwrap();
-        assert_eq!(
-            super::classify_download_error(&err),
-            super::UpdaterErrorKind::DownloadCancelled
-        );
-
-        // 3. Untrusted URL and local disk errors are classified non-retryable.
+        // Untrusted URL and local disk errors are classified non-retryable.
         let started = Instant::now();
         let err = super::stream_download_verified_with_policy(
             &super::VerifiedDownload {
@@ -2116,7 +2100,7 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(500));
 
-        // 4. Non-retryable DownloadAttemptError checks (407 proxy, TLS InvalidData, local I/O).
+        // Non-retryable DownloadAttemptError checks (407 proxy, TLS InvalidData, local I/O).
         let proxy_407 = super::DownloadAttemptError::Transport(super::HttpRequestError::Proxy(
             iris_base::net::http_client::proxy::HttpConnectRejected { status: 407 },
         ));
