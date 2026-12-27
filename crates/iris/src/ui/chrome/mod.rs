@@ -1925,6 +1925,7 @@ impl WindowShell {
             }
             return;
         }
+        self.cancel_panel_drag();
         if self.document_viewer.is_open() {
             self.document_viewer.controls_hidden = fs;
         }

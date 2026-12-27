@@ -266,10 +266,7 @@ impl WindowShell {
     pub(super) fn close_note(&mut self, id: Id, cx: &mut Context<Self>) {
         self.remove_document(id);
         self.panels.mounts.remove(&id);
-        self.panels
-            .deck
-            .entries
-            .retain(|(key, _)| *key != Mounted(id));
+        self.panels.prune_unmounted();
         self.reconcile_page(cx);
         self.schedule_sync_window_fit(cx);
         self.notify_ui(cx);

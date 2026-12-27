@@ -719,8 +719,14 @@ impl WindowShell {
         }
         match self.active_pointer_drag() {
             Some(ActivePointerDrag::Panel) => {
-                self.move_panel_drag(ev.position, window, false, cx);
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    self.move_panel_drag(ev.position, window, false, cx);
+                } else {
+                    self.cancel_panel_drag();
+                    self.notify_ui(cx);
+                }
                 cx.stop_propagation();
+                return;
             }
             Some(ActivePointerDrag::InfoCard) => {
                 if let Some((start_mx, start_my, start_left, start_top)) = self.overlays.info_drag {

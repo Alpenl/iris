@@ -231,6 +231,7 @@ impl WindowShell {
             Native(mode) => mode,
         };
         self.dismiss_detached_menu();
+        self.cancel_panel_drag();
         self.panels.deck.entries.retain(|(k, _)| *k != key);
         self.panels.menu = None;
         if mode == Browse {

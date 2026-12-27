@@ -163,6 +163,67 @@ impl Drag {
 }
 
 impl PanelWorkspace {
+    /// A selected tab takes the place of its frame's previous tab. Raising
+    /// the whole frame would also steal space from a constrained opposite edge.
+    fn select_tab(&mut self, id: PanelKey, visible: &PanelDeck<PanelKey>) -> bool {
+        let Some(p) = visible.get(id).filter(|p| p.mode == Placement::Docked) else {
+            return false;
+        };
+        if visible.siblings(id).is_empty() {
+            return false;
+        }
+        let Some((active, _)) = visible
+            .entries
+            .iter()
+            .rev()
+            .find(|(_, l)| l.mode == Placement::Docked && l.edge == p.edge)
+        else {
+            return false;
+        };
+        let entries = &mut self.deck.entries;
+        let Some(previous) = entries.iter().position(|(k, _)| k == active) else {
+            return false;
+        };
+        let Some(next) = entries.iter().position(|(k, _)| *k == id) else {
+            return false;
+        };
+        entries.swap(previous, next);
+        true
+    }
+
+    /// Merging frames for a compact viewport does not give one tab permission
+    /// to resize or reset the others. A temporary drawer has no saved grip.
+    fn can_resize(&self, id: PanelKey, visible: &PanelDeck<PanelKey>, drawer: bool) -> bool {
+        let Some(p) = self.deck.get(id) else {
+            return false;
+        };
+        if p.mode == Placement::Detached || visible.get(id) != Some(p) || !visible.active(id) {
+            return false;
+        }
+        if p.mode == Placement::Docked {
+            if drawer && matches!(id, Native(_)) {
+                return false;
+            }
+            return visible.siblings(id).into_iter().all(|tab| {
+                self.deck
+                    .get(tab)
+                    .is_some_and(|t| t.mode == Placement::Docked && t.edge == p.edge)
+            });
+        }
+        true
+    }
+
+    fn prune_unmounted(&mut self) {
+        let count = self.deck.entries.len();
+        self.deck.entries.retain(|(key, _)| match key {
+            Native(_) => true,
+            Mounted(id) => self.mounts.contains_key(id),
+        });
+        if self.deck.entries.len() != count {
+            self.cancel_drag();
+        }
+    }
+
     fn update_drag(&mut self, pos: Point<Pixels>, viewport: gpui::Size<Pixels>, scale_factor: f32) {
         let Some(drag) = &mut self.drag else {
             return;
@@ -321,7 +382,13 @@ impl WindowShell {
         if save {
             p.follows_default = false;
         }
-        self.panels.deck.put(id, p);
+        self.cancel_panel_drag();
+        if save
+            || self.panels.deck.get(id) != Some(p)
+            || !self.panels.select_tab(id, &self.visible_deck())
+        {
+            self.panels.deck.put(id, p);
+        }
         // Joining an edge adopts the size of the frame already there.
         let p = self.panels.deck.get(id).unwrap_or(p);
         let ok = !save || persist(self.layout_file(id), p);
@@ -486,10 +553,17 @@ impl WindowShell {
         let Some(p) = self.panels.deck.get(id) else {
             return;
         };
-        if p.mode == Placement::Detached {
+        if p.mode == Placement::Detached || window.window_handle() != self.window_handle {
             return;
         }
         self.cancel_all_pointer_drags(cx);
+        if resize_from.is_some()
+            && !self
+                .panels
+                .can_resize(id, &self.visible_deck(), self.floating_sidebar_open())
+        {
+            return;
+        }
         self.panels.drag = Some(Drag::new(
             id,
             p,
@@ -506,6 +580,14 @@ impl WindowShell {
         end: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.page_open()
+            || self.app.active_custom_workbench().is_some()
+            || window.is_fullscreen() != self.is_fullscreen()
+        {
+            self.cancel_panel_drag();
+            self.notify_ui(cx);
+            return;
+        }
         self.panels
             .update_drag(pos, window.viewport_size(), window.scale_factor());
         if !end || self.panels.drag.is_none() {
@@ -1018,7 +1100,11 @@ fn panel_body(
         .drag
         .as_ref()
         .is_some_and(|d| d.resize && d.id == id);
-    let handle = (!detached && (displayed == p || resizing_this)).then(|| {
+    let handle = (resizing_this
+        || shell
+            .panels
+            .can_resize(id, &visible, shell.floating_sidebar_open()))
+    .then(|| {
         let resize_id = id.element("resize");
         let resize_group = id.element("resize-grip");
         let mut hover_accent = t.accent;
@@ -1289,5 +1375,130 @@ mod tests {
         panels.deck.put(key, layout);
         assert!(panels.deck.active(id));
         assert_eq!(panels.deck.get(tab).unwrap().width, 354.);
+    }
+
+    #[test]
+    fn releasing_a_constrained_splitter_keeps_the_visible_extent_on_either_side() {
+        for (edge, opposite, sign, after) in [
+            (Left, Right, 1., [257., 601., 342.]),
+            (Right, Left, -1., [342., 601., 257.]),
+        ] {
+            let mut panels = PanelWorkspace::default();
+            let id = Native(Browse);
+            let opposite_id = Native(Playlist);
+            panels.deck.put(id, PanelLayout::new(edge));
+            panels.deck.put(opposite_id, PanelLayout::new(opposite));
+            let committed = panels.deck.entries.clone();
+            let extent = |panels: &PanelWorkspace| {
+                rects(panels, 900.)
+                    .into_iter()
+                    .find(|r| r.key == id)
+                    .unwrap()
+                    .width
+            };
+            start_resize(&mut panels, id);
+            for (delta, width) in [
+                (0., 258.),
+                (10., 268.),
+                (110., 368.),
+                (200., 368.),
+                (0., 258.),
+            ] {
+                move_splitter(&mut panels, sign * delta);
+                assert_eq!(extent(&panels), width);
+            }
+            let visible = rects(&panels, 900.);
+            assert!(panels.finish_drag(&visible).is_none());
+            assert_eq!(panels.deck.entries, committed);
+
+            start_resize(&mut panels, id);
+            move_splitter(&mut panels, -sign);
+            assert_eq!(extent(&panels), 257.);
+            let visible = rects(&panels, 900.);
+            let (key, layout, _) = panels.finish_drag(&visible).unwrap();
+            assert_eq!((key, layout.width, layout.height), (id, 257., 248.));
+            panels.deck.put(id, layout);
+            assert_eq!(extent(&panels), 257.);
+            assert_eq!(widths(&panels, 1200.), after);
+        }
+    }
+
+    #[test]
+    fn single_side_and_vertical_splits_follow_the_final_delta_without_axis_leaks() {
+        let id = Native(Browse);
+        for (edge, w, h, start, delta, expected) in [
+            (Left, 600., 640., (300., 640.), (-20., 33.), (280., 400.)),
+            (Right, 600., 640., (300., 640.), (20., 33.), (280., 400.)),
+            (Top, 900., 520., (900., 348.), (33., -20.), (400., 328.)),
+            (Bottom, 900., 520., (900., 348.), (33., 20.), (400., 328.)),
+        ] {
+            let mut panels = PanelWorkspace::default();
+            let p = PanelLayout {
+                width: 400.,
+                height: 400.,
+                ..PanelLayout::new(edge)
+            };
+            panels.deck.put(id, p);
+            let r = panels.deck.rectangles(w, h)[0];
+            assert_eq!((r.width, r.height), start);
+            let viewport = size(px(w), px(h));
+            let origin = point(px(200.), px(200.));
+            for steps in [1, 20] {
+                panels.drag = Some(Drag::new(id, p, origin, Some(start), viewport, 2.));
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let pos = origin + point(px(delta.0 * t), px(delta.1 * t));
+                    panels.update_drag(pos, viewport, 2.);
+                }
+                let visible = panels.projected_deck().rectangles(w, h);
+                let (_, resized, _) = panels.finish_drag(&visible).unwrap();
+                assert_eq!((resized.width, resized.height), expected);
+                assert_eq!(panels.deck.get(id), Some(p));
+            }
+        }
+    }
+
+    #[test]
+    fn tab_activation_keeps_priority_and_temporary_groups_have_no_resize_target() {
+        let mut panels = PanelWorkspace::default();
+        let files = Native(Browse);
+        let list = Native(Playlist);
+        let other = Mounted(Id(5));
+        panels.deck.put(files, PanelLayout::new(Left));
+        panels.deck.put(list, PanelLayout::new(Left));
+        panels.deck.put(other, PanelLayout::new(Right));
+        for id in [files, list, files] {
+            let visible = panels.projected_deck();
+            assert!(panels.select_tab(id, &visible));
+            assert!(panels.deck.active(id));
+            assert_eq!(widths(&panels, 900.), [258., 300., 342.]);
+            assert!(panels.can_resize(id, &panels.deck, false));
+            assert!(!panels.can_resize(id, &panels.deck, true));
+        }
+        let compact = panels.projected_deck().for_viewport(700., 640.);
+        assert!(panels.select_tab(files, &compact));
+        let switched = panels.projected_deck().for_viewport(700., 640.);
+        assert!(switched.active(files));
+        assert!(!panels.can_resize(files, &switched, false));
+        assert_eq!(panels.deck.get(other), Some(PanelLayout::new(Right)));
+        assert_eq!(panels.deck.siblings(files), [list]);
+    }
+
+    #[test]
+    fn unmount_discards_the_preview_before_any_replacement_receives_input() {
+        let mut panels = PanelWorkspace::default();
+        let old = Mounted(Id(5));
+        let new = Mounted(Id(6));
+        panels.deck.put(old, PanelLayout::new(Left));
+        panels.deck.put(Native(Browse), PanelLayout::new(Right));
+        start_resize(&mut panels, old);
+        move_splitter(&mut panels, -10.);
+        panels.prune_unmounted();
+        assert!(panels.drag.is_none());
+        panels.deck.put(new, PanelLayout::new(Left));
+        let visible = rects(&panels, 900.);
+        assert!(panels.finish_drag(&visible).is_none());
+        assert!(panels.deck.get(old).is_none());
+        assert_eq!(panels.deck.get(new), Some(PanelLayout::new(Left)));
     }
 }
