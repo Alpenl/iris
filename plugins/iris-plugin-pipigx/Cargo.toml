@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Anonymous Pipi Gaoxiao share-link resolver for Iris"
+description = "Anonymous Pipi Gaoxiao media source and share-link resolver for Iris"
 
 [workspace]
 
