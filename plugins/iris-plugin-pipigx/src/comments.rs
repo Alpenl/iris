@@ -6,7 +6,7 @@ use iris_plugin_sdk::{
 
 use crate::catalog::RECOMMEND_SOURCE_ID;
 
-pub fn comments_request(post_id: &str, cursor: Option<&str>) -> String {
+pub fn comments_request(post_id: &str, cursor: Option<&str>, rids: &[String]) -> String {
     iris_plugin_sdk::serde_json::json!({
         "pid": post_id.parse::<u64>().unwrap_or(0),
         "page": 0,
@@ -18,7 +18,7 @@ pub fn comments_request(post_id: &str, cursor: Option<&str>) -> String {
         "scenes_type": 3,
         "action": "fullplayer",
         "audio": 1,
-        "rids": []
+        "rids": rids
     }).to_string()
 }
 
@@ -106,7 +106,7 @@ pub fn parse_comments_page(
         source_id: RECOMMEND_SOURCE_ID.to_owned(),
         folder_id: Some(folder_id.to_owned()),
         parent_id: None,
-        title: "帖子评论".to_owned(),
+        title: if folder_id.starts_with("comment:") { "评论回复".to_owned() } else { "帖子评论".to_owned() },
         entries,
         next_page,
         authenticated: false,
@@ -161,15 +161,15 @@ mod tests {
 
     #[test]
     fn builds_anonymous_comment_list_request() {
-        let request = comments_request("123", None);
+        let request = comments_request("123", None, &[]);
         let value: serde_json::Value = serde_json::from_str(&request).unwrap();
         assert_eq!(value["pid"], 123);
         assert_eq!(value["scenes_type"], 3);
         assert_eq!(value["action"], "fullplayer");
         assert_eq!(value["next_cb"], "");
-        let next = comments_request("123", Some("cursor"));
+        let next = comments_request("123", Some("cursor"), &["99".to_owned()]);
         let value: serde_json::Value = serde_json::from_str(&next).unwrap();
-        assert_eq!(value["next_cb"], "cursor");
+        assert_eq!(value["next_cb"], "cursor");\n        assert_eq!(value["rids"][0], "99");
     }
 
     #[test]
