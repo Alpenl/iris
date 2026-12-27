@@ -103,7 +103,115 @@ pub(in crate::ui) struct Drag {
     resize: bool,
     origin: Point<Pixels>,
     initial: PanelLayout,
-    preview: Option<DockEdge>,
+    viewport: gpui::Size<Pixels>,
+    scale_factor: f32,
+    draft: Option<PanelLayout>,
+    snap: Option<DockEdge>,
+}
+impl Drag {
+    fn new(
+        id: PanelKey,
+        layout: PanelLayout,
+        origin: Point<Pixels>,
+        resize_from: Option<(f32, f32)>,
+        viewport: gpui::Size<Pixels>,
+        scale_factor: f32,
+    ) -> Self {
+        Self {
+            id,
+            resize: resize_from.is_some(),
+            origin,
+            viewport,
+            scale_factor,
+            initial: resize_from.map_or(layout, |(w, h)| layout.with_visible_size(w, h)),
+            draft: None,
+            snap: None,
+        }
+    }
+
+    fn drag_to(&mut self, pos: Point<Pixels>) {
+        let mut p = self.initial;
+        let delta = pos - self.origin;
+        let dx = f32::from(delta.x);
+        let dy = f32::from(delta.y);
+        self.snap = None;
+        if self.resize {
+            p.resize(dx, dy);
+        } else if dx.abs() + dy.abs() > 8. {
+            let x = f32::from(pos.x);
+            let y = f32::from(pos.y);
+            self.snap = snap_edge(
+                x,
+                y,
+                self.viewport.width.into(),
+                self.viewport.height.into(),
+            );
+            p.collapsed = false;
+            p.mode = match p.mode {
+                Placement::Floating { x, y } => Placement::Floating {
+                    x: x + dx,
+                    y: y + dy,
+                },
+                _ => Placement::Floating {
+                    x: x - p.width * 0.4,
+                    y: y - 48.,
+                },
+            };
+        }
+        self.draft = (p != self.initial).then_some(p);
+    }
+}
+
+impl PanelWorkspace {
+    fn update_drag(&mut self, pos: Point<Pixels>, viewport: gpui::Size<Pixels>, scale_factor: f32) {
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        // The captured splitter is meaningful only in the original coordinate space.
+        if drag.viewport != viewport
+            || drag.scale_factor != scale_factor
+            || self.deck.get(drag.id).is_none()
+        {
+            self.cancel_drag();
+            return;
+        }
+        drag.drag_to(pos);
+    }
+
+    /// Use the space the frame actually obtained. A drag into a limit can
+    /// have zero net movement. Never commit a target that is no longer drawn.
+    fn finish_drag(
+        &mut self,
+        rects: &[PanelRect<PanelKey>],
+    ) -> Option<(PanelKey, PanelLayout, bool)> {
+        let drag = self.drag.take()?;
+        let mut p = drag.draft?;
+        let rect = rects.iter().find(|rect| rect.key == drag.id)?;
+        if drag.resize {
+            p = p.with_visible_size(rect.width, rect.height);
+        } else if let Some(edge) = drag.snap {
+            p.mode = Placement::Docked;
+            p.edge = edge;
+        }
+        (p != drag.initial).then_some((drag.id, p, drag.resize))
+    }
+
+    /// A preview may temporarily claim space from the opposite side. Keep the
+    /// real deck, including tab order and shared preferences, untouched until release.
+    fn projected_deck(&self) -> PanelDeck<PanelKey> {
+        let mut deck = self.deck.clone();
+        if let Some(drag) = &self.drag
+            && let Some(p) = drag.draft
+            && deck.get(drag.id).is_some()
+        {
+            deck.put(drag.id, p);
+        }
+        deck
+    }
+
+    fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
 }
 fn edge_key(edge: DockEdge) -> &'static str {
     match edge {
@@ -279,6 +387,15 @@ impl WindowShell {
         }
         PanelInsets::from_rects(&self.panel_rectangles(&self.visible_deck(), w, h))
     }
+    /// Rendering, hit testing and release must all use the same viewport and titlebar.
+    fn panel_geometry(&self, window: &Window, cx: &App) -> (f32, Vec<PanelRect<PanelKey>>) {
+        let viewport = window.viewport_size();
+        let title = self.shell_presentation().titlebar == crate::ui::chrome::TitlebarState::Docked;
+        let title_h = f32::from(ThemeTokens::of(cx).titlebar_h);
+        let available = panel_area_height(viewport.height.into(), title, title_h);
+        let rects = self.panel_rectangles(&self.visible_deck(), viewport.width.into(), available);
+        (if title { title_h } else { 0. }, rects)
+    }
     pub(in crate::ui) fn pointer_in_floating_panel(
         &self,
         pointer: Point<Pixels>,
@@ -288,17 +405,10 @@ impl WindowShell {
         if self.app.active_custom_workbench().is_some() || self.page_open() {
             return false;
         }
-        let w = f32::from(window.viewport_size().width);
-        let h = f32::from(window.viewport_size().height);
-        let t = ThemeTokens::of(cx);
-        let docked_tb =
-            self.shell_presentation().titlebar == crate::ui::chrome::TitlebarState::Docked;
-        let tb_h = f32::from(t.titlebar_h);
-        let top_offset = if docked_tb { tb_h } else { 0.0 };
-        let available = panel_area_height(h, docked_tb, tb_h);
+        let (top_offset, rects) = self.panel_geometry(window, cx);
         let px_x = f32::from(pointer.x);
         let px_y = f32::from(pointer.y);
-        self.panel_rectangles(&self.visible_deck(), w, available)
+        rects
             .into_iter()
             .filter_map(|r| {
                 r.overlay
@@ -352,8 +462,9 @@ impl WindowShell {
     fn begin_panel_drag(
         &mut self,
         id: PanelKey,
-        resize: bool,
+        resize_from: Option<(f32, f32)>,
         pos: Point<Pixels>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some(p) = self.panels.deck.get(id) else {
@@ -363,13 +474,14 @@ impl WindowShell {
             return;
         }
         self.cancel_all_pointer_drags(cx);
-        self.panels.drag = Some(Drag {
+        self.panels.drag = Some(Drag::new(
             id,
-            resize,
-            initial: p,
-            origin: pos,
-            preview: None,
-        });
+            p,
+            pos,
+            resize_from,
+            window.viewport_size(),
+            window.scale_factor(),
+        ));
     }
     pub(in crate::ui) fn move_panel_drag(
         &mut self,
@@ -378,56 +490,27 @@ impl WindowShell {
         end: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut drag) = self.panels.drag.take() else {
+        self.panels
+            .update_drag(pos, window.viewport_size(), window.scale_factor());
+        if !end || self.panels.drag.is_none() {
+            self.notify_ui(cx);
+            return;
+        }
+        let (_, rects) = self.panel_geometry(window, cx);
+        let Some((id, p, resize)) = self.panels.finish_drag(&rects) else {
+            self.notify_ui(cx);
             return;
         };
-        let mut p = drag.initial;
-        let delta = pos - drag.origin;
-        let dx = f32::from(delta.x);
-        let dy = f32::from(delta.y);
-        let w = f32::from(window.viewport_size().width);
-        let h = f32::from(window.viewport_size().height);
-        let x = f32::from(pos.x);
-        let y = f32::from(pos.y);
-        if drag.resize {
-            p.resize(dx, dy);
-        } else if dx.abs() + dy.abs() > 8. {
-            drag.preview = snap_edge(x, y, w, h);
-            p.collapsed = false;
-            p.mode = match p.mode {
-                Placement::Floating { x, y } => Placement::Floating {
-                    x: x + dx,
-                    y: y + dy,
-                },
-                _ => Placement::Floating {
-                    x: x - p.width * 0.4,
-                    y: y - 48.,
-                },
-            };
-            if end && let Some(edge) = drag.preview {
-                p.mode = Placement::Docked;
-                p.edge = edge;
-            }
-        }
-        if end {
-            let changed = p != drag.initial;
-            if changed && drag.resize {
-                for key in self.panels.deck.siblings(drag.id) {
-                    if let Some((_, p)) =
-                        self.panels.deck.entries.iter_mut().find(|(k, _)| *k == key)
-                    {
-                        p.follows_default = false;
-                    }
+        if resize {
+            for key in self.panels.deck.siblings(id) {
+                if let Some((_, p)) = self.panels.deck.entries.iter_mut().find(|(k, _)| *k == key) {
+                    p.follows_default = false;
                 }
             }
-            self.place_panel(drag.id, p, changed, cx);
-            if changed && drag.resize {
-                self.save_frame(drag.id, cx);
-            }
-        } else {
-            self.panels.deck.put(drag.id, p);
-            self.panels.drag = Some(drag);
-            self.notify_ui(cx);
+        }
+        self.place_panel(id, p, true, cx);
+        if resize {
+            self.save_frame(id, cx);
         }
     }
     pub(in crate::ui) fn detached_windows(&self, cx: &App) -> Vec<gpui::WindowHandle<PanelWindow>> {
@@ -625,16 +708,13 @@ pub(in crate::ui) fn frames(model: &Entity<WindowShell>, window: &Window, cx: &A
         right: None,
         floating: vec![],
     };
-    let w = f32::from(window.viewport_size().width);
-    let h = f32::from(window.viewport_size().height);
     let t = ThemeTokens::of(cx);
-    let title = shell.shell_presentation().titlebar == crate::ui::chrome::TitlebarState::Docked;
-    let available = panel_area_height(h, title, t.titlebar_h.into());
-    let deck = shell.visible_deck();
     #[cfg(any(debug_assertions, feature = "devtools"))]
     for mode in [SidebarMode::Browse, SidebarMode::Playlist] {
         let bounds = shell.panels.bounds(mode);
-        if !deck
+        if !shell
+            .panels
+            .deck
             .get(Native(mode))
             .is_some_and(|p| p.mode == Placement::Detached)
         {
@@ -643,7 +723,8 @@ pub(in crate::ui) fn frames(model: &Entity<WindowShell>, window: &Window, cx: &A
         }
         bounds.detach.set([0.; 4]);
     }
-    for rect in shell.panel_rectangles(&deck, w, available) {
+    let (_, rects) = shell.panel_geometry(window, cx);
+    for rect in rects {
         let id = rect.key;
         let inner = panel_body(model, id, rect.width, rect.height, window, cx);
         let el = div()
@@ -677,7 +758,7 @@ pub(in crate::ui) fn frames(model: &Entity<WindowShell>, window: &Window, cx: &A
             } = Some(el.into_any_element());
         }
     }
-    if let Some(edge) = shell.panels.drag.as_ref().and_then(|d| d.preview) {
+    if let Some(edge) = shell.panels.drag.as_ref().and_then(|d| d.snap) {
         frames.floating.push(
             div()
                 .absolute()
@@ -755,7 +836,7 @@ fn panel_body(
                     move |s, e: &MouseDownEvent, window, cx| {
                         if e.button == MouseButton::Left {
                             s.leave_directory_search(window, cx);
-                            s.begin_panel_drag(k, false, e.position, cx);
+                            s.begin_panel_drag(k, None, e.position, window, cx);
                         }
                     },
                 ))
@@ -791,7 +872,7 @@ fn panel_body(
             MouseButton::Left,
             model_listener(model, move |s, e: &MouseDownEvent, window, cx| {
                 s.leave_directory_search(window, cx);
-                s.begin_panel_drag(id, false, e.position, cx);
+                s.begin_panel_drag(id, None, e.position, window, cx);
                 cx.stop_propagation();
             }),
         ));
@@ -916,14 +997,14 @@ fn panel_body(
             plugin_ui::render_panel_contents(model, &shell.panels.mounts[&mount], width, window, cx)
         }
     };
-    let handle = (!detached && displayed == p).then(|| {
+    let resizing_this = shell
+        .panels
+        .drag
+        .as_ref()
+        .is_some_and(|d| d.resize && d.id == id);
+    let handle = (!detached && (displayed == p || resizing_this)).then(|| {
         let resize_id = id.element("resize");
         let resize_group = id.element("resize-grip");
-        let resizing_this = shell
-            .panels
-            .drag
-            .as_ref()
-            .is_some_and(|d| d.resize && d.id == id);
         let mut hover_accent = t.accent;
         hover_accent.a *= 0.85;
         let el = div()
@@ -932,11 +1013,11 @@ fn panel_body(
             .absolute()
             .on_mouse_down(
                 MouseButton::Left,
-                model_listener(model, move |s, e: &MouseDownEvent, _, cx| {
+                model_listener(model, move |s, e: &MouseDownEvent, window, cx| {
                     if e.click_count >= 2 {
                         s.reset_panel_layout(id, cx);
                     } else {
-                        s.begin_panel_drag(id, true, e.position, cx);
+                        s.begin_panel_drag(id, Some((width, height)), e.position, window, cx);
                     }
                     cx.stop_propagation();
                 }),
@@ -1018,4 +1099,158 @@ fn drop_target<E: InteractiveElement>(target: E, model: &Entity<WindowShell>, id
             }
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+    use iris_core::catalog::SidebarMode::{Browse, Playlist};
+
+    fn rects(panels: &PanelWorkspace, width: f32) -> Vec<PanelRect<PanelKey>> {
+        panels
+            .projected_deck()
+            .for_viewport(width, 640.)
+            .rectangles(width, 604.)
+    }
+
+    fn widths(panels: &PanelWorkspace, width: f32) -> [f32; 3] {
+        let insets = PanelInsets::from_rects(&rects(panels, width));
+        [
+            insets.left,
+            width - insets.left - insets.right,
+            insets.right,
+        ]
+    }
+
+    fn start_resize(panels: &mut PanelWorkspace, id: PanelKey) {
+        let frame = rects(panels, 900.)
+            .into_iter()
+            .find(|r| r.key == id)
+            .unwrap();
+        let x = if frame.edge == Left {
+            frame.width - 2.
+        } else {
+            902. - frame.width
+        };
+        panels.drag = Some(Drag::new(
+            id,
+            panels.deck.get(id).unwrap(),
+            point(px(x), px(180.)),
+            Some((frame.width, frame.height)),
+            size(px(900.), px(640.)),
+            2.,
+        ));
+    }
+
+    fn move_splitter(panels: &mut PanelWorkspace, dx: f32) {
+        let origin = panels.drag.as_ref().unwrap().origin;
+        panels.update_drag(
+            point(origin.x + px(dx), origin.y),
+            size(px(900.), px(640.)),
+            2.,
+        );
+    }
+
+    #[test]
+    fn constrained_panel_shrink_then_cancel_keeps_priority_and_preferences() {
+        for (id, other, side, dx, initial, preview) in [
+            (
+                Native(Browse),
+                Native(Playlist),
+                Left,
+                -1.,
+                [258., 300., 342.],
+                [257., 301., 342.],
+            ),
+            (
+                Native(Playlist),
+                Native(Browse),
+                Right,
+                1.,
+                [342., 300., 258.],
+                [342., 301., 257.],
+            ),
+        ] {
+            let mut panels = PanelWorkspace::default();
+            let opposite = if side == Left { Right } else { Left };
+            panels.deck.put(id, PanelLayout::new(side));
+            panels.deck.put(other, PanelLayout::new(opposite));
+            let committed = panels.deck.entries.clone();
+            assert_eq!(widths(&panels, 900.), initial);
+
+            start_resize(&mut panels, id);
+            move_splitter(&mut panels, dx);
+            let during = widths(&panels, 900.);
+            assert_eq!(panels.deck.entries, committed);
+            assert!(panels.cancel_drag());
+            assert_eq!([during, widths(&panels, 900.)], [preview, initial]);
+            assert_eq!(panels.deck.entries, committed);
+            assert_eq!(widths(&panels, 1200.), [342., 516., 342.]);
+
+            start_resize(&mut panels, id);
+            move_splitter(&mut panels, dx * 20.);
+            move_splitter(&mut panels, 0.);
+            let visible = rects(&panels, 900.);
+            assert!(panels.finish_drag(&visible).is_none());
+            assert_eq!(panels.deck.entries, committed);
+            assert_eq!(widths(&panels, 1200.), [342., 516., 342.]);
+        }
+    }
+
+    #[test]
+    fn panel_resize_ignores_limits_lost_targets_and_changed_viewports() {
+        let mut panels = PanelWorkspace::default();
+        let id = Native(Browse);
+        panels.deck.put(
+            id,
+            PanelLayout {
+                width: 700.,
+                ..PanelLayout::new(Left)
+            },
+        );
+        let committed = panels.deck.entries.clone();
+
+        start_resize(&mut panels, id);
+        move_splitter(&mut panels, 30.);
+        let visible = rects(&panels, 900.);
+        assert_eq!(widths(&panels, 900.), [600., 300., 0.]);
+        assert!(panels.finish_drag(&visible).is_none());
+        assert_eq!(widths(&panels, 1200.), [700., 500., 0.]);
+
+        for (width, scale) in [(901., 2.), (900., 1.)] {
+            start_resize(&mut panels, id);
+            move_splitter(&mut panels, -25.);
+            panels.update_drag(point(px(500.), px(180.)), size(px(width), px(640.)), scale);
+            assert!(panels.drag.is_none());
+            assert_eq!(panels.deck.entries, committed);
+        }
+        start_resize(&mut panels, id);
+        move_splitter(&mut panels, -25.);
+        panels.deck.entries.clear();
+        assert!(rects(&panels, 900.).is_empty());
+        assert!(panels.finish_drag(&[]).is_none());
+        assert!(panels.deck.entries.is_empty());
+    }
+
+    #[test]
+    fn panel_resize_release_uses_last_pointer_once_for_the_shared_axis() {
+        let mut panels = PanelWorkspace::default();
+        let id = Native(Browse);
+        let tab = Native(Playlist);
+        panels.deck.put(tab, PanelLayout::new(Left));
+        panels.deck.put(id, PanelLayout::new(Left));
+        start_resize(&mut panels, id);
+        move_splitter(&mut panels, 20.);
+        move_splitter(&mut panels, 12.);
+        let visible = rects(&panels, 900.);
+        let (key, layout, resize) = panels.finish_drag(&visible).unwrap();
+        assert!(resize);
+        assert_eq!(key, id);
+        assert_eq!((layout.width, layout.height), (354., 248.));
+        assert!(panels.finish_drag(&visible).is_none());
+        panels.deck.put(key, layout);
+        assert!(panels.deck.active(id));
+        assert_eq!(panels.deck.get(tab).unwrap().width, 354.);
+    }
 }
