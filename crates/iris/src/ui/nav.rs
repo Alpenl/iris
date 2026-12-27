@@ -459,11 +459,12 @@ impl WindowShell {
         &mut self,
         kind: &TextFieldKind,
         delta: isize,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> bool {
         match kind {
             TextFieldKind::Palette => {
-                self.move_palette_selection(delta, cx);
+                self.move_palette_selection(delta, window, cx);
                 true
             }
             TextFieldKind::Search => {

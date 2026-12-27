@@ -26,6 +26,13 @@ macro_rules! unit_keymap_actions {
             })
         }
 
+        fn unit_trigger(action: &dyn Action) -> Option<ShortcutTrigger> {
+            $( if action.as_any().is::<$action>() {
+                return Some(shortcut_trigger($id));
+            } )+
+            None
+        }
+
         fn dispatch_unit_action_id(
             shell: &mut WindowShell,
             action_id: &str,
@@ -244,6 +251,63 @@ fn video_window_size(id: &str) -> Option<VideoWindowSize> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShortcutTrigger {
+    Press,
+    Step,
+    SpeedRamp,
+    TapOrHold,
+    Hold,
+}
+
+pub(super) fn shortcut_trigger(id: &str) -> ShortcutTrigger {
+    use ShortcutTrigger::*;
+    match id {
+        "seek_back"
+        | "seek_back_large"
+        | "seek_forward_large"
+        | "frame_back"
+        | "frame_forward"
+        | "volume_up"
+        | "volume_down"
+        | "sub_delay_back"
+        | "sub_delay_forward"
+        | "audio_delay_back"
+        | "audio_delay_forward"
+        | "photo_prev"
+        | "photo_next"
+        | "zoom_in"
+        | "zoom_out"
+        | "ui_size_up"
+        | "ui_size_down" => Step,
+        "speed_up" | "speed_down" => SpeedRamp,
+        "seek_forward" => TapOrHold,
+        "photo_peek" | "hold_speed_boost" => Hold,
+        _ => Press,
+    }
+}
+
+fn binding_trigger(action: &dyn Action) -> Option<ShortcutTrigger> {
+    let a = action.as_any();
+    if a.is::<SeekForwardExact>() {
+        Some(ShortcutTrigger::TapOrHold)
+    } else if a.is::<SpeedUp>() || a.is::<SpeedDown>() {
+        Some(ShortcutTrigger::SpeedRamp)
+    } else if a.is::<PeekPhoto>() || a.is::<HoldSpeedBoost>() {
+        Some(ShortcutTrigger::Hold)
+    } else if a.is::<RatePhoto>()
+        || a.is::<TrashPhoto>()
+        || a.is::<VideoWindowSize>()
+        || a.is::<ActivatePreset>()
+        || a.is::<TriggerPluginCommand>()
+        || a.is::<Quit>()
+    {
+        Some(ShortcutTrigger::Press)
+    } else {
+        unit_trigger(action)
+    }
+}
+
 fn action_for_id(action_id: &str, canonical_key: &str) -> Option<Box<dyn Action>> {
     if let Some(size) = video_window_size(action_id) {
         return Some(Box::new(size));
@@ -397,7 +461,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
             };
             for &ctx in entry.gpui_contexts(&key) {
                 let guarded = with_navigation_firewall(ctx, &key);
-                if let Some(active) = keymap.binding_context(entry, &key, guarded) {
+                if let Some(active) = keymap.binding_context(entry.id, &key, guarded) {
                     push_action_binding(&mut bindings, entry.id, &key, &binding, &active, cx);
                 }
             }
@@ -424,6 +488,11 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
         if keymap::reserved_shortcut(key).is_none()
             && let Some(binding) = keymap::gpui_binding(key)
             && let Some(ctx) = keymap::effective_gpui_context("Workspace", key)
+            && let Some(active) = keymap.binding_context(
+                &format!("plugin:{plugin_id}:{cmd_id}"),
+                key,
+                with_navigation_firewall(ctx, key),
+            )
         {
             push_dynamic_binding(
                 &mut bindings,
@@ -432,7 +501,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
                     plugin_id: plugin_id.to_string(),
                     command_id: cmd_id.to_string(),
                 }),
-                with_navigation_firewall(ctx, key),
+                &active,
                 cmd_id,
                 cx,
             );
@@ -443,6 +512,11 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
         if keymap::reserved_shortcut(key).is_none()
             && let Some(binding) = keymap::gpui_binding(key)
             && let Some(ctx) = keymap::effective_gpui_context("Workspace", key)
+            && let Some(active) = keymap.binding_context(
+                &format!("preset:{preset_id}"),
+                key,
+                with_navigation_firewall(ctx, key),
+            )
         {
             push_dynamic_binding(
                 &mut bindings,
@@ -450,7 +524,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
                 Box::new(ActivatePreset {
                     id: preset_id.to_string(),
                 }),
-                with_navigation_firewall(ctx, key),
+                &active,
                 preset_id,
                 cx,
             );
@@ -483,7 +557,74 @@ pub(super) fn media_shortcut_scope(kind: Option<iris_core::library::Kind>) -> u8
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhotoPrimaryAction {
+    StopSlideshow,
+    ToggleAnimation,
+    Next,
+}
+
+fn photo_primary_action(slideshow: bool, animated: bool) -> PhotoPrimaryAction {
+    if slideshow {
+        PhotoPrimaryAction::StopSlideshow
+    } else if animated {
+        PhotoPrimaryAction::ToggleAnimation
+    } else {
+        PhotoPrimaryAction::Next
+    }
+}
+
 impl WindowShell {
+    // GPUI 0.3 dispatches actions before raw key events, and only KeyDownEvent
+    // carries is_held. Route the winning single-stroke binding through this
+    // window's first key-down capture when it requires a fresh press. Keep the
+    // GPUI resolver (including NoAction, editor focus and modal predicates).
+    pub(super) fn observe_shortcut_input(
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        let handle = window.window_handle();
+        let model = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != handle {
+                return;
+            }
+            let binding = if event.input_preference == gpui::InputPreference::KeyBindings {
+                let (bindings, pending) = cx.key_bindings().borrow().bindings_for_input(
+                    std::slice::from_ref(&event.keystroke),
+                    &event.context_stack,
+                );
+                bindings.into_iter().next().filter(|_| !pending)
+            } else {
+                None
+            };
+            let _ = model.update(cx, |this, cx| {
+                this.pending_key_action = None;
+                if let Some(binding) = binding {
+                    match binding_trigger(binding.action()) {
+                        Some(ShortcutTrigger::Press | ShortcutTrigger::Hold) => {
+                            this.pending_key_action = Some(binding);
+                            cx.stop_propagation();
+                        }
+                        Some(ShortcutTrigger::SpeedRamp) => {
+                            let key = super::held_key(event.keystroke.clone());
+                            if this.speed_ramp_key.as_ref() != Some(&key) {
+                                this.end_speed_ramp();
+                                this.speed_ramp_key = Some(key);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        })
+    }
+
+    pub(super) fn end_speed_ramp(&mut self) {
+        self.speed_ramp_key = None;
+        self.app.playback_mut().reset_speed_shortcut_ramp();
+    }
+
     pub(super) fn shortcut_scope(&self) -> u8 {
         if self.document_viewer.is_open() {
             keymap::SCOPE_DOCUMENT
@@ -492,28 +633,87 @@ impl WindowShell {
         }
     }
 
+    /// Saved plugin and preset bindings survive temporary unavailability. Only
+    /// live commands may mask defaults, appear in hints or receive input.
+    pub(super) fn live_keymap(&self) -> std::borrow::Cow<'_, Keymap> {
+        self.keymap()
+            .for_available_targets(|id| self.shortcut_target_available(id))
+    }
+
+    pub(super) fn shortcut_target_available(&self, id: &str) -> bool {
+        if let Some(preset) = id.strip_prefix("preset:") {
+            return self.app.find_preset(preset).is_some()
+                && preset.strip_prefix("plugin:").is_none_or(|pid| {
+                    !self.plugins().is_safe_mode() && self.is_plugin_enabled_live(pid)
+                });
+        }
+        if let Some(target) = id.strip_prefix("plugin:") {
+            return target
+                .split_once(':')
+                .is_some_and(|(pid, cmd)| self.live_command_owner(pid, cmd).is_some());
+        }
+        true
+    }
+
+    /// Dormant commands remain wakeable. A disabled or replaced installation
+    /// must not receive input accepted for a previous one.
+    pub(super) fn live_command_owner(&self, plugin_id: &str, command_id: &str) -> Option<&str> {
+        if self.plugins().is_safe_mode() || !self.is_plugin_enabled_live(plugin_id) {
+            return None;
+        }
+        let info = self
+            .plugins()
+            .list()
+            .iter()
+            .find(|info| info.id == plugin_id)?;
+        let installation = if let Some(binding) = &info.binding {
+            binding.is_live().then_some(&binding.installed)?
+        } else {
+            info.installed.as_ref()?
+        };
+        info.manifest
+            .as_ref()?
+            .commands
+            .iter()
+            .any(|cmd| cmd.id == command_id)
+            .then_some(installation.installation_id.as_str())
+    }
+
+    fn photo_primary_action(&self) -> PhotoPrimaryAction {
+        photo_primary_action(
+            self.catalog_ui.slideshow.is_active(),
+            self.photo_animated() && self.photo_ready(),
+        )
+    }
+
     /// Returns the live formatted shortcut label for `action_id` under the active `Keymap`.
     pub(in crate::ui) fn key_hint(&self, action_id: &str) -> Option<SharedString> {
-        let action_id = if action_id == "toggle_pause" && self.photo_animated() {
-            "photo_advance"
-        } else {
-            action_id
-        };
-        self.app
-            .workbench()
+        let action_id =
+            if action_id == "toggle_pause" && self.shortcut_scope() == keymap::SCOPE_IMAGE {
+                if self.photo_primary_action() != PhotoPrimaryAction::ToggleAnimation {
+                    return None;
+                }
+                "photo_advance"
+            } else {
+                action_id
+            };
+        self.live_keymap()
             .key_hint_string(action_id, self.shortcut_scope(), platform::IS_MACOS)
             .map(SharedString::from)
     }
 
     fn advance_photo(&mut self, _: &AdvancePhoto, window: &mut Window, cx: &mut Context<Self>) {
-        if self.catalog_ui.slideshow.is_active() {
-            self.toggle_slideshow(&ToggleSlideshow, window, cx);
-        } else if self.photo_animated() {
-            self.toggle_photo_animation(cx);
-        } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo)
-            || self.photo_open_failed()
-        {
-            self.step_photo(1, cx);
+        if self.shortcut_scope() != keymap::SCOPE_IMAGE {
+            return;
+        }
+        match self.photo_primary_action() {
+            PhotoPrimaryAction::StopSlideshow => {
+                self.toggle_slideshow(&ToggleSlideshow, window, cx)
+            }
+            PhotoPrimaryAction::ToggleAnimation => self.toggle_photo_animation(cx),
+            PhotoPrimaryAction::Next => {
+                self.step_photo(1, cx);
+            }
         }
     }
 
@@ -561,7 +761,6 @@ impl WindowShell {
             "seek_forward" => self.seek_forward_immediate(cx),
             "speed_down" => self.step_speed_fine(-1, cx),
             "speed_up" => self.step_speed_fine(1, cx),
-            "photo_peek" => self.toggle_image_size_at(None, window, cx),
             "photo_trash" => self.trash_current_photo(window, cx),
             "import_playlist" => self.prompt_import_playlist(window, cx),
             "export_playlist" => self.prompt_export_playlist(window, cx),
@@ -602,6 +801,7 @@ impl WindowShell {
                     && !pid.is_empty()
                     && !cid.is_empty()
                     && !cid.contains(':')
+                    && self.live_command_owner(pid, cid).is_some()
                 {
                     self.invoke_plugin_command(pid, cid, window, cx);
                     return true;

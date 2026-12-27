@@ -422,17 +422,11 @@ impl WindowShell {
         self.reconcile_shortcut_edits(changes.keymap_changed, cx);
         // Settings and detached panels edit the owning player's native shell.
         let mut window = window.filter(|w| self.is_player_window(w));
-        if changes.keymap_changed {
-            rebind_keys(cx, self.keymap());
-        }
+        self.sync_shortcut_bindings(&changes, cx);
         self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
         if changes.locale_changed {
             let loc = self.app.active_ui_locale();
             cx.set_global(ActiveLocale(loc));
-        }
-        if changes.keymap_changed || changes.locale_changed {
-            cx.set_menus(app_menus(self.ui_locale()));
-            platform::mark_app_menus_dirty();
         }
         if changes.always_on_top_changed.is_some() {
             self.on_player_window(window.as_deref_mut(), cx, |this, w, cx| {
@@ -500,6 +494,7 @@ impl WindowShell {
         let was_private = self.settings().privacy_mode;
         let changes = self.app.apply_workbench_sync_snapshot(snap);
         self.apply_privacy_transition(was_private, cx);
+        self.sync_shortcut_bindings(&changes, cx);
         self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
         self.reconcile_shortcut_edits(changes.keymap_changed, cx);
         if !self.app.workbench().has_deferred_save() {
@@ -1239,12 +1234,38 @@ impl WindowShell {
         }
     }
 
+    fn sync_shortcut_bindings(&self, changes: &WorkbenchDomainChanges, cx: &mut Context<Self>) {
+        if changes.keymap_changed || changes.locale_changed {
+            if WindowManager::is_keymap_owner(self.window_id, cx) {
+                self.install_window_bindings(cx);
+            }
+        } else if changes.layout_changed || changes.theme_changed {
+            self.refresh_dynamic_bindings(cx);
+        }
+    }
+
+    fn install_window_bindings(&self, cx: &mut Context<Self>) {
+        rebind_keys(cx, &self.live_keymap());
+        cx.set_menus(app_menus(self.ui_locale()));
+        platform::mark_app_menus_dirty();
+    }
+
+    pub(super) fn refresh_dynamic_bindings(&self, cx: &mut Context<Self>) {
+        let map = self.keymap();
+        if WindowManager::is_keymap_owner(self.window_id, cx)
+            && (!map.plugin_bindings().is_empty() || !map.preset_bindings().is_empty())
+        {
+            self.install_window_bindings(cx);
+        }
+    }
+
     pub(in crate::ui) fn reconcile_plugin_presets(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.reconcile_shortcut_edits(false, cx);
+        self.refresh_dynamic_bindings(cx);
         let win_size = self.current_window_size_for_preset(window.as_deref());
         let Some(outcome) = self.app.reconcile_plugin_presets(win_size, Instant::now()) else {
             return;

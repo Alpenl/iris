@@ -59,6 +59,18 @@ l10n! {
     pub(crate) media_info_label => ("媒体详情", "Media Info");
 }
 
+pub(in crate::ui) fn pin_toggle_label(
+    locale: UiLocale,
+    mode: iris_core::settings::AlwaysOnTopMode,
+) -> &'static str {
+    use iris_core::settings::AlwaysOnTopMode;
+    match mode {
+        AlwaysOnTopMode::Never => locale.pick("开启始终置顶", "Enable Always on Top"),
+        AlwaysOnTopMode::Always => locale.pick("关闭始终置顶", "Disable Always on Top"),
+        AlwaysOnTopMode::WhilePlaying => locale.pick("切为始终置顶", "Switch to Always on Top"),
+    }
+}
+
 pub(in crate::ui) const fn frame_toggle_label(locale: UiLocale, frameless: bool) -> &'static str {
     if frameless {
         locale.pick("恢复标准窗口", "Standard Window")

@@ -134,12 +134,16 @@ fn next_presenter_speed(current: f64) -> f64 {
     PRESENTER_SPEED_STEPS[0]
 }
 
-/// Keymap-driven navigation actions dispatched from [`PresenterControlWindow::on_key_down`].
+/// Keymap-driven presenter controls dispatched from [`PresenterControlWindow::on_key_down`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresenterNavKey {
     FullscreenDisplay(usize),
     StepMedia(isize),
     StepPhoto(isize),
+    Pause,
+    Seek(bool),
+    Volume(i8),
+    Mute,
 }
 
 fn normalized_host_binding(spec: &str) -> Option<String> {
@@ -162,38 +166,39 @@ fn normalized_host_binding(spec: &str) -> Option<String> {
     Some(canonical)
 }
 
-/// Resolves display-fullscreen and prev/next navigation shortcuts against the parent shell's
-/// active [`Keymap`], honoring scheme defaults (e.g. `PageUp`/`PageDown`, `Shift+,`/`.`,
-/// `Ctrl/Cmd+Left/Right`) and user overrides (#324, #347).
+/// This window only forwards controls it can perform without showing player OSDs.
+/// Look up the entire chord in the parent surface, including user extras.
 fn presenter_nav_key(keymap: &Keymap, scope: u8, key: &Keystroke) -> Option<PresenterNavKey> {
+    use PresenterNavKey::*;
     let mods = key.modifiers;
     let typed =
         normalize_gpui_keystroke(&key.key, mods.platform, mods.control, mods.alt, mods.shift)?;
-    let matches_action = |action: &str| {
+    [
+        ("fullscreen_display_1", FullscreenDisplay(0)),
+        ("fullscreen_display_2", FullscreenDisplay(1)),
+        ("open_prev", StepMedia(-1)),
+        ("open_next", StepMedia(1)),
+        ("photo_prev", StepPhoto(-1)),
+        ("photo_next", StepPhoto(1)),
+        ("toggle_pause", Pause),
+        ("seek_back", Seek(false)),
+        ("seek_forward", Seek(true)),
+        ("volume_up", Volume(5)),
+        ("volume_down", Volume(-5)),
+        ("toggle_mute", Mute),
+    ]
+    .into_iter()
+    .find_map(|(id, command)| {
+        // Documents have their own play/pause operation in the main window.
+        if command == Pause && scope == iris_core::keymap::SCOPE_DOCUMENT {
+            return None;
+        }
         keymap
-            .effective_keys_in_scope(action, scope)
+            .effective_keys_in_scope(id, scope)
             .iter()
             .any(|spec| normalized_host_binding(spec).as_deref() == Some(typed.as_str()))
-    };
-    if let Some(display) = ["fullscreen_display_1", "fullscreen_display_2"]
-        .iter()
-        .position(|action| matches_action(action))
-    {
-        return Some(PresenterNavKey::FullscreenDisplay(display));
-    }
-    if matches_action("open_prev") {
-        return Some(PresenterNavKey::StepMedia(-1));
-    }
-    if matches_action("open_next") {
-        return Some(PresenterNavKey::StepMedia(1));
-    }
-    if matches_action("photo_prev") {
-        return Some(PresenterNavKey::StepPhoto(-1));
-    }
-    if matches_action("photo_next") {
-        return Some(PresenterNavKey::StepPhoto(1));
-    }
-    None
+            .then_some(command)
+    })
 }
 
 /// Project the active list in playback order. Queue slots and source
@@ -573,66 +578,49 @@ impl PresenterControlWindow {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let nav = self.parent_shell(cx).and_then(|shell| {
-            let s = shell.read(cx);
-            presenter_nav_key(s.keymap(), s.shortcut_scope(), &ev.keystroke)
-        });
-        if let Some(nav) = nav {
-            match nav {
-                PresenterNavKey::FullscreenDisplay(display) => {
-                    self.throw_parent_to_display(display, cx);
-                }
-                PresenterNavKey::StepMedia(delta) => {
-                    self.with_parent_shell(cx, |shell, cx| shell.step(delta, true, cx));
-                }
-                PresenterNavKey::StepPhoto(delta) => {
-                    self.with_parent_shell(cx, |shell, cx| {
-                        shell.step_photo(delta, cx);
-                    });
-                }
+        use PresenterNavKey::*;
+        if ev.keystroke.key == "escape" && ev.keystroke.modifiers == gpui::Modifiers::default() {
+            if !ev.is_held {
+                self.exit_parent_fullscreen(cx);
             }
             cx.stop_propagation();
             return;
         }
-        let mods = ev.keystroke.modifiers;
-        if mods.control || mods.alt || mods.platform {
+        let Some(command) = self.parent_shell(cx).and_then(|shell| {
+            let s = shell.read(cx);
+            presenter_nav_key(&s.live_keymap(), s.shortcut_scope(), &ev.keystroke)
+        }) else {
             return;
-        }
-        if ev.keystroke.key == "escape" {
-            self.exit_parent_fullscreen(cx);
-            cx.stop_propagation();
-            return;
-        }
-        let action: fn(&mut super::WindowShell, &mut Context<super::WindowShell>) =
-            match ev.keystroke.key.as_str() {
-                "space" => |shell, cx| {
-                    let out = shell.app.playback_mut().toggle_pause();
-                    shell.apply_playback_action_silent(out, cx);
-                },
-                "left" => |shell, cx| {
-                    let out = shell.app.seek_relative_step(false);
-                    shell.apply_playback_action_silent(out, cx);
-                },
-                "right" => |shell, cx| {
-                    let out = shell.app.seek_relative_step(true);
-                    shell.apply_playback_action_silent(out, cx);
-                },
-                "up" => |shell, cx| match shell.app.adjust_volume_by(5., Instant::now()) {
-                    Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
-                    Err(err) => log::warn!("presenter volume up failed: {err:#}"),
-                },
-                "down" => |shell, cx| match shell.app.adjust_volume_by(-5., Instant::now()) {
-                    Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
-                    Err(err) => log::warn!("presenter volume down failed: {err:#}"),
-                },
-                "m" | "M" => |shell, cx| {
-                    let (out, wb) = shell.app.toggle_mute();
-                    shell.apply_remembered_playback_action_silent(out, wb, cx);
-                },
-                _ => return,
-            };
-        self.with_parent_shell(cx, action);
+        };
         cx.stop_propagation();
+        if ev.is_held && !matches!(command, StepPhoto(_) | Seek(_) | Volume(_)) {
+            return;
+        }
+        match command {
+            FullscreenDisplay(display) => self.throw_parent_to_display(display, cx),
+            StepMedia(delta) => self.with_parent_shell(cx, |shell, cx| shell.step(delta, true, cx)),
+            StepPhoto(delta) => self.with_parent_shell(cx, |shell, cx| {
+                shell.step_photo(delta, cx);
+            }),
+            Pause => self.with_parent_shell(cx, |shell, cx| {
+                let out = shell.app.playback_mut().toggle_pause();
+                shell.apply_playback_action_silent(out, cx);
+            }),
+            Seek(forward) => self.with_parent_shell(cx, |shell, cx| {
+                let out = shell.app.seek_relative_step(forward);
+                shell.apply_playback_action_silent(out, cx);
+            }),
+            Volume(delta) => self.with_parent_shell(cx, |shell, cx| {
+                match shell.app.adjust_volume_by(f64::from(delta), Instant::now()) {
+                    Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
+                    Err(err) => log::warn!("presenter volume change failed: {err:#}"),
+                }
+            }),
+            Mute => self.with_parent_shell(cx, |shell, cx| {
+                let (out, wb) = shell.app.toggle_mute();
+                shell.apply_remembered_playback_action_silent(out, wb, cx);
+            }),
+        }
     }
 }
 
@@ -1457,8 +1445,14 @@ mod tests {
         }
 
         // Photo prev/next (`left`/`right`) only trigger for photos; videos keep seeking on arrows.
-        assert_eq!(resolve(&keymap, Some(Kind::Video), "left"), None);
-        assert_eq!(resolve(&keymap, Some(Kind::Video), "right"), None);
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Video), "left"),
+            Some(PresenterNavKey::Seek(false))
+        );
+        assert_eq!(
+            resolve(&keymap, Some(Kind::Video), "right"),
+            Some(PresenterNavKey::Seek(true))
+        );
         assert_eq!(
             resolve(&keymap, Some(Kind::Photo), "left"),
             Some(PresenterNavKey::StepPhoto(-1))
@@ -1518,6 +1512,40 @@ mod tests {
             resolve(&iina_km, Some(Kind::Video), iina_next),
             Some(PresenterNavKey::StepMedia(1))
         );
+    }
+
+    #[test]
+    fn presenter_transport_uses_complete_chords_extras_and_live_media() {
+        use PresenterNavKey::*;
+        let mut keys = Keymap::default();
+        let resolve = |keys: &Keymap, kind, key: &'static str| {
+            presenter_nav_key(
+                keys,
+                media_shortcut_scope(Some(kind)),
+                &Keystroke::parse(key).unwrap(),
+            )
+        };
+        assert_eq!(resolve(&keys, Kind::Video, "space"), Some(Pause));
+        assert_eq!(resolve(&keys, Kind::Photo, "space"), None);
+        assert_eq!(resolve(&keys, Kind::Video, "shift-right"), None);
+        assert_eq!(resolve(&keys, Kind::Video, "shift-m"), None);
+        assert_eq!(resolve(&keys, Kind::Audio, "m"), Some(Mute));
+        keys.import_json(
+            r#"{
+            "scheme":"iris_default",
+            "overrides":{"toggle_mute":"f8"},
+            "extra_bindings":{"toggle_mute":["alt-f8"]}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(&keys, Kind::Video, "f8"), Some(Mute));
+        assert_eq!(resolve(&keys, Kind::Audio, "alt-f8"), Some(Mute));
+        assert_eq!(resolve(&keys, Kind::Audio, "m"), None);
+        assert_eq!(resolve(&keys, Kind::Video, "shift-f8"), None);
+        keys.scheme = KeymapScheme::MpvClassic;
+        assert_eq!(resolve(&keys, Kind::Video, "up"), None);
+        assert_eq!(resolve(&keys, Kind::Video, "0"), Some(Volume(5)));
+        assert_eq!(resolve(&keys, Kind::Video, "9"), Some(Volume(-5)));
     }
 
     #[test]

@@ -1220,6 +1220,7 @@ fn handle_text_field_key(
             ) && shell.handle_text_field_vertical_nav(
                 kind,
                 if key == "down" { 1 } else { -1 },
+                w,
                 cx,
             ) {
                 cx.stop_propagation();

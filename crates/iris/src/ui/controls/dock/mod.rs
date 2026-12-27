@@ -638,7 +638,7 @@ pub(super) fn render_favorite_button(
     t: ThemeTokens,
 ) -> Option<AnyElement> {
     let loc = m.ui_locale();
-    let uri = m.playback_view().current_media_uri()?;
+    let uri = m.app.current_favorite_target()?;
     let favorite = m.catalog().store().is_favorite(&uri);
     Some(
         Button::ghost(("favorite", usize::from(favorite)), t)
@@ -655,8 +655,12 @@ pub(super) fn render_favorite_button(
                 },
                 m.key_hint("toggle_favorite"),
             ))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.toggle_favorite(&ToggleFavorite, w, cx);
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                if this.app.current_favorite_target().as_ref() == Some(&uri)
+                    && this.catalog().store().is_favorite(&uri) == favorite
+                {
+                    this.toggle_favorite(&ToggleFavorite, w, cx);
+                }
             })),
     )
 }

@@ -90,10 +90,6 @@ pub(super) fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, Va
     build_speed_model_for_speed(m.playback_view().state().speed)
 }
 
-const fn speed_popover_hold_toggle_label(loc: UiLocale) -> &'static str {
-    loc.pick("长按 → 临时倍速", "Hold → Temp Speed")
-}
-
 pub(super) fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
     let fit = m.photo_fits_window();
     let width = m.active().image.fits_width();
@@ -384,7 +380,7 @@ pub(super) fn render_speed_popover(
     let loc = m.ui_locale();
     let hold_right_enabled = m.settings().hold_right_speed_boost;
     let hold_rate = m.settings().hold_speed_boost_rate;
-    let (_, hold_hint) = hold_right_speed_boost_copy(loc);
+    let (hold_title, hold_hint) = hold_right_speed_boost_copy(loc, &m.hold_seek_key_label());
     let rate_opts = hold_speed_boost_rate_options();
 
     div()
@@ -395,7 +391,8 @@ pub(super) fn render_speed_popover(
         .flex_col()
         .child(popover_header(
             loc.pick("播放速度", "Playback Speed"),
-            m.paired_key_hint("speed_down", "speed_up"),
+            m.paired_key_hint("speed_down", "speed_up")
+                .map(|keys| format!("{} {keys}", loc.pick("调速", "Adjust")).into()),
             t,
             cx,
         ))
@@ -430,7 +427,7 @@ pub(super) fn render_speed_popover(
                         .gap(px(SPACE_SM))
                         .tooltip(tip(hold_hint, None))
                         .child(
-                            ellipsis_text(speed_popover_hold_toggle_label(loc))
+                            ellipsis_text(hold_title)
                                 .flex_1()
                                 .text_size(t.text_sm)
                                 .text_color(if hold_right_enabled {
@@ -476,7 +473,9 @@ pub(super) fn render_playback_mode_popover(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let focused_ix = m.overlays.popover_index;
-    let mode_hint = m.key_hint("cycle_playback_mode");
+    let mode_hint = m
+        .key_hint("cycle_playback_mode")
+        .map(|key| format!("{} {key}", loc.pick("轮换", "Cycle")).into());
     let scroll_nodes = mode_model.into_render_parts(focused_ix).scroll;
     let rows = scroll_nodes.into_iter().map(|node| match node {
         RenderScrollNode::Action(item) => {
@@ -784,7 +783,7 @@ mod tests {
 
     use super::{
         build_plugin_overflow_model_from_items, build_speed_model_for_speed,
-        speed_popover_hold_toggle_label,
+        hold_right_speed_boost_copy,
     };
     use crate::theme::ThemeTokens;
     use crate::ui::kit::form::{segmented, toggle};
@@ -831,13 +830,17 @@ mod tests {
     #[test]
     fn speed_popover_hold_boost_controls_and_speed_button_wheel_stay_independent() {
         assert_eq!(
-            speed_popover_hold_toggle_label(UiLocale::ZhHans),
+            hold_right_speed_boost_copy(UiLocale::ZhHans, "→").0,
             "长按 → 临时倍速"
         );
         assert_eq!(
-            speed_popover_hold_toggle_label(UiLocale::En),
-            "Hold → Temp Speed"
+            hold_right_speed_boost_copy(UiLocale::En, "G / F8").0,
+            "Hold G / F8 to Boost"
         );
+
+        let (label, hint) = hold_right_speed_boost_copy(UiLocale::En, "");
+        assert!(!label.contains('→'));
+        assert!(hint.contains("unmodified"));
 
         let opts = hold_speed_boost_rate_options();
         assert_eq!(

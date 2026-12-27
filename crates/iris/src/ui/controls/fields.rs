@@ -213,7 +213,7 @@ pub(super) fn step_button(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let mode = step_button_mode(
-        m.playback_view().kind(),
+        m.viewport_media_kind(),
         m.app.photo_queue_active(),
         m.catalog().photo_filter().active(),
     );
@@ -228,14 +228,23 @@ pub(super) fn step_button(
         (false, true) => (Icon::Prev, loc.pick("上一个", "Previous"), "open_prev"),
         (false, false) => (Icon::Next, loc.pick("下一个", "Next"), "open_next"),
     };
+    let generation = m.playback().load_generation();
+    let directory = m.catalog().dir_generation();
+    let queue = m.catalog().queue().revision();
+    let filter = m.catalog().photo_filter();
     let can_step = move |this: &WindowShell| {
-        let kind = this.playback_view().kind();
+        let kind = this.viewport_media_kind();
         let current_mode = step_button_mode(
             kind,
             this.app.photo_queue_active(),
             this.catalog().photo_filter().active(),
         );
-        if current_mode != mode {
+        if current_mode != mode
+            || this.playback().load_generation() != generation
+            || this.catalog().dir_generation() != directory
+            || this.catalog().queue().revision() != queue
+            || this.catalog().photo_filter() != filter
+        {
             return false;
         }
         match current_mode {
@@ -244,10 +253,11 @@ pub(super) fn step_button(
         }
     };
     let available = can_step(m);
-    let reason = if photo {
-        loc.pick("当前列表没有其他照片", "No other photos in this list")
-    } else {
-        loc.pick("当前列表仅有一项", "Only one item in list")
+    let reason = match (photo, delta < 0) {
+        (true, true) => loc.pick("没有可浏览的上一张照片", "No previous photo available"),
+        (true, false) => loc.pick("没有可浏览的下一张照片", "No next photo available"),
+        (false, true) => loc.pick("没有可播放的上一个媒体", "No previous item available"),
+        (false, false) => loc.pick("没有可播放的下一个媒体", "No next item available"),
     };
     // GPUI caches a visible tooltip by element ID. Invalidate it when the
     // navigation target or the explanation for a blocked step changes.
@@ -307,7 +317,7 @@ pub(super) fn playback_mode_button(
                 "直播流不支持循环模式",
                 "Loop modes unavailable for live streams",
             ),
-            tip(tip_txt, m.key_hint("cycle_playback_mode")),
+            tip(tip_txt, None),
         )
         .on_click_and_right_down(
             model_listener(model, |this, _, w, cx| {
@@ -348,7 +358,7 @@ pub(super) fn speed_button(
         .selected(speed_pop)
         .accent_when_selected(modified)
         .when(!speed_pop && modified, |d| d.text_color(t.accent))
-        .tooltip(tip(tip_txt, m.paired_key_hint("speed_down", "speed_up")))
+        .tooltip(tip(tip_txt, None))
         .on_click_and_right_down(
             model_listener(model, |this, _, w, cx| {
                 this.toggle_popover(PopoverKind::Speed, w, cx);

@@ -106,6 +106,10 @@ fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture(
         Some(MediaUri::from(c.as_path()))
     );
     assert!(app.photo_compare_target().is_none());
+    assert!(app.toggle_current_favorite().is_none());
+    assert!(!app.playback.can_rotate_or_flip());
+    assert!(!app.playback.rotate_media(90, "Rotate").reset_image_view);
+    assert_eq!(app.playback.flip_display_axis(true).flip_pan_axis, None);
     assert!(
         app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 5 }))
             .is_err()
@@ -123,6 +127,35 @@ fn failed_selection_is_a_navigation_anchor_but_cannot_edit_the_previous_picture(
         Some(MediaUri::from(a.as_path()))
     );
     assert!(app.can_access_photo_annotations());
+}
+
+#[test]
+fn mixed_media_navigation_uses_the_failed_selection_and_pending_load_before_the_displayed_photo() {
+    let dir = TempAppDir::new("photo-unreadable-navigation");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
+    for (path, kind) in [
+        (a.clone(), Kind::Photo),
+        (b.clone(), Kind::Photo),
+        (c.clone(), Kind::Photo),
+        (dir.join("d.mp4"), Kind::Video),
+    ] {
+        assert!(app.push_queue_item(QueueItem::new(MediaUri::Local(path), "item", kind)));
+    }
+    app.playback
+        .remember_failed_photo(MediaUri::Local(b.clone()));
+    assert!(app.photo_queue_active());
+    assert_eq!(app.playback.view().current(), Some(a.as_path()));
+    assert!(app.can_step_media(1));
+    assert_eq!(
+        destination(Some(app.step_media(1, false, Instant::now()))),
+        Some(MediaUri::Local(c.clone()))
+    );
+    app.begin_local_open(Some(c));
+    assert_eq!(
+        destination(Some(app.step_media(-1, false, Instant::now()))),
+        Some(MediaUri::Local(b))
+    );
 }
 
 #[test]

@@ -9,7 +9,7 @@ use iris_app::{
     HOLD_RIGHT_SPEED_BOOST_DELAY, PendingSubtitle, PlaybackActionOutcome, SpeedBoostCancelReason,
     SpeedBoostInputOutcome,
 };
-use iris_core::keymap::HeldKey;
+use iris_core::keymap::{self, HeldKey, Keymap};
 use iris_core::library::{self, Kind};
 use iris_core::player::SubtitleSlot;
 use iris_core::settings::OnEof;
@@ -24,6 +24,13 @@ use super::actions::{
     ToggleSubs, VolumeDown, VolumeUp,
 };
 use super::window_manager::WindowManager;
+
+fn hold_seek_keys(map: &Keymap, scope: u8) -> Vec<String> {
+    map.effective_keys_in_scope("seek_forward", scope)
+        .iter()
+        .filter_map(|spec| keymap::unmodified_single_key(spec))
+        .collect()
+}
 
 impl WindowShell {
     pub(in crate::ui) fn apply_playback_action(
@@ -151,16 +158,23 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
+    pub(super) fn hold_seek_key_label(&self) -> String {
+        let scope = match self.shortcut_scope() {
+            keymap::SCOPE_AUDIO => keymap::SCOPE_AUDIO,
+            _ => keymap::SCOPE_VIDEO,
+        };
+        hold_seek_keys(&self.live_keymap(), scope)
+            .into_iter()
+            .map(|key| keymap::format_keystroke_display(&key, crate::platform::IS_MACOS))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
     fn seek_forward_allows_hold_key(&self, key: &HeldKey) -> bool {
         !key.has_modifiers()
-            && self
-                .keymap()
-                .effective_keys_in_scope("seek_forward", self.shortcut_scope())
+            && hold_seek_keys(&self.live_keymap(), self.shortcut_scope())
                 .iter()
-                .any(|spec| {
-                    iris_core::keymap::unmodified_single_key(spec)
-                        .is_some_and(|bare| bare.eq_ignore_ascii_case(&key.key))
-                })
+                .any(|bare| bare.eq_ignore_ascii_case(&key.key))
     }
 
     pub(super) fn seek_forward(
@@ -173,7 +187,7 @@ impl WindowShell {
         let hold_key = if action.key.is_empty() {
             iris_core::keymap::unmodified_single_key(
                 &self
-                    .keymap()
+                    .live_keymap()
                     .effective_key_in_scope("seek_forward", self.shortcut_scope()),
             )
         } else {
@@ -268,7 +282,7 @@ impl WindowShell {
         }
         let os = cx.platform_info().os;
         let spec = if action.key.is_empty() {
-            self.keymap()
+            self.live_keymap()
                 .effective_key_in_scope("hold_speed_boost", self.shortcut_scope())
         } else {
             action.key.clone()
@@ -321,6 +335,10 @@ impl WindowShell {
         keymap_changed: bool,
         cx: &mut Context<Self>,
     ) {
+        if keymap_changed {
+            self.end_speed_ramp();
+            self.end_photo_peek(None, cx);
+        }
         let hold_right_enabled = self.settings().hold_right_speed_boost;
         let seek_forward_allows_hold = self
             .app

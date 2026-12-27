@@ -284,6 +284,8 @@ pub(in crate::ui) struct WindowShell {
     subtitle_drag_pointer: Option<Point<Pixels>>,
     last_macos_traffic_lights: Cell<Option<(bool, bool, f32)>>,
     media_keys: Option<MediaKeyBridge>,
+    pending_key_action: Option<gpui::KeyBinding>,
+    speed_ramp_key: Option<iris_core::keymap::HeldKey>,
     memory_flush_task: Option<Task<()>>,
     pending_launch_action: Option<WindowLaunchAction>,
     _pending_launch_timeout: Option<Task<()>>,
@@ -472,6 +474,13 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(binding) = self.pending_key_action.take() {
+            if !event.is_held {
+                window.dispatch_action(binding.action().boxed_clone(), cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         self.reconcile_app_menu();
         let top = self.top_overlay_layer();
         let recorder_focused = self.text_inputs.recorder_focus.is_focused(window);
@@ -502,6 +511,10 @@ impl WindowShell {
         }
         if event.keystroke.key == "enter" {
             let trusted_top = top.is_some_and(ActiveOverlayLayer::is_trusted);
+            if event.is_held && trusted_top {
+                cx.stop_propagation();
+                return;
+            }
             if !trusted_top && self.text_inputs.is_any_focused(window) {
                 return;
             }
@@ -579,7 +592,13 @@ impl WindowShell {
     ) {
         self.end_photo_peek(Some(&event.keystroke.key), cx);
         self.handle_speed_boost_key_up(&event.keystroke.key, cx);
-        self.app.playback_mut().reset_speed_shortcut_ramp();
+        if self
+            .speed_ramp_key
+            .as_ref()
+            .is_some_and(|key| key.matches_key_up(&event.keystroke.key))
+        {
+            self.end_speed_ramp();
+        }
         self.flush_deferred_memory_save(cx);
     }
 
@@ -594,6 +613,11 @@ impl WindowShell {
             key.matches_modifiers_released(mods.shift, mods.control, mods.alt, mods.platform)
         }) {
             self.end_photo_peek(None, cx);
+        }
+        if self.speed_ramp_key.as_ref().is_some_and(|key| {
+            key.matches_modifiers_released(mods.shift, mods.control, mods.alt, mods.platform)
+        }) {
+            self.end_speed_ramp();
         }
         self.handle_speed_boost_modifiers_changed(mods, cx);
     }
@@ -771,6 +795,7 @@ impl WindowShell {
         });
 
         let subscriptions = vec![
+            Self::observe_shortcut_input(window, cx),
             cx.observe_window_visibility(window, |this, visibility, _, cx| {
                 this.plugin_ui.window_hidden = !visibility.is_visible();
                 this.sync_view_timer(cx);
@@ -798,7 +823,11 @@ impl WindowShell {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     let wid = this.window_id;
-                    cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
+                    let shell = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        WindowManager::on_window_activated(wid, cx);
+                        let _ = shell.update(cx, |this, cx| this.refresh_dynamic_bindings(cx));
+                    });
                     this.chrome.last_cursor_activity = Instant::now();
                     if this.cursor_auto_hide_eligible() {
                         this.arm_chrome_hide(cx);
@@ -826,7 +855,7 @@ impl WindowShell {
                         iris_app::SpeedBoostCancelReason::ResetToIdle,
                         cx,
                     );
-                    this.app.playback_mut().reset_speed_shortcut_ramp();
+                    this.end_speed_ramp();
                     this.flush_deferred_memory_save(cx);
                     this.flush_progress_async(cx);
                 }
@@ -839,6 +868,8 @@ impl WindowShell {
                 } else {
                     iris_app::SpeedBoostCancelReason::ResetToIdle
                 };
+                this.end_speed_ramp();
+                this.end_photo_peek(None, cx);
                 this.cancel_temporary_speed_boost(reason, cx);
             }),
             cx.on_focus_out(&text_inputs.form_focus, window, |this, _, window, cx| {
@@ -1038,6 +1069,8 @@ impl WindowShell {
             subtitle_drag_pointer: None,
             last_macos_traffic_lights: Cell::new(initial_macos_traffic_lights),
             media_keys,
+            pending_key_action: None,
+            speed_ramp_key: None,
             memory_flush_task: None,
             pending_launch_action: None,
             _pending_launch_timeout: None,
