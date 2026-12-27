@@ -43,9 +43,10 @@ impl<S> AppModel<S> {
         // Do not publish a new destination or leave it queued for a later retry
         // unless the user's personal baseline can be saved.
         let mut settings = self.workbench.settings.clone();
-        dir.clone_into(&mut settings.screenshot_dir);
         let mut runtime = self.workbench.preset_rt.clone();
-        runtime.record_user_edit(&settings);
+        runtime.record_user_edit(&mut settings, PersistMode::Immediate, |s| {
+            dir.clone_into(&mut s.screenshot_dir);
+        });
         if runtime.is_settings_write_blocked() || runtime.settings_save_pending() {
             if runtime.is_settings_write_blocked() {
                 self.workbench.preset_rt.block_settings_writes();
@@ -89,7 +90,7 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         mode: PersistMode,
         action: impl FnOnce(&mut PlaybackOrchestrator<S>) -> PlaybackActionOutcome,
-        remember: impl FnOnce(&PlaybackState, &mut Settings),
+        remember: impl Fn(&PlaybackState, &mut Settings),
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let out = action(&mut self.playback);
         if out.error.is_some() {
@@ -329,9 +330,9 @@ impl<S: SessionPort> AppModel<S> {
         true
     }
 
-    fn commit_playback_field<T: PartialEq>(
+    fn commit_playback_field<T: PartialEq + Clone>(
         &mut self,
-        project: impl FnOnce(&mut Settings) -> &mut T,
+        project: impl Fn(&mut Settings) -> &mut T,
         next: T,
         apply: impl FnOnce(&mut Self) -> PlaybackActionOutcome,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
@@ -427,8 +428,10 @@ impl<S: SessionPort> AppModel<S> {
         }
         let before_pos = self.effective_secondary_sub_pos();
         let before_ass = self.session_settings().sub_ass_override;
-        self.workbench.settings.secondary_sub_follow_primary = follow;
-        self.workbench.save_settings();
+        self.workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| {
+                s.secondary_sub_follow_primary = follow;
+            });
         let live = self.session_settings();
         let mut out = if live.secondary_sub_pos == before_pos {
             PlaybackActionOutcome::default()
@@ -548,13 +551,17 @@ impl<S: SessionPort> AppModel<S> {
         let enabled = !self.workbench.settings.volume_boost;
         let out = self.playback.set_volume_boost(enabled);
         let max_vol = self.playback.session().state().max_volume;
-        let clamped_vol = self.playback.session().state().volume;
-        self.workbench.settings.volume_boost = enabled;
-        if !enabled && self.workbench.settings.volume.is_some_and(|v| v > max_vol) {
-            self.workbench.settings.volume = Some(clamped_vol);
-        }
-        self.workbench.save_settings();
-        (out, WorkbenchDomainChanges::changed())
+        let clamp_volume = !enabled && self.workbench.settings.volume.is_some_and(|v| v > max_vol);
+        let changes = self
+            .workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| {
+                s.volume_boost = enabled;
+                if clamp_volume {
+                    // Clamp the remembered level without taking this window's live volume or mute.
+                    s.volume = Some(max_vol);
+                }
+            });
+        (out, changes)
     }
 
     pub fn toggle_audio_pitch_correction(
@@ -612,18 +619,13 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
-    fn apply_audio_downmix_levels(
-        &mut self,
-        osd: Option<String>,
-    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.save_settings();
-        let out = self.playback.set_audio_downmix_levels(
+    fn apply_audio_downmix_levels(&mut self, osd: String) -> PlaybackActionOutcome {
+        self.playback.set_audio_downmix_levels(
             self.workbench.settings.audio_center_mix_db,
             self.workbench.settings.audio_surround_mix_db,
             self.workbench.settings.audio_lfe_downmix,
-            osd,
-        );
-        (out, WorkbenchDomainChanges::changed())
+            Some(osd),
+        )
     }
 
     fn format_db_osd(prefix: &str, db: f64) -> String {
@@ -636,7 +638,6 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn toggle_audio_lfe_downmix(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let enabled = !self.workbench.settings.audio_lfe_downmix;
-        self.workbench.settings.audio_lfe_downmix = enabled;
         let osd = if enabled {
             self.active_locale
                 .pick("低音 LFE 混入 · 开启", "Mix LFE Channel · On")
@@ -644,7 +645,11 @@ impl<S: SessionPort> AppModel<S> {
             self.active_locale
                 .pick("低音 LFE 混入 · 关闭", "Mix LFE Channel · Off")
         };
-        self.apply_audio_downmix_levels(Some(osd.into()))
+        self.commit_playback_field(
+            |s| &mut s.audio_lfe_downmix,
+            enabled,
+            |this| this.apply_audio_downmix_levels(osd.into()),
+        )
     }
 
     fn round_tenths_db(db: f64, min: f64, max: f64) -> f64 {
@@ -659,14 +664,22 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let next = Self::round_tenths_db(db, MIN_AUDIO_MIX_DB, MAX_AUDIO_MIX_DB);
         let label = if center {
-            self.workbench.settings.audio_center_mix_db = next;
             self.active_locale.pick("中央声道", "Center Mix")
         } else {
-            self.workbench.settings.audio_surround_mix_db = next;
             self.active_locale.pick("环绕声道", "Surround Mix")
         };
         let osd = Self::format_db_osd(label, next);
-        self.apply_audio_downmix_levels(Some(osd))
+        self.commit_playback_field(
+            |s| {
+                if center {
+                    &mut s.audio_center_mix_db
+                } else {
+                    &mut s.audio_surround_mix_db
+                }
+            },
+            next,
+            |this| this.apply_audio_downmix_levels(osd),
+        )
     }
 
     pub fn step_audio_center_mix_db(
@@ -717,13 +730,15 @@ impl<S: SessionPort> AppModel<S> {
     /// mix levels, audio gain, and EQ preset) to neutral defaults while preserving the
     /// user's output speaker layout and passthrough topology.
     pub fn reset_audio_processing(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.workbench.settings.audio_normalize_downmix = false;
-        self.workbench.settings.audio_lfe_downmix = false;
-        self.workbench.settings.audio_center_mix_db = DEFAULT_AUDIO_MIX_DB;
-        self.workbench.settings.audio_surround_mix_db = DEFAULT_AUDIO_MIX_DB;
-        self.workbench.settings.audio_gain_db = DEFAULT_AUDIO_GAIN_DB;
-        self.workbench.settings.audio_eq_preset = AudioEqPreset::Flat;
-        self.workbench.save_settings();
+        self.workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| {
+                s.audio_normalize_downmix = false;
+                s.audio_lfe_downmix = false;
+                s.audio_center_mix_db = DEFAULT_AUDIO_MIX_DB;
+                s.audio_surround_mix_db = DEFAULT_AUDIO_MIX_DB;
+                s.audio_gain_db = DEFAULT_AUDIO_GAIN_DB;
+                s.audio_eq_preset = AudioEqPreset::Flat;
+            });
         let first_err = [
             self.playback.set_audio_normalize_downmix(false),
             self.playback.set_audio_downmix_levels(
@@ -769,11 +784,13 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         if out.error.is_none() {
             let state = self.playback.session().state();
-            self.workbench.settings.video_eq_brightness = state.eq_brightness;
-            self.workbench.settings.video_eq_contrast = state.eq_contrast;
-            self.workbench.settings.video_eq_saturation = state.eq_saturation;
-            self.workbench.settings.video_eq_gamma = state.eq_gamma;
-            self.workbench.save_settings();
+            self.workbench
+                .commit_settings_edit(PersistMode::Immediate, |s| {
+                    s.video_eq_brightness = state.eq_brightness;
+                    s.video_eq_contrast = state.eq_contrast;
+                    s.video_eq_saturation = state.eq_saturation;
+                    s.video_eq_gamma = state.eq_gamma;
+                });
         }
         (out, WorkbenchDomainChanges::changed())
     }
@@ -817,9 +834,9 @@ impl<S: SessionPort> AppModel<S> {
         self.playback.apply_sub_style(&live, None)
     }
 
-    fn commit_sub_style<T: PartialEq>(
+    fn commit_sub_style<T: PartialEq + Clone>(
         &mut self,
-        project: impl FnOnce(&mut Settings) -> &mut T,
+        project: impl Fn(&mut Settings) -> &mut T,
         next: T,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         self.commit_playback_field(project, next, Self::apply_live_sub_style)

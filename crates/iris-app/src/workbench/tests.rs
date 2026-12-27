@@ -1184,6 +1184,195 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
 }
 
 #[test]
+fn secondary_edits_keep_the_personal_pin_in_backups_and_across_restart() {
+    use iris_core::backup::{BackupSelection, inspect_backup_bundle};
+    use iris_core::locale::AppLocale;
+    use iris_core::preset::PresetLayout;
+    use iris_core::settings::AlwaysOnTopMode::{Always, Never};
+
+    for preset in ["default", "cinema"] {
+        let dir = TempWorkbenchDir::new("secondary-locale");
+        let path = dir.join("settings.conf");
+        let open = || StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+        let mut a = open();
+        a.set_always_on_top(true).unwrap();
+        if preset != "default" {
+            let target = a.presets().get(preset).cloned().unwrap();
+            a.switch_to_resolved_preset(preset, Some(&target), PresetLayout::default());
+        }
+        let mut expected = a.baseline_settings().clone();
+        let mut b = a.clone_for_secondary_window().workbench;
+        assert_eq!(b.settings().always_on_top_mode, Never);
+        assert!(b.set_locale(AppLocale::En).unwrap().locale_changed);
+        expected.locale = AppLocale::En;
+        assert!(
+            a.apply_sync_snapshot(&b.export_sync_snapshot())
+                .locale_changed
+        );
+        assert_eq!(a.settings().always_on_top_mode, Always);
+        assert_eq!(b.settings().always_on_top_mode, Never);
+        for window in [&a, &b] {
+            assert_eq!(window.baseline_settings(), &expected);
+            let json = window
+                .export_profile_bundle_json("0.0.1", BackupSelection::default(), &[])
+                .unwrap();
+            let backup = inspect_backup_bundle(json.as_bytes()).unwrap();
+            assert_eq!(backup.settings.as_ref(), Some(&expected));
+        }
+        assert_eq!(Settings::load_from(&path), expected);
+        let restarted = open();
+        assert_eq!(restarted.baseline_settings(), &expected);
+        assert_eq!(restarted.settings().always_on_top_mode, Always);
+        assert_eq!(restarted.settings().active_preset, preset);
+        if preset == "cinema" {
+            assert_eq!(restarted.settings().theme_id, "oled");
+            assert_eq!(restarted.baseline_settings().theme_id, "graphite");
+        }
+    }
+}
+
+#[test]
+fn secondary_edits_retry_only_the_remembered_pair_and_preserve_unknown_keys() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("secondary-retry");
+    let path = dir.join("settings.conf");
+    let mut a = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    a.set_always_on_top(true).unwrap();
+    let study = a.presets().get("study").cloned().unwrap();
+    a.switch_to_resolved_preset("study", Some(&study), PresetLayout::default());
+    let mut expected = a.baseline_settings().clone();
+    let mut b = a.clone_for_secondary_window().workbench;
+    let edit = b.commit_settings_edit(super::PersistMode::Deferred, |s| {
+        s.volume = Some(53.0);
+        s.muted = true;
+    });
+    assert!(edit.deferred_save);
+    expected.volume = Some(53.0);
+    expected.muted = true;
+    assert_ne!(b.settings().seek_step, expected.seek_step);
+    assert_eq!(b.baseline_settings(), &expected);
+    assert_eq!(
+        b.clone_for_secondary_window().workbench.baseline_settings(),
+        &expected
+    );
+    assert_ne!(Settings::load_from(&path).volume, expected.volume);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    b.flush_deferred_save();
+    assert!(b.settings_save_pending());
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "future_key = untouched\n").unwrap();
+    assert!(a.retry_settings_save());
+    assert_eq!(Settings::load_from(&path), expected);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("future_key = untouched")
+    );
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    assert!(!b.settings_save_pending());
+    assert!(b.set_seek_step(7.0).changed);
+    expected.seek_step = 7.0;
+    assert_eq!(b.baseline_settings(), &expected);
+    b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    expected.active_preset = "default".into();
+    assert_eq!(Settings::load_from(&path), expected);
+}
+
+#[test]
+fn failed_portable_settings_reload_keeps_policy_and_fences_siblings() {
+    use iris_core::portable_import::PortableProfileFile;
+    use iris_core::settings::AutoUpdateMode;
+
+    let dir = TempWorkbenchDir::new("portable-settings-reload");
+    let path = dir.join("settings.conf");
+    let mut a = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    a.set_auto_update_mode(AutoUpdateMode::Off).unwrap();
+    a.set_privacy_mode(true);
+    let mut b = a.clone_for_secondary_window().workbench;
+    let before = a.baseline_settings().clone();
+    let corrupt = "corrupt line without equals\n";
+    std::fs::write(&path, corrupt).unwrap();
+    let (changes, settings_changed, _) =
+        a.reload_imported_files(&dir.path, &[PortableProfileFile::Settings]);
+    assert!(changes.changed && !settings_changed);
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    for window in [&a, &b] {
+        assert!(window.is_settings_write_blocked());
+        assert_eq!(window.settings().auto_update, AutoUpdateMode::Off);
+        assert!(window.settings().privacy_mode);
+        assert_eq!(window.baseline_settings(), &before);
+    }
+    b.set_privacy_mode(false);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), corrupt);
+}
+
+#[test]
+fn secondary_edits_release_only_changed_preset_fields_and_selected_plugin_ids() {
+    use iris_core::preset::{PluginPatch, PresetLayout};
+
+    let dir = TempWorkbenchDir::new("secondary-ownership");
+    let path = dir.join("settings.conf");
+    let mut a = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    let mut b = a.clone_for_secondary_window().workbench;
+    a.set_docked_directory_open(true).unwrap();
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    assert!(!b.settings().directory_open);
+    let mut cinema = b.presets().get("cinema").cloned().unwrap();
+    cinema.plugins = Some(PluginPatch {
+        disable_plugins: vec!["vendor.temporary".into()],
+        ..PluginPatch::default()
+    });
+    b.switch_to_resolved_preset("cinema", Some(&cinema), PresetLayout::default());
+    b.set_window_layout(WindowFrame::Standard, DockStyle::Floating);
+    assert!(b.is_preset_modified());
+    b.set_plugin_enabled_preference("vendor.selected", false);
+    assert_eq!(b.settings().dock_style, DockStyle::Floating);
+    assert_eq!(b.baseline_settings().dock_style, DockStyle::Standard);
+    assert_eq!(b.baseline_settings().disabled_plugins, ["vendor.selected"]);
+    assert_eq!(b.baseline_settings().active_preset, "cinema");
+    assert_eq!(&Settings::load_from(&path), b.baseline_settings());
+
+    b.finish_appearance_reset(None, &["vendor.theme".into()]);
+    assert!(!b.settings().directory_open);
+    assert!(b.baseline_settings().directory_open);
+    assert_eq!(b.baseline_settings().active_preset, "default");
+    assert_eq!(
+        b.baseline_settings().disabled_plugins,
+        ["vendor.selected", "vendor.theme"]
+    );
+    assert_eq!(&Settings::load_from(&path), b.baseline_settings());
+}
+
+#[test]
+fn secondary_edits_do_not_inherit_the_donors_pre_preset_layout_or_source() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("secondary-preset-layout");
+    let mut a =
+        StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json")).workbench;
+    let mut compact = a.presets().get("compact").cloned().unwrap();
+    compact.open_source = Some(("vendor.one".into(), "feed".into()));
+    let previous = PresetLayout {
+        window_size: Some((1280.0, 720.0)),
+        active_source: Some(("vendor.two".into(), "library".into())),
+        ..PresetLayout::default()
+    };
+    a.switch_to_resolved_preset("compact", Some(&compact), previous.clone());
+    let mut b = a.clone_for_secondary_window().workbench;
+    let revert = b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert_eq!(revert.transition.open_source, None);
+    assert!(!revert.transition.restore_local_source);
+    assert_ne!(revert.transition.window_size, previous.window_size);
+    let revert = a.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert_eq!(revert.transition.open_source, previous.active_source);
+    assert_eq!(revert.transition.window_size, previous.window_size);
+}
+
+#[test]
 fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown_clobber() {
     let dir = TempWorkbenchDir::new("multi-window-sync");
     let settings_file = dir.join("settings.conf");

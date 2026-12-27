@@ -5509,6 +5509,23 @@ fn toggle_volume_boost_persists_setting_raises_ceiling_to_200_and_clamps_on_disa
 }
 
 #[test]
+fn toggle_volume_boost_clamps_the_remembered_pair_independently_of_live_playback() {
+    let dir = TempAppDir::new("volume-boost-live");
+    let (mut app, path, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+    assert!(app.toggle_volume_boost().0.error.is_none());
+    assert!(app.set_volume(180.0, now).0.error.is_none());
+    assert!(app.toggle_mute().0.error.is_none());
+    assert!(app.playback_mut().set_volume(20.0, now).error.is_none());
+    assert!(app.toggle_volume_boost().0.error.is_none());
+
+    let saved = Settings::load_from(&path);
+    assert_eq!((saved.volume, saved.muted), (Some(100.0), true));
+    let live = app.playback().session().state();
+    assert_eq!((live.volume, live.muted), (20.0, false));
+}
+
+#[test]
 fn global_memory_persists_playback_subtitles_and_photo_prefs_across_restart() {
     use iris_core::photo::PhotoBackground;
     use iris_core::settings::SlideshowInterval;
@@ -6125,24 +6142,30 @@ fn imported_profile_bundle_reconciles_session_baselines_and_clears_automation_sp
 
     let dir = TempAppDir::new("import-session-baseline");
     let (mut source, _, _, _) = build_test_app_model(&dir, Default::default());
-    source.workbench.settings.photo_background = PhotoBackground::Checker;
-    source.workbench.settings.audio_device = "wasapi/speakers".into();
-    source.workbench.settings.volume = Some(44.0);
-    source.workbench.settings.muted = true;
-    source.workbench.settings.sub_visible = false;
-    source.workbench.settings.speed = Some(1.75);
-    source.workbench.save_settings();
+    source
+        .workbench
+        .commit_settings_edit(crate::workbench::PersistMode::Immediate, |s| {
+            s.photo_background = PhotoBackground::Checker;
+            s.audio_device = "wasapi/speakers".into();
+            s.volume = Some(44.0);
+            s.muted = true;
+            s.sub_visible = false;
+            s.speed = Some(1.75);
+        });
     let custom_bundle = source
         .export_profile_bundle_json("0.0.39", BackupSelection::default())
         .unwrap();
 
-    source.workbench.settings.photo_background = PhotoBackground::Dark;
-    source.workbench.settings.audio_device = String::new();
-    source.workbench.settings.volume = None;
-    source.workbench.settings.muted = false;
-    source.workbench.settings.sub_visible = true;
-    source.workbench.settings.speed = None;
-    source.workbench.save_settings();
+    source
+        .workbench
+        .commit_settings_edit(crate::workbench::PersistMode::Immediate, |s| {
+            s.photo_background = PhotoBackground::Dark;
+            s.audio_device = String::new();
+            s.volume = None;
+            s.muted = false;
+            s.sub_visible = true;
+            s.speed = None;
+        });
     let default_bundle = source
         .export_profile_bundle_json("0.0.39", BackupSelection::default())
         .unwrap();

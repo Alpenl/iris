@@ -983,7 +983,7 @@ impl<S: SessionPort> AppModel<S> {
         plugin_outcome.merge(reset_out);
         let workbench = self
             .workbench
-            .finish_appearance_reset(Some(reverted_tr.clone()));
+            .finish_appearance_reset(Some(reverted_tr.clone()), &cleared_sidebar_plugins);
         for err in self.apply_preset_playback(&reverted_tr) {
             log::warn!("restoring preset playback settings failed: {err:#}");
         }

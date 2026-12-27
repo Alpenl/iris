@@ -11,7 +11,7 @@ use iris_core::settings::{
     SlideshowInterval, SpeedStep, SubLang, UiSize, VideoWheel, WheelAction, WindowFrame,
 };
 
-use super::{WorkbenchController, WorkbenchDomainChanges};
+use super::{PersistMode, WorkbenchController, WorkbenchDomainChanges};
 
 /// Minimum logical sidebar width preserved even on narrow viewports.
 const HARD_MIN_SIDEBAR_W: f32 = 180.0;
@@ -298,53 +298,42 @@ macro_rules! workbench_bool_toggles {
 }
 
 impl WorkbenchController {
-    pub(crate) fn commit_field<T: PartialEq>(
+    pub(crate) fn commit_field<T: PartialEq + Clone>(
         &mut self,
-        project: impl FnOnce(&mut Settings) -> &mut T,
+        project: impl Fn(&mut Settings) -> &mut T,
         next: T,
         changes: WorkbenchDomainChanges,
     ) -> WorkbenchDomainChanges {
-        let slot = project(&mut self.settings);
-        if *slot == next {
-            return WorkbenchDomainChanges::empty();
-        }
-        *slot = next;
-        self.save_settings();
-        changes
+        self.commit_field_opt(project, next, changes)
+            .unwrap_or_default()
     }
 
-    fn commit_field_opt<T: PartialEq>(
+    pub(super) fn commit_field_opt<T: PartialEq + Clone>(
         &mut self,
-        project: impl FnOnce(&mut Settings) -> &mut T,
+        project: impl Fn(&mut Settings) -> &mut T,
         next: T,
         changes: WorkbenchDomainChanges,
     ) -> Option<WorkbenchDomainChanges> {
-        let slot = project(&mut self.settings);
-        if *slot == next {
+        if *project(&mut self.settings) == next {
             return None;
         }
-        *slot = next;
-        self.save_settings();
+        self.commit_settings_edit(PersistMode::Immediate, |s| project(s).clone_from(&next));
         Some(changes)
     }
 
     fn toggle_field(
         &mut self,
-        project: impl FnOnce(&mut Settings) -> &mut bool,
+        project: impl Fn(&mut Settings) -> &mut bool,
         changes: WorkbenchDomainChanges,
     ) -> (bool, WorkbenchDomainChanges) {
-        let slot = project(&mut self.settings);
-        *slot = !*slot;
-        let next = *slot;
-        self.save_settings();
-        (next, changes)
+        let next = !*project(&mut self.settings);
+        (next, self.commit_field(project, next, changes))
     }
 
     pub(crate) fn set_theme_id(&mut self, theme_id: &str) -> WorkbenchDomainChanges {
         let clean = theme_id.trim();
         let next = if clean.is_empty() { "graphite" } else { clean };
-        self.settings.theme_id = next.to_owned();
-        self.save_settings();
+        self.commit_settings_edit(PersistMode::Immediate, |s| next.clone_into(&mut s.theme_id));
         WorkbenchDomainChanges::theme()
     }
 
@@ -411,16 +400,17 @@ impl WorkbenchController {
         if self.settings.window_frame == frame && self.settings.dock_style == style {
             return WorkbenchDomainChanges::empty();
         }
-        self.settings.window_frame = frame;
-        self.settings.dock_style = style;
-        self.save_settings();
+        self.commit_settings_edit(PersistMode::Immediate, |s| {
+            s.window_frame = frame;
+            s.dock_style = style;
+        });
         WorkbenchDomainChanges::layout()
     }
 
     /// Resets all appearance fields back to Graphite defaults, resets `active_preset` to `"default"`,
     /// and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {
-        self.finish_appearance_reset(None)
+        self.finish_appearance_reset(None, &[])
     }
 
     pub fn step_ui_size(&mut self, delta: i32) -> WorkbenchDomainChanges {
@@ -457,9 +447,10 @@ impl WorkbenchController {
         {
             return WorkbenchDomainChanges::empty();
         }
-        self.settings.directory_width = clamped;
-        self.settings.directory_width_auto = false;
-        self.save_settings();
+        self.commit_settings_edit(PersistMode::Immediate, |s| {
+            s.directory_width = clamped;
+            s.directory_width_auto = false;
+        });
         WorkbenchDomainChanges::layout()
     }
 
@@ -490,9 +481,10 @@ impl WorkbenchController {
         {
             return WorkbenchDomainChanges::empty();
         }
-        self.settings.directory_width = DEFAULT_DIRECTORY_WIDTH;
-        self.settings.directory_width_auto = true;
-        self.save_settings();
+        self.commit_settings_edit(PersistMode::Immediate, |s| {
+            s.directory_width = DEFAULT_DIRECTORY_WIDTH;
+            s.directory_width_auto = true;
+        });
         WorkbenchDomainChanges::layout()
     }
 
@@ -518,10 +510,7 @@ impl WorkbenchController {
         (next, self.set_privacy_mode(next))
     }
 
-    pub(crate) fn set_auto_update_mode(
-        &mut self,
-        mode: AutoUpdateMode,
-    ) -> Option<WorkbenchDomainChanges> {
+    pub fn set_auto_update_mode(&mut self, mode: AutoUpdateMode) -> Option<WorkbenchDomainChanges> {
         self.commit_field_opt(
             |s| &mut s.auto_update,
             mode,
@@ -608,25 +597,17 @@ impl WorkbenchController {
         if (self.settings.sort_by, self.settings.sort_order) == (sort_by, sort_order) {
             return WorkbenchDomainChanges::empty();
         }
-        self.settings.sort_by = sort_by;
-        self.settings.sort_order = sort_order;
-        self.save_settings();
+        self.commit_settings_edit(PersistMode::Immediate, |s| {
+            s.sort_by = sort_by;
+            s.sort_order = sort_order;
+        });
         WorkbenchDomainChanges::layout()
     }
 
     pub(crate) fn set_plugin_enabled_preference(&mut self, id: &str, enabled: bool) {
-        let changed = if enabled {
-            let before = self.settings.disabled_plugins.len();
-            self.settings.disabled_plugins.retain(|d| d != id);
-            self.settings.disabled_plugins.len() != before
-        } else if !self.settings.disabled_plugins.iter().any(|d| d == id) {
-            self.settings.disabled_plugins.push(id.to_owned());
-            true
-        } else {
-            false
-        };
-        if changed {
-            self.save_settings_with_forced_plugin(id);
+        if self.settings.disabled_plugins.iter().any(|p| p == id) == enabled {
+            self.preset_rt
+                .set_plugin_disabled(&mut self.settings, id, !enabled);
         }
     }
 
@@ -653,8 +634,7 @@ impl WorkbenchController {
             self.preset_rt
                 .fallback_rejected_theme(&mut self.settings, &target);
         } else {
-            self.settings.theme_id = "graphite".into();
-            self.save_settings();
+            self.set_theme_id("graphite");
         }
         true
     }

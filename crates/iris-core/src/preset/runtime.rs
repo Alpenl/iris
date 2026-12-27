@@ -5,7 +5,7 @@
 //! field back to `baseline`, while user edits during an active preset update `baseline`
 //! directly and detach those fields from the revert mask.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::catalog::SidebarMode;
@@ -56,6 +56,14 @@ struct ActivePresetRevert {
     plugin_overrides: BTreeMap<String, bool>,
 }
 
+/// When to write an accepted preference edit to disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistMode {
+    Immediate,
+    /// Update the baseline now and let the caller debounce high-frequency edits.
+    Deferred,
+}
+
 /// Holds the user's clean daily `baseline` (`settings.conf`) and active revert state.
 #[derive(Clone, Debug)]
 pub struct PresetRuntime {
@@ -66,7 +74,6 @@ pub struct PresetRuntime {
     write_guard: WriteGuard,
     save_pending: bool,
     deferred_save_dirty: bool,
-    observed_plugins: Vec<String>,
 }
 
 struct EvaluatedPreset {
@@ -255,21 +262,35 @@ impl PresetRuntime {
         settings_path: Option<PathBuf>,
         write_block: WriteBlock,
     ) -> Self {
-        let observed = baseline.disabled_plugins.clone();
         Self {
-            plugin_capture_baseline: observed.clone(),
+            plugin_capture_baseline: baseline.disabled_plugins.clone(),
             baseline,
             active: None,
             settings_path,
             write_guard: WriteGuard::new(write_block),
             save_pending: false,
             deferred_save_dirty: false,
-            observed_plugins: observed,
         }
     }
 
     pub fn baseline(&self) -> &Settings {
         &self.baseline
+    }
+
+    /// A secondary window starts with the effective preset but has no previous
+    /// browser, source, aspect or live playback state to restore from its donor.
+    pub fn for_secondary_window(&self, settings: &Settings) -> Self {
+        let mut runtime = self.clone();
+        if let Some(active) = &mut runtime.active {
+            active.previous_layout = PresetLayout {
+                window_size: self.baseline.window_width.zip(self.baseline.window_height),
+                speed: self.baseline.speed.unwrap_or(1.0),
+                ..PresetLayout::default()
+            };
+            active.transient = TransientFields::default();
+        }
+        runtime.sync_external_runtime(self, settings);
+        runtime
     }
 
     /// Synchronizes the clean personal baseline and active-preset revert state from a sibling
@@ -279,11 +300,8 @@ impl PresetRuntime {
     /// back to `"default"` never hijacks this window with a sibling window's geometry or source.
     pub fn sync_external_runtime(&mut self, source: &Self, local_active_settings: &Settings) {
         if self.settings_path == source.settings_path {
-            self.write_guard.merge_from(&source.write_guard);
-            if self.write_guard.is_blocked() {
-                self.save_pending = false;
-                self.deferred_save_dirty = false;
-            } else {
+            self.merge_settings_write_guard(&source.write_guard);
+            if !self.write_guard.is_blocked() {
                 self.save_pending = source.save_pending;
                 self.deferred_save_dirty = source.deferred_save_dirty;
             }
@@ -292,7 +310,6 @@ impl PresetRuntime {
         let prev_local_active = self.active.take();
         self.baseline = source.baseline.clone();
         self.plugin_capture_baseline = source.plugin_capture_baseline.clone();
-        self.observed_plugins = source.observed_plugins.clone();
         self.active = source.active.as_ref().map(|src_active| {
             let mut initial_mask = src_active.initial_mask & !WINDOW_LOCAL_MASK;
             let mut active_mask = src_active.active_mask & !WINDOW_LOCAL_MASK;
@@ -381,6 +398,16 @@ impl PresetRuntime {
         !self.write_guard.is_blocked() && !self.save_pending && !self.deferred_save_dirty
     }
 
+    /// A failed read after a portable copy must fence writes without replacing
+    /// the live preferences or downgrading a pending restore conflict.
+    pub fn merge_settings_write_guard(&mut self, source: &WriteGuard) {
+        self.write_guard.merge_from(source);
+        if self.write_guard.is_blocked() {
+            self.save_pending = false;
+            self.deferred_save_dirty = false;
+        }
+    }
+
     pub fn block_settings_writes(&mut self) {
         self.write_guard.mark_restore_conflict();
         self.save_pending = false;
@@ -427,7 +454,6 @@ impl PresetRuntime {
         self.deferred_save_dirty = false;
         self.baseline = imported.clone();
         self.plugin_capture_baseline = imported.disabled_plugins.clone();
-        self.observed_plugins = imported.disabled_plugins.clone();
         self.active = None;
     }
 
@@ -472,7 +498,6 @@ impl PresetRuntime {
         active_settings.active_preset = preset.id.clone();
         self.baseline.active_preset = preset.id.clone();
         self.plugin_capture_baseline = self.baseline.disabled_plugins.clone();
-        self.observed_plugins = active_settings.disabled_plugins.clone();
         let (enable_plugins, disable_plugins) = split_plugin_overrides(&eval.plugin_overrides);
         self.active = Some(ActivePresetRevert {
             initial_mask: eval.bits,
@@ -602,7 +627,6 @@ impl PresetRuntime {
             active_settings.active_preset = "default".into();
             self.baseline.active_preset = "default".into();
             self.plugin_capture_baseline = self.baseline.disabled_plugins.clone();
-            self.observed_plugins = active_settings.disabled_plugins.clone();
             self.persist_baseline();
             return transition;
         }
@@ -612,7 +636,6 @@ impl PresetRuntime {
         active_settings.active_preset = target_id.to_owned();
         self.baseline.active_preset = target_id.to_owned();
         self.plugin_capture_baseline = self.baseline.disabled_plugins.clone();
-        self.observed_plugins = active_settings.disabled_plugins.clone();
         let (en, dis) = split_plugin_overrides(&eval.plugin_overrides);
         self.active = Some(ActivePresetRevert {
             initial_mask: eval.bits,
@@ -677,101 +700,60 @@ impl PresetRuntime {
         active.transient = eval.transient;
         active.plugin_overrides = eval.plugin_overrides.clone();
         active.initial_plugins = eval.plugin_overrides;
-        self.observed_plugins = active_settings.disabled_plugins.clone();
     }
 
-    /// Records a user-initiated edit to `active_settings`, updating `baseline` for any fields
-    /// NOT still held by the active preset (and detaching user-modified fields from revert).
-    pub fn record_user_edit(&mut self, active_settings: &Settings) {
-        self.record_user_edit_with_forced(active_settings, None);
-    }
-
-    /// Records a high-frequency user edit (such as volume scrubbing or speed key-repeat)
-    /// into `baseline` immediately in memory while deferring disk I/O until
-    /// [`Self::flush_deferred_save`] or the next immediate save. Returns `true` when a
-    /// deferred flush is now armed.
-    pub fn record_user_edit_deferred(&mut self, active_settings: &Settings) -> bool {
-        let changed = self.reconcile_user_edit(active_settings, None);
-        if changed && !self.is_settings_write_blocked() {
-            self.deferred_save_dirty = true;
-        }
-        self.has_deferred_save()
-    }
-
-    /// Variant that explicitly marks `forced_plugin` as user-toggled (e.g. from Settings → Plugins).
-    pub fn record_user_edit_with_forced(
+    /// Apply the same explicit assignments to this window and to the clean baseline.
+    /// Compute toggles, relative adjustments and live playback values before calling.
+    /// A preset field is released only when this edit changes its effective value.
+    /// Returns whether the window changed, independently of the disk write result.
+    pub fn record_user_edit(
         &mut self,
-        active_settings: &Settings,
-        forced_plugin: Option<&str>,
-    ) {
-        let changed = self.reconcile_user_edit(active_settings, forced_plugin);
-        if changed || self.has_deferred_save() || self.settings_save_pending() {
-            self.persist_baseline();
-        }
-    }
-
-    fn reconcile_user_edit(
-        &mut self,
-        active_settings: &Settings,
-        forced_plugin: Option<&str>,
+        settings: &mut Settings,
+        mode: PersistMode,
+        assign: impl Fn(&mut Settings),
     ) -> bool {
-        let mut next = active_settings.clone();
-        next.active_preset.clone_from(&self.baseline.active_preset);
-        let mut keep_mask = 0u64;
+        let mut edited = settings.clone();
+        assign(&mut edited);
+        if edited == *settings {
+            return false;
+        }
+
+        let mut next = self.baseline.clone();
+        assign(&mut next);
         if let Some(active) = &mut self.active {
             for &bit in ALL_BITS {
-                if active.active_mask & bit != 0 {
-                    if field_matches(bit, active_settings, &active.applied) {
-                        keep_mask |= bit;
-                    } else {
-                        active.active_mask &= !bit;
-                    }
+                if active.active_mask & bit != 0
+                    && !field_matches(bit, settings, &edited)
+                    && !field_matches(bit, &edited, &active.applied)
+                {
+                    active.active_mask &= !bit;
                 }
             }
+            // A grouped action can leave one preset-controlled value untouched.
+            copy_masked_fields(active.active_mask, &mut next, &self.baseline);
         }
-        copy_masked_fields(keep_mask, &mut next, &self.baseline);
+        *settings = edited;
+        if next != self.baseline {
+            self.baseline = next;
+            self.deferred_save_dirty = !self.is_settings_write_blocked();
+        }
+        if mode == PersistMode::Immediate {
+            self.flush_deferred_save();
+        }
+        true
+    }
 
-        let all_ids: BTreeSet<String> = self
-            .baseline
-            .disabled_plugins
-            .iter()
-            .chain(&active_settings.disabled_plugins)
-            .chain(&self.observed_plugins)
-            .chain(
-                self.active
-                    .iter()
-                    .flat_map(|active| active.plugin_overrides.keys()),
-            )
-            .cloned()
-            .chain(forced_plugin.map(str::to_owned))
-            .collect();
-        next.disabled_plugins
-            .clone_from(&self.baseline.disabled_plugins);
-        for id in all_ids {
-            let dis = active_settings.disabled_plugins.contains(&id);
-            if forced_plugin != Some(id.as_str()) && dis == self.observed_plugins.contains(&id) {
-                continue;
-            }
-            let forced_override = self
-                .active
-                .as_ref()
-                .and_then(|active| active.plugin_overrides.get(&id).copied());
-            match forced_override {
-                None => set_plugin_disabled(&mut next.disabled_plugins, &id, dis),
-                Some(forced) if forced != dis => {
-                    set_plugin_disabled(&mut next.disabled_plugins, &id, dis);
-                    if let Some(active) = &mut self.active {
-                        active.plugin_overrides.remove(&id);
-                    }
-                }
-                Some(_) => {}
-            }
+    /// A plugin toggle owns only its own ID, even while a preset forces other IDs.
+    pub fn set_plugin_disabled(&mut self, settings: &mut Settings, id: &str, disabled: bool) {
+        set_plugin_disabled(&mut settings.disabled_plugins, id, disabled);
+        if let Some(active) = &mut self.active {
+            active.plugin_overrides.remove(id);
         }
-        self.observed_plugins
-            .clone_from(&active_settings.disabled_plugins);
-        let changed = self.baseline != next;
-        self.baseline = next;
-        changed
+        if self.baseline.disabled_plugins.iter().any(|p| p == id) != disabled {
+            set_plugin_disabled(&mut self.baseline.disabled_plugins, id, disabled);
+            self.deferred_save_dirty = !self.is_settings_write_blocked();
+        }
+        self.flush_deferred_save();
     }
 
     /// Reverts untouched active-preset overrides onto `active_settings` BEFORE `ResetAppearance`
@@ -790,15 +772,18 @@ impl PresetRuntime {
     pub fn commit_appearance_reset(
         &mut self,
         active_settings: &mut Settings,
-        apply_appearance_defaults: impl FnOnce(&mut Settings),
+        disabled_plugins: &[String],
+        apply_appearance_defaults: impl Fn(&mut Settings),
     ) -> PresetTransition {
         let transition = self.revert_untouched_for_appearance_reset(active_settings);
-        apply_appearance_defaults(active_settings);
-        active_settings.active_preset = "default".into();
-        self.active = None;
-        self.baseline = active_settings.clone();
+        for settings in [active_settings, &mut self.baseline] {
+            apply_appearance_defaults(settings);
+            settings.active_preset = "default".into();
+            for id in disabled_plugins {
+                set_plugin_disabled(&mut settings.disabled_plugins, id, true);
+            }
+        }
         self.plugin_capture_baseline = self.baseline.disabled_plugins.clone();
-        self.observed_plugins = self.baseline.disabled_plugins.clone();
         self.persist_baseline();
         transition
     }
