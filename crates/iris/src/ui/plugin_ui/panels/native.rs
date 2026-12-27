@@ -126,39 +126,24 @@ impl WindowShell {
         })
     }
     pub(super) fn reset_panel_layout(&mut self, key: PanelKey, cx: &mut Context<Self>) {
+        if self.page_open()
+            || !self
+                .panels
+                .can_resize(key, &self.visible_deck(), self.floating_sidebar_open())
+        {
+            return;
+        }
         let Some(default) = self.default_layout(key) else {
             return;
         };
-        // Native tabs return to the default together, otherwise one would keep the shared
-        // frame at its own saved size.
-        let mut keys = self.panels.deck.siblings(key);
-        keys.retain(|k| matches!((key, k), (Native(_), Native(_))));
-        keys.push(key);
-        for &key in &keys {
-            let Some((path, _)) = self
-                .layout_file(key)
-                .and_then(|path| preferences(path, default))
-            else {
-                self.show_error_toast("无法恢复默认布局，已保留原文件", cx);
-                return;
-            };
-            if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                self.show_error_toast("无法恢复默认布局", cx);
-                return;
-            }
-            self.panels.deck.put(key, default);
-        }
-        self.place_panel(key, default, false, cx);
-        self.save_frame(key, cx);
+        self.place_panel(key, default, PanelChange::Reset, cx);
     }
     pub(super) fn initial_layout(&self, key: PanelKey) -> Option<PanelLayout> {
         let default = self.default_layout(key)?;
         Some(
             self.layout_file(key)
-                .and_then(|path| preferences(path, default))
-                .map_or(default, |(_, p)| p),
+                .and_then(|path| preferences::load(&path))
+                .unwrap_or(default),
         )
     }
 
@@ -177,11 +162,11 @@ impl WindowShell {
             let default = self.native_default();
             let deck = &mut self.panels.deck;
             let docked = |p: &PanelLayout| p.mode == Placement::Docked && p.edge == default.edge;
-            // An explicitly sized native tab decides the size of the frame it shares.
+            // A default tab follows the explicit size of a shared frame.
             let width = deck
                 .entries
                 .iter()
-                .find(|(k, p)| matches!(k, Native(_)) && docked(p) && !p.follows_default)
+                .find(|(_, p)| docked(p) && !p.follows_default)
                 .map_or(default.width, |(_, p)| p.width);
             let mut follows = false;
             for (_, p) in deck
@@ -203,7 +188,7 @@ impl WindowShell {
             let mode = self.catalog().sidebar_mode();
             for key in [Native(mode.cycled()), Native(mode)] {
                 if let Some(layout) = self.initial_layout(key) {
-                    self.panels.deck.put(key, layout);
+                    self.panels.deck.restore(key, layout);
                 }
             }
         }
