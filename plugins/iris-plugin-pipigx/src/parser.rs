@@ -42,7 +42,7 @@ pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>
     });
     let path_pid = parsed
         .path_segments()
-        .and_then(|mut parts| {
+        .and_then(|parts| {
             let parts: Vec<_> = parts.collect();
             let pos = parts.iter().position(|p| *p == "post")?;
             parts.get(pos + 1).map(|s| (*s).to_owned())
@@ -111,11 +111,12 @@ pub fn parse_share_response(raw: &Value, requested_pid: &str) -> Result<ParsedPo
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "帖子中没有可用的视频地址".to_owned())?;
             validate_media_url(url)?;
+            let cover = cover_url(&id);
             media.push(MediaItem {
                 kind: MediaKind::Video,
                 id,
                 url: url.to_owned(),
-                cover: cover_url(&id),
+                cover,
             });
         } else if let Some(url) = image_url(img, &id) {
             if validate_media_url(&url).is_ok() {
