@@ -8,6 +8,55 @@ use crate::parser::{self, MediaKind};
 
 pub const RECOMMEND_SOURCE_ID: &str = "recommend";
 
+pub fn search_request(query: &str, cursor: Option<&str>) -> String {
+    iris_plugin_sdk::serde_json::json!({
+        "q": query,
+        "next_cb": cursor.unwrap_or(""),
+        "scenes_type": 0,
+        "from": "search"
+    }).to_string()
+}
+
+pub fn parse_search_page(raw: &Value, query: &str) -> Result<SourcePage, String> {
+    let code = raw.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        let message = raw.get("message")
+            .or_else(|| raw.pointer("/data/message"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("皮皮搞笑搜索接口暂时无法返回内容");
+        return Err(format!("{message}（接口代码 {code}）"));
+    }
+    let data = raw.get("data").unwrap_or(raw);
+    let cards = data.get("list")
+        .or_else(|| data.get("jsonArray"))
+        .or_else(|| data.get("posts"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "搜索接口返回的数据结构暂未识别（缺少 list）".to_owned())?;
+    let entries = cards.iter().take(60).filter_map(parse_post_card).collect();
+    let next_page = data.get("next_cb")
+        .or_else(|| data.get("nextCB"))
+        .or_else(|| data.get("nextCb"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: RECOMMEND_SOURCE_ID.to_owned(),
+        folder_id: None,
+        parent_id: None,
+        title: format!("搜索：{}", clip(query, 48)),
+        entries,
+        next_page,
+        authenticated: false,
+        auth_hint: Some("搜索公开帖子；账号互动暂不可用。".to_owned()),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    })
+}
+
 pub fn recommend_request(session_id: &str, cursor: Option<&str>) -> String {
     // The Android client uses the same endpoint for the first page and subsequent
     // scrolling. "up" refreshes the feed; "down" requests more items in the same session.
@@ -271,7 +320,7 @@ fn clip(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_post_detail_page, parse_recommend_page, recommend_request};
+    use super::{parse_post_detail_page, parse_recommend_page, parse_search_page, recommend_request, search_request};
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
 
     #[test]
@@ -297,6 +346,39 @@ mod tests {
         assert_eq!(page.entries[0].kind, SourceEntryKind::Photo);
         assert_eq!(page.entries[1].kind, SourceEntryKind::Video);
         assert_eq!(page.entries[0].subtitle.as_deref(), Some("皮友"));
+    }
+
+    #[test]
+    fn builds_search_request_and_parses_search_results() {
+        let first = search_request("猫猫", None);
+        let first_value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first_value["q"], "猫猫");
+        assert_eq!(first_value["next_cb"], "");
+        assert_eq!(first_value["scenes_type"], 0);
+        assert_eq!(first_value["from"], "search");
+
+        let next = search_request("猫猫", Some("cursor-2"));
+        let next_value: serde_json::Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(next_value["next_cb"], "cursor-2");
+
+        let raw = json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "id": 123,
+                    "content": "猫猫帖子",
+                    "mid": 42,
+                    "member": { "id": 42, "name": "皮友" },
+                    "imgs": [],
+                    "videos": {}
+                }],
+                "next_cb": "search-cursor"
+            }
+        });
+        let page = parse_search_page(&raw, "猫猫").unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].name, "猫猫帖子");
+        assert_eq!(page.next_page.as_deref(), Some("search-cursor"));
     }
 
     #[test]
