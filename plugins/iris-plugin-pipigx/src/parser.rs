@@ -2,7 +2,7 @@
 use iris_plugin_sdk::serde_json::Value;
 use url::Url;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
     Video,
     Image,
