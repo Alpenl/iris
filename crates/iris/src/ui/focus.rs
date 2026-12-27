@@ -700,6 +700,9 @@ impl WindowShell {
 
 fn active_slot(shell: &WindowShell, window: &Window) -> Option<ActiveSlot> {
     let ti = &shell.text_inputs;
+    if shell.has_document_confirmation() && !shell.is_settings_window(window) {
+        return None;
+    }
     if shell.overlays.palette_open && ti.palette_focus.is_focused(window) {
         Some(ActiveSlot::Palette)
     } else if ti.search_open && ti.search_focus.is_focused(window) {

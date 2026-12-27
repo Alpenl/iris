@@ -209,6 +209,7 @@ pub(in crate::ui) fn resolve_root_nav_layer(s: RootNavSnapshot) -> RootNavLayer 
         return RootNavLayer::Blocked;
     }
     match top {
+        Some(ActiveOverlayLayer::DocumentConfirmation) => RootNavLayer::Blocked,
         Some(ActiveOverlayLayer::FloatingPluginModal) => RootNavLayer::PluginModal,
         Some(ActiveOverlayLayer::BuiltinDialog) => RootNavLayer::BuiltinDialog,
         Some(ActiveOverlayLayer::Palette) => RootNavLayer::Palette,
@@ -866,6 +867,16 @@ mod tests {
         ListCursor, MenuKeyAction, OverlayStackSnapshot, RootNavLayer, RootNavSnapshot,
         is_settings_tab_shortcut_modifier, resolve_root_nav_layer,
     };
+
+    #[test]
+    fn document_close_prompt_blocks_shortcuts_without_preempting_host_consent() {
+        let mut snapshot = RootNavSnapshot::default();
+        snapshot.overlays.has_document_confirmation = true;
+        snapshot.overlays.has_floating_plugin_modal = true;
+        assert_eq!(resolve_root_nav_layer(snapshot), RootNavLayer::Blocked);
+        snapshot.overlays.has_host_consent = true;
+        assert_eq!(resolve_root_nav_layer(snapshot), RootNavLayer::HostConsent);
+    }
 
     #[test]
     fn app_menu_and_trusted_modals_match_overlay_stack_z_order() {

@@ -131,6 +131,7 @@ pub(in crate::ui) enum ActiveOverlayLayer {
     Palette,
     BuiltinDialog,
     FloatingPluginModal,
+    DocumentConfirmation,
     WorkbenchEntryMenu,
     TrustedWorkbenchModal,
     HostConsent,
@@ -160,6 +161,7 @@ pub(in crate::ui) struct OverlayStackSnapshot {
     pub(in crate::ui) has_host_consent: bool,
     pub(in crate::ui) has_trusted_workbench_modal: bool,
     pub(in crate::ui) has_workbench_entry_menu: bool,
+    pub(in crate::ui) has_document_confirmation: bool,
     pub(in crate::ui) has_floating_plugin_modal: bool,
     pub(in crate::ui) has_builtin_dialog: bool,
     pub(in crate::ui) palette_open: bool,
@@ -178,6 +180,8 @@ impl OverlayStackSnapshot {
             Some(ActiveOverlayLayer::TrustedWorkbenchModal)
         } else if self.has_workbench_entry_menu {
             Some(ActiveOverlayLayer::WorkbenchEntryMenu)
+        } else if self.has_document_confirmation {
+            Some(ActiveOverlayLayer::DocumentConfirmation)
         } else if self.has_floating_plugin_modal {
             Some(ActiveOverlayLayer::FloatingPluginModal)
         } else if self.has_builtin_dialog {
@@ -1326,6 +1330,9 @@ impl OverlayState {
                 EscapeStep::ClosePalette
             }
             Some(ActiveOverlayLayer::Settings) => unreachable!("settings owns its Escape path"),
+            Some(ActiveOverlayLayer::DocumentConfirmation) => {
+                unreachable!("the draft has its own Escape path")
+            }
             Some(ActiveOverlayLayer::ContextMenu) => {
                 self.context_menu = None;
                 self.context_menu_index = None;
@@ -3080,6 +3087,7 @@ mod tests {
             ActiveOverlayLayer::Palette,
             ActiveOverlayLayer::BuiltinDialog,
             ActiveOverlayLayer::FloatingPluginModal,
+            ActiveOverlayLayer::DocumentConfirmation,
             ActiveOverlayLayer::WorkbenchEntryMenu,
             ActiveOverlayLayer::TrustedWorkbenchModal,
             ActiveOverlayLayer::HostConsent,
@@ -3102,11 +3110,12 @@ mod tests {
         assert!(!ActiveOverlayLayer::ContextMenu.is_modal());
         assert!(ActiveOverlayLayer::Settings.is_modal());
 
-        // HostConsent > TrustedWorkbenchModal > WorkbenchEntryMenu > FloatingPluginModal > BuiltinDialog > Palette > Settings > ContextMenu > AppMenu > Popover
+        // HostConsent > TrustedWorkbenchModal > WorkbenchEntryMenu > DocumentConfirmation > FloatingPluginModal > BuiltinDialog > Palette > Settings > ContextMenu > AppMenu > Popover
         let mut snap = OverlayStackSnapshot {
             has_host_consent: true,
             has_trusted_workbench_modal: true,
             has_workbench_entry_menu: true,
+            has_document_confirmation: true,
             has_floating_plugin_modal: true,
             has_builtin_dialog: true,
             palette_open: true,
@@ -3133,6 +3142,12 @@ mod tests {
         assert!(!snap.can_open_host_modal());
 
         snap.has_workbench_entry_menu = false;
+        assert_eq!(
+            snap.top_layer(),
+            Some(ActiveOverlayLayer::DocumentConfirmation)
+        );
+        assert!(!snap.can_open_host_modal());
+        snap.has_document_confirmation = false;
         assert_eq!(
             snap.top_layer(),
             Some(ActiveOverlayLayer::FloatingPluginModal)
@@ -3331,6 +3346,7 @@ mod tests {
             has_host_consent: true,
             has_trusted_workbench_modal: true,
             has_workbench_entry_menu: true,
+            has_document_confirmation: true,
             has_floating_plugin_modal: true,
             has_builtin_dialog: true,
             palette_open: true,
@@ -3346,6 +3362,8 @@ mod tests {
         snap.has_trusted_workbench_modal = false;
         assert!(!snap.can_open_anchored_menu());
         snap.has_workbench_entry_menu = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_document_confirmation = false;
         assert!(!snap.can_open_anchored_menu());
         snap.has_floating_plugin_modal = false;
         assert!(!snap.can_open_anchored_menu());
