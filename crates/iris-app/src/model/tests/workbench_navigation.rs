@@ -469,6 +469,43 @@ fn retry_keeps_the_row_and_rejects_the_previous_generation_and_missing_destinati
             .single_visible_page(),
         Some("detail")
     );
+
+    // A dynamic provider can temporarily remove a declared fixed source.
+    // Its initial failure must still render a Retry owned by this page.
+    let missing = iris_api::CatalogSource {
+        source_id: "unpublished".into(),
+        folder_id: None,
+    };
+    nav(
+        &mut app,
+        Nav::Fixed {
+            plugin: A,
+            source: &missing,
+        },
+    );
+    let fixed = app
+        .plugins
+        .catalog_visits
+        .fixed_visit(A, &missing, None, Some(""), Some("detail"))
+        .unwrap();
+    let id = fixed.visit_id;
+    let failed = app.plugins.live_catalog_visit(id).unwrap();
+    assert!(failed.error().is_some());
+    let generation = failed.page_generation();
+    nav(
+        &mut app,
+        Nav::Retry {
+            visit: id,
+            generation,
+        },
+    );
+    assert_ne!(
+        app.plugins
+            .live_catalog_visit(id)
+            .unwrap()
+            .page_generation(),
+        generation
+    );
 }
 
 #[test]
