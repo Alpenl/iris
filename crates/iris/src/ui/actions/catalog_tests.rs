@@ -241,6 +241,54 @@ fn unavailable_plugin_and_preset_release_claims_and_recover_without_editing_save
 }
 
 #[test]
+fn overlapping_dynamic_shortcuts_follow_the_available_owner_without_rewriting_the_map() {
+    let mut saved = Keymap::default();
+    saved
+        .import_json(
+            r#"{"scheme":"iris_default",
+                "overrides":{"plugin:demo:play":"space","preset:cinema":"space"},
+                "extra_bindings":{"plugin:demo:play":["f8"],"preset:cinema":["f8"]}}"#,
+        )
+        .unwrap();
+    let original = saved.clone();
+    assert!(saved.preset_bindings().is_empty() && saved.plugin_bindings().is_empty());
+    crate::with_test_app(|cx| {
+        let video = surface(SCOPE_VIDEO, false, false);
+        for (plugin, preset) in [
+            (false, true),
+            (true, true),
+            (true, false),
+            (false, false),
+            (false, true),
+        ] {
+            let keys = saved.for_available_targets(|id| match id {
+                "plugin:demo:play" => plugin,
+                "preset:cinema" => preset,
+                _ => panic!("unexpected dynamic target {id}"),
+            });
+            rebind_keys(cx, &keys);
+            for key in ["space", "f8"] {
+                let hits = resolve(cx, &video, key);
+                match (plugin, preset) {
+                    (true, true) => assert!(hits.is_empty()),
+                    (true, false) => assert!(
+                        matches!(&hits[..], [hit] if hit.action().as_any().is::<TriggerPluginCommand>())
+                    ),
+                    (false, true) => assert!(
+                        matches!(&hits[..], [hit] if hit.action().as_any().is::<ActivatePreset>())
+                    ),
+                    (false, false) if key == "space" => assert!(
+                        matches!(&hits[..], [hit] if hit.action().as_any().is::<TogglePause>())
+                    ),
+                    (false, false) => assert!(hits.is_empty()),
+                }
+            }
+        }
+    });
+    assert_eq!(saved, original);
+}
+
+#[test]
 fn photo_primary_action_owns_space_only_for_its_current_target() {
     use PhotoPrimaryAction::*;
     assert_eq!(photo_primary_action(false, false), Next);

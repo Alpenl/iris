@@ -105,11 +105,9 @@ impl CatalogVisit {
     }
 
     fn referenced_by(&self, path: &str, entry: &WorkbenchPageEntry) -> bool {
+        // A parent may remember a row from a nested page. The child owns
+        // that visit; a focus bookmark alone cannot keep a retired visit alive.
         entry.visit_id == Some(self.visit_id)
-            || entry
-                .focus
-                .as_ref()
-                .is_some_and(|(id, _)| *id == self.visit_id)
             || self
                 .fixed_owner
                 .as_ref()
@@ -341,9 +339,14 @@ impl PluginController {
                 } else {
                     state.navigate_forward()?
                 };
-                out.focus = restored
-                    .focus
-                    .filter(|(id, key)| self.catalog_visits.focus_row(*id, key));
+                out.focus = restored.focus.filter(|(id, key)| {
+                    self.live_catalog_visit(*id).is_some_and(|v| {
+                        v.mount == mount
+                            && pages.current_entries().any(|(path, entry)| {
+                                v.referenced_by(path, entry) && pages.is_visible(path)
+                            })
+                    }) && self.catalog_visits.focus_row(*id, key)
+                });
                 visit = restored.visit_id;
                 if out.focus.is_none()
                     && let (Some(id), Some(key)) = (visit, restored.selected_entry)
@@ -490,10 +493,12 @@ impl PluginController {
 
         // Resolve first. A vanished page cannot create a tab, discard forward
         // history, retire a source view, or start a guest request.
-        let path = path?;
-        if let Some(dest) = destination {
-            pages.destination(path, dest)?;
-        }
+        // The container that pushes the history entry must also remember
+        // its originating row, even when the button is in a nested Pages.
+        let scope = match destination {
+            Some(dest) => pages.destination(path?, dest)?,
+            None => path?,
+        };
         let browse = if let Some(spec) = open {
             self.catalog_visits.make_room(mount, pages)?;
             let id = if let Some(old) = bound {
@@ -510,16 +515,15 @@ impl PluginController {
         } else {
             None
         };
+        let state = pages.get_mut(scope)?;
         if let Some(row) = focus {
-            pages
-                .get_mut(path)?
-                .remember_row(row.visit_id, row.key.clone());
+            state.remember_row(row.visit_id, row.key.clone());
             self.catalog_visits.focus_row(row.visit_id, &row.key);
         }
         if let Some(dest) = destination {
-            pages.navigate_to(path, dest, visit, selected);
+            state.navigate_to(dest, visit, selected);
         } else if let Some(id) = browse {
-            pages.get_mut(path)?.replace_visit(id, selected);
+            state.replace_visit(id, selected);
         }
         self.catalog_visits.active_visit_id = visit;
         self.catalog_visits.collect_unreferenced(mount, pages);

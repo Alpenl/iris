@@ -5,10 +5,11 @@ All notable changes to Iris are documented in this file.
 ## [Unreleased]
 
 - Show all affected shortcuts before reassigning a key. Holding a rating key no longer rates the next photo after automatic advance.
+- Restore a preset shortcut at startup when an unavailable plugin command shares its key. Both assignments remain saved.
 - Recheck active streams in every player when confirming a preset change. New sources require a fresh confirmation.
 - Remember the visible size when releasing a constrained panel splitter. Cancelling or returning to the starting position keeps the previous preference.
 - Keep detached forms editable when hiding the player sidebar. Cancelling a document close returns focus to the draft.
-- Restore the selected catalog item, scroll position and keyboard focus on Back. Separate workbench windows retain independent histories.
+- Restore the selected catalog item, scroll position and keyboard focus on Back, including when a nested catalog opens a detail page in a parent container. Separate workbench windows retain independent histories.
 
 ## [v0.0.64] — 2026-12-27
 

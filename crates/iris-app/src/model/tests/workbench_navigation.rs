@@ -50,7 +50,16 @@ fn install(app: &mut App, dir: &TempAppDir, pid: &str) {
         "kind":"pages","id":"root","start":"home",
         "children":[{"kind":"text","id":"home","value":"Home"},
                     {"kind":"text","id":"catalog","value":"Library"},
-                    {"kind":"text","id":"detail","value":"Detail"}]
+                    {"kind":"text","id":"detail","value":"Detail"},
+                    {"kind":"pages","id":"shelf","start":"other","children":[
+                        {"kind":"grid","id":"library","bind":"source.entries",
+                         "min_column_width":180.0,"gap":12.0,"prefetch_rows":1,
+                         "source":{"source_id":"src"},
+                         "item":{"kind":"button","id":"poster","action":"open_entry",
+                                 "target":"detail","folder_target":"catalog","label":{"bind":"item.name"}}},
+                        {"kind":"text","id":"other","value":"Other"},
+                        {"kind":"text","id":"empty","value":"Empty"}
+                    ]}]
     });
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::<u8>::new()));
     for (name, bytes) in [
@@ -90,13 +99,23 @@ fn enter(app: &mut App, pid: &str) -> Id {
 }
 
 fn nav(app: &mut App, action: Nav<'_>) -> crate::WorkbenchNavigationOutcome {
+    nav_at(app, "", action)
+}
+
+fn nav_at(app: &mut App, path: &str, action: Nav<'_>) -> crate::WorkbenchNavigationOutcome {
     let wb = app.active_custom_workbench().unwrap();
     let instance = wb.workbench_instance_id;
-    let page = wb.pages.single_visible_page().unwrap().to_owned();
+    let page = wb
+        .pages
+        .get(path)
+        .unwrap()
+        .current_page_id()
+        .unwrap()
+        .to_owned();
     app.navigate_workbench(
         WorkbenchPageTarget {
             instance,
-            path: Some(""),
+            path: Some(path),
             page: Some(&page),
             mount: None,
         },
@@ -285,6 +304,84 @@ fn catalog_history_restores_rows_and_releases_only_unreferenced_visits() {
     assert!(app.plugins.catalog_visits.visit(searched).is_some());
     nav(&mut app, Nav::Forward);
     assert_eq!(current(&app), searched);
+}
+
+#[test]
+fn nested_catalog_back_restores_only_the_visible_originating_row() {
+    let dir = TempAppDir::new("nested-catalog-history");
+    let (mut app, ..) = build_test_app_model(&dir, Rc::default());
+    install(&mut app, &dir, A);
+    enter(&mut app, A);
+    nav(&mut app, Nav::Page("shelf"));
+    let child = "/page:shelf";
+    nav_at(&mut app, child, Nav::Page("library"));
+    let source = iris_api::CatalogSource {
+        source_id: "src".into(),
+        folder_id: None,
+    };
+    nav_at(
+        &mut app,
+        child,
+        Nav::Fixed {
+            plugin: A,
+            source: &source,
+        },
+    );
+    let fixed = app
+        .plugins
+        .catalog_visits
+        .fixed_visit(A, &source, None, Some(child), Some("library"))
+        .unwrap()
+        .visit_id;
+    let row = wait_for_row(&mut app, fixed, "Original");
+    let visit = app.plugins.catalog_visits.visit(fixed).unwrap();
+    let folder = visit.entry_target(visit.entries[0].key.clone());
+
+    nav_at(
+        &mut app,
+        child,
+        Nav::OpenEntry {
+            row: &folder,
+            destination: Some("catalog"),
+        },
+    );
+    let series = current(&app);
+    wait_for_row(&mut app, series, "Episode");
+    assert_eq!(
+        nav(&mut app, Nav::Back).focus,
+        Some((fixed, folder.key.clone()))
+    );
+    let pages = &app.active_custom_workbench().unwrap().pages;
+    assert_eq!(pages.get("").unwrap().current_page_id(), Some("shelf"));
+    assert_eq!(pages.get(child).unwrap().current_page_id(), Some("library"));
+    assert_eq!(pages.get(child).unwrap().back_stack().len(), 1);
+    nav(&mut app, Nav::Forward);
+    assert_eq!(current(&app), series);
+    assert_eq!(nav(&mut app, Nav::Back).focus, Some((fixed, folder.key)));
+
+    // A different row replaces the parent's old forward branch.
+    nav_at(
+        &mut app,
+        child,
+        Nav::OpenEntry {
+            row: &row,
+            destination: Some("detail"),
+        },
+    );
+    assert!(app.plugins.catalog_visits.visit(series).is_none());
+    assert_eq!(nav(&mut app, Nav::Back).focus, Some((fixed, row.key)));
+
+    // A hidden grid cannot claim keyboard focus from the new child page.
+    nav_at(&mut app, child, Nav::Back);
+    nav(&mut app, Nav::Forward);
+    assert!(nav(&mut app, Nav::Back).focus.is_none());
+
+    // Drop the grid, then the parent detail. Only the focus bookmark remains.
+    nav_at(&mut app, child, Nav::Page("empty"));
+    assert!(app.plugins.catalog_visits.visit(fixed).is_some());
+    nav(&mut app, Nav::Page("home"));
+    assert!(app.plugins.catalog_visits.visit(fixed).is_none());
+    assert!(nav(&mut app, Nav::Back).focus.is_none());
 }
 
 #[test]
