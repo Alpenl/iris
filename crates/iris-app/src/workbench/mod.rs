@@ -766,12 +766,13 @@ impl WorkbenchController {
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
         let remember_win = self.settings.remember_window_size;
-        let owns_win_size = self.preset_rt.owns_window_size();
+        let remembered_size = window_state_to_save
+            .and_then(|snap| snap.normal_size)
+            .filter(|&size| self.preset_rt.can_remember_window_size(size));
 
         let apply_fields = |s: &mut Settings| {
             if remember_win && let Some(snap) = window_state_to_save {
-                if !owns_win_size
-                    && let Some((w, h)) = snap.normal_size
+                if let Some((w, h)) = remembered_size
                     && w.is_finite()
                     && h.is_finite()
                     && w >= 480.
