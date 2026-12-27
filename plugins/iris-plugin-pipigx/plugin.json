@@ -1,0 +1,32 @@
+{
+  "id": "community.pipigx",
+  "name": "皮皮搞笑",
+  "version": "0.1.0",
+  "author": "ecco2005",
+  "description": "皮皮搞笑匿名内容解析与 Iris 原生播放。当前阶段支持分享链接，首页推荐流和评论接口正在研究中。",
+  "protocol": 2,
+  "abi": 2,
+  "api_version": "0.1.8",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "url_resolver",
+    "net_http"
+  ],
+  "network": {
+    "net_public": true,
+    "public_ports": [80, 443],
+    "net_hosts": [
+      { "host": "h5.ippzone.com", "schemes": ["http", "https"], "ports": [80, 443] },
+      { "host": "*.ippzone.com", "schemes": ["http", "https"], "ports": [80, 443] },
+      { "host": "h5.pipigx.com", "schemes": ["http", "https"], "ports": [80, 443] },
+      { "host": "*.pipigx.com", "schemes": ["http", "https"], "ports": [80, 443] }
+    ]
+  },
+  "url_patterns": [
+    "https://h5.ippzone.com/pp/post/*",
+    "https://h5.ippzone.com/spacey/post/*",
+    "https://share.ippzone.com/pp/post/*",
+    "https://h5.pipigx.com/pp/post/*",
+    "https://h5.pipigx.com/spacey/post/*"
+  ]
+}
