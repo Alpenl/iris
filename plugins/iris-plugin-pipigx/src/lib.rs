@@ -1,4 +1,5 @@
-//! First-stage anonymous Pipi Gaoxiao URL resolver for Iris.
+//! Anonymous Pipi Gaoxiao media source and URL resolver for Iris.
+mod catalog;
 mod parser;
 
 use std::collections::BTreeMap;
@@ -8,7 +9,7 @@ use iris_plugin_sdk::{
         RemoteResource, SourceEntryKind, SourceErrorKind,
         v2::{
             ErrorCode, Generation, HostCommand, HostEvent, Id,
-            source::MediaDetails,
+            source::{MediaDetails, SourceEntry, SourcePage},
             task::Task,
             task_result::{HttpResult, ReadResult},
         },
@@ -18,7 +19,8 @@ use iris_plugin_sdk::{
     source::{StreamBuilder, source_error},
 };
 
-const API_URL: &str = "https://h5.pipigx.com/ppapi/share/fetch_content";
+const SHARE_API_URL: &str = "https://h5.pipigx.com/ppapi/share/fetch_content";
+const RECOMMEND_API_URL: &str = "https://api.ippzone.com/index/recommend";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 256 * 1024;
 
@@ -31,14 +33,19 @@ pub struct Plugin {
 struct WindowState {
     generation: Generation,
     pending: BTreeMap<Id, PendingRequest>,
+    feed_session_id: String,
 }
 
 struct PendingRequest {
     request_id: Id,
-    referer: String,
-    post_id: String,
+    kind: PendingKind,
     stream: Option<Id>,
     body: Vec<u8>,
+}
+
+enum PendingKind {
+    Resolve { referer: String, post_id: String },
+    Recommend { cursor: Option<String> },
 }
 
 impl Plugin {
@@ -67,6 +74,42 @@ impl Plugin {
                     HostEvent::ResolveUrl { request_id, url } => {
                         Self::begin_resolve(host, state, request_id, url)
                     }
+                    HostEvent::SourceBrowse {
+                        request_id, source_id, folder_id, page, query, ..
+                    } => {
+                        if source_id != catalog::RECOMMEND_SOURCE_ID {
+                            Ok(vec![source_error(request_id, "未知的皮皮搞笑内容源", SourceErrorKind::Config, None)])
+                        } else if folder_id.is_some() {
+                            Ok(vec![source_error(request_id, "帖子详情目录正在开发中", SourceErrorKind::NotFound, None)])
+                        } else if query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
+                            Ok(vec![source_error(request_id, "搜索功能正在开发中", SourceErrorKind::Config, None)])
+                        } else {
+                            if state.feed_session_id.is_empty() {
+                                state.feed_session_id = format!("iris-{}", window.0);
+                            }
+                            Self::begin_recommend_browse(host, state, request_id, page)
+                        }
+                    }
+                    HostEvent::SourceResolve { request_id, entry_id, .. } => {
+                        match entry_id.strip_prefix("post:") {
+                            Some(rest) => {
+                                let mut parts = rest.splitn(2, ':');
+                                let pid = parts.next().unwrap_or("");
+                                let mid = parts.next().unwrap_or("");
+                                if !pid.bytes().all(|b| b.is_ascii_digit()) || pid.is_empty() {
+                                    Ok(vec![source_error(request_id, "推荐帖子 ID 无效", SourceErrorKind::Config, None)])
+                                } else {
+                                    let referer = if mid.bytes().all(|b| b.is_ascii_digit()) && !mid.is_empty() {
+                                        format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&mid={mid}&type=post")
+                                    } else {
+                                        format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&type=post")
+                                    };
+                                    Self::begin_resolve(host, state, request_id, referer)
+                                }
+                            }
+                            None => Ok(vec![source_error(request_id, "不支持的皮皮搞笑帖子条目", SourceErrorKind::Config, None)])
+                        }
+                    }
                     HostEvent::Completed { operation_id, result, .. } => {
                         Self::complete(host, state, operation_id, result)
                     }
@@ -91,28 +134,69 @@ impl Plugin {
         };
         let mid_json = mid.map_or("null".to_owned(), |v| v);
         let body = format!(r#"{{"mid":{mid_json},"pid":{post_id},"type":"post"}}"#);
+        Self::begin_http(
+            host,
+            state,
+            request_id,
+            SHARE_API_URL,
+            "https://h5.pipigx.com".to_owned(),
+            referer,
+            body,
+            PendingKind::Resolve { post_id, referer: String::new() },
+        )
+    }
+
+    fn begin_recommend_browse<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        cursor: Option<String>,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let body = catalog::recommend_request(&state.feed_session_id, cursor.as_deref());
+        Self::begin_http(
+            host,
+            state,
+            request_id,
+            RECOMMEND_API_URL,
+            "https://api.ippzone.com".to_owned(),
+            "https://h5.ippzone.com/".to_owned(),
+            body,
+            PendingKind::Recommend { cursor },
+        )
+    }
+
+    fn begin_http<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        url: &str,
+        origin: String,
+        referer: String,
+        body: String,
+        kind: PendingKind,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
         let body_blob = host.blob(body.as_bytes())?;
         let submit = host.submit(&Task::HttpStart {
             method: "POST".into(),
-            url: API_URL.into(),
+            url: url.into(),
             headers: vec![
                 ("Content-Type".into(), "application/json;charset=utf-8".into()),
-                ("Origin".into(), "https://h5.pipigx.com".into()),
-                ("Referer".into(), referer.clone()),
-                ("User-Agent".into(), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36".into()),
+                ("Accept".into(), "application/json".into()),
+                ("Origin".into(), origin),
+                ("Referer".into(), referer),
+                ("User-Agent".into(), "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36".into()),
             ],
             body_handle: Some(body_blob),
             stream_body: false,
             follow_redirects: true,
-            timeout_ms: Some(15_000),
+            timeout_ms: Some(20_000),
             origin_grant: None,
         });
         host.close(body_blob);
         let operation_id = submit?;
         state.pending.insert(operation_id, PendingRequest {
             request_id,
-            referer,
-            post_id,
+            kind,
             stream: None,
             body: Vec::new(),
         });
@@ -193,7 +277,7 @@ impl Plugin {
                         if let Some(stream) = pending.stream.take() {
                             host.close(stream);
                         }
-                        return Ok(Self::finish_post(pending));
+                        return Ok(Self::finish_response(pending));
                     }
                     let stream = pending.stream.ok_or(ErrorCode::StaleHandle)?;
                     match host.submit(&Task::HttpRead { handle: stream, len: READ_CHUNK_BYTES }) {
@@ -222,7 +306,7 @@ impl Plugin {
         }
     }
 
-    fn finish_post(pending: PendingRequest) -> Vec<HostCommand> {
+    fn finish_response(pending: PendingRequest) -> Vec<HostCommand> {
         let value: Value = match iris_plugin_sdk::serde_json::from_slice(&pending.body) {
             Ok(value) => value,
             Err(_) => {
@@ -234,41 +318,59 @@ impl Plugin {
                 )];
             }
         };
-        let post = match parser::parse_share_response(&value, &pending.post_id) {
-            Ok(post) => post,
-            Err(message) => {
-                return vec![source_error(pending.request_id, message, SourceErrorKind::NotFound, None)];
+        match pending.kind {
+            PendingKind::Resolve { referer, post_id } => {
+                let post = match parser::parse_share_response(&value, &post_id) {
+                    Ok(post) => post,
+                    Err(message) => {
+                        return vec![source_error(pending.request_id, message, SourceErrorKind::NotFound, None)];
+                    }
+                };
+                let item = &post.media[0];
+                let kind = match item.kind {
+                    parser::MediaKind::Video => SourceEntryKind::Video,
+                    parser::MediaKind::Image => SourceEntryKind::Photo,
+                };
+                let resource = RemoteResource {
+                    url: item.url.clone(),
+                    headers: vec![
+                        ("User-Agent".into(), "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36".into()),
+                        ("Referer".into(), referer),
+                    ],
+                    origin_grant: None,
+                };
+                let cover = item.cover.as_ref().map(|url| RemoteResource {
+                    url: url.clone(),
+                    headers: Vec::new(),
+                    origin_grant: None,
+                });
+                let details = MediaDetails {
+                    creator: post.author,
+                    cover,
+                    ..MediaDetails::default()
+                };
+                let title = if post.text.is_empty() { post.title } else { post.text.chars().take(200).collect() };
+                vec![StreamBuilder::direct_http(resource)
+                    .title(title)
+                    .kind(kind)
+                    .details(details)
+                    .into_command(pending.request_id)]
             }
-        };
-        let item = &post.media[0];
-        let kind = match item.kind {
-            parser::MediaKind::Video => SourceEntryKind::Video,
-            parser::MediaKind::Image => SourceEntryKind::Photo,
-        };
-        let resource = RemoteResource {
-            url: item.url.clone(),
-            headers: vec![
-                ("User-Agent".into(), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36".into()),
-                ("Referer".into(), pending.referer),
-            ],
-            origin_grant: None,
-        };
-        let cover = item.cover.as_ref().map(|url| RemoteResource {
-            url: url.clone(),
-            headers: Vec::new(),
-            origin_grant: None,
-        });
-        let details = MediaDetails {
-            creator: post.author,
-            cover,
-            ..MediaDetails::default()
-        };
-        let title = if post.text.is_empty() { post.title } else { post.text.chars().take(200).collect() };
-        vec![StreamBuilder::direct_http(resource)
-            .title(title)
-            .kind(kind)
-            .details(details)
-            .into_command(pending.request_id)]
+            PendingKind::Recommend { cursor } => {
+                match catalog::parse_recommend_page(&value, cursor.as_deref()) {
+                    Ok(page) => vec![HostCommand::ProvideSourcePage {
+                        request_id: pending.request_id,
+                        page: Box::new(page),
+                    }],
+                    Err(message) => vec![source_error(
+                        pending.request_id,
+                        message,
+                        SourceErrorKind::Network,
+                        None,
+                    )],
+                }
+            }
+        }
     }
 }
 
