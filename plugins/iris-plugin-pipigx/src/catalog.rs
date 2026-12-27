@@ -4,6 +4,8 @@ use iris_plugin_sdk::{
     serde_json::Value,
 };
 
+use crate::parser::{self, MediaKind};
+
 pub const RECOMMEND_SOURCE_ID: &str = "recommend";
 
 pub fn recommend_request(session_id: &str, cursor: Option<&str>) -> String {
@@ -83,6 +85,66 @@ pub fn parse_recommend_page(raw: &Value, cursor: Option<&str>) -> Result<SourceP
     })
 }
 
+
+/// Build a nested post page from the same anonymous share payload used by the mobile client.
+/// This lets a multi-image post open as a gallery rather than silently resolving only its first item.
+pub fn parse_post_detail_page(
+    raw: &Value,
+    requested_pid: &str,
+    folder_id: &str,
+) -> Result<SourcePage, String> {
+    let post = parser::parse_post_response(raw, requested_pid)?;
+    let mut entries = Vec::with_capacity(post.media.len());
+    for (index, media) in post.media.iter().enumerate() {
+        let (kind, name) = match media.kind {
+            MediaKind::Video => (SourceEntryKind::Video, "视频".to_owned()),
+            MediaKind::Image => (SourceEntryKind::Photo, format!("图片 {}", index + 1)),
+        };
+        let image = media.cover.as_deref().unwrap_or(&media.url);
+        let thumbnail = Some(RemoteResource {
+            url: image.to_owned(),
+            headers: vec![("Referer".into(), "https://h5.ippzone.com/".into())],
+            origin_grant: None,
+        });
+        entries.push(SourceEntry {
+            playback_id: None,
+            details: None,
+            id: format!("asset:{}:{}:{}", post.id, media.id, index),
+            name,
+            kind,
+            size: None,
+            modified_secs: None,
+            duration: None,
+            subtitle: post.author.clone(),
+            variants: Vec::new(),
+            thumbnail,
+            badge: match media.kind {
+                MediaKind::Video => Some("视频".to_owned()),
+                MediaKind::Image => Some("图片".to_owned()),
+            },
+            description: (!post.text.is_empty()).then(|| post.text.clone()),
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
+        });
+    }
+
+    Ok(SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: RECOMMEND_SOURCE_ID.to_owned(),
+        folder_id: Some(folder_id.to_owned()),
+        parent_id: None,
+        title: if post.text.is_empty() { post.title } else { clip(&post.text, 100) },
+        entries,
+        next_page: None,
+        authenticated: false,
+        auth_hint: Some("匿名浏览帖子内容；账号互动暂不可用。".to_owned()),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    })
+}
+
 fn parse_post_card(card: &Value) -> Option<SourceEntry> {
     let id = first_id(card, &["id", "pid", "post_id", "postId"])?;
     let mid = card.pointer("/member/id")
@@ -117,10 +179,10 @@ fn parse_post_card(card: &Value) -> Option<SourceEntry> {
     let has_images = imgs.is_some_and(|v| !v.is_empty());
     let kind = if is_video {
         SourceEntryKind::Video
-    } else if has_images {
+    } else if has_images && imgs.is_some_and(|list| list.len() == 1) {
         SourceEntryKind::Photo
     } else {
-        // Text-only posts are listed as folders for a future detail/comments view.
+        // Multi-image albums and text-only posts open a nested post detail page.
         SourceEntryKind::Folder
     };
 
