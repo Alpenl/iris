@@ -4,12 +4,28 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
-- Show all affected shortcuts before reassigning a key. Holding a rating key no longer rates the next photo after automatic advance.
-- Restore a preset shortcut at startup when an unavailable plugin command shares its key. Both assignments remain saved.
-- Recheck active streams in every player when confirming a preset change. New sources require a fresh confirmation.
-- Remember the visible size when releasing a constrained panel splitter. Cancelling or returning to the starting position keeps the previous preference.
-- Keep detached forms editable when hiding the player sidebar. Cancelling a document close returns focus to the draft.
-- Restore the selected catalog item, scroll position and keyboard focus on Back, including when a nested catalog opens a detail page in a parent container. Separate workbench windows retain independent histories.
+## [v0.0.65] — 2026-12-28
+
+### 快捷键与预设
+
+- 重新分配快捷键前会列出所有受影响的绑定。给照片评分后，即使按住评分键，自动翻到的下一张照片也不会被误标。
+- 预设和不可用的插件命令共用一个键时，启动后首次按键就能切换预设，两条绑定都会保留。
+- 确认切换预设时，Iris 会重新检查各窗口中受影响的播放来源。期间新增或替换了来源，会再次请你确认。
+
+### 面板与插件目录
+
+- 面板宽度受限时，松开分隔条会记住实际可见的宽度。取消拖动或拖回起点会保留原来的设置。
+- 隐藏播放器侧栏后，独立窗口里的表单仍可继续输入。取消关闭文档后，焦点回到正在编辑的草稿。
+- 从详情返回插件目录时，选中项、滚动位置和键盘焦点一起恢复。即使从嵌套目录进入上层详情，返回后按回车也能重新打开原条目。各窗口的浏览历史彼此独立。
+
+### English
+
+- See every affected shortcut before reassigning a key. Holding a rating key no longer rates the next photo after automatic advance.
+- Use a preset shortcut immediately after startup when an unavailable plugin command shares its key. Iris keeps both assignments.
+- Iris rechecks the affected streams in every player when you confirm a preset change. Adding or replacing a source requires a fresh confirmation.
+- Releasing a constrained panel splitter saves the visible width. Cancelling the drag or returning to the starting position keeps the previous setting.
+- Keep typing in a detached form after hiding the player sidebar. Cancelling a document close returns focus to the draft.
+- Going back to a plugin catalog restores the selection, scroll position and keyboard focus. Press Enter to reopen the same item, even when a nested catalog opened a detail page in its parent. Each window keeps its own history.
 
 ## [v0.0.64] — 2026-12-27
 
