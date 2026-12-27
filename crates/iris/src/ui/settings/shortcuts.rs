@@ -1067,6 +1067,8 @@ pub(super) fn settings_shortcuts(
         && preset_rows.is_empty()
         && plugin_rows.is_empty();
     let filter_bar = render_shortcut_filter_bar(model, &filter_raw, loc, window, t, cx);
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let probe_scheme = recording.is_none() && m.overlays.shortcut_conflict.is_none();
 
     div()
         .w_full()
@@ -1079,8 +1081,7 @@ pub(super) fn settings_shortcuts(
             has_any_overrides,
             confirm_reset_all,
             #[cfg(any(debug_assertions, feature = "devtools"))]
-            recording.is_none()
-                && m.overlays.shortcut_conflict.is_none(),
+            probe_scheme,
             loc,
             t,
         ))
