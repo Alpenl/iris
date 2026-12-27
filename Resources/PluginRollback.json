@@ -3,13 +3,6 @@
   "packages": [
     {
       "id": "iris.guides",
-      "version": "0.1.6",
-      "file": "iris.guides.irisplugin",
-      "sha256": "33b43a6aaa7acb2ea3f318867f2e0b717e1288ab832567ffdbc90a10c175f3b5",
-      "content_sha256": "a044f2c6180997264f988e33ab1bfff84d738fe3200d123589548238cd816a17"
-    },
-    {
-      "id": "iris.guides",
       "version": "0.1.1",
       "file": "iris.guides.irisplugin",
       "sha256": "df3a750b3cdd5a9c202fb394b71eae106da714ebfe0e7cfcc5138c551f6595f4",
@@ -42,6 +35,13 @@
       "file": "iris.guides.irisplugin",
       "sha256": "0ca254cf8177417b76959f6686790ea47a380a93cc31d8789d65c8edf8f77fe4",
       "content_sha256": "8f95d1d108c5ef55c622a5a3fe175912583b7e8348e5257bc336279b3bb1101b"
+    },
+    {
+      "id": "iris.guides",
+      "version": "0.1.6",
+      "file": "iris.guides.irisplugin",
+      "sha256": "33b43a6aaa7acb2ea3f318867f2e0b717e1288ab832567ffdbc90a10c175f3b5",
+      "content_sha256": "a044f2c6180997264f988e33ab1bfff84d738fe3200d123589548238cd816a17"
     },
     {
       "id": "iris.guides",
