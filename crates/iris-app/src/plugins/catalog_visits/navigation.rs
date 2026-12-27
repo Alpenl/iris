@@ -86,7 +86,12 @@ pub struct WorkbenchNavigationOutcome {
 }
 
 impl CatalogVisit {
-    fn owned_by(&self, mount: Option<u64>, path: Option<&str>, page: Option<&str>) -> bool {
+    pub(super) fn owned_by(
+        &self,
+        mount: Option<u64>,
+        path: Option<&str>,
+        page: Option<&str>,
+    ) -> bool {
         self.mount == mount
             && self
                 .fixed_owner
