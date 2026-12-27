@@ -12,6 +12,7 @@ Iris v0.0.63 起，同一仓库、同一插件的候选包版本号更高或 Git
 
 ## 目录与分季工作台（接口 0.1.8）
 
+- 同一来源在不同页面、组件或窗口中可有各自的目录访问。返回时恢复仍有效的条目、滚动位置和键盘焦点。前进和后退仍引用的访问会保留，丢弃历史分支、卸载或退出时回收对应的访问。重试会发出新的请求。旧请求即使晚到也不能填入新的页面。
 - 列表和网格的 source 由 source_id 和可选的 folder_id 组成，必须来自本包声明。每页最多引用四个不同的固定目录。title 设置区块标题，网格 max_rows 取 1 到 16，空的限行区块隐藏标题。限行网格按实际行高参与排版，多个限行区块由外层页面一起滚动。固定目录不出现在顶部标签中。
 - 海报按钮可用 item.subtitle、item.badge、item.description。subtitle 和 badge 接受 TextSpec，show_progress 使用 watched_ratio。open_entry 用 folder_target 为文件夹单独指定目标，详情页可读 selection.name、selection.subtitle、selection.description、selection.badge、selection.thumbnail。
 - run_entry_action 以 target 指定本插件条目的动作 ID，名称由来源提供。其他来源通过 entry_actions 选择操作。play_entry 使用来源的起播设置。
