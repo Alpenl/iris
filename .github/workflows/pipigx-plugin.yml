@@ -23,6 +23,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.0
           targets: wasm32-unknown-unknown
       - name: Validate plugin manifest
         run: python -m json.tool plugin.json > /dev/null
