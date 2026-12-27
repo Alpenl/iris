@@ -1194,6 +1194,8 @@ impl Keymap {
     // An explicit key shadows an intersecting default. Among explicit bindings
     // a strictly narrower scope wins only its intersection. Both assignments
     // survive reload and resetting the narrow one restores the broader one.
+    // An imported file can also have competing explicit owners with no such
+    // precedence. Suppress just the ambiguous intersection until resolved.
     fn chord_scope(
         &self,
         id: &str,
@@ -1204,7 +1206,7 @@ impl Keymap {
         let declared = override_scope(id).unwrap_or_default();
         let mut scope = declared;
         for (_, claimed) in self.custom_claims(id, chord, is_macos) {
-            if source == BindingSource::Scheme || strictly_narrower(claimed, declared) {
+            if source == BindingSource::Scheme || !strictly_narrower(declared, claimed) {
                 scope &= !claimed;
             }
         }
@@ -1319,6 +1321,14 @@ impl Keymap {
             .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle))
         {
             return Some(false);
+        }
+        // Reclaim an imported but fully contested slot without appending a
+        // duplicate. The same confirmation still covers every other owner.
+        if matches!(
+            before.binding_source(target, &needle, is_macos),
+            Some(BindingSource::Primary | BindingSource::Extra)
+        ) {
+            return Some(true);
         }
         if existing.len() >= MAX_BINDINGS_PER_ACTION {
             return None;
@@ -2350,6 +2360,64 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_explicit_imports_keep_uncontested_scopes_and_allow_resolution() {
+        use super::{SCOPE_AUDIO, SCOPE_IMAGE, SCOPE_VIDEO};
+        let mut km = Keymap::default();
+        km.import_json(r#"{
+            "scheme":"iris_default",
+            "overrides":{"toggle_pause":"alt-7","zoom_in":"alt-7","preset:cinema":"space","plugin:demo:play":"space"}
+        }"#).unwrap();
+        let saved = km.export_json().unwrap();
+        assert!(
+            km.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO)
+                .is_empty()
+        );
+        assert!(
+            km.effective_keys_in_scope("zoom_in", SCOPE_VIDEO)
+                .is_empty()
+        );
+        assert_eq!(
+            km.effective_keys_in_scope("toggle_pause", SCOPE_AUDIO),
+            ["alt-7"]
+        );
+        assert_eq!(
+            km.effective_keys_in_scope("zoom_in", SCOPE_IMAGE),
+            ["alt-7"]
+        );
+        assert!(km.preset_bindings().is_empty() && km.plugin_bindings().is_empty());
+        assert!(km.effective_keys("photo_advance").is_empty());
+        assert_eq!(
+            km.for_available_targets(|id| id != "plugin:demo:play")
+                .preset_bindings(),
+            [("cinema", "space")]
+        );
+        let BindingResult::Conflict(shown) =
+            km.record_binding("preset:cinema", &Add, "space", MAC, &Default::default())
+        else {
+            panic!("reclaiming a hidden assignment must require confirmation")
+        };
+        assert_eq!(shown.affected().len(), 1);
+        assert_eq!(
+            shown.affected()[0].target,
+            ConflictTarget::Plugin("demo:play".into())
+        );
+        assert!(shown.affected()[0].removed);
+        assert_eq!(km.export_json().unwrap(), saved);
+        assert_eq!(
+            km.confirm_binding(&shown, &Default::default()),
+            BindingResult::Applied
+        );
+        assert_eq!(km.preset_bindings(), [("cinema", "space")]);
+        assert!(!km.is_overridden("plugin:demo:play"));
+        assert!(km.extra_bindings.is_empty());
+        assert!(km.reset_binding("zoom_in"));
+        assert_eq!(
+            km.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO),
+            ["alt-7"]
+        );
+    }
+
+    #[test]
     fn unavailable_dynamic_slots_release_their_claims_without_touching_saved_keys() {
         use super::{SCOPE_ALL, SCOPE_IMAGE, SCOPE_VIDEO};
         let mut km = Keymap::default();
@@ -2455,7 +2523,9 @@ mod tests {
                 ["alt-9"]
             );
             assert_eq!(
-                loaded.effective_keys_for_os("new_window", SCOPE_ALL, !mac),
+                loaded
+                    .for_available_targets(|_| false)
+                    .effective_keys_for_os("new_window", SCOPE_ALL, !mac),
                 [key, "alt-9"]
             );
             assert_eq!(loaded.custom_target_keys("plugin:demo:cmd", mac), ["alt-8"]);
