@@ -510,29 +510,32 @@ fn covered_modal_receives_its_update_without_interfering_with_the_foreground_sub
     assert_eq!(rig.ctrl.modal().status(modal).unwrap().text, "Saved");
 }
 
-fn dependency_modal_rig() -> AppRig {
+fn dependency_modal_rig(target: &str) -> AppRig {
     use super::{HostCommand, Id, support::wasm_zip};
     use serde_json::json;
 
-    let manifest = json!({
+    let mut manifest = json!({
         "id": ASYNC_PLUGIN, "name": "Notes form", "version": "0.1.0",
         "api_version": iris_api::PLUGIN_API_VERSION, "protocol": 2, "abi": 2,
         "entry": "plugin.wasm", "permissions": [Capability::UiModal, Capability::UiStatus],
         "commands": [{"id":"open_mdl","title":"Open"}],
-        "dependencies": [{"id":"iris.notes","min_version":"0.1.0","feature":"Notes",
+        "dependencies": [{"id":target,"min_version":"0.1.0","feature":"Notes",
             "contract":{"id":"notes.append","version":1}}]
     });
+    if target != "iris.notes" {
+        manifest["dependencies"][0]["github_spec"] = json!("test/notes");
+    }
     let open = json!({"command":"open_modal","modal":{"id":"connect","title":"Connect"}});
     let marked = |marker: &str, command: serde_json::Value| {
         json!({"ok":[command,{"command":"set_statuses","badges":[{"id":"delivery","text":marker}]}]}).to_string()
     };
     let check = HostCommand::CheckDependency {
         request_id: Id(7),
-        dependency: "iris.notes".into(),
+        dependency: target.into(),
     };
     let send = HostCommand::DeliverText {
         request_id: Id(8),
-        dependency: "iris.notes".into(),
+        dependency: target.into(),
         text: "draft".into(),
     };
     let wat = build_routed_wat(
@@ -574,7 +577,7 @@ fn submit_for_delivery(rig: &mut AppRig) -> super::Id {
 
 #[test]
 fn dependency_modal_current_receipts_acknowledge_their_submission() {
-    let mut rig = dependency_modal_rig();
+    let mut rig = dependency_modal_rig("iris.notes");
     assert!(submit(&mut rig, None, "checkdep"));
     delivered(&mut rig, "checked");
     assert!(!rig.ctrl.modal().is_submitting(ASYNC_PLUGIN, "connect"));
@@ -589,7 +592,7 @@ fn dependency_modal_current_receipts_acknowledge_their_submission() {
 
 #[test]
 fn dependency_modal_old_delivery_cannot_close_a_reopened_submission() {
-    let mut rig = dependency_modal_rig();
+    let mut rig = dependency_modal_rig("iris.notes");
     let id = submit_for_delivery(&mut rig);
     close_connect(&mut rig);
     open_connect(&mut rig, ASYNC_PLUGIN);
@@ -598,4 +601,37 @@ fn dependency_modal_old_delivery_cannot_close_a_reopened_submission() {
     delivered(&mut rig, "stale");
     assert!(rig.ctrl.window().active_modal().is_some());
     assert!(rig.ctrl.modal().is_submitting(ASYNC_PLUGIN, "connect"));
+}
+
+#[test]
+fn dependency_modal_dismissal_does_not_expire_the_recipient_form() {
+    use super::{HostCommand, support::wasm_zip};
+    use serde_json::json;
+
+    let receiver = "test.notes";
+    let mut rig = dependency_modal_rig(receiver);
+    let manifest = json!({
+        "id":receiver,"name":"Notes","version":"0.1.0","protocol":2,"abi":2,
+        "api_version":iris_api::PLUGIN_API_VERSION, "entry":"plugin.wasm",
+        "permissions":[Capability::UiModal],
+        "delivery_contracts":[{"id":"notes.append","version":1}],
+    });
+    let resolve = HostCommand::ResolveDelivery {
+        delivery_id: super::Id(1),
+        outcome: iris_api::v2::DeliveryOutcome::Completed,
+    };
+    let response = json!({"ok":[
+        {"command":"open_modal","modal":{"id":"receipt","title":"Received"}}, resolve
+    ]})
+    .to_string();
+    let wat = build_routed_wat(&[(b"receive_", &response)], r#"{"ok":[]}"#);
+    rig.install_zip_dormant(receiver, &wasm_zip(manifest, &wat));
+    let id = submit_for_delivery(&mut rig);
+    assert_eq!(id, super::Id(1));
+    close_connect(&mut rig);
+    rig.ctrl.confirm_delivery(id, true, |_| unreachable!());
+    delivered(&mut rig, "sent");
+    let (owner, form) = rig.ctrl.window().active_modal().unwrap();
+    assert_eq!(owner, receiver);
+    assert_eq!(form.id, "receipt");
 }
