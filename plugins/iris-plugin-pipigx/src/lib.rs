@@ -9,7 +9,7 @@ use iris_plugin_sdk::{
         RemoteResource, SourceEntryKind, SourceErrorKind,
         v2::{
             ErrorCode, Generation, HostCommand, HostEvent, Id,
-            source::{MediaDetails, SourceEntry, SourcePage},
+            source::MediaDetails,
             task::Task,
             task_result::{HttpResult, ReadResult},
         },
@@ -140,9 +140,9 @@ impl Plugin {
             request_id,
             SHARE_API_URL,
             "https://h5.pipigx.com".to_owned(),
-            referer,
+            referer.clone(),
             body,
-            PendingKind::Resolve { post_id, referer: String::new() },
+            PendingKind::Resolve { post_id, referer },
         )
     }
 
