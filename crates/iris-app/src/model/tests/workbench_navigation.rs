@@ -28,6 +28,12 @@ fn install(app: &mut App, dir: &TempAppDir, pid: &str) {
         &[
             (b"w_opened", &opened),
             (b"folder-1", &page("Episode", Some("folder-1"))),
+            (b"retry-01", &page("Before retry", None)),
+            (
+                b"retry-01",
+                r#"{"ok":[{"command":"source_error","request_id":"{{REQ}}","message":"Retry this source","kind":"network"}]}"#,
+            ),
+            (b"retry-01", &page("Retried", None)),
             (b"genre-01", &page("Drama", None)),
             (b"search-a", &page("Search", None)),
             (b"source_b", &page("Original", None)),
@@ -265,6 +271,15 @@ fn catalog_history_restores_rows_and_releases_only_unreferenced_visits() {
     );
     let searched = current(&app);
     wait_for_row(&mut app, searched, "Drama");
+    assert_eq!(
+        app.plugins
+            .catalog_visits
+            .visit(searched)
+            .unwrap()
+            .query
+            .as_deref(),
+        Some("search-a")
+    );
     nav(&mut app, Nav::Back);
     assert_eq!(current(&app), filtered);
     assert!(app.plugins.catalog_visits.visit(searched).is_some());
@@ -340,4 +355,243 @@ fn accepted_catalog_replies_cannot_replace_reopened_switched_or_reinstalled_page
         let fresh = browse(&mut app);
         wait_for_row(&mut app, fresh, "Original");
     }
+}
+
+#[test]
+fn retry_keeps_the_row_and_rejects_the_previous_generation_and_missing_destination() {
+    let dir = TempAppDir::new("catalog-retry");
+    let (mut app, ..) = build_test_app_model(&dir, Rc::default());
+    install(&mut app, &dir, A);
+    let instance = enter(&mut app, A);
+    let root = browse(&mut app);
+    wait_for_row(&mut app, root, "Original");
+    nav(
+        &mut app,
+        Nav::Search {
+            visit: root,
+            query: "retry-01",
+            destination: "catalog",
+        },
+    );
+    let id = current(&app);
+    let row = wait_for_row(&mut app, id, "Before retry");
+    nav(
+        &mut app,
+        Nav::OpenEntry {
+            row: &row,
+            destination: Some("detail"),
+        },
+    );
+    nav(&mut app, Nav::Back);
+    app.refresh_workbench_source(A, "src", Instant::now());
+    wait_until_app("refresh reports an error from the guest", || {
+        app.poll_plugins(Instant::now());
+        app.plugins
+            .catalog_visits
+            .visit(id)
+            .unwrap()
+            .error()
+            .is_some()
+    });
+    let generation = app
+        .plugins
+        .catalog_visits
+        .visit(id)
+        .unwrap()
+        .page_generation();
+    let outcome = nav(
+        &mut app,
+        Nav::Retry {
+            visit: id,
+            generation,
+        },
+    );
+    assert_eq!(outcome.focus, Some((id, row.key.clone())));
+    let fresh = wait_for_row(&mut app, id, "Retried");
+    assert_eq!(fresh.key, row.key);
+    assert_ne!(fresh.page_generation, row.page_generation);
+    let pages = app.active_custom_workbench().unwrap().pages.clone();
+    let count = app.plugins.catalog_visits.ordered_visits().len();
+    for action in [
+        Nav::Retry {
+            visit: id,
+            generation,
+        },
+        Nav::OpenEntry {
+            row: &row,
+            destination: Some("detail"),
+        },
+        Nav::Search {
+            visit: id,
+            query: "search-a",
+            destination: "missing",
+        },
+    ] {
+        assert!(
+            app.navigate_workbench(
+                WorkbenchPageTarget {
+                    instance,
+                    path: Some(""),
+                    page: Some("catalog"),
+                    mount: None
+                },
+                action,
+                Instant::now()
+            )
+            .is_none()
+        );
+    }
+    assert_eq!(app.active_custom_workbench().unwrap().pages, pages);
+    assert_eq!(app.plugins.catalog_visits.ordered_visits().len(), count);
+    assert_eq!(
+        app.plugins
+            .catalog_visits
+            .visit(id)
+            .unwrap()
+            .focus_entry_id
+            .as_ref(),
+        Some(&fresh.key)
+    );
+    nav(&mut app, Nav::Forward);
+    assert_eq!(current(&app), id);
+    nav(&mut app, Nav::Back);
+    nav(
+        &mut app,
+        Nav::OpenEntry {
+            row: &fresh,
+            destination: Some("detail"),
+        },
+    );
+    assert_eq!(
+        app.active_custom_workbench()
+            .unwrap()
+            .pages
+            .single_visible_page(),
+        Some("detail")
+    );
+}
+
+#[test]
+fn fixed_catalog_pages_and_shared_host_windows_keep_independent_cursors_and_history() {
+    let dir = TempAppDir::new("catalog-siblings");
+    let (mut a, _, _, media) = build_test_app_model(&dir, Rc::default());
+    install(&mut a, &dir, A);
+    let mut b = shared_test_window(
+        &dir,
+        a.clone_workbench_for_secondary_window().workbench,
+        PlaybackOrchestrator::new(MockAppSession::new(media, Rc::default()), Instant::now()),
+        &a.plugins.shared_host(),
+        a.plugins.github_updater_handle().unwrap(),
+    );
+    let instance = enter(&mut a, A);
+    enter(&mut b, A);
+    let source = iris_api::CatalogSource {
+        source_id: "src".into(),
+        folder_id: None,
+    };
+    let fixed = |app: &mut App, page: &str| {
+        nav(
+            app,
+            Nav::Fixed {
+                plugin: A,
+                source: &source,
+            },
+        );
+        let id = app
+            .plugins
+            .catalog_visits
+            .fixed_visit(A, &source, None, Some(""), Some(page))
+            .unwrap()
+            .visit_id;
+        wait_for_row(app, id, "Original")
+    };
+    let home = fixed(&mut a, "home");
+    let other = fixed(&mut b, "home");
+    assert_eq!(home.key, other.key);
+    nav(&mut a, Nav::Page("catalog"));
+    let catalog = fixed(&mut a, "catalog");
+    assert_ne!(catalog.visit_id, home.visit_id);
+    assert!(
+        a.navigate_workbench(
+            WorkbenchPageTarget {
+                instance,
+                path: Some(""),
+                page: Some("catalog"),
+                mount: None
+            },
+            Nav::OpenEntry {
+                row: &home,
+                destination: Some("detail")
+            },
+            Instant::now()
+        )
+        .is_none()
+    );
+    let folder = {
+        let v = a.plugins.catalog_visits.visit(catalog.visit_id).unwrap();
+        v.entry_target(v.entries[0].key.clone())
+    };
+    nav(
+        &mut a,
+        Nav::OpenEntry {
+            row: &folder,
+            destination: Some("detail"),
+        },
+    );
+    let series = current(&a);
+    wait_for_row(&mut a, series, "Episode");
+    nav(
+        &mut b,
+        Nav::Search {
+            visit: other.visit_id,
+            query: "search-a",
+            destination: "catalog",
+        },
+    );
+    let search = current(&b);
+    wait_for_row(&mut b, search, "Search");
+    let b_pages = b.active_custom_workbench().unwrap().pages.clone();
+    let restored = nav(&mut a, Nav::Back);
+    assert_eq!(restored.focus, Some((catalog.visit_id, folder.key.clone())));
+    let visits = &a.plugins.catalog_visits;
+    assert_eq!(
+        visits
+            .visit(catalog.visit_id)
+            .unwrap()
+            .selected_entry_id
+            .as_ref(),
+        Some(&folder.key)
+    );
+    assert!(
+        visits
+            .visit(home.visit_id)
+            .unwrap()
+            .selected_entry_id
+            .is_none()
+    );
+    assert!(
+        b.plugins
+            .catalog_visits
+            .visit(other.visit_id)
+            .unwrap()
+            .selected_entry_id
+            .is_none()
+    );
+    nav(&mut a, Nav::Back);
+    nav(&mut a, Nav::Forward);
+    assert!(a.plugins.catalog_visits.visit(series).is_some());
+    a.exit_custom_workbench(WorkbenchExitReason::UserExit)
+        .unwrap();
+    assert!(a.plugins.catalog_visits.ordered_visits().is_empty());
+    assert_eq!(b.active_custom_workbench().unwrap().pages, b_pages);
+    assert_eq!(current(&b), search);
+    nav(&mut b, Nav::Back);
+    nav(&mut b, Nav::Forward);
+    assert_eq!(current(&b), search);
+    assert_eq!(
+        b.plugins.catalog_visits.active_visit().unwrap().entries[1]
+            .entry
+            .name,
+        "Search"
+    );
 }
