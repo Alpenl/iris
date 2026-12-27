@@ -1,0 +1,200 @@
+//! Read-only comments support for public Pipi Gaoxiao posts.
+use iris_plugin_sdk::{
+    api::{SourceEntryKind, v2::source::{SourceEntry, SourcePage}},
+    serde_json::Value,
+};
+
+use crate::catalog::RECOMMEND_SOURCE_ID;
+
+pub fn comments_request(post_id: &str, cursor: Option<&str>) -> String {
+    iris_plugin_sdk::serde_json::json!({
+        "pid": post_id.parse::<u64>().unwrap_or(0),
+        "page": 0,
+        "sort": 0,
+        "pre_rid": 0,
+        "last_rid": 0,
+        "next_cb": cursor.unwrap_or(""),
+        "jump_to_rid": 0,
+        "scenes_type": 3,
+        "action": "fullplayer",
+        "audio": 1,
+        "rids": []
+    }).to_string()
+}
+
+pub fn parse_comments_page(
+    raw: &Value,
+    post_id: &str,
+    folder_id: &str,
+    cursor: Option<&str>,
+) -> Result<SourcePage, String> {
+    let code = raw.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        let message = raw.get("message")
+            .or_else(|| raw.pointer("/data/message"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("皮皮搞笑评论接口暂时无法返回内容");
+        return Err(format!("{message}（接口代码 {code}）"));
+    }
+
+    let data = raw.get("data").unwrap_or(raw);
+    let comments = data.get("list")
+        .or_else(|| data.get("commentList"))
+        .or_else(|| data.get("comment_list"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "评论接口返回的数据结构暂未识别（缺少 list）".to_owned())?;
+
+    let mut entries = Vec::with_capacity(comments.len().min(100));
+    for (index, item) in comments.iter().take(100).enumerate() {
+        let comment = item.get("review")
+            .or_else(|| item.get("comment"))
+            .unwrap_or(item);
+        let id = first_id(comment, &["id", "_id", "comment_id", "commentId"])
+            .unwrap_or_else(|| format!("item-{index}"));
+        let content = first_text(comment, &["review", "content", "review_content"]);
+        let author = first_text(comment, &["mname", "nick_name", "nickName", "name"]);
+        let author = if author.is_empty() { "匿名皮友".to_owned() } else { author };
+        let likes = number_text(comment.get("likes").or_else(|| comment.get("up")));
+        let replies = number_text(comment.get("subreviewcnt").or_else(|| comment.get("sub_review_count")));
+        let time = first_text(comment, &["ct_desc", "time_desc"]);
+        let mut meta = vec![author];
+        if let Some(value) = likes { meta.push(format!("{value} 赞")); }
+        if let Some(value) = replies { meta.push(format!("{value} 回复")); }
+        if !time.is_empty() { meta.push(time); }
+
+        let title = if content.is_empty() {
+            format!("评论 {}", id)
+        } else {
+            clip(&content, 100)
+        };
+        entries.push(SourceEntry {
+            playback_id: None,
+            details: None,
+            id: format!("comment:{post_id}:{id}"),
+            name: title,
+            kind: SourceEntryKind::Folder,
+            size: None,
+            modified_secs: None,
+            duration: None,
+            subtitle: Some(meta.join(" · ")),
+            variants: Vec::new(),
+            thumbnail: None,
+            badge: Some("评论".to_owned()),
+            description: (!content.is_empty()).then_some(content),
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
+        });
+    }
+
+    let next_cursor = data.get("next_cb")
+        .or_else(|| data.get("nextCB"))
+        .or_else(|| data.get("nextCb"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let more = data.get("more").and_then(Value::as_i64).unwrap_or(0);
+    let next_page = next_cursor.or_else(|| {
+        (more > 0).then(|| format!("continue:{}", cursor.unwrap_or("first")))
+    });
+
+    Ok(SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: RECOMMEND_SOURCE_ID.to_owned(),
+        folder_id: Some(folder_id.to_owned()),
+        parent_id: None,
+        title: "帖子评论".to_owned(),
+        entries,
+        next_page,
+        authenticated: false,
+        auth_hint: Some("匿名查看公开评论；回复、点赞和发布评论暂未启用。".to_owned()),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    })
+}
+
+fn first_id(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(id_string))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn id_string(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+        .or_else(|| value.as_u64().map(|n| n.to_string()))
+}
+
+fn first_text(value: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn number_text(value: Option<&Value>) -> Option<String> {
+    let n = value?.as_u64()?;
+    Some(if n >= 10_000 {
+        format!("{:.1}万", n as f64 / 10_000.0)
+    } else {
+        n.to_string()
+    })
+}
+
+fn clip(text: &str, max_chars: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut result = cleaned.chars().take(max_chars).collect::<String>();
+    if cleaned.chars().count() > max_chars {
+        result.push('…');
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{comments_request, parse_comments_page};
+    use iris_plugin_sdk::serde_json::{self, json};
+
+    #[test]
+    fn builds_anonymous_comment_list_request() {
+        let request = comments_request("123", None);
+        let value: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(value["pid"], 123);
+        assert_eq!(value["scenes_type"], 3);
+        assert_eq!(value["action"], "fullplayer");
+        assert_eq!(value["next_cb"], "");
+        let next = comments_request("123", Some("cursor"));
+        let value: serde_json::Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(value["next_cb"], "cursor");
+    }
+
+    #[test]
+    fn parses_comment_list_rows_and_cursor() {
+        let raw = json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "review": {
+                        "id": 99,
+                        "review": "这条评论内容",
+                        "mname": "评论用户",
+                        "up": 12,
+                        "subreviewcnt": 3,
+                        "ct_desc": "刚刚"
+                    }
+                }],
+                "next_cb": "next-comment-page"
+            }
+        });
+        let page = parse_comments_page(&raw, "123", "comments:123:42", None).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, "comment:123:99");
+        assert_eq!(page.entries[0].name, "这条评论内容");
+        assert!(page.entries[0].subtitle.as_deref().unwrap().contains("评论用户"));
+        assert_eq!(page.next_page.as_deref(), Some("next-comment-page"));
+    }
+}
