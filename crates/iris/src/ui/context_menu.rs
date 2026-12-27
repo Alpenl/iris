@@ -22,7 +22,7 @@ use super::actions::MenuPluginCommand;
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
-use super::kit::{IconSize, ellipsis_text, hstack, icon};
+use super::kit::{IconSize, ellipsis_text, hstack, icon, stable_ui_hash};
 use super::nav::{ListCursor, MenuKeyAction};
 use super::photo_transfer::CopyPhoto;
 use super::state::{ActiveOverlayLayer, MenuSelection, PopoverKind};
@@ -193,12 +193,23 @@ impl ContextEntry {
         binding: Option<SharedString>,
     ) -> Self {
         Self::item(
-            format!("cm-plugin:{command:?}"),
+            format!("cm-plugin:{:016x}", stable_ui_hash(&command)),
             None,
             title,
             binding,
             false,
             ContextAction::PluginCommand(command),
+        )
+    }
+
+    fn bookmark(bookmark: &PinnedBookmark, is_current: bool) -> Self {
+        Self::item(
+            format!("cm-sbf-bm:{:016x}", stable_ui_hash(bookmark)),
+            Some(Icon::Bookmark),
+            bookmark.name.clone(),
+            None,
+            is_current,
+            ContextAction::OpenBookmark(bookmark.clone()),
         )
     }
 
@@ -1147,15 +1158,7 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
         ));
         let current = m.catalog().current_location_bookmark();
         for bm in bookmarks.iter().take(8) {
-            let is_cur = current == Some(bm);
-            out.push(ContextEntry::item(
-                format!("cm-sbf-bm:{bm:?}"),
-                Some(Icon::Bookmark),
-                bm.name.clone(),
-                None,
-                is_cur,
-                ContextAction::OpenBookmark(bm.clone()),
-            ));
+            out.push(ContextEntry::bookmark(bm, current == Some(bm)));
         }
     }
     out
@@ -1894,6 +1897,24 @@ mod tests {
     use crate::ui::strings::settings::media::on_eof_label;
 
     #[test]
+    fn bookmark_ids_do_not_retain_paths_or_match_reused_ids() {
+        use super::{MediaUri, PinnedBookmark};
+        let mut bookmark = PinnedBookmark {
+            id: "p1".into(),
+            name: "Private bookmark".into(),
+            uri: MediaUri::Local("/private/secret/photos".into()),
+            folder_id: None,
+        };
+        let first = ContextEntry::bookmark(&bookmark, false);
+        let key = first.id().unwrap().strip_prefix("cm-sbf-bm:").unwrap();
+        assert_eq!(key.len(), 16);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(first.id(), ContextEntry::bookmark(&bookmark, true).id());
+        bookmark.uri = MediaUri::Local("/private/secret/movies".into());
+        assert_ne!(first.id(), ContextEntry::bookmark(&bookmark, false).id());
+    }
+
+    #[test]
     fn plugin_rows_follow_the_live_binding_and_not_the_position_of_a_removed_installation() {
         use super::{MenuPluginCommand, MenuSelection, context_selected_index};
         use iris_core::keymap::{Keymap, SCOPE_AUDIO, SCOPE_VIDEO};
@@ -1919,6 +1940,9 @@ mod tests {
             panic!()
         };
         assert_eq!(shortcut.as_deref(), Some("Space"));
+        let key = id.strip_prefix("cm-plugin:").unwrap();
+        assert_eq!(key.len(), 16);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(matches!(
             plugin("original", SCOPE_VIDEO),
             ContextEntry::Item { shortcut: None, .. }

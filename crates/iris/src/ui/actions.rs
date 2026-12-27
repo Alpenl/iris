@@ -208,7 +208,7 @@ pub(super) struct TriggerPluginCommand {
 
 /// A displayed command belongs to one installation even if the plugin and
 /// command IDs are reused after replacement.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct MenuPluginCommand {
     plugin_id: String,
     command_id: String,
