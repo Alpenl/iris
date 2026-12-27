@@ -211,6 +211,8 @@ pub(super) fn render_context_menu(
         WindowShell::is_window_maximized(window),
         window.scale_factor() as f64,
     );
+    let generation =
+        matches!(menu.target, ContextTarget::Viewport).then(|| m.playback().load_generation());
     let focused_ix = m
         .overlays
         .context_menu_index
@@ -249,7 +251,11 @@ pub(super) fn render_context_menu(
                     });
                 with_kb_focus_ring(row, kb_focused, t)
                     .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.execute_context_action(action.clone(), w, cx);
+                        if generation
+                            .is_none_or(|loaded| loaded == this.playback().load_generation())
+                        {
+                            this.execute_context_action(action.clone(), w, cx);
+                        }
                     }))
                     .into_any_element()
             }
@@ -643,18 +649,20 @@ fn viewport_context_entries(
 ) -> Vec<ContextEntry> {
     let loc = m.ui_locale();
     let session = m.playback_view();
-    let kind = session.kind();
+    let selected = !m.photo_open_failed() && !m.media_load_pending() && !session.is_failed();
+    let kind = session.kind().filter(|_| selected);
     let st = session.state();
-    let cur_uri = session.current_media_uri();
+    let cur_uri = session.current_media_uri().filter(|_| selected);
     let cur_local = session
         .current()
+        .filter(|_| selected)
         .map(std::path::Path::to_path_buf)
         .or_else(|| {
             cur_uri
                 .as_ref()
                 .and_then(|u| u.as_archive().map(|(archive, _)| archive.to_path_buf()))
         });
-    let pinned = m.always_on_top_target();
+    let pinned = m.settings().always_on_top_mode == iris_core::settings::AlwaysOnTopMode::Always;
 
     let mut out = viewport_playback_context_entries(
         loc,
@@ -785,7 +793,7 @@ fn viewport_context_entries(
             false,
         ));
     }
-    if matches!(kind, Some(Kind::Video | Kind::Photo)) {
+    if selected && m.playback().can_rotate_or_flip() && !m.gallery_open() {
         out.push(ContextEntry::action(
             m,
             "cm-vp-rot",
@@ -794,13 +802,7 @@ fn viewport_context_entries(
             false,
         ));
     }
-    if kind == Some(Kind::Video)
-        || (kind == Some(Kind::Photo)
-            && !m.photo_animated()
-            && !m.photos.comparing()
-            && !m.photo_open_failed()
-            && (session.native_photo_rotation().is_none() || m.can_copy_photo_pixels()))
-    {
+    if m.can_take_screenshot() {
         out.push(ContextEntry::action(
             m,
             "cm-vp-shot",
@@ -859,7 +861,7 @@ fn viewport_context_entries(
         false,
         ContextAction::OpenNotes(false),
     ));
-    if m.playback_view().is_loaded() && !m.settings().privacy_mode && !m.media_load_pending() {
+    if selected && m.playback_view().is_loaded() && !m.settings().privacy_mode {
         out.push(ContextEntry::item(
             "cm-vp-media-notes",
             Some(Icon::Bookmark),
@@ -886,11 +888,7 @@ fn viewport_context_entries(
         m,
         "cm-vp-pin",
         Some(Icon::Pin),
-        if pinned {
-            loc.pick("取消窗口置顶", "Disable Always on Top")
-        } else {
-            loc.pick("窗口置顶", "Always on Top")
-        },
+        super::strings::chrome::pin_toggle_label(loc, m.settings().always_on_top_mode),
         "toggle_always_on_top",
         pinned,
     ));

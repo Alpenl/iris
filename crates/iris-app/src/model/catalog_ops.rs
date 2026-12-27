@@ -274,6 +274,10 @@ impl<S: SessionPort> AppModel<S> {
     fn navigation_uri(&self) -> Option<MediaUri> {
         let (uri, replay) = if let Some((uri, intent)) = self.playback.pending_local_open() {
             (uri.clone(), intent.replay())
+        } else if let Some(failed) = self.playback.failed_photo_uri() {
+            // Preparation failed before the session switched. Queue navigation
+            // starts at the selected item, just like photo-only navigation.
+            return Some(failed.clone());
         } else {
             let session = self.playback.session();
             let Some(uri) = session.current_media_uri() else {
@@ -647,8 +651,19 @@ impl<S: SessionPort> AppModel<S> {
             .toggle_favorite(uri, &self.plugins, cur_uri.as_ref(), cur_local)
     }
 
+    pub fn current_favorite_target(&self) -> Option<MediaUri> {
+        let session = self.playback.session();
+        if self.has_media_load_pending()
+            || self.playback.failed_photo_uri().is_some()
+            || session.is_failed()
+        {
+            return None;
+        }
+        session.current_media_uri()
+    }
+
     pub fn toggle_current_favorite(&mut self) -> Option<(MediaUri, bool)> {
-        let uri = self.playback.session().current_media_uri()?;
+        let uri = self.current_favorite_target()?;
         let now_fav = self.toggle_favorite(&uri);
         Some((uri, now_fav))
     }

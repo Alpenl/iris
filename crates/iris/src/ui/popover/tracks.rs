@@ -435,7 +435,9 @@ pub(super) fn render_sub_popover(
     let (_, subtitle_geometry_hint) = settings_media::sub_scale_copy(loc);
     let focused_ix = m.overlays.popover_index;
     let scroll_handle = m.overlays.menu_scroll.clone();
-    let sub_hint = m.key_hint("cycle_sub");
+    let sub_hint = m
+        .key_hint("cycle_sub")
+        .map(|key| format!("{} {key}", loc.pick("换轨", "Cycle")).into());
 
     let parts = sub_model.into_render_parts(focused_ix);
     let scroll_children: Vec<AnyElement> = parts
@@ -578,7 +580,9 @@ pub(super) fn render_audio_popover(
     let audio_eq = m.settings().audio_eq_preset;
     let focused_ix = m.overlays.popover_index;
     let scroll_handle = m.overlays.menu_scroll.clone();
-    let audio_hint = m.key_hint("cycle_audio");
+    let audio_hint = m
+        .key_hint("cycle_audio")
+        .map(|key| format!("{} {key}", loc.pick("换轨", "Cycle")).into());
     let channel_opts = settings_media::audio_channels_options(loc);
 
     let parts = audio_model.into_render_parts(focused_ix);

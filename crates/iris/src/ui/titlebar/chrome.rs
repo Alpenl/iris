@@ -272,11 +272,8 @@ fn bind_pin(model: &Entity<WindowShell>, m: &WindowShell, button: Button) -> Any
             shell.has_active_modal()
         }
     };
-    let label = if m.always_on_top_target() {
-        loc.pick("取消窗口置顶", "Disable Always on Top")
-    } else {
-        loc.pick("窗口置顶", "Always on Top")
-    };
+    let mode = m.settings().always_on_top_mode;
+    let label = crate::ui::strings::chrome::pin_toggle_label(loc, mode);
     button
         .stop_mouse_down(MouseButton::Left)
         .stop_mouse_down(MouseButton::Right)
@@ -289,7 +286,7 @@ fn bind_pin(model: &Entity<WindowShell>, m: &WindowShell, button: Button) -> Any
             tip(label, m.key_hint("toggle_always_on_top")),
         )
         .on_click(model_listener(model, move |this, _, w, cx| {
-            if !blocked(this) {
+            if !blocked(this) && mode == this.settings().always_on_top_mode {
                 this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
             }
         }))
@@ -304,7 +301,7 @@ fn render_pin_light(
     t: ThemeTokens,
 ) -> AnyElement {
     let d = slot.diameter;
-    let pinned = m.always_on_top_target();
+    let pinned = m.settings().always_on_top_mode == iris_core::settings::AlwaysOnTopMode::Always;
     // Native lights regain their color while the group is hovered.
     let shade = pin_light_shade(
         slot.flat,
@@ -514,7 +511,7 @@ pub(super) fn win_controls(
         ..neutral
     };
 
-    let pinned = m.always_on_top_target();
+    let pinned = m.settings().always_on_top_mode == iris_core::settings::AlwaysOnTopMode::Always;
     // No WindowControlArea: the unmaximized top 4 px remain a native resize edge.
     let pin_btn = bind_pin(
         model,

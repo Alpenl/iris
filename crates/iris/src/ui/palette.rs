@@ -15,6 +15,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 
 use super::WindowShell;
+use super::actions::{ShortcutTrigger, shortcut_trigger};
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, ellipsis_text, hstack};
@@ -67,6 +68,7 @@ enum PaletteTarget {
     OpenNotes(bool),
     OpenPanel(String, String),
     Plugin {
+        installation: String,
         plugin_id: String,
         command_id: String,
     },
@@ -148,18 +150,44 @@ fn sidebar_mode_entry(loc: UiLocale, current: SidebarMode) -> PaletteEntry {
     .kw("sidebar mode browse playlist files library sources queue 浏览 播放列表 文件 媒体库 队列 cl meitiku sjy")
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PaletteCapabilities {
+    scope: u8,
+    transforms: bool,
+    screenshot: bool,
+    video_resize: bool,
+    target_displays: usize,
+}
+
+impl PaletteCapabilities {
+    fn supports(self, action: &keymap::ActionEntry) -> bool {
+        if self.scope & action.scope_mask() == 0
+            || shortcut_trigger(action.id) == ShortcutTrigger::Hold
+        {
+            return false;
+        }
+        match action.id {
+            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" => self.transforms,
+            "take_screenshot" => self.screenshot,
+            "fullscreen_display_1" => self.target_displays >= 1,
+            "fullscreen_display_2" => self.target_displays >= 2,
+            "video_window_fit"
+            | "video_window_half"
+            | "video_window_actual"
+            | "video_window_one_half"
+            | "video_window_double" => self.video_resize,
+            _ => true,
+        }
+    }
+}
+
 fn palette_action_entry(
     loc: UiLocale,
     action: &keymap::ActionEntry,
-    can_rotate_or_flip: bool,
+    capabilities: PaletteCapabilities,
 ) -> Option<PaletteEntry> {
     let id = action.id;
-    if !can_rotate_or_flip
-        && matches!(
-            id,
-            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip"
-        )
-    {
+    if !capabilities.supports(action) {
         return None;
     }
     Some(
@@ -173,13 +201,72 @@ fn palette_action_entry(
 }
 
 impl WindowShell {
+    fn palette_capabilities(&self, window: &Window, cx: &App) -> PaletteCapabilities {
+        PaletteCapabilities {
+            scope: self.shortcut_scope(),
+            transforms: self.playback().can_rotate_or_flip()
+                && !self.media_load_pending()
+                && !self.gallery_open(),
+            screenshot: self.can_take_screenshot(),
+            video_resize: self.resizable_video_size(window).is_some(),
+            target_displays: if crate::platform::IS_WINDOWS {
+                cx.displays().len()
+            } else {
+                0
+            },
+        }
+    }
+
+    fn palette_target_available(&self, id: &str) -> bool {
+        match id {
+            "photo_prev" => self.can_step_photo(-1),
+            "photo_next" => self.can_step_photo(1),
+            "open_prev" => self.document_viewer.is_open() || self.app.can_step_media(-1),
+            "open_next" => self.document_viewer.is_open() || self.app.can_step_media(1),
+            "photo_advance" => {
+                self.catalog_ui.slideshow.is_active()
+                    || (self.photo_animated() && self.photo_ready())
+                    || self.can_step_photo(1)
+            }
+            "toggle_favorite" => {
+                self.app.current_favorite_target().is_some()
+                    && self.playback_view().may_share_current_identity()
+            }
+            "photo_trash" => self.can_trash_photo(),
+            "photo_gallery" => self.can_open_gallery() && !self.gallery_open(),
+            "photo_compare" => self.photos.comparing() || self.can_compare_photos(),
+            "photo_undo" => self
+                .app
+                .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
+            "photo_redo" => self
+                .app
+                .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
+            "toggle_filmstrip" => self.photo_filmstrip_available(),
+            "toggle_slideshow" => self.catalog_ui.slideshow.is_active() || self.can_step_photo(1),
+            "photo_reject" => self.photo_interactive() && self.app.can_cull_photos(),
+            id if keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
+                self.photo_interactive() && self.app.can_access_photo_annotations()
+            }
+            "fit_image" | "zoom_in" | "zoom_out" | "toggle_image_size"
+                if self.shortcut_scope() == keymap::SCOPE_IMAGE =>
+            {
+                self.photo_interactive()
+            }
+            _ => true,
+        }
+    }
+
     fn live_key(&self, id: &str) -> Option<String> {
         self.key_hint(id).map(|s| s.to_string())
     }
 
     /// High-frequency daily actions plus bindable core actions, followed by low-frequency
     /// maintenance & emergency recovery entries (which still match immediately when searching).
-    fn builtin_palette_entries(&self) -> (Vec<PaletteEntry>, Vec<PaletteEntry>) {
+    fn builtin_palette_entries(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (Vec<PaletteEntry>, Vec<PaletteEntry>) {
         use PaletteTarget::Host;
 
         let loc = self.ui_locale();
@@ -203,9 +290,10 @@ impl WindowShell {
                 env!("CARGO_PKG_VERSION")
             ),
         };
-        let can_rotate_or_flip = self.playback_view().can_rotate_or_flip();
+        let capabilities = self.palette_capabilities(window, cx);
         let action_entry = |action: &keymap::ActionEntry| {
-            palette_action_entry(loc, action, can_rotate_or_flip)
+            palette_action_entry(loc, action, capabilities)
+                .filter(|_| self.palette_target_available(action.id))
                 .map(|entry| entry.keys(self.live_key(action.id)))
         };
 
@@ -281,11 +369,7 @@ impl WindowShell {
                 .filter(|a| {
                     !matches!(
                         a.id,
-                        "open_file"
-                            | "open_folder"
-                            | "open_url"
-                            | "open_palette"
-                            | "hold_speed_boost"
+                        "open_file" | "open_folder" | "open_url" | "open_palette"
                     )
                 })
                 .filter_map(action_entry),
@@ -583,6 +667,9 @@ impl WindowShell {
             }
         }
         for (pid, pname, cmd) in self.plugins().window().commands() {
+            let Some(installation) = self.live_command_owner(pid, &cmd.id) else {
+                continue;
+            };
             let bound = self.live_key(&format!("plugin:{pid}:{}", cmd.id));
             let hint_note = if bound.is_none() {
                 cmd.shortcut_hint.as_deref().and_then(|s| {
@@ -605,6 +692,7 @@ impl WindowShell {
                 cmd.title.clone(),
                 pname,
                 PaletteTarget::Plugin {
+                    installation: installation.to_owned(),
                     plugin_id: pid.to_string(),
                     command_id: cmd.id.clone(),
                 },
@@ -616,6 +704,9 @@ impl WindowShell {
         }
 
         for (pid, spec) in self.plugins().window().source_providers() {
+            let Some(installation) = self.live_command_owner(&pid, &spec.add_command_id) else {
+                continue;
+            };
             let title = match loc {
                 UiLocale::ZhHans => format_zh_prefix_label("媒体库：添加", &spec.label, "…"),
                 UiLocale::En => format!("Library: Add {}…", spec.label),
@@ -625,6 +716,7 @@ impl WindowShell {
                     title,
                     loc.pick("媒体库", "Library"),
                     PaletteTarget::Plugin {
+                        installation: installation.to_owned(),
                         plugin_id: pid,
                         command_id: spec.add_command_id,
                     },
@@ -634,6 +726,9 @@ impl WindowShell {
         }
 
         for preset in self.app.all_presets() {
+            if !self.shortcut_target_available(&format!("preset:{}", preset.id)) {
+                continue;
+            }
             let active = self.settings().active_preset == preset.id;
             let name = p_str::preset_display_name(loc, &preset);
             let desc = p_str::preset_display_description(loc, &preset);
@@ -715,7 +810,7 @@ impl WindowShell {
         }
     }
 
-    fn palette_entries(&self) -> Vec<PaletteEntry> {
+    fn palette_entries(&self, window: &Window, cx: &App) -> Vec<PaletteEntry> {
         let tokens: Vec<String> = self
             .text_inputs
             .palette_input
@@ -724,7 +819,7 @@ impl WindowShell {
             .map(str::to_lowercase)
             .filter(|s| !s.is_empty())
             .collect();
-        let (primary_builtins, maintenance) = self.builtin_palette_entries();
+        let (primary_builtins, maintenance) = self.builtin_palette_entries(window, cx);
         let mut top_context = Vec::new();
         let mut secondary_dynamic = Vec::new();
         self.dynamic_palette_entries(&mut top_context, &mut secondary_dynamic, !tokens.is_empty());
@@ -771,8 +866,13 @@ impl WindowShell {
         entries
     }
 
-    pub(in crate::ui) fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.palette_entries().len();
+    pub(in crate::ui) fn move_palette_selection(
+        &mut self,
+        delta: isize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.palette_entries(window, cx).len();
         let cur = palette_selected_index(self.overlays.palette_index, len);
         let Some(next) = ListCursor::move_by(cur, delta, len) else {
             return;
@@ -787,7 +887,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.palette_entries();
+        let entries = self.palette_entries(window, cx);
         if let Some(entry) = palette_selected_index(self.overlays.palette_index, entries.len())
             .and_then(|ix| entries.get(ix))
             .cloned()
@@ -809,7 +909,12 @@ impl WindowShell {
 
         match target {
             PaletteTarget::Action(action_id) => {
-                self.dispatch_action_id(&action_id, window, cx);
+                if keymap::find_action(&action_id).is_none_or(|action| {
+                    self.palette_capabilities(window, cx).supports(action)
+                        && self.palette_target_available(action.id)
+                }) {
+                    self.dispatch_action_id(&action_id, window, cx);
+                }
             }
             PaletteTarget::SidebarMode(mode) => self.set_sidebar_mode(mode, cx),
             PaletteTarget::Host(id) => match id {
@@ -890,10 +995,13 @@ impl WindowShell {
             PaletteTarget::OpenNotes(media) => self.open_notes(media, cx),
             PaletteTarget::OpenPanel(pid, panel) => self.open_panel(&pid, &panel, cx),
             PaletteTarget::Plugin {
+                installation,
                 plugin_id,
                 command_id,
             } => {
-                self.invoke_plugin_command(&plugin_id, &command_id, window, cx);
+                if self.live_command_owner(&plugin_id, &command_id) == Some(installation.as_str()) {
+                    self.invoke_plugin_command(&plugin_id, &command_id, window, cx);
+                }
             }
         }
         self.reconcile_input_focus(window, cx);
@@ -909,7 +1017,8 @@ pub(super) fn render_command_palette(
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
-    let entries = m.palette_entries();
+    let entries = m.palette_entries(window, cx);
+    let generation = m.playback().load_generation();
     let active_ix = palette_selected_index(m.overlays.palette_index, entries.len());
     let scroll_handle = m.overlays.palette_scroll.clone();
     let viewport = window.viewport_size();
@@ -1038,7 +1147,9 @@ pub(super) fn render_command_palette(
                             );
                             row.when(selected, |d| d.bg(t.selected))
                                 .on_click(model_listener(model, move |this, _, w, cx| {
-                                    this.run_palette_target(target.clone(), w, cx);
+                                    if generation == this.playback().load_generation() {
+                                        this.run_palette_target(target.clone(), w, cx);
+                                    }
                                 }))
                                 .child(
                                     div()
@@ -1120,11 +1231,20 @@ mod tests {
 
     #[test]
     fn palette_offers_transforms_only_for_visual_media_and_ui_size_for_all_media() {
+        let audio = super::PaletteCapabilities {
+            scope: keymap::SCOPE_AUDIO,
+            ..Default::default()
+        };
+        let photo = super::PaletteCapabilities {
+            scope: keymap::SCOPE_IMAGE,
+            transforms: true,
+            ..Default::default()
+        };
         for loc in [UiLocale::ZhHans, UiLocale::En] {
             for id in ["rotate_cw", "rotate_ccw", "toggle_hflip", "toggle_vflip"] {
                 let action = keymap::find_action(id).unwrap();
-                assert!(palette_action_entry(loc, action, false).is_none());
-                let entry = palette_action_entry(loc, action, true).unwrap();
+                assert!(palette_action_entry(loc, action, audio).is_none());
+                let entry = palette_action_entry(loc, action, photo).unwrap();
                 assert!(matches!(entry.target, PaletteTarget::Action(target) if target == id));
             }
             for (id, zh, en) in [
@@ -1133,7 +1253,7 @@ mod tests {
                 ("ui_size_reset", "界面 重置", "ui zoom default"),
             ] {
                 let action = keymap::find_action(id).unwrap();
-                let entry = palette_action_entry(loc, action, false).unwrap();
+                let entry = palette_action_entry(loc, action, audio).unwrap();
                 for query in [zh, en] {
                     let tokens = query
                         .split_whitespace()

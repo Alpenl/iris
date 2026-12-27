@@ -10,6 +10,32 @@ use iris_core::settings::{
 
 use crate::ui::state::{PlaybackView, TracksView};
 
+pub(in crate::ui) fn hold_right_speed_boost_copy(loc: UiLocale, keys: &str) -> (String, String) {
+    if keys.is_empty() {
+        return (
+            loc.pick("长按快进键临时倍速", "Hold Seek Forward to Boost")
+                .into(),
+            loc.pick(
+                "请先在快捷键设置中为快进绑定一个不带修饰键的按键。",
+                "Assign an unmodified key to Seek Forward in Shortcuts first.",
+            )
+            .into(),
+        );
+    }
+    match loc {
+        UiLocale::ZhHans => (
+            format!("长按 {keys} 临时倍速"),
+            format!("播放时长按 {keys} 0.3 秒可临时加速，松开恢复。短按松开后快进一次。"),
+        ),
+        UiLocale::En => (
+            format!("Hold {keys} to Boost"),
+            format!(
+                "Hold {keys} for 0.3s while playing to speed up. Release to restore the previous speed. Tap to seek forward once."
+            ),
+        ),
+    }
+}
+
 // ── Playback tab ──────────────────────────────────────────────────────────────
 
 pub(in crate::ui) const fn playback_view_label(loc: UiLocale, view: PlaybackView) -> &'static str {
@@ -498,15 +524,10 @@ l10n_copy! {
         "开启后多个窗口可同时播放视频或音频（默认仅单一窗口活跃播放）",
         "When enabled, multiple windows can play video or audio simultaneously (by default, starting playback pauses other windows)"
     ),
-    hold_right_speed_boost_copy => (
-        "长按 → 临时倍速", "Hold Right Arrow for Temporary Speed";
-        "播放时长按 → 0.3 秒临时加速，松开恢复原速；短按松开仍快进（也可在快捷键页绑定独立按键）",
-        "Hold → for 0.3s while playing to temporarily boost speed and release to restore; short taps still seek forward (or bind a dedicated key in Shortcuts)"
-    ),
     hold_speed_boost_rate_copy => (
         "长按倍速倍率", "Hold Speed Boost Rate";
-        "长按 → 或独立临时倍速快捷键触发的临时倍率，不覆盖默认倍速",
-        "Temporary rate for holding → or the Hold for Temporary Speed shortcut; never overwrites default speed"
+        "长按快进键或独立临时倍速快捷键触发的临时倍率，不覆盖默认倍速",
+        "Temporary rate for holding Seek Forward or the dedicated boost shortcut. Your default speed stays the same."
     ),
     screenshot_subs_copy => (
         "截图包含字幕", "Include Subtitles in Screenshots";

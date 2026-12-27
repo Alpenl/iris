@@ -1081,6 +1081,14 @@ impl WindowManager {
             .is_some_and(|mgr| mgr.windows.iter().any(|w| w.id != window_id && w.is_live()))
     }
 
+    // GPUI has one process keymap. Only the foreground player's catalog may
+    // claim keys, including when an inactive sibling gets a plugin notification.
+    pub(in crate::ui) fn is_keymap_owner(window_id: u64, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|mgr| mgr.windows.iter().find(|window| window.is_live()))
+            .is_none_or(|window| window.id == window_id)
+    }
+
     pub(super) fn live_windows(cx: &App) -> Vec<ManagedWindow> {
         // on_window_closed owns removal and the associated child and claim cleanup.
         cx.try_global::<Self>()
@@ -1328,6 +1336,7 @@ impl WindowManager {
                     shutdown,
                 },
             );
+            shell.update(cx, |m, cx| m.refresh_dynamic_bindings(cx));
             view
         })
     }

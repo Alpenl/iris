@@ -1354,7 +1354,7 @@ impl WindowShell {
         }
     }
 
-    fn is_plugin_enabled_live(&self, plugin_id: &str) -> bool {
+    pub(super) fn is_plugin_enabled_live(&self, plugin_id: &str) -> bool {
         let disabled_in_prefs = self
             .app
             .settings()

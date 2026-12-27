@@ -558,7 +558,6 @@ pub(super) fn render_preset_pill(
         |p| render_preset_icon(&p.origin, IconSize::Sm, icon_color, t),
     );
     let tooltip_text = p_str::pill_tooltip(loc, &label, modified);
-    let cycle_hint = m.key_hint("cycle_preset");
     let slot = m.chrome.probes.popover_slot(PopoverKind::Presets);
     let scale = t.ui_scale.max(1.0);
     let pill = Button::surface(
@@ -599,7 +598,7 @@ pub(super) fn render_preset_pill(
     .disabled_with_tip(
         modal_open,
         loc.pick("请先关闭当前对话框", "Close the current dialog first"),
-        tip(tooltip_text, cycle_hint),
+        tip(tooltip_text, None),
     )
     .child(icon_el)
     .when(!compact, |d| {

@@ -73,9 +73,10 @@ pub(super) fn build_overflow_nodes(
     let session = m.playback_view();
     let state = session.state();
     let (hflip, _) = session.display_flips();
-    let is_fav = session
-        .current_media_uri()
-        .is_some_and(|u| m.catalog().store().is_favorite(&u));
+    let favorite = m.app.current_favorite_target();
+    let is_fav = favorite
+        .as_ref()
+        .is_some_and(|u| m.catalog().store().is_favorite(u));
     let mut nodes = Vec::with_capacity(overflow.len());
 
     fn push_menu(
@@ -107,7 +108,7 @@ pub(super) fn build_overflow_nodes(
                 "ov-subs".into(),
                 Some(Icon::Subtitles),
                 loc.pick("字幕与时间偏移…", "Subtitles & Delay…").into(),
-                m.key_hint("cycle_sub"),
+                None,
                 state.subs_visible,
                 PopoverAction::OpenPopover(PopoverKind::Subtitles),
             ),
@@ -116,7 +117,7 @@ pub(super) fn build_overflow_nodes(
                 "ov-audio".into(),
                 Some(Icon::Audio),
                 loc.pick("音轨与输出设备…", "Audio Tracks & Output…").into(),
-                m.key_hint("cycle_audio"),
+                None,
                 false,
                 PopoverAction::OpenPopover(PopoverKind::Audio),
             ),
@@ -130,7 +131,7 @@ pub(super) fn build_overflow_nodes(
                     state.speed
                 )
                 .into(),
-                m.paired_key_hint("speed_down", "speed_up"),
+                None,
                 (state.speed - 1.0).abs() > 0.001,
                 PopoverAction::OpenPopover(PopoverKind::Speed),
             ),
@@ -176,12 +177,13 @@ pub(super) fn build_overflow_nodes(
                         on_eof_label(loc, mode)
                     )
                     .into(),
-                    m.key_hint("cycle_playback_mode"),
+                    None,
                     mode != OnEof::Pause,
                     PopoverAction::OpenPopover(PopoverKind::PlaybackMode),
                 );
             }
             DockOverflowControl::Loop => {}
+            DockOverflowControl::Favorite if favorite.is_none() => {}
             DockOverflowControl::Favorite => push_menu(
                 &mut nodes,
                 "ov-fav".into(),
@@ -267,6 +269,8 @@ pub(super) fn build_overflow_nodes(
                 m.photo_at_actual_size(f64::from(window.scale_factor())),
                 PopoverAction::stay("toggle_image_size"),
             ),
+            DockOverflowControl::PhotoRotateCw | DockOverflowControl::PhotoFlipH
+                if !m.playback().can_rotate_or_flip() => {}
             DockOverflowControl::PhotoRotateCw => push_menu(
                 &mut nodes,
                 "ov-rot".into(),
