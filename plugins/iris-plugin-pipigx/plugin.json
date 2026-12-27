@@ -3,23 +3,76 @@
   "name": "皮皮搞笑",
   "version": "0.1.0",
   "author": "ecco2005",
-  "description": "皮皮搞笑匿名内容解析与 Iris 原生播放。当前阶段支持分享链接，首页推荐流和评论接口正在研究中。",
+  "description": "皮皮搞笑匿名推荐内容浏览、帖子解析与 Iris 原生播放；搜索、话题和评论功能持续开发中。",
   "protocol": 2,
   "abi": 2,
   "api_version": "0.1.8",
   "entry": "plugin.wasm",
   "permissions": [
+    "media_source",
     "url_resolver",
     "net_http"
   ],
   "network": {
     "net_public": true,
-    "public_ports": [80, 443],
+    "public_ports": [
+      80,
+      443
+    ],
     "net_hosts": [
-      { "host": "h5.ippzone.com", "schemes": ["http", "https"], "ports": [80, 443] },
-      { "host": "*.ippzone.com", "schemes": ["http", "https"], "ports": [80, 443] },
-      { "host": "h5.pipigx.com", "schemes": ["http", "https"], "ports": [80, 443] },
-      { "host": "*.pipigx.com", "schemes": ["http", "https"], "ports": [80, 443] }
+      {
+        "host": "api.ippzone.com",
+        "schemes": [
+          "https"
+        ],
+        "ports": [
+          443
+        ]
+      },
+      {
+        "host": "h5.ippzone.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      },
+      {
+        "host": "*.ippzone.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      },
+      {
+        "host": "h5.pipigx.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      },
+      {
+        "host": "*.pipigx.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      }
     ]
   },
   "url_patterns": [
@@ -28,5 +81,13 @@
     "https://share.ippzone.com/pp/post/*",
     "https://h5.pipigx.com/pp/post/*",
     "https://h5.pipigx.com/spacey/post/*"
+  ],
+  "sources": [
+    {
+      "id": "recommend",
+      "name": "皮皮搞笑 · 推荐",
+      "subtitle": "匿名浏览推荐视频、图集和公开帖子",
+      "supports_search": false
+    }
   ]
 }
