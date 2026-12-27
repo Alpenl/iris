@@ -610,10 +610,11 @@ pub(super) fn scope_mask_for_context(ctx: &str) -> u8 {
     let has_a = contains_lowercased_needle(ctx, "audio");
     let has_i =
         contains_lowercased_needle(ctx, "image") || contains_lowercased_needle(ctx, "photo");
-    if !has_v && !has_a && !has_i {
+    let has_d = contains_lowercased_needle(ctx, "document");
+    if !has_v && !has_a && !has_i && !has_d {
         return 0b1111;
     }
-    (u8::from(has_v)) | (u8::from(has_a) << 1) | (u8::from(has_i) << 2)
+    (u8::from(has_v)) | (u8::from(has_a) << 1) | (u8::from(has_i) << 2) | (u8::from(has_d) << 3)
 }
 
 #[inline]

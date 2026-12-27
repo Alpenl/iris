@@ -230,6 +230,7 @@ pub(in crate::ui) mod dialog_keys {
     }
 }
 
+pub(in crate::ui) const DOCUMENT_PAGE_FIELD: &str = "document-page-jump";
 pub(in crate::ui) const PLAYLIST_EPISODE: &str = "playlist-episode";
 
 pub(in crate::ui) fn catalog_field(instance: u64, visit: u64, control: &str) -> String {
@@ -241,6 +242,7 @@ pub(in crate::ui) fn catalog_field(instance: u64, visit: u64, control: &str) -> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum FormKeyScope<'a> {
     PlaylistEpisode,
+    DocumentPage,
     Catalog {
         instance: u64,
         visit: u64,
@@ -270,6 +272,8 @@ impl FormKeyScope<'_> {
 pub(in crate::ui) fn classify_form_key(key: &str) -> FormKeyScope<'_> {
     if key == PLAYLIST_EPISODE {
         FormKeyScope::PlaylistEpisode
+    } else if key == DOCUMENT_PAGE_FIELD {
+        FormKeyScope::DocumentPage
     } else if let Some(rest) = key.strip_prefix("catalog:")
         && let Some((instance, field)) = rest.split_once(':')
         && let Some((visit, control)) = field.split_once(':')
@@ -3216,6 +3220,10 @@ mod tests {
                 plugin_id: "demo.plugin",
                 input_id: "query",
             }
+        );
+        assert_eq!(
+            classify_form_key(super::DOCUMENT_PAGE_FIELD),
+            FormKeyScope::DocumentPage
         );
         assert_eq!(
             classify_form_key(super::PLAYLIST_EPISODE),

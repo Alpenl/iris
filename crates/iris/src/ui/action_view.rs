@@ -925,11 +925,6 @@ impl WindowShell {
             let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
             return;
         }
-        if self.document_viewer.is_open() && !window.is_fullscreen() && !self.has_blocking_overlay()
-        {
-            self.close_document(cx);
-            return;
-        }
         let plugin_form = if self.has_floating_plugin_modal() {
             PluginFormLayer::Floating
         } else if self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some() {
@@ -1003,6 +998,8 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             EscapeStep::ExitFullscreen | EscapeStep::Noop
+                if self.cancel_document_jump(window, cx) => {}
+            EscapeStep::ExitFullscreen | EscapeStep::Noop
                 if self.dismiss_tool_picker(window, cx) => {}
             EscapeStep::ExitFullscreen | EscapeStep::Noop if self.photos.comparing() => {
                 self.toggle_photo_compare(cx);
@@ -1020,6 +1017,8 @@ impl WindowShell {
                     self.focus.focus(window, cx);
                     self.wake_cursor(cx);
                     self.notify_ui(cx);
+                } else if self.document_viewer.is_open() {
+                    self.close_document(cx);
                 }
             }
         }

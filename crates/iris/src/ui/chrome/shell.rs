@@ -76,6 +76,19 @@ impl ShellPresentation {
         }
     }
 
+    /// The viewer starts inside the viewport. Docked headers have already reserved their space.
+    pub(in crate::ui) fn document_controls_top(
+        self,
+        fullscreen: bool,
+        t: &crate::theme::ThemeTokens,
+    ) -> f32 {
+        if fullscreen || self.titlebar == TitlebarState::OverlayHover {
+            self.inspector_top(fullscreen, t)
+        } else {
+            0.
+        }
+    }
+
     /// Relative to the video. A docked titlebar has already moved the video down.
     /// Reserve the entire hover area so the inspector never moves under the pointer.
     pub(in crate::ui) fn inspector_top(
@@ -557,6 +570,17 @@ mod tests {
                         caption_bottom + 24.,
                         "{size:?} {frame:?} sidebar={open}"
                     );
+                    let document = resolve_shell_presentation(config, true, false, open, false);
+                    let controls_top = document.document_controls_top(true, &tokens);
+                    assert!(
+                        controls_top >= crate::theme::FLOAT_GAP + f32::from(tokens.control_h_md)
+                    );
+                    if crate::platform::IS_WINDOWS {
+                        assert!(controls_top >= f32::from(tokens.titlebar_h));
+                    }
+                    if pres.titlebar == TitlebarState::Docked {
+                        assert_eq!(pres.document_controls_top(false, &tokens), 0.);
+                    }
                     let fullscreen = resolve_shell_presentation(config, true, true, open, false);
                     if crate::platform::IS_WINDOWS {
                         assert!(

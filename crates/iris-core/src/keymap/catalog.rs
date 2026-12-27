@@ -63,12 +63,12 @@ impl ActionEntry {
         self.gpui_contexts_for_os(keystroke, cfg!(target_os = "macos"))
     }
 
-    /// Bitmask of media scopes (`bit 0 = video`, `bit 1 = audio`, `bit 2 = image`, `0b1111 = all`)
+    /// Bitmask of media scopes (`bit 0 = video`, `bit 1 = audio`, `bit 2 = image`, `bit 3 = document`, `0b1111 = all`)
     /// matching [`Self::gpui_contexts`] without invoking keystroke canonicalization.
     pub fn scope_mask(&self) -> u8 {
         match self.id {
-            "toggle_pause"
-            | "seek_back"
+            "toggle_pause" => 0b1011,
+            "seek_back"
             | "seek_forward"
             | "seek_back_large"
             | "seek_forward_large"
@@ -108,38 +108,20 @@ impl ActionEntry {
         if keystroke.trim().is_empty() {
             return &[];
         }
-        match self.id {
-            "toggle_pause"
-            | "seek_back"
-            | "seek_forward"
-            | "seek_back_large"
-            | "seek_forward_large"
-            | "volume_up"
-            | "volume_down"
-            | "toggle_mute"
-            | "speed_down"
-            | "speed_up"
-            | "reset_speed"
-            | "hold_speed_boost"
-            | "toggle_loop"
-            | "cycle_playback_mode"
-            | "cycle_ab_loop"
-            | "clear_ab_loop"
-            | "prev_chapter"
-            | "next_chapter"
-            | "toggle_subs"
-            | "cycle_audio"
-            | "audio_delay_back"
-            | "audio_delay_forward"
-            | "audio_delay_reset"
-            | "jump_to_time"
-            | "add_time_marker"
-            | "prev_time_marker"
-            | "next_time_marker" => &["Viewport && media == video", "Viewport && media == audio"],
-            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" | "fit_image"
-            | "zoom_in" | "zoom_out" => {
-                &["Viewport && media == video", "Viewport && media == image"]
+        // Dispatch and conflict detection must agree about multi-surface actions.
+        match self.scope_mask() {
+            0b1011 => {
+                return &[
+                    "Viewport && media == video",
+                    "Viewport && media == audio",
+                    "Viewport && Document",
+                ];
             }
+            0b0011 => return &["Viewport && media == video", "Viewport && media == audio"],
+            0b0101 => return &["Viewport && media == video", "Viewport && media == image"],
+            _ => {}
+        }
+        match self.id {
             "quit" | "open_settings" | "ui_size_up" | "ui_size_down" | "ui_size_reset" => {
                 match effective_gpui_context_for_os(self.context, keystroke, is_macos) {
                     Some("Workspace && !Modal") => &["Workspace"],

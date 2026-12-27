@@ -62,6 +62,7 @@ pub enum DirectStreamTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenMediaBatchAction {
     None,
+    Document(PathBuf),
     SinglePath(PathBuf),
     MultiQueue(Vec<PathBuf>),
 }
@@ -71,6 +72,7 @@ pub enum OpenMediaBatchAction {
 pub struct OpenBatchPlan {
     pub package_to_review: Option<PathBuf>,
     pub media_action: OpenMediaBatchAction,
+    pub ignored_paths: usize,
     pub subtitles: Vec<PathBuf>,
 }
 
@@ -91,7 +93,8 @@ pub enum StepAction {
     Noop,
 }
 
-/// Partitions an external path batch into at most one `.irisplugin` package, media paths, and subtitles.
+/// The first content path chooses the viewer. Never feed documents to the media
+/// decoder or silently let a trailing PDF replace an entire playback queue.
 pub fn plan_open_paths(paths: Vec<PathBuf>) -> OpenBatchPlan {
     let (packages, mut media_paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| {
         p.extension()
@@ -99,17 +102,28 @@ pub fn plan_open_paths(paths: Vec<PathBuf>) -> OpenBatchPlan {
     });
     let package_to_review = packages.into_iter().next();
     media_paths.retain(|path| !path.as_os_str().is_empty());
-    let subtitles: Vec<PathBuf> = media_paths
+    let mut subtitles: Vec<_> = media_paths
         .extract_if(.., |path| library::is_subtitle(path))
         .collect();
-    let media_action = match media_paths.as_slice() {
-        [] => OpenMediaBatchAction::None,
-        [single] => OpenMediaBatchAction::SinglePath(single.clone()),
-        _ => OpenMediaBatchAction::MultiQueue(media_paths),
+    let is_document = |path: &PathBuf| iris_core::document::is_document_path(path);
+    let ignored_paths;
+    let media_action = if media_paths.first().is_some_and(is_document) {
+        let document = media_paths.swap_remove(0);
+        ignored_paths = media_paths.len() + subtitles.len();
+        subtitles.clear();
+        OpenMediaBatchAction::Document(document)
+    } else {
+        ignored_paths = media_paths.extract_if(.., |path| is_document(path)).count();
+        match media_paths.len() {
+            0 => OpenMediaBatchAction::None,
+            1 => OpenMediaBatchAction::SinglePath(media_paths.remove(0)),
+            _ => OpenMediaBatchAction::MultiQueue(media_paths),
+        }
     };
     OpenBatchPlan {
         package_to_review,
         media_action,
+        ignored_paths,
         subtitles,
     }
 }

@@ -410,6 +410,40 @@ fn remote_playlist_titles_do_not_reclassify_streams_when_opened() {
 }
 
 #[test]
+fn document_batches_respect_the_first_content_path_and_keep_package_review() {
+    let paths = |names: &[&str]| plan_open_paths(names.iter().map(PathBuf::from).collect());
+    let docs = paths(&[
+        "addon.irisplugin",
+        "a.Pdf",
+        "b.pptx",
+        "clip.mp4",
+        "clip.srt",
+    ]);
+    assert_eq!(docs.package_to_review, Some("addon.irisplugin".into()));
+    assert_eq!(
+        docs.media_action,
+        OpenMediaBatchAction::Document("a.Pdf".into())
+    );
+    assert!(docs.subtitles.is_empty());
+    assert_eq!(docs.ignored_paths, 3);
+
+    let media = paths(&["a.srt", "a.mp4", "deck.PPTX", "b.mov"]);
+    assert_eq!(
+        media.media_action,
+        OpenMediaBatchAction::MultiQueue(vec!["a.mp4".into(), "b.mov".into()])
+    );
+    assert_eq!(media.subtitles, [PathBuf::from("a.srt")]);
+    assert_eq!(media.ignored_paths, 1);
+
+    let solo = paths(&["deck.pptx"]);
+    assert_eq!(
+        solo.media_action,
+        OpenMediaBatchAction::Document("deck.pptx".into())
+    );
+    assert_eq!(solo.ignored_paths, 0);
+}
+
+#[test]
 fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     let server = LoopbackMediaServer::start(b"FAKEVIDEO".to_vec());
     let mut rig = CatalogRig::new("catalog-queue-step");
