@@ -724,8 +724,8 @@ impl WindowShell {
                 } else {
                     self.cancel_panel_drag();
                     self.notify_ui(cx);
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
                 return;
             }
             Some(ActivePointerDrag::InfoCard) => {
@@ -896,7 +896,6 @@ impl WindowShell {
     ) {
         if self.panels.drag.is_some() {
             self.move_panel_drag(ev.position, window, true, cx);
-            cx.stop_propagation();
             return;
         }
         if self.handle_text_field_drag_up(ev.position, window, cx) {

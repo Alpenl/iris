@@ -43,7 +43,7 @@ impl PanelWorkspace {
     }
 
     pub(in crate::ui) fn resize_cursor(&self) -> Option<gpui::CursorStyle> {
-        let drag = self.drag.as_ref().filter(|d| d.resize)?;
+        let drag = self.drag.as_ref().filter(|d| d.kind == DragKind::Resize)?;
         Some(if matches!(drag.initial.edge, Left | Right) {
             gpui::CursorStyle::ResizeLeftRight
         } else {
