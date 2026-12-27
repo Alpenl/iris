@@ -172,6 +172,25 @@ pub fn parse_post_detail_page(
         });
     }
 
+    entries.push(SourceEntry {
+        playback_id: None,
+        details: None,
+        id: format!("comments:{}:{}", post.id, folder_mid(folder_id)),
+        name: "查看评论".to_owned(),
+        kind: SourceEntryKind::Folder,
+        size: None,
+        modified_secs: None,
+        duration: None,
+        subtitle: Some("匿名查看该帖评论".to_owned()),
+        variants: Vec::new(),
+        thumbnail: None,
+        badge: Some("评论".to_owned()),
+        description: Some("查看这条帖子的公开评论和点赞/回复数量。".to_owned()),
+        watched_ratio: None,
+        actions: Vec::new(),
+        playable_folder: false,
+    });
+
     Ok(SourcePage {
         siblings: Vec::new(),
         revision: None,
@@ -224,14 +243,9 @@ fn parse_post_card(card: &Value) -> Option<SourceEntry> {
             })
         }));
     let has_images = imgs.is_some_and(|v| !v.is_empty());
-    let kind = if is_video {
-        SourceEntryKind::Video
-    } else if has_images && imgs.is_some_and(|list| list.len() == 1) {
-        SourceEntryKind::Photo
-    } else {
-        // Multi-image albums and text-only posts open a nested post detail page.
-        SourceEntryKind::Folder
-    };
+    // A post opens as a detail folder. The nested page exposes its media assets
+    // and a separate comments folder, so the feed remains browsable without login.
+    let kind = SourceEntryKind::Folder;
 
     let thumbnail = imgs.and_then(|list| list.first()).and_then(|img| {
         let image_id = first_id(img, &["id", "image_id", "img_id"])?;
@@ -415,7 +429,7 @@ mod tests {
         assert_eq!(page.entries[0].id, "post:123:42");
         assert_eq!(page.entries[0].name, "测试推荐帖子");
         assert_eq!(page.next_page.as_deref(), Some("down:opaque-cursor"));
-        assert_eq!(page.entries[0].kind, iris_plugin_sdk::api::SourceEntryKind::Photo);
+        assert_eq!(page.entries[0].kind, iris_plugin_sdk::api::SourceEntryKind::Folder);
     }
 
     #[test]
