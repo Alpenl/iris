@@ -1458,6 +1458,35 @@ fn sibling_reverting_compact_does_not_make_its_size_a_personal_preference() {
 }
 
 #[test]
+fn local_resize_after_a_peer_revert_survives_the_next_preset_switch() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("compact-peer-resize");
+    let mut a =
+        StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json")).workbench;
+    let mut b = a.clone_for_secondary_window().workbench;
+    let compact = a.presets().get("compact").cloned().unwrap();
+    let layout = |size| PresetLayout {
+        window_size: Some(size),
+        ..PresetLayout::default()
+    };
+    a.switch_to_resolved_preset("compact", Some(&compact), layout((1280.0, 720.0)));
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    let study = a.presets().get("study").cloned().unwrap();
+    let resized = (960.0, 540.0);
+    let next = a.switch_to_resolved_preset("study", Some(&study), layout(resized));
+    assert_eq!(next.changes.window_resize, None);
+    assert_eq!(
+        a.settings().window_width.zip(a.settings().window_height),
+        Some(resized)
+    );
+    assert_eq!(a.baseline_settings().window_width, None);
+    assert!(!a.preset_owns_window_size());
+}
+
+#[test]
 fn secondary_edits_do_not_inherit_the_donors_pre_preset_layout_or_source() {
     use iris_core::preset::PresetLayout;
 

@@ -321,65 +321,55 @@ impl PresetRuntime {
         self.baseline = source.baseline.clone();
         self.plugin_capture_baseline = source.plugin_capture_baseline.clone();
 
-        // A peer may end the shared preset without resizing this window. Keep
-        // only overrides actually applied here, even across later broadcasts.
-        let previous = self.active.take();
-        let mut local_bits = 0;
-        if let Some(prev) = &previous {
-            for bit in WINDOW_LOCAL_BITS {
-                if prev.active_mask & bit != 0
-                    && field_matches(bit, local_active_settings, &prev.applied)
-                {
-                    local_bits |= bit;
-                }
+        // A peer can end the shared preset without resizing this window. Only
+        // this window's existing revert state can own its local fields.
+        let shared = source.shared_preset();
+        let Some(mut local) = self.active.take() else {
+            self.active = shared.map(|src| ActivePresetRevert {
+                initial_mask: src.initial_mask & !WINDOW_LOCAL_MASK,
+                active_mask: src.active_mask & !WINDOW_LOCAL_MASK,
+                applied: src.applied.clone(),
+                previous_layout: PresetLayout {
+                    window_size: local_active_settings
+                        .window_width
+                        .zip(local_active_settings.window_height),
+                    speed: prev_local_speed,
+                    ..PresetLayout::default()
+                },
+                previous_directory_open: local_active_settings.directory_open,
+                previous_pin: local_active_settings.always_on_top_mode,
+                transient: TransientFields::default(),
+                initial_plugins: src.initial_plugins.clone(),
+                plugin_overrides: src.plugin_overrides.clone(),
+            });
+            return;
+        };
+        local.active_mask &= WINDOW_LOCAL_MASK;
+        for bit in WINDOW_LOCAL_BITS {
+            if !field_matches(bit, local_active_settings, &local.applied) {
+                local.active_mask &= !bit;
             }
         }
-        let shared = source.shared_preset();
-        if shared.is_none() && local_bits == 0 {
+        local.initial_mask = local.active_mask;
+        if let Some(src) = shared {
+            local.initial_mask |= src.initial_mask & !WINDOW_LOCAL_MASK;
+            local.active_mask |= src.active_mask & !WINDOW_LOCAL_MASK;
+            copy_masked_fields(!WINDOW_LOCAL_MASK, &mut local.applied, &src.applied);
+            local.initial_plugins.clone_from(&src.initial_plugins);
+            local.plugin_overrides.clone_from(&src.plugin_overrides);
+        } else if local.active_mask != 0 {
+            local.previous_layout = PresetLayout {
+                window_size: local.previous_layout.window_size,
+                speed: prev_local_speed,
+                ..PresetLayout::default()
+            };
+            local.transient = TransientFields::default();
+            local.initial_plugins.clear();
+            local.plugin_overrides.clear();
+        } else {
             return;
         }
-        let mut applied = shared
-            .map_or(local_active_settings, |src| &src.applied)
-            .clone();
-        copy_masked_fields(WINDOW_LOCAL_MASK, &mut applied, local_active_settings);
-        let mut previous_layout = PresetLayout {
-            window_size: local_active_settings
-                .window_width
-                .zip(local_active_settings.window_height),
-            speed: prev_local_speed,
-            ..PresetLayout::default()
-        };
-        let mut previous_directory_open = local_active_settings.directory_open;
-        let mut previous_pin = local_active_settings.always_on_top_mode;
-        let mut transient = TransientFields::default();
-        if let Some(prev) = previous {
-            copy_masked_fields(local_bits, &mut applied, &prev.applied);
-            previous_directory_open = prev.previous_directory_open;
-            previous_pin = prev.previous_pin;
-            if shared.is_some() {
-                previous_layout = prev.previous_layout;
-                transient = prev.transient;
-            } else if local_bits & mask::WIN_SIZE != 0 {
-                previous_layout.window_size = prev.previous_layout.window_size;
-            }
-        }
-        self.active = Some(ActivePresetRevert {
-            initial_mask: (shared.map_or(0, |src| src.initial_mask) & !WINDOW_LOCAL_MASK)
-                | local_bits,
-            active_mask: (shared.map_or(0, |src| src.active_mask) & !WINDOW_LOCAL_MASK)
-                | local_bits,
-            applied,
-            previous_layout,
-            previous_directory_open,
-            previous_pin,
-            transient,
-            initial_plugins: shared
-                .map(|src| src.initial_plugins.clone())
-                .unwrap_or_default(),
-            plugin_overrides: shared
-                .map(|src| src.plugin_overrides.clone())
-                .unwrap_or_default(),
-        });
+        self.active = Some(local);
     }
 
     /// Applies shutdown-only fields (optional window geometry/mode) directly onto
@@ -655,6 +645,17 @@ impl PresetRuntime {
         active_settings: &mut Settings,
         current_layout: PresetLayout,
     ) -> PresetTransition {
+        // Actual bounds arrive at preset switch and shutdown. A resize after a
+        // peer's revert releases the local size before choosing the next layout.
+        if let Some((width, height)) = current_layout.window_size
+            && self.can_remember_window_size((width, height))
+            && let Some(local) = &mut self.active
+            && local.active_mask & mask::WIN_SIZE != 0
+        {
+            local.active_mask &= !mask::WIN_SIZE;
+            active_settings.window_width = Some(width);
+            active_settings.window_height = Some(height);
+        }
         let prev_layout_for_next = match &self.active {
             Some(active) => PresetLayout {
                 sidebar_mode: if active.transient.has(TransientFields::SIDEBAR_MODE) {
