@@ -18,7 +18,7 @@ use iris_plugin_sdk::{
     source::{StreamBuilder, source_error},
 };
 
-const API_URL: &str = "https://h5.ippzone.com/ppapi/share/fetch_content";
+const API_URL: &str = "https://h5.pipigx.com/ppapi/share/fetch_content";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 256 * 1024;
 
@@ -97,7 +97,7 @@ impl Plugin {
             url: API_URL.into(),
             headers: vec![
                 ("Content-Type".into(), "application/json;charset=utf-8".into()),
-                ("Origin".into(), "https://h5.ippzone.com".into()),
+                ("Origin".into(), "https://h5.pipigx.com".into()),
                 ("Referer".into(), referer.clone()),
                 ("User-Agent".into(), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36".into()),
             ],
