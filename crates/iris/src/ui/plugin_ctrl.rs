@@ -127,17 +127,38 @@ impl WindowShell {
         true
     }
 
-    /// Cancels an active (or still-loading) inline sidebar plugin form without ever
-    /// disturbing a floating center plugin modal.
+    /// Player-side navigation and overlays can only retire the player's own
+    /// Browse form. A detached panel has a separate native focus tree.
+    pub(in crate::ui) fn cancel_player_inline_form(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.browse_panel_detached() {
+            self.cancel_inline_plugin_form(window, cx);
+        }
+    }
+
+    /// Check the request owner, not visibility. Closing a tab can remove Browse
+    /// from the deck before this runs. Its modal must not turn into a floating one.
     pub(in crate::ui) fn cancel_inline_plugin_form(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_floating_plugin_modal()
-            && (self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some())
+        let Some(inline) = &self.catalog_ui.inline_form else {
+            return;
+        };
+        if self
+            .plugins()
+            .window()
+            .active_modal()
+            .is_some_and(|(pid, _)| pid == inline.plugin_id)
         {
             self.cancel_active_plugin_modal(window, cx);
+        } else {
+            self.clear_inline_plugin_form(None);
+            self.notify_ui(cx);
         }
     }
 
@@ -784,7 +805,7 @@ impl WindowShell {
     ) {
         if let Some(mode) = mode {
             if open != Some(false) && mode != SidebarMode::Browse {
-                self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
+                self.cancel_player_inline_form(window.as_deref_mut(), cx);
                 self.clear_plugin_slider_drag();
             }
             self.app.catalog_mut().set_sidebar_mode(mode);

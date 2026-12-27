@@ -438,10 +438,14 @@ impl WindowShell {
             .map(|_| panel)
     }
 
+    pub(in crate::ui) fn browse_panel_detached(&self) -> bool {
+        self.detached_owner(Native(SidebarMode::Browse)).is_some()
+    }
+
     pub(in crate::ui) fn inline_form_tabs_here(&self, window: &Window) -> bool {
         use crate::ui::state::{FormKeyScope, classify_form_key};
         if window.window_handle() == self.window_handle {
-            return self.detached_owner(Native(SidebarMode::Browse)).is_none();
+            return !self.browse_panel_detached();
         }
         // In a child, Tab comes from the focused field. Only a detached
         // Browse panel can host the inline modal.

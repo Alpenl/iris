@@ -950,7 +950,7 @@ impl WindowShell {
         }
         let plugin_form = if self.has_floating_plugin_modal() {
             PluginFormLayer::Floating
-        } else if self.is_active_plugin_modal_inline() || self.catalog_ui.inline_form.is_some() {
+        } else if self.catalog_ui.inline_form.is_some() && self.inline_form_tabs_here(window) {
             PluginFormLayer::Inline
         } else {
             PluginFormLayer::sidebar(
