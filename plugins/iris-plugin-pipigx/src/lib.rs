@@ -44,8 +44,9 @@ struct PendingRequest {
 }
 
 enum PendingKind {
-    Resolve { referer: String, post_id: String },
+    Resolve { referer: String, post_id: String, media_id: Option<String> },
     Recommend { cursor: Option<String> },
+    PostPage { post_id: String, folder_id: String },
 }
 
 impl Plugin {
@@ -79,8 +80,8 @@ impl Plugin {
                     } => {
                         if source_id != catalog::RECOMMEND_SOURCE_ID {
                             Ok(vec![source_error(request_id, "未知的皮皮搞笑内容源", SourceErrorKind::Config, None)])
-                        } else if folder_id.is_some() {
-                            Ok(vec![source_error(request_id, "帖子详情目录正在开发中", SourceErrorKind::NotFound, None)])
+                        } else if let Some(folder_id) = folder_id {
+                            Self::begin_post_page(host, state, request_id, folder_id)
                         } else if query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
                             Ok(vec![source_error(request_id, "搜索功能正在开发中", SourceErrorKind::Config, None)])
                         } else {
@@ -91,23 +92,40 @@ impl Plugin {
                         }
                     }
                     HostEvent::SourceResolve { request_id, entry_id, .. } => {
-                        match entry_id.strip_prefix("post:") {
-                            Some(rest) => {
-                                let mut parts = rest.splitn(2, ':');
-                                let pid = parts.next().unwrap_or("");
-                                let mid = parts.next().unwrap_or("");
-                                if !pid.bytes().all(|b| b.is_ascii_digit()) || pid.is_empty() {
-                                    Ok(vec![source_error(request_id, "推荐帖子 ID 无效", SourceErrorKind::Config, None)])
+                        if let Some(rest) = entry_id.strip_prefix("asset:") {
+                            let parts: Vec<_> = rest.split(':').collect();
+                            if parts.len() < 4
+                                || !parts[0].bytes().all(|b| b.is_ascii_digit())
+                                || !parts[2].bytes().all(|b| b.is_ascii_digit())
+                            {
+                                Ok(vec![source_error(request_id, "帖子媒体条目 ID 无效", SourceErrorKind::Config, None)])
+                            } else {
+                                let pid = parts[0];
+                                let mid = parts[1];
+                                let asset_id = parts[2];
+                                let referer = if mid.bytes().all(|b| b.is_ascii_digit()) && !mid.is_empty() {
+                                    format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&mid={mid}&type=post")
                                 } else {
-                                    let referer = if mid.bytes().all(|b| b.is_ascii_digit()) && !mid.is_empty() {
-                                        format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&mid={mid}&type=post")
-                                    } else {
-                                        format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&type=post")
-                                    };
-                                    Self::begin_resolve(host, state, request_id, referer)
-                                }
+                                    format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&type=post")
+                                };
+                                Self::begin_resolve_selected(host, state, request_id, referer, Some(asset_id.to_owned()))
                             }
-                            None => Ok(vec![source_error(request_id, "不支持的皮皮搞笑帖子条目", SourceErrorKind::Config, None)])
+                        } else if let Some(rest) = entry_id.strip_prefix("post:") {
+                            let mut parts = rest.splitn(2, ':');
+                            let pid = parts.next().unwrap_or("");
+                            let mid = parts.next().unwrap_or("");
+                            if !pid.bytes().all(|b| b.is_ascii_digit()) || pid.is_empty() {
+                                Ok(vec![source_error(request_id, "推荐帖子 ID 无效", SourceErrorKind::Config, None)])
+                            } else {
+                                let referer = if mid.bytes().all(|b| b.is_ascii_digit()) && !mid.is_empty() {
+                                    format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&mid={mid}&type=post")
+                                } else {
+                                    format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&type=post")
+                                };
+                                Self::begin_resolve(host, state, request_id, referer)
+                            }
+                        } else {
+                            Ok(vec![source_error(request_id, "不支持的皮皮搞笑帖子条目", SourceErrorKind::Config, None)])
                         }
                     }
                     HostEvent::Completed { operation_id, result, .. } => {
