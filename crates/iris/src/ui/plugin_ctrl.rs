@@ -1667,6 +1667,15 @@ impl WindowShell {
     ) {
         self.poll_plugins(window, cx);
         match event {
+            PluginLifecycleBroadcast::PresetDisabled(stops) => {
+                if let Some((pid, outcome)) =
+                    self.app.apply_peer_preset_stops(stops, Instant::now())
+                {
+                    self.clear_plugin_sidebar_runtime(&pid);
+                    self.clear_plugin_workbench_pending(&pid);
+                    self.apply_plugin_outcome(outcome, Some(window), cx);
+                }
+            }
             PluginLifecycleBroadcast::Disabled(pid) => {
                 self.clear_plugin_sidebar_runtime(pid);
                 self.clear_plugin_workbench_pending(pid);
