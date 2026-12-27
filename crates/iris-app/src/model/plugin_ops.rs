@@ -4,27 +4,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
-use iris_api::v2::{
-    ComponentSlotSpec, ErrorCode, Id, SubtitleTransferSpec, enhance::Chapter as ApiChapter,
-    source::SourceEntrySummary,
-};
-use iris_api::{DecorNode, PluginModal, SourceManageAction, WorkbenchSpec};
+use iris_api::v2::{ErrorCode, Id, enhance::Chapter as ApiChapter};
+use iris_api::{PluginModal, SourceManageAction};
 use iris_core::library::Kind;
 use iris_core::store::AnnotationEdit;
-use iris_plugin_host::{
-    BeginSubtitleTranslationParams, Event as PluginEvent, PluginDiagnosticsSnapshot,
-    PluginLifecycleSnapshot, RegistryKind, SubtitleTransferGrant, ValidatedWorkbenchBundle,
-};
 
 use super::AppModel;
 use crate::playback::{NowPlayingSnapshot, SessionPort};
 use crate::plugins::{
     DialCancelReason, OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext,
-    PluginController, PluginGithubMirror, PluginPlaybackMutation, PluginSideEffect,
-    WorkbenchExitReason,
+    PluginController, PluginPlaybackMutation, PluginSideEffect, WorkbenchExitReason,
 };
 use crate::workbench::WorkbenchDomainChanges;
 
@@ -87,7 +78,7 @@ impl<S: SessionPort> AppModel<S> {
         {
             self.pending_workbench_exit = Some(exit);
         }
-        if (out.domain.modal_changed && self.plugins.active_modal().is_some())
+        if (out.domain.modal_changed && self.plugins.window().active_modal().is_some())
             || (out.domain.consent_changed && self.plugins.has_host_consent())
         {
             self.playback.cancel_temporary_speed_boost(
@@ -102,15 +93,10 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    /// Returns static source entry summaries for enabled `MediaSource` plugins (including `Dormant` plugins).
-    pub fn source_summaries(&self) -> Vec<(&str, &str, &[SourceEntrySummary])> {
-        self.plugins.source_summaries()
-    }
-
     /// Requests on-demand activation of a `Dormant` enabled plugin for this window.
     pub fn activate_plugin(&mut self, plugin_id: &str) -> Result<(), ErrorCode> {
         if self.plugins.window().has_dynamic_components(plugin_id) {
-            return self.set_component_native(plugin_id, true);
+            return self.plugins.set_component_native(plugin_id, true);
         }
         self.activate_window_plugin(plugin_id)
     }
@@ -118,26 +104,6 @@ impl<S: SessionPort> AppModel<S> {
     pub(super) fn activate_window_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
         self.plugins
             .activate_plugin(plugin_id, self.playback.session(), self.catalog.store())
-    }
-
-    /// Releases this window's active UI dependency on `plugin_id`.
-    pub fn release_plugin_ui(&self, plugin_id: &str) -> Result<(), ErrorCode> {
-        self.plugins.release_plugin_ui(plugin_id)
-    }
-
-    /// Requests a single explicit manual retry for a `FaultSuspended` or auto-paused plugin.
-    pub fn retry_suspended_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
-        self.plugins.retry_suspended_plugin(plugin_id)
-    }
-
-    /// Lists enabled plugins declaring a declarative custom workbench.
-    pub fn workbenches(&self) -> Vec<(&str, &str, &WorkbenchSpec)> {
-        self.plugins.workbenches()
-    }
-
-    /// Returns the validated immutable workbench bundle for `plugin_id`, if available.
-    pub fn workbench_bundle(&self, plugin_id: &str) -> Option<Arc<ValidatedWorkbenchBundle>> {
-        self.plugins.workbench_bundle(plugin_id)
     }
 
     pub fn mount_component(
@@ -158,11 +124,7 @@ impl<S: SessionPort> AppModel<S> {
             .component_window()?
             .mount_component(instance, generation, key)
     }
-    pub fn unmount_component(&mut self, generation: u64) {
-        if let Ok(window) = self.plugins.component_window() {
-            window.unmount_component(generation);
-        }
-    }
+
     pub fn invoke_component(
         &mut self,
         generation: u64,
@@ -178,36 +140,6 @@ impl<S: SessionPort> AppModel<S> {
         self.plugins
             .component_window()?
             .invoke_component(generation, key, target, input)
-    }
-    pub fn set_component_native(&mut self, plugin: &str, active: bool) -> Result<(), ErrorCode> {
-        self.plugins
-            .component_window()?
-            .set_component_native(plugin, active)
-    }
-
-    /// Lists validated component slots contributed by enabled plugins.
-    pub fn component_slots(
-        &self,
-        slot_kind: Option<&str>,
-    ) -> Vec<(&str, &ComponentSlotSpec, Arc<ValidatedWorkbenchBundle>)> {
-        self.plugins.component_slots(slot_kind)
-    }
-
-    /// Lists enabled plugins authorized for scoped subtitle translation.
-    pub fn subtitle_translators(&self) -> Vec<(&str, &str, &SubtitleTransferSpec)> {
-        self.plugins.subtitle_translators()
-    }
-
-    /// Content-addressed immutable package asset lookup strictly keyed by
-    /// `(installation_id, content_digest, normalized_path)`.
-    pub fn load_plugin_asset(
-        &self,
-        installation_id: &str,
-        content_digest: [u8; 32],
-        normalized_path: &str,
-    ) -> Option<Arc<[u8]>> {
-        self.plugins
-            .load_plugin_asset(installation_id, content_digest, normalized_path)
     }
 
     /// Only the selected workbench can submit a region refresh.
@@ -234,39 +166,6 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
-    /// Returns the currently active decorative nodes for `(plugin_id, region_id)`.
-    pub fn workbench_region_nodes(&self, plugin_id: &str, region_id: &str) -> &[DecorNode] {
-        self.plugins.workbench_region_nodes(plugin_id, region_id)
-    }
-
-    /// Starts a scoped, single-use subtitle translation request immediately on `WindowSession`.
-    pub fn begin_subtitle_translation(
-        &mut self,
-        params: BeginSubtitleTranslationParams,
-    ) -> Result<SubtitleTransferGrant, ErrorCode> {
-        self.plugins.begin_subtitle_translation(params)
-    }
-
-    /// Starts a scoped subtitle translation request if `Ready`, or wakes a `Dormant`/`Loading`
-    /// translator via a [`crate::plugins::ScopedPendingIntent`].
-    pub fn request_subtitle_translation(
-        &mut self,
-        params: BeginSubtitleTranslationParams,
-        now: Instant,
-    ) -> Result<Option<SubtitleTransferGrant>, ErrorCode> {
-        self.plugins.request_subtitle_translation(params, now)
-    }
-
-    /// Explicitly revokes an active subtitle translation grant.
-    pub fn revoke_subtitle_translation(&self, grant_id: Id) -> bool {
-        self.plugins.revoke_subtitle_translation(grant_id)
-    }
-
-    /// Returns atomic plugin lifecycle counters from the underlying `PluginHost`.
-    pub fn plugin_lifecycle_telemetry(&self) -> PluginLifecycleSnapshot {
-        self.plugins.telemetry()
-    }
-
     fn run_plugin_outcome(
         &mut self,
         f: impl FnOnce(&mut PluginController, PluginContext<'_, S>) -> PluginBatchOutcome,
@@ -274,19 +173,6 @@ impl<S: SessionPort> AppModel<S> {
         let mut out = self.with_plugin_ctx(f);
         self.reconcile_plugin_outcome(&mut out);
         out
-    }
-
-    pub fn confirm_delivery(
-        &mut self,
-        id: Id,
-        approved: bool,
-        append: impl FnOnce(&str) -> iris_api::v2::DeliveryOutcome,
-    ) -> PluginBatchOutcome {
-        self.plugins.confirm_delivery(id, approved, append)
-    }
-
-    pub fn expire_delivery(&mut self, id: Id) {
-        self.plugins.expire_delivery(id);
     }
 
     pub fn poll_plugins(&mut self, now: Instant) -> (PluginBatchOutcome, WorkbenchDomainChanges) {
@@ -310,10 +196,6 @@ impl<S: SessionPort> AppModel<S> {
             return PluginBatchOutcome::default();
         }
         self.run_plugin_outcome(|ctrl, ctx| ctrl.maybe_tick(ctx, now))
-    }
-
-    pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
-        self.plugins.set_window_fullscreen(fullscreen);
     }
 
     pub fn broadcast_plugin_state_changed(&mut self, now: Instant) -> PluginBatchOutcome {
@@ -348,14 +230,6 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast_queue_changed(ctx, now))
     }
 
-    pub fn broadcast_plugin_event(
-        &mut self,
-        event: PluginEvent,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.broadcast(ctx, event, now))
-    }
-
     pub fn announce_plugin_media_if_loaded(&mut self, now: Instant) -> PluginBatchOutcome {
         // The plugin generation advances before prepare. A late Loaded for
         // the old entry must not consume the new entry's one MediaOpened.
@@ -365,12 +239,8 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.announce_media_if_loaded(ctx, now))
     }
 
-    pub fn reconcile_plugin_lifetimes(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.reconcile_lifetimes(ctx, now))
-    }
-
     pub fn reconcile_plugin_enhancements(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.reconcile_enhancements(ctx, now))
+        self.run_plugin_outcome(|ctrl, mut ctx| ctrl.reconcile_enhancements(&mut ctx, now))
     }
 
     pub fn change_timed_text(&mut self, key: u64, delta_ms: Option<i64>) -> bool {
@@ -394,7 +264,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn step_timed_overlay_frame(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| ctrl.step_timed_overlay_frame(ctx, now))
+        self.run_plugin_outcome(|ctrl, mut ctx| ctrl.step_timed_overlay_frame(&mut ctx, now))
     }
 
     pub fn advance_plugin_media(&mut self) -> (bool, PluginBatchOutcome) {
@@ -532,8 +402,26 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.resolve_playlist_occurrence(ctx, index, now))
     }
 
+    pub(super) fn finish_cancelled_opening_group(&mut self) {
+        self.opening_native_queue = None;
+        self.catalog.prepare_native_queue_item(None);
+        self.playback.on_media_stopped();
+        self.plugins
+            .replace_subtitle_track_revisions(std::iter::empty());
+        self.rebuild_directory_rows();
+    }
+
     pub fn cancel_playback_group(&mut self) -> bool {
-        self.plugins.cancel_playback_group()
+        let was_resolving = self.plugins.has_pending_media_load();
+        let (cancelled, stopped_opening) = self
+            .plugins
+            .cancel_playback_group_with_player(self.playback.session_mut());
+        if stopped_opening {
+            self.finish_cancelled_opening_group();
+        } else if cancelled && was_resolving && !self.plugins.has_pending_media_load() {
+            let _ = self.playback.cancel_in_flight_load(true);
+        }
+        cancelled
     }
 
     pub fn begin_playback_group(
@@ -543,7 +431,10 @@ impl<S: SessionPort> AppModel<S> {
         start: Option<iris_api::v2::source::PlaybackStart>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let mut out = self.plugins.begin_playback_group(visit, key, start, now);
+        self.cancel_playback_group();
+        let mut out =
+            self.plugins
+                .begin_playback_group(self.playback.session_mut(), visit, key, start, now);
         self.reconcile_plugin_outcome(&mut out);
         out
     }
@@ -719,18 +610,6 @@ impl<S: SessionPort> AppModel<S> {
         Some(out)
     }
 
-    pub fn plugin_modal_edited(&mut self) {
-        self.plugins.modal_mut().on_edit();
-    }
-
-    pub fn take_plugin_modal_focus_pending(&mut self) -> bool {
-        self.plugins.modal_mut().take_focus_pending()
-    }
-
-    pub fn mark_plugin_modal_focus_pending(&mut self) {
-        self.plugins.modal_mut().mark_focus_pending();
-    }
-
     /// Local dev-folder sideload and hot reload are available: the user turned on
     /// developer mode in settings, or this is a debug / `devtools` build (where
     /// `IRIS_CONTROL` and `scripts/iris-plugin.py` drive them). Each sideload still
@@ -861,10 +740,6 @@ impl<S: SessionPort> AppModel<S> {
         self.plugins.refresh_plugin_directory()
     }
 
-    pub fn set_plugin_directory_category(&mut self, category: Option<RegistryKind>) {
-        self.plugins.set_plugin_directory_category(category);
-    }
-
     pub fn install_registry_entry(
         &mut self,
         entry_id: &str,
@@ -875,15 +750,6 @@ impl<S: SessionPort> AppModel<S> {
             .install_registry_entry(entry_id, host_version)?;
         self.reconcile_plugin_outcome(&mut out);
         Ok(out)
-    }
-
-    pub fn check_github_plugin_updates(
-        &mut self,
-        manual: bool,
-        only_plugin: Option<&str>,
-        now: Instant,
-    ) -> (bool, usize) {
-        self.plugins.check_github_updates(manual, only_plugin, now)
     }
 
     pub fn set_plugin_github_policy(
@@ -914,8 +780,8 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         active_plugins_elsewhere: &BTreeSet<String>,
     ) -> PluginBatchOutcome {
-        self.run_plugin_outcome(|ctrl, ctx| {
-            ctrl.drain_shared_github_updater_events(ctx, active_plugins_elsewhere)
+        self.run_plugin_outcome(|ctrl, mut ctx| {
+            ctrl.drain_shared_github_updater_events(&mut ctx, active_plugins_elsewhere)
         })
     }
 
@@ -930,14 +796,6 @@ impl<S: SessionPort> AppModel<S> {
         out
     }
 
-    pub fn export_plugin_github_mirror(&self) -> PluginGithubMirror {
-        self.plugins.export_github_mirror()
-    }
-
-    pub fn apply_plugin_github_mirror(&mut self, mirror: &PluginGithubMirror) -> bool {
-        self.plugins.apply_github_mirror(mirror)
-    }
-
     pub fn approve_host_consent(&mut self) -> PluginBatchOutcome {
         let mut out = self.plugins.approve_host_consent();
         self.reconcile_plugin_outcome(&mut out);
@@ -948,31 +806,6 @@ impl<S: SessionPort> AppModel<S> {
         let mut out = self.plugins.cancel_host_consent();
         self.reconcile_plugin_outcome(&mut out);
         out
-    }
-
-    pub fn toggle_insecure_auth(&mut self, origin_id: Id) -> bool {
-        self.plugins.toggle_insecure_auth(origin_id)
-    }
-
-    pub fn dependency_ready(&self) -> bool {
-        self.plugins.dependency_ready()
-    }
-
-    pub fn next_dependency(&mut self) -> Option<iris_api::v2::PluginDependency> {
-        self.plugins.next_dependency()
-    }
-    pub fn download_dependency(
-        &mut self,
-        dep: iris_api::v2::PluginDependency,
-    ) -> Result<PluginBatchOutcome, String> {
-        self.plugins.download_dependency(dep)
-    }
-    pub fn select_dependency(&mut self, id: Id, dependency: &str, selected: bool) {
-        self.plugins.select_dependency(id, dependency, selected)
-    }
-
-    pub fn toggle_keep_identity(&mut self, review_id: Id) -> bool {
-        self.plugins.toggle_keep_identity(review_id)
     }
 
     pub fn toggle_plugin_enabled(
@@ -1070,18 +903,6 @@ impl<S: SessionPort> AppModel<S> {
             self.with_plugin_ctx(|ctrl, ctx| ctrl.reload_plugins(ctx, &disabled, now));
         self.reconcile_plugin_outcome(&mut out);
         (ids, out)
-    }
-
-    pub fn plugin_diagnostics(&self, plugin_id: &str) -> PluginDiagnosticsSnapshot {
-        self.plugins.plugin_diagnostics(plugin_id)
-    }
-
-    pub fn clear_plugin_diagnostics(&self, plugin_id: &str) {
-        self.plugins.clear_plugin_diagnostics(plugin_id);
-    }
-
-    pub fn format_plugin_diagnostics(&self, plugin_id: &str) -> String {
-        self.plugins.format_plugin_diagnostics(plugin_id)
     }
 
     pub fn manage_plugin_source(

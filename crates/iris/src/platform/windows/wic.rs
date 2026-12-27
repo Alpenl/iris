@@ -1,6 +1,5 @@
 //! Native Windows Imaging Component (WIC) thumbnail decoder.
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,13 +11,11 @@ use windows::Win32::{
         IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
         WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     },
-    System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
-    },
+    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 };
 use windows::core::{Interface, PCWSTR};
 
+use super::{ComScope, encode_wide_path};
 use crate::platform::{apply_exif_orientation, valid_thumbnail_source};
 
 unsafe fn decode_thumbnail_from_decoder(
@@ -96,36 +93,66 @@ unsafe fn decode_thumbnail_from_decoder(
     }
 }
 
-/// Fast native WIC thumbnail decoder (supports embedded EXIF thumbnails,
-/// hardware-friendly downscaling, and system HEIC/WebP codecs when installed).
-pub(in crate::platform) fn decode_thumbnail_wic(
-    path: &Path,
-    max_dim: u32,
-) -> Option<Arc<RenderImage>> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `wide` is NUL-terminated UTF-16 outliving `CreateDecoderFromFilename`; all COM
-    // interfaces drop inside the closure before `CoUninitialize`.
+enum WicInput<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8]),
+}
+
+fn decode_thumbnail_input(input: WicInput<'_>, max_dim: u32) -> Option<Arc<RenderImage>> {
+    let (wide, orientation) = match input {
+        WicInput::File(path) => (
+            Some(encode_wide_path(path)?),
+            iris_core::photo::exif_orientation(path),
+        ),
+        WicInput::Bytes(bytes) => {
+            if bytes.is_empty() {
+                return None;
+            }
+            (None, iris_core::photo::exif_orientation_bytes(bytes, None))
+        }
+    };
+    let _com = ComScope::enter()?;
+    // SAFETY: `_com` outlives `factory`, `_stream`, and `decoder` (reverse drop order), while
+    // `wide` and `input` outlive `_com`. All COM interfaces stay on this thread.
     unsafe {
-        let com_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let res = (|| -> Option<Arc<RenderImage>> {
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-            let decoder = factory
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut _stream = None;
+        let decoder = match (input, wide.as_ref()) {
+            (WicInput::File(_), Some(wide)) => factory
                 .CreateDecoderFromFilename(
                     PCWSTR(wide.as_ptr()),
                     None,
                     GENERIC_READ,
                     WICDecodeMetadataCacheOnDemand,
                 )
-                .ok()?;
-            let orientation = iris_core::photo::exif_orientation(path);
-            decode_thumbnail_from_decoder(&factory, &decoder, orientation, max_dim)
-        })();
-        if com_init {
-            CoUninitialize();
-        }
-        res
+                .ok()?,
+            (WicInput::Bytes(bytes), None) => {
+                let stream = factory.CreateStream().ok()?;
+                stream.InitializeFromMemory(bytes).ok()?;
+                let dec = factory
+                    .CreateDecoderFromStream(
+                        &stream,
+                        std::ptr::null(),
+                        WICDecodeMetadataCacheOnDemand,
+                    )
+                    .ok()?;
+                _stream = Some(stream);
+                dec
+            }
+            _ => unreachable!(),
+        };
+        decode_thumbnail_from_decoder(&factory, &decoder, orientation, max_dim)
     }
+}
+
+/// Fast native WIC thumbnail decoder (supports embedded EXIF thumbnails,
+/// hardware-friendly downscaling, and system HEIC/WebP codecs when installed).
+pub(in crate::platform) fn decode_thumbnail_wic(
+    path: &Path,
+    max_dim: u32,
+) -> Option<Arc<RenderImage>> {
+    decode_thumbnail_input(WicInput::File(path), max_dim)
 }
 
 /// In-memory WIC thumbnail decoder for archive photos (zero temp files).
@@ -133,35 +160,39 @@ pub(in crate::platform) fn decode_thumbnail_wic_bytes(
     bytes: &[u8],
     max_dim: u32,
 ) -> Option<Arc<RenderImage>> {
-    if bytes.is_empty() {
-        return None;
-    }
-    // SAFETY: `bytes` outlives the WIC stream and decoder within this scope before `CoUninitialize`.
-    unsafe {
-        let com_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let res = (|| -> Option<Arc<RenderImage>> {
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-            let stream = factory.CreateStream().ok()?;
-            stream.InitializeFromMemory(bytes).ok()?;
-            let decoder = factory
-                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-                .ok()?;
-            let orientation = iris_core::photo::exif_orientation_bytes(bytes, None);
-            decode_thumbnail_from_decoder(&factory, &decoder, orientation, max_dim)
-        })();
-        if com_init {
-            CoUninitialize();
-        }
-        res
-    }
+    decode_thumbnail_input(WicInput::Bytes(bytes), max_dim)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
 
-    use super::decode_thumbnail_wic;
+    use super::{decode_thumbnail_wic, decode_thumbnail_wic_bytes};
+
+    #[test]
+    fn wic_thumbnail_rejects_interior_nul_paths_and_matches_bytes_pipeline() {
+        let nul_path = PathBuf::from(OsString::from_wide(&[
+            b'a' as u16,
+            0,
+            b'b' as u16,
+            b'.' as u16,
+            b'p' as u16,
+            b'n' as u16,
+            b'g' as u16,
+        ]));
+        assert!(decode_thumbnail_wic(&nul_path, 64).is_none());
+        assert!(decode_thumbnail_wic_bytes(&[], 64).is_none());
+
+        let mut png = Vec::new();
+        use image::{ExtendedColorType, ImageEncoder};
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        let decoded = decode_thumbnail_wic_bytes(&png, 64).expect("in-memory WIC PNG");
+        assert_eq!(decoded.as_bytes(0).unwrap(), &[0, 0, 255, 255]);
+    }
 
     #[test]
     fn wic_thumbnail_decoder_respects_exif_orientations_and_bgra_channels() {

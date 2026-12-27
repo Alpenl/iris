@@ -46,7 +46,7 @@ pub fn check() -> Result<serde_json::Value, ErrorCode> {
             Reply::Ok { ok } if ok.is_empty() => {}
             _ => return Err(ErrorCode::Internal),
         }
-        rows.push(serde_json::json!({"plugin":package.manifest.id,"content_sha256":package.digest.iter().map(|b|format!("{b:02x}")).collect::<String>(),"wasm_bytes":package.wasm().map_or(0, |b| b.len()),"compile_ms":compile.as_secs_f64()*1000.,"cache_hit_ms":cache_hit.as_secs_f64()*1000.,"instantiate_ms":instantiate.as_secs_f64()*1000.,"callback_ms":start.elapsed().as_secs_f64()*1000.}));
+        rows.push(serde_json::json!({"plugin":package.manifest.id,"content_sha256":crate::hex_encode(&package.digest),"wasm_bytes":package.wasm().map_or(0, |b| b.len()),"compile_ms":compile.as_secs_f64()*1000.,"cache_hit_ms":cache_hit.as_secs_f64()*1000.,"instantiate_ms":instantiate.as_secs_f64()*1000.,"callback_ms":start.elapsed().as_secs_f64()*1000.}));
         drop(instance);
     }
     if ledger.used(None, Resource::WasmBytes) != 0 || ledger.used(None, Resource::Handle) != 0 {

@@ -273,7 +273,7 @@ fn begin(
     if wire.len() > 80 * 1024 {
         return Err((ErrorCode::QuotaExceeded, false));
     }
-    let wire: Vec<u8> = wire.chars().map(|c| c as u8).collect();
+    let wire = crate::url_resolver::http_wire_bytes(&wire);
     transport
         .write_all(&wire)
         .map_err(|e| (io_error(e, &grant, &cancel), reused))?;

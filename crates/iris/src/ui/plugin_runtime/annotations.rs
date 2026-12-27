@@ -180,7 +180,7 @@ impl WindowShell {
             return;
         }
         let job = self.app.begin_host_annotation(edit);
-        self.run_host_annotation(job, cx);
+        self.run_host_annotation(job, None, cx);
     }
 
     pub(in crate::ui) fn replay_photo_edit(
@@ -192,12 +192,13 @@ impl WindowShell {
             return;
         }
         let job = self.app.begin_photo_history(action);
-        self.run_host_annotation(job, cx);
+        self.run_host_annotation(job, None, cx);
     }
 
-    fn run_host_annotation(
+    pub(in crate::ui) fn run_host_annotation(
         &mut self,
         job: Result<Option<PendingHostAnnotation>, PluginBatchOutcome>,
+        saved_osd: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let PendingHostAnnotation {
@@ -221,9 +222,13 @@ impl WindowShell {
             .spawn(async move { host_job.run(&target, &uri, edit.as_ref(), &cancel) });
         cx.spawn(async move |this, cx| {
             let (result, _lease) = job.await;
+            let ok = result.is_ok();
             let _ = this.update(cx, |this, cx| {
                 let completed = this.app.finish_host_annotation(job_id, saving, result);
                 this.apply_plugin_outcome(completed.outcome, None, cx);
+                if ok && let Some(osd) = saved_osd {
+                    this.show_osd(osd, cx);
+                }
                 if let Some(snapshot) = completed.shared {
                     let id = this.window_id;
                     cx.defer(move |cx| {

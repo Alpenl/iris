@@ -231,7 +231,7 @@ fn local_files_open_only_what_the_manifest_lists() {
         #[cfg(unix)]
         ("~/folder", ErrorCode::Unsupported),
         #[cfg(unix)]
-        ("~/link", ErrorCode::Unsupported),
+        ("~/link", ErrorCode::Denied),
     ] {
         assert_eq!(read(path).err(), Some(error), "{path}");
     }

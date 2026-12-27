@@ -61,15 +61,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     fn execute_transport(&mut self, command: Command) -> anyhow::Result<TransportEffect> {
         let forward_frame = matches!(command, Command::FrameStep);
-        let effect = self.session.execute(command)?;
-        if forward_frame && effect == TransportEffect::Step {
-            self.eof_advance_guard.arm_frame_step();
-        }
-        if matches!(effect, TransportEffect::Seek | TransportEffect::Step)
-            && let Some(active) = self.folder_playback.as_mut()
-        {
-            active.interrupt();
-        }
+        let (session, mut control) = self.session_and_ownership_mut();
+        let effect = session.execute(command)?;
+        control.on_transport_executed(forward_frame, effect);
         Ok(effect)
     }
 
@@ -803,6 +797,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.record_user_ownership(ControlledStateKey::SubtitleSelection);
         let label = self.locale.pick("主字幕已关闭", "Primary Sub Off");
         self.execute_with_osd(Command::SelectSubtitle(None), Some(label.into()))
+    }
+
+    /// Whether the host shows the subtitle text itself, so mpv must not draw it.
+    pub fn withhold_subtitles(&mut self, withheld: bool) {
+        self.session.withhold_subtitles(withheld);
     }
 
     pub fn cycle_subtitle_track(&mut self) -> PlaybackActionOutcome {

@@ -6,7 +6,7 @@ use iris_core::catalog::{MediaFilter, SidebarMode};
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::keymap::KeymapScheme;
 #[cfg(any(debug_assertions, feature = "devtools"))]
-use iris_core::player::{AspectMode, Session};
+use iris_core::player::AspectMode;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use iris_core::settings::{DockStyle, OnEof, Side, WindowFrame};
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -294,23 +294,12 @@ impl<S: SessionPort> AppModel<S> {
             theme_id: &s.theme_id,
             window_frame: s.window_frame,
             dock_style: s.dock_style,
-            modal_open: self.plugins.active_modal().is_some(),
+            modal_open: self.plugins.window().active_modal().is_some(),
             consent_open: self.plugins.has_host_consent(),
-            active_plugin_theme_loaded: self.plugins.active_theme().is_some(),
+            active_plugin_theme_loaded: self.plugins.window().active_theme().is_some(),
             installed_plugins: sorted_installed_plugin_ids(self.plugins.list()),
-            sources_len: self.plugins.media_sources().len(),
+            sources_len: self.plugins.window().media_sources().len(),
         }
-    }
-}
-
-#[cfg(any(debug_assertions, feature = "devtools"))]
-impl AppModel<Session> {
-    pub fn debug_mpv_property(&self, name: &str) -> Result<String, anyhow::Error> {
-        self.playback.session().debug_property(name)
-    }
-
-    pub fn debug_mpv_command(&self, args: &[&str]) -> Result<(), anyhow::Error> {
-        self.playback.session().debug_command(args)
     }
 }
 
@@ -540,7 +529,7 @@ mod tests {
         while Instant::now() < deadline {
             let _ = app.poll_plugins(Instant::now());
             let snap = app.debug_ui_snapshot();
-            let ready = app.plugins().is_ready("example.debug-theme")
+            let ready = app.plugins().window().is_ready("example.debug-theme")
                 && app
                     .plugins()
                     .list()

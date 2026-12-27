@@ -13,6 +13,8 @@ mod overlay_rt;
 mod panels;
 pub use panels::{PanelMount, PanelUpdate, TextSession};
 mod slots;
+#[cfg(test)]
+pub(crate) use slots::has_opaque_cover_node_refs;
 mod snapshot;
 mod stream_gate;
 mod timed_text;
@@ -44,7 +46,7 @@ use iris_api::{
 use iris_core::player::PlaybackSnapshotInput;
 pub use overlay_rt::ThumbnailReceiver;
 pub use slots::DirtySlots;
-pub use snapshot::snapshot_from_input;
+use snapshot::snapshot_from_input;
 pub use timed_text::TimedTextFrame;
 pub type Event = HostEvent<serde_json::Value>;
 use std::{
@@ -168,13 +170,7 @@ impl WindowSession {
             if !self.is_info_available(info) {
                 continue;
             }
-            let Some(installed) = info
-                .binding
-                .as_ref()
-                .filter(|b| b.is_live())
-                .map(|b| &b.installed)
-                .or(info.installed.as_ref())
-            else {
+            let Some(installed) = info.effective_installed() else {
                 continue;
             };
             let binding_ptr = info
@@ -431,20 +427,17 @@ impl WindowSession {
             return Err(ErrorCode::InvalidArgument);
         }
         let info = self
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.id == plugin_id && self.is_info_available(p))
+            .available_info(plugin_id)
             .ok_or(ErrorCode::StaleHandle)?;
         let has_chapters_cap = info.has_capability(Capability::ReadChapters);
         if !chapters.is_empty() && !has_chapters_cap {
             return Err(ErrorCode::Denied);
         }
-        let has_region = info
+        if !info
             .workbench
             .as_ref()
-            .is_some_and(|bundle| bundle.has_region(region_id));
-        if !has_region {
+            .is_some_and(|bundle| bundle.has_region(region_id))
+        {
             return Err(ErrorCode::InvalidArgument);
         }
         if has_chapters_cap {
@@ -578,21 +571,10 @@ impl WindowSession {
         let ledger = self.client.ledger().ok_or(ErrorCode::Cancelled)?;
         let diagnostics = self.client.diagnostics_store();
         let info = self
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.id == params.plugin_id && self.is_info_available(p))
+            .available_info(&params.plugin_id)
+            .filter(|p| p.manifest.is_some())
             .ok_or(ErrorCode::StaleHandle)?;
-        let installed = info
-            .binding
-            .as_ref()
-            .filter(|b| b.is_live())
-            .map(|b| &b.installed)
-            .or(info.installed.as_ref())
-            .ok_or(ErrorCode::StaleHandle)?;
-        if info.manifest.is_none() {
-            return Err(ErrorCode::StaleHandle);
-        }
+        let installed = info.effective_installed().ok_or(ErrorCode::StaleHandle)?;
 
         // A delayed confirmation cannot rebind a grant to a different window,
         // media item, subtitle revision or a workbench which has already closed.
@@ -740,12 +722,19 @@ impl WindowSession {
         self.client.confirm_origin(id, allow, insecure_auth)
     }
 
-    fn is_info_available(&self, info: &PluginInfo) -> bool {
+    pub(super) fn is_info_available(&self, info: &PluginInfo) -> bool {
         info.enabled
             && matches!(
                 info.status,
                 PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
             )
+    }
+
+    pub(super) fn available_info(&self, id: &str) -> Option<&PluginInfo> {
+        self.catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == id && self.is_info_available(p))
     }
 
     fn is_info_enabled(&self, info: &PluginInfo) -> bool {
@@ -757,11 +746,18 @@ impl WindowSession {
                 .is_some_and(|b| b.is_live() && self.ready.contains(&b.installed.installation_id))
     }
 
-    fn enabled(&self, id: &str) -> bool {
+    pub(super) fn enabled(&self, id: &str) -> bool {
         self.catalog
             .plugins
             .iter()
             .any(|p| p.id == id && self.is_info_enabled(p))
+    }
+
+    fn enabled_slots(&self) -> impl Iterator<Item = (&str, &slots::Slots)> {
+        self.slots
+            .iter()
+            .filter(|(id, _)| self.enabled(id))
+            .map(|(id, s)| (id.as_str(), s))
     }
 
     pub(super) fn binding(&self, id: &str) -> Option<&Arc<Binding>> {
@@ -1068,14 +1064,11 @@ impl WindowSession {
     /// Dispatches `HostEvent::PresetActivated` exclusively to the owning plugin.
     /// Pure declarative plugins without `plugin.wasm` are silently skipped.
     pub fn send_preset_activated(&self, plugin: &str) -> PollReport {
-        let is_wasm = self
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.id == plugin && self.is_info_available(p))
+        if !self
+            .available_info(plugin)
             .and_then(|p| p.manifest.as_ref())
-            .is_some_and(|m| m.entry.is_some());
-        if !is_wasm {
+            .is_some_and(|m| m.entry.is_some())
+        {
             return PollReport::default();
         }
         self.send_to(plugin, HostEvent::PresetActivated)
@@ -1333,6 +1326,16 @@ impl WindowSession {
             .collect()
     }
 
+    fn info_preset<'a>(&'a self, info: &'a PluginInfo) -> Option<&'a PresetSpec> {
+        if self.is_info_enabled(info)
+            && let Some(slot) = self.slots.get(&info.id)
+        {
+            slot.preset()
+        } else {
+            info.manifest.as_ref()?.preset.as_ref()
+        }
+    }
+
     /// Lists active presets contributed by enabled plugins (visible while
     /// `Dormant | Loading | Ready`; dynamic `Ready` `SetPreset` overrides static `Manifest.preset`).
     pub fn presets(&self) -> Vec<(&str, &str, &PresetSpec)> {
@@ -1345,32 +1348,14 @@ impl WindowSession {
                     .manifest
                     .as_ref()
                     .map_or(p.id.as_str(), |m| m.name.as_str());
-                let spec = if self.is_info_enabled(p)
-                    && let Some(slot) = self.slots.get(&p.id)
-                {
-                    slot.preset()
-                } else {
-                    p.manifest.as_ref()?.preset.as_ref()
-                }?;
-                Some((p.id.as_str(), plugin_name, spec))
+                Some((p.id.as_str(), plugin_name, self.info_preset(p)?))
             })
             .collect()
     }
 
     /// Returns the active preset contributed by `plugin`, if enabled and present.
     pub fn preset_for(&self, plugin: &str) -> Option<&PresetSpec> {
-        let info = self
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.id == plugin && self.is_info_available(p))?;
-        if self.is_info_enabled(info)
-            && let Some(slot) = self.slots.get(&info.id)
-        {
-            slot.preset()
-        } else {
-            info.manifest.as_ref()?.preset.as_ref()
-        }
+        self.info_preset(self.available_info(plugin)?)
     }
 
     /// Lists custom declarative workbenches contributed by available plugins
@@ -1382,19 +1367,18 @@ impl WindowSession {
             .filter(|p| self.is_info_available(p))
             .filter_map(|p| {
                 let manifest = p.manifest.as_ref()?;
-                let wb = manifest.workbench.as_ref()?;
-                Some((p.id.as_str(), manifest.name.as_str(), wb))
+                Some((
+                    p.id.as_str(),
+                    manifest.name.as_str(),
+                    manifest.workbench.as_ref()?,
+                ))
             })
             .collect()
     }
 
     /// Returns the pre-validated immutable [`ValidatedWorkbenchBundle`] for `plugin`.
     pub fn workbench_bundle(&self, plugin: &str) -> Option<Arc<ValidatedWorkbenchBundle>> {
-        self.catalog
-            .plugins
-            .iter()
-            .find(|p| p.id == plugin && self.is_info_available(p))
-            .and_then(|p| p.workbench.clone())
+        self.available_info(plugin)?.workbench.clone()
     }
 
     /// Lists enabled plugins capable of scoped subtitle translation (`SubtitleTranslate`
@@ -1412,13 +1396,7 @@ impl WindowSession {
             })
             .filter_map(|p| {
                 let manifest = p.manifest.as_ref()?;
-                let installed = p
-                    .binding
-                    .as_ref()
-                    .filter(|b| b.is_live())
-                    .map(|b| &b.installed)
-                    .or(p.installed.as_ref())?;
-                let transfer = installed.subtitle_transfer.as_ref()?;
+                let transfer = p.effective_installed()?.subtitle_transfer.as_ref()?;
                 Some((p.id.as_str(), manifest.name.as_str(), transfer))
             })
             .collect()
@@ -1469,34 +1447,26 @@ impl WindowSession {
     }
 
     pub fn sidebar_panels(&self) -> Vec<(&str, &SidebarPanel)> {
-        self.slots
-            .iter()
-            .filter(|(id, _)| self.enabled(id))
-            .filter_map(|(id, s)| s.sidebar().map(|p| (id.as_str(), p)))
+        self.enabled_slots()
+            .filter_map(|(id, s)| s.sidebar().map(|p| (id, p)))
             .collect()
     }
 
     pub fn status_badges(&self) -> Vec<(&str, &StatusBadge)> {
-        self.slots
-            .iter()
-            .filter(|(id, _)| self.enabled(id))
-            .flat_map(|(id, s)| s.statuses().iter().map(move |p| (id.as_str(), p)))
+        self.enabled_slots()
+            .flat_map(|(id, s)| s.statuses().iter().map(move |p| (id, p)))
             .collect()
     }
 
     pub fn toolbar_buttons(&self) -> Vec<(&str, &ToolbarButton)> {
-        self.slots
-            .iter()
-            .filter(|(id, _)| self.enabled(id))
-            .flat_map(|(id, s)| s.toolbar().iter().map(move |p| (id.as_str(), p)))
+        self.enabled_slots()
+            .flat_map(|(id, s)| s.toolbar().iter().map(move |p| (id, p)))
             .collect()
     }
 
     pub fn overlay_nodes(&self) -> impl Iterator<Item = (&str, &OverlayNode)> {
-        self.slots
-            .iter()
-            .filter(|(id, _)| self.enabled(id))
-            .flat_map(|(id, s)| s.overlay().iter().map(move |p| (id.as_str(), p)))
+        self.enabled_slots()
+            .flat_map(|(id, s)| s.overlay().iter().map(move |p| (id, p)))
     }
 
     /// Clears all active declarative and timed viewport overlays across all plugins.
@@ -1515,8 +1485,8 @@ impl WindowSession {
 
     /// Returns enabled plugin IDs holding an active large opaque viewport cover
     /// (aggregate effective opacity `> 0.75` over `> 65%` of the viewport across declarative
-    /// `SetOverlay` nodes and resident `TimedOverlay` `CueContent::Vector` cues) for the
-    /// `ResetAppearance` escape net.
+    /// `SetOverlay` nodes and resident `TimedOverlay` `CueContent::Vector` / `CueContent::Text`
+    /// cues) for the `ResetAppearance` escape net.
     pub fn opaque_overlay_plugin_ids(&self) -> Vec<String> {
         let mut ids = std::collections::BTreeSet::new();
         for (id, slots) in &self.slots {
@@ -1527,7 +1497,7 @@ impl WindowSession {
         if let Some(bank) = &self.enhance.bank {
             let pos_ms = self.enhance.clock.position_ms(Instant::now());
             let bank = bank.lock().unwrap_or_else(PoisonError::into_inner);
-            for owner in bank.vector_owners() {
+            for owner in bank.active_owners() {
                 let plugin_id = self
                     .enhance
                     .bindings
@@ -1548,7 +1518,7 @@ impl WindowSession {
                     continue;
                 }
                 let static_nodes = self.slots.get(pid).map_or(&[][..], |s| s.overlay());
-                if bank.owner_has_opaque_vector_cover(
+                if bank.owner_has_opaque_cover(
                     &owner,
                     pos_ms,
                     static_nodes,
@@ -1574,12 +1544,10 @@ impl WindowSession {
     }
 
     pub fn active_modal(&self) -> Option<(&str, &PluginModal)> {
-        self.slots
-            .iter()
-            .filter(|(id, _)| self.enabled(id))
+        self.enabled_slots()
             .filter_map(|(id, s)| s.modal().map(|m| (s.modal_order, id, m)))
             .max_by_key(|(order, _, _)| *order)
-            .map(|(_, id, m)| (id.as_str(), m))
+            .map(|(_, id, m)| (id, m))
     }
 
     pub fn dismiss_modal(&mut self, id: &str) {
@@ -1653,16 +1621,14 @@ impl WindowSession {
         Ok(())
     }
 
-    pub fn active_theme(&self) -> Option<UiThemeSpec> {
+    fn selected_theme_info(&self) -> Option<(&str, &PluginInfo)> {
         let selected_id = self.selected_theme.as_deref()?;
-        let info = self
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.id == selected_id && self.is_info_available(p))?;
-        if !info.has_ui_theme_grant() {
-            return None;
-        }
+        let info = self.available_info(selected_id)?;
+        info.has_ui_theme_grant().then_some((selected_id, info))
+    }
+
+    pub fn active_theme(&self) -> Option<UiThemeSpec> {
+        let (selected_id, info) = self.selected_theme_info()?;
         if let Some(cached) = self.overrides.borrow().as_ref() {
             return cached.clone();
         }
@@ -1680,21 +1646,8 @@ impl WindowSession {
     /// Returns the active plugin theme paired with its owning installation identity
     /// and reload generation for per-window scoped font isolation.
     pub fn active_theme_with_identity(&self) -> Option<ActivePluginTheme> {
-        let selected_id = self.selected_theme.as_deref()?;
-        let info = self
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| p.id == selected_id && self.is_info_available(p))?;
-        if !info.has_ui_theme_grant() {
-            return None;
-        }
-        let installed = info
-            .binding
-            .as_ref()
-            .filter(|b| b.is_live())
-            .map(|b| &b.installed)
-            .or(info.installed.as_ref())?;
+        let (selected_id, info) = self.selected_theme_info()?;
+        let installed = info.effective_installed()?;
         let spec = self.active_theme()?;
         let generation = self
             .theme_generations

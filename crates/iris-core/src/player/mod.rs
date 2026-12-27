@@ -337,13 +337,6 @@ impl Session {
         self.is_native_photo().then_some(self.visual.extra_rotate)
     }
 
-    pub fn is_actively_playing_video(&self) -> bool {
-        self.kind() == Some(Kind::Video)
-            && self.is_loaded()
-            && !self.machine.state.paused
-            && !self.machine.state.ended
-    }
-
     pub(super) fn finish_transition_to_idle(&mut self, ended_now: bool) {
         self.set_audio_analysis_mode(AudioAnalysisMode::Off);
         self.machine.transition_to_idle(ended_now);

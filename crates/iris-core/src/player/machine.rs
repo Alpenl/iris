@@ -431,6 +431,10 @@ impl PlayerMachine {
         !self.pending_screenshots.is_empty()
     }
 
+    pub(in crate::player) const fn subs_withheld(&self) -> bool {
+        self.subs_withheld
+    }
+
     pub fn rollback_pending_screenshot(&mut self, receipt: u64) {
         self.pending_screenshots.retain(|p| p.id != receipt);
         if self.last_screenshot_receipt == Some(receipt) {

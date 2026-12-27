@@ -104,7 +104,6 @@ pub(super) fn render_plugin_toolbar_slot(
 
     let overflow_btn = (overflow > 0).then(|| {
         let pop_open = m.overlays.popover == Some(PopoverKind::PluginOverflow);
-        let slot = m.chrome.probes.anchor_plugin_overflow.clone();
         let btn = text_button("plugin-tb-overflow", format!("+{overflow}"), t, cx)
             .selected(pop_open)
             .accent_when_selected(true)
@@ -123,7 +122,10 @@ pub(super) fn render_plugin_toolbar_slot(
                     this.toggle_popover(PopoverKind::PluginOverflow, w, cx);
                 }
             }));
-        anchor_wrap(slot, btn)
+        anchor_wrap(
+            m.chrome.probes.popover_slot(PopoverKind::PluginOverflow),
+            btn,
+        )
     });
 
     Some(
@@ -152,7 +154,6 @@ pub(super) fn render_variant_selector(
     let loc = m.ui_locale();
     let label = m.stream_variant_control_label()?;
     let var_pop = m.overlays.popover == Some(PopoverKind::Variants);
-    let slot = m.chrome.probes.anchor_variants.clone();
     let tip_text = format!(
         "{} · {label}",
         loc.pick("切换清晰度 / 播放线路", "Switch Quality / Stream")
@@ -172,7 +173,10 @@ pub(super) fn render_variant_selector(
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::Variants, w, cx);
         }));
-    Some(anchor_wrap(slot, btn))
+    Some(anchor_wrap(
+        m.chrome.probes.popover_slot(PopoverKind::Variants),
+        btn,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,7 +327,7 @@ pub(super) fn playback_mode_button(
                 this.cycle_playback_mode(&CyclePlaybackMode, w, cx);
             }),
         );
-    anchor_wrap(m.chrome.probes.anchor_loop.clone(), btn)
+    anchor_wrap(m.chrome.probes.popover_slot(PopoverKind::PlaybackMode), btn)
 }
 
 pub(super) fn speed_button(
@@ -336,7 +340,6 @@ pub(super) fn speed_button(
     let loc = m.ui_locale();
     let speed_pop = m.overlays.popover == Some(PopoverKind::Speed);
     let modified = (speed - 1.).abs() > 0.001;
-    let slot = m.chrome.probes.anchor_speed.clone();
     let tip_txt = loc.pick(
         "播放速度 · 点击选择，右键还原 1.0×",
         "Playback Speed · Click to pick, right-click for 1.0×",
@@ -361,18 +364,22 @@ pub(super) fn speed_button(
                 cx.stop_propagation();
             }),
         );
-    anchor_wrap(slot, btn).on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
-        let step =
-            this.chrome
+    anchor_wrap(m.chrome.probes.popover_slot(PopoverKind::Speed), btn).on_scroll(model_listener(
+        model,
+        |this, ev: &ScrollEvent, _, cx| {
+            let step = this
+                .chrome
                 .scrub
-                .wheel_delta(ev, crate::ui::state::WheelTarget::SpeedButton) as isize;
-        if step != 0 {
-            let (out, wb) = this.app.step_speed(step.signum());
-            this.apply_remembered_playback_action(out, wb, cx);
-            this.notify_ui(cx);
-        }
-        cx.stop_propagation();
-    }))
+                .wheel_delta(ev, crate::ui::state::WheelTarget::SpeedButton)
+                as isize;
+            if step != 0 {
+                let (out, wb) = this.app.step_speed(step.signum());
+                this.apply_remembered_playback_action(out, wb, cx);
+                this.notify_ui(cx);
+            }
+            cx.stop_propagation();
+        },
+    ))
 }
 
 #[cfg(test)]

@@ -113,7 +113,8 @@ fn validate(bytes: &[u8]) -> Result<u32, ErrorCode> {
         match first {
             "TITLE" if !title && rows == 0 => {
                 title = true;
-                if !line[5..].trim_start().starts_with('"') || !line.ends_with('"') {
+                let trimmed = line[5..].trim_start();
+                if trimmed.len() < 2 || !trimmed.starts_with('"') || !trimmed.ends_with('"') {
                     return Err(ErrorCode::InvalidArgument);
                 }
             }
@@ -181,13 +182,18 @@ mod tests {
     fn cube_rejects_unknown_directives_bad_dimensions_and_nonfinite_samples() {
         let cube = format!("TITLE \"preview\"\nLUT_3D_SIZE 2\n{}", "0 1 0\n".repeat(8));
         assert_eq!(validate(cube.as_bytes()), Ok(2));
+        let empty_title = format!("TITLE \"\"\nLUT_3D_SIZE 2\n{}", "0 1 0\n".repeat(8));
+        assert_eq!(validate(empty_title.as_bytes()), Ok(2));
         for value in [
             cube.replace("0 1 0", "nan 1 0"),
             cube.replace("SIZE 2", "SIZE 65"),
             cube.replace("TITLE", "INCLUDE"),
+            cube.replace("TITLE \"preview\"", "TITLE \""),
+            cube.replace("TITLE \"preview\"", "TITLE    \""),
+            cube.replace("TITLE \"preview\"", "TITLE \"unclosed"),
             format!("{cube}0 0 0\n"),
         ] {
-            assert!(validate(value.as_bytes()).is_err());
+            assert!(validate(value.as_bytes()).is_err(), "must reject:\n{value}");
         }
         assert_eq!(escape("a':b\\c", ":\\'"), "a\\'\\:b\\\\c");
     }

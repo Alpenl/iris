@@ -2,8 +2,8 @@
 //! playback, with verified exact-offset upstream resume if a CDN closes an idle
 //! connection while the player pauses or plays from demuxer cache.
 use super::{
-    Metadata, RemoteReader, RemoteTarget, Response, StashedStream, content_range,
-    identity_encoding, unique,
+    EtagPolicy, RemoteReader, RemoteTarget, Response, StashedStream, content_range,
+    identity_encoding, status_error, unique,
 };
 use crate::{
     network::raw::{self, RawState},
@@ -30,6 +30,28 @@ struct EmptySlice;
 impl StreamSlice for EmptySlice {
     fn read_chunk(&mut self, _out: &mut [u8]) -> Result<usize, ErrorCode> {
         Ok(0)
+    }
+}
+
+fn empty_stream(total: Option<u64>) -> OpenedStream {
+    OpenedStream {
+        first: Vec::new(),
+        eof: true,
+        total,
+        remaining: Some(0),
+        rest: Box::new(EmptySlice),
+    }
+}
+
+fn stream_etag_policy(offset: u64, retried: bool, strict_or_reset: bool) -> EtagPolicy {
+    if offset > 0 && !retried {
+        EtagPolicy::Match {
+            strict: strict_or_reset,
+        }
+    } else {
+        EtagPolicy::Adopt {
+            reset: strict_or_reset,
+        }
     }
 }
 
@@ -84,11 +106,7 @@ impl RemoteStream {
         };
         identity_encoding(&raw.headers)?;
         if raw.status != 206 {
-            let code = if matches!(raw.status, 401 | 403) {
-                ErrorCode::AuthFailed
-            } else {
-                ErrorCode::IoError
-            };
+            let code = status_error(raw.status);
             logging::event(
                 logging::EventLevel::Warn,
                 "stream",
@@ -116,11 +134,11 @@ impl RemoteStream {
         {
             return Err(ErrorCode::RangeInvalid);
         }
-        if self.offset > 0 && !retried {
-            self.target.remember(&raw.headers, new_total, true)?;
-        } else {
-            self.target.remember_stream(&raw.headers, new_total, true)?;
-        }
+        self.target.remember_with(
+            &raw.headers,
+            new_total,
+            stream_etag_policy(self.offset, retried, true),
+        )?;
         logging::event(
             logging::EventLevel::Info,
             "stream",
@@ -308,13 +326,7 @@ impl RemoteReader {
             return Err(ErrorCode::RangeInvalid);
         }
         if known == Some(offset) || len == Some(0) {
-            return Ok(OpenedStream {
-                first: Vec::new(),
-                eof: true,
-                total: known,
-                remaining: Some(0),
-                rest: Box::new(EmptySlice),
-            });
+            return Ok(empty_stream(known));
         }
         let target_len = match (known, len) {
             (Some(size), Some(req)) => Some(req.min(size - offset)),
@@ -322,15 +334,7 @@ impl RemoteReader {
             (None, req) => req,
         };
         let range = match target_len {
-            Some(0) => {
-                return Ok(OpenedStream {
-                    first: Vec::new(),
-                    eof: true,
-                    total: known,
-                    remaining: Some(0),
-                    rest: Box::new(EmptySlice),
-                });
-            }
+            Some(0) => return Ok(empty_stream(known)),
             Some(l) => {
                 let end = offset.checked_add(l - 1).ok_or(ErrorCode::RangeInvalid)?;
                 Some((offset, Some(end)))
@@ -364,22 +368,19 @@ impl RemoteReader {
                 .and_then(|v| v.strip_prefix("bytes */"))
                 .ok_or(ErrorCode::RangeInvalid)?;
             let total = super::super::range::decimal(total)?;
-            if offset > 0 && !retried {
-                self.target.remember(&raw.headers, Some(total), false)?;
+            let policy = if offset > 0 && !retried {
+                EtagPolicy::Match { strict: false }
             } else {
-                self.target
-                    .remember_stream(&raw.headers, Some(total), offset == 0 || retried)?;
-            }
+                EtagPolicy::Adopt {
+                    reset: offset == 0 || retried,
+                }
+            };
+            self.target
+                .remember_with(&raw.headers, Some(total), policy)?;
             if offset != total {
                 return Err(ErrorCode::RangeInvalid);
             }
-            return Ok(OpenedStream {
-                first: Vec::new(),
-                eof: true,
-                total: Some(total),
-                remaining: Some(0),
-                rest: Box::new(EmptySlice),
-            });
+            return Ok(empty_stream(Some(total)));
         }
         let (expected, total, exact_length) = if raw.status == 206 {
             let (start, count, total) = content_range(
@@ -404,11 +405,7 @@ impl RemoteReader {
             };
             (expected, size, size.is_some())
         } else {
-            let code = if matches!(raw.status, 401 | 403) {
-                ErrorCode::AuthFailed
-            } else {
-                ErrorCode::IoError
-            };
+            let code = status_error(raw.status);
             logging::event(
                 logging::EventLevel::Warn,
                 "stream",
@@ -422,11 +419,11 @@ impl RemoteReader {
             );
             return Err(code);
         };
-        if offset > 0 && !retried {
-            self.target.remember(&raw.headers, total, true)?;
-        } else {
-            self.target.remember_stream(&raw.headers, total, true)?;
-        }
+        self.target.remember_with(
+            &raw.headers,
+            total,
+            stream_etag_policy(offset, retried, true),
+        )?;
 
         let probing = probe.is_some();
         if let Some(probe) = probe {
@@ -439,7 +436,11 @@ impl RemoteReader {
         let mut first = vec![0u8; initial_cap];
         let mut used = 0usize;
         let mut eof = initial_cap == 0;
-        let probe_min = initial_cap.min(min_first);
+        let probe_min = if !exact_length && expected.is_some() {
+            initial_cap
+        } else {
+            initial_cap.min(min_first)
+        };
         while used < probe_min {
             let deadline = Instant::now() + STREAM_IDLE_TIMEOUT;
             let n = response.state.read(&mut first[used..], deadline)?;
@@ -470,7 +471,13 @@ impl RemoteReader {
             if known.is_some_and(|size| size != end) {
                 return Err(ErrorCode::StaleHandle);
             }
+            self.target
+                .remember_with(&[], Some(end), EtagPolicy::Adopt { reset: false })?;
             (Some(end), Some(used as u64))
+        } else if !exact_length && expected.is_some_and(|n| (used as u64) < n) {
+            // Upstream returned an unsized 200 OK exceeding the initial bounded
+            // pre-read; never promise an unverified 206 Content-Length.
+            (None, None)
         } else {
             (total, expected)
         };
@@ -551,41 +558,5 @@ impl RemoteTarget {
             }
             return Ok((resp, retried));
         }
-    }
-
-    pub(super) fn remember_stream(
-        &self,
-        headers: &[(String, String)],
-        size: Option<u64>,
-        reset_etag: bool,
-    ) -> Result<(), ErrorCode> {
-        if self.verified {
-            return self.remember(headers, size, false);
-        }
-        let etag = unique(headers, "etag")?
-            .filter(|s| s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && s.len() <= 1024)
-            .map(str::to_owned);
-        if self.expected.is_some() && size.is_some() && size != self.expected {
-            return Err(ErrorCode::RangeInvalid);
-        }
-        let mut metadata = self.metadata.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = metadata.as_ref()
-            && old.size.is_some()
-            && size.is_some()
-            && old.size != size
-        {
-            return Err(ErrorCode::StaleHandle);
-        }
-        let next_size = size.or_else(|| metadata.as_ref().and_then(|m| m.size));
-        let next_etag = if reset_etag {
-            etag
-        } else {
-            etag.or_else(|| metadata.as_ref().and_then(|m| m.etag.clone()))
-        };
-        *metadata = Some(Metadata {
-            size: next_size,
-            etag: next_etag,
-        });
-        Ok(())
     }
 }

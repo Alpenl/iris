@@ -6,6 +6,8 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::rt::Deadline;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical directory name placed beside the executable (Windows) or beside
@@ -28,6 +30,28 @@ pub fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// If `exe_path` lies at `<bundle>.app/Contents/MacOS/<bin>`, returns `<bundle>.app`.
+pub fn enclosing_macos_app_bundle(exe_path: &Path) -> Option<&Path> {
+    let exe_dir = exe_path.parent()?;
+    if !exe_dir.file_name()?.to_str()?.eq_ignore_ascii_case("MacOS") {
+        return None;
+    }
+    let contents = exe_dir.parent()?;
+    if !contents
+        .file_name()?
+        .to_str()?
+        .eq_ignore_ascii_case("Contents")
+    {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    bundle
+        .extension()?
+        .to_str()?
+        .eq_ignore_ascii_case("app")
+        .then_some(bundle)
+}
+
 /// Resolves a portable data directory beside `exe_path` when a real (non-symlink,
 /// non-reparse) `portable_data` directory exists:
 /// - Inside a macOS `.app` bundle (`.../Iris.app/Contents/MacOS/<bin>`), looks
@@ -36,31 +60,15 @@ pub fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 /// - Otherwise looks beside the executable (`<exe_dir>/portable_data`).
 fn resolve_portable_dir_from_exe(exe_path: &Path) -> Option<PathBuf> {
     let exe_dir = exe_path.parent()?;
-    let base_dir = macos_app_bundle_parent(exe_dir).unwrap_or(exe_dir);
+    let base_dir = enclosing_macos_app_bundle(exe_path)
+        .and_then(|bundle| bundle.parent().filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or(exe_dir);
     checked_portable_dir(base_dir.join(PORTABLE_DATA_DIR_NAME))
 }
 
 fn checked_portable_dir(candidate: PathBuf) -> Option<PathBuf> {
     let meta = std::fs::symlink_metadata(&candidate).ok()?;
     (meta.file_type().is_dir() && !is_symlink_or_reparse(&meta)).then_some(candidate)
-}
-
-fn macos_app_bundle_parent(exe_dir: &Path) -> Option<&Path> {
-    let macos_name = exe_dir.file_name()?.to_str()?;
-    if !macos_name.eq_ignore_ascii_case("MacOS") {
-        return None;
-    }
-    let contents = exe_dir.parent()?;
-    let contents_name = contents.file_name()?.to_str()?;
-    if !contents_name.eq_ignore_ascii_case("Contents") {
-        return None;
-    }
-    let bundle = contents.parent()?;
-    let ext = bundle.extension()?.to_str()?;
-    if !ext.eq_ignore_ascii_case("app") {
-        return None;
-    }
-    bundle.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
 fn normalize_override_path(path: &Path) -> Option<PathBuf> {
@@ -233,7 +241,7 @@ fn lock_file_impl(path: &Path, timeout: Duration, shared: bool) -> io::Result<st
         }
         Err(error) => return Err(error),
     };
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Deadline::after(timeout);
     loop {
         let attempt = if shared {
             lock.try_lock_shared()
@@ -243,11 +251,10 @@ fn lock_file_impl(path: &Path, timeout: Duration, shared: bool) -> io::Result<st
         match attempt {
             Ok(()) => return Ok(lock),
             Err(std::fs::TryLockError::WouldBlock) => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
+                let Ok(left) = deadline.remaining_capped(Duration::from_millis(5)) else {
                     return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                }
-                std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+                };
+                std::thread::sleep(left);
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
@@ -416,6 +423,18 @@ fn open_without_following_symlink(path: &Path) -> io::Result<std::fs::File> {
 }
 
 fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock path is not a regular file",
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -432,7 +451,8 @@ fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let open_meta = file.metadata()?;
+    if !open_meta.file_type().is_file() || is_symlink_or_reparse(&open_meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "lock path is not a regular file",
@@ -884,5 +904,42 @@ mod tests {
             super::standard_data_dir(),
             super::platform_default_data_dir()
         );
+    }
+
+    #[test]
+    fn lock_file_rejects_directory_immediately_and_tolerates_duration_max() {
+        let dir = TestDir::new("fs-lock-dir-fast");
+        let subdir = dir.join("dir.lock");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = lock_file_with_timeout(&subdir, Duration::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Must NOT sleep 5x (100ms) inside `retry_sharing_violation` on Windows!
+        assert!(started.elapsed() < Duration::from_millis(40));
+
+        #[cfg(windows)]
+        {
+            let target_dir = dir.join("junction_target");
+            let junction = dir.join("junction.lock");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&target_dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+
+            let j_started = std::time::Instant::now();
+            let j_err = lock_file_with_timeout(&junction, Duration::MAX).unwrap_err();
+            assert_eq!(j_err.kind(), io::ErrorKind::InvalidInput);
+            assert!(j_started.elapsed() < Duration::from_millis(40));
+        }
+
+        let valid = dir.join("valid.lock");
+        let _guard = lock_file_with_timeout(&valid, Duration::MAX).unwrap();
     }
 }

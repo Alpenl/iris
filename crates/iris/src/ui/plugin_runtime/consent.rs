@@ -211,7 +211,7 @@ fn render_origin_consent_body(
                     model_listener(ctx.model, move |this, &next, _, cx| {
                         if this.plugins().active_consent_id() == Some(consent_id)
                             && this.plugins().insecure_auth() != next
-                            && this.app.toggle_insecure_auth(consent_id)
+                            && this.app.plugins_mut().toggle_insecure_auth(consent_id)
                         {
                             this.notify_ui(cx);
                         }
@@ -237,7 +237,7 @@ fn render_identity_inheritance_card(
             model_listener(ctx.model, move |this, &next, _, cx| {
                 if this.plugins().active_consent_id() == Some(consent_id)
                     && this.plugins().keep_identity() != next
-                    && this.app.toggle_keep_identity(consent_id)
+                    && this.app.plugins_mut().toggle_keep_identity(consent_id)
                 {
                     this.notify_ui(cx);
                 }
@@ -462,7 +462,9 @@ fn render_package_review_body(
                     t,
                     ctx.busy_reason.clone(),
                     model_listener(ctx.model, move |this, &next, _, cx| {
-                        this.app.select_dependency(consent_id, &id, next);
+                        this.app
+                            .plugins_mut()
+                            .select_dependency(consent_id, &id, next);
                         this.notify_ui(cx)
                     }),
                 ));
@@ -573,12 +575,14 @@ pub(in crate::ui) fn render_host_consent(
     let submit: ModalCallback<WindowShell> =
         Rc::new(|this, window, cx| this.approve_host_consent(window, cx));
     let viewport = window.viewport_size();
-    let scrim_top = f32::from(m.modal_scrim_top(ThemeTokens::of(cx)));
+    let scrim_top_px = m.modal_scrim_top(ThemeTokens::of(cx));
+    let scrim_top = f32::from(scrim_top_px);
     Some(trusted_modal_shell(
         model,
         ModalShellSpec::dialog(
             "host-plugin-consent",
             title,
+            scrim_top_px,
             (f32::from(viewport.width) - 24.).clamp(0., 620.),
             (f32::from(viewport.height) - scrim_top - 24.).clamp(0., 620.),
             loc.pick("取消", "Cancel"),

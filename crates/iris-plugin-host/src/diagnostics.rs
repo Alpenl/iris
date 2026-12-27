@@ -468,7 +468,7 @@ pub(crate) fn sanitize_diagnostic_message(raw: &str) -> String {
     for ch in redacted.chars() {
         let mapped = match ch {
             '\r' | '\n' | '\t' => ' ',
-            c if c.is_control() || iris_api::is_bidi_control(c) => continue,
+            c if iris_base::text::is_control_or_bidi(c) => continue,
             c => c,
         };
         if cleaned.len() + mapped.len_utf8() > MAX_DIAGNOSTIC_MESSAGE_BYTES {

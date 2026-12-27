@@ -185,6 +185,23 @@ fn is_forbidden_sub_text_char(ch: char) -> bool {
     crate::text::is_disallowed_multiline_char(ch)
 }
 
+pub(in crate::player) const MAX_EXTERNAL_TRACK_URL_BYTES: usize = 16 * 1024;
+
+#[inline]
+pub(in crate::player) fn is_memory_track_url(url: &str) -> bool {
+    url.get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"))
+}
+
+#[inline]
+pub(in crate::player) fn has_forbidden_external_track_url_char(url: &str) -> bool {
+    if is_memory_track_url(url) {
+        crate::text::has_disallowed_multiline_char(url)
+    } else {
+        crate::text::has_control_or_bidi(url)
+    }
+}
+
 /// Keeps audio-device names safe for structured mpv commands and UI labels.
 /// Device names are opaque to Iris, so any control or bidi character makes the
 /// input unusable and falls back to mpv's automatic device selection.

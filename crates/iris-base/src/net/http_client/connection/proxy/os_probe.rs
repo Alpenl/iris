@@ -89,79 +89,214 @@ fn probe_macos_scutil() -> Option<OsProxySnapshot> {
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub(super) fn resolve_windows_reg_exe(
-    system_root: Option<&std::ffi::OsStr>,
-) -> Option<std::path::PathBuf> {
-    let root = system_root.filter(|raw| !raw.is_empty())?;
-    let root_path = std::path::Path::new(root);
-    if !root_path.is_absolute() {
+fn is_wininet_scheme_prefix(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_wininet_socks_endpoint(raw: &str) -> Option<super::ProxyEndpoint> {
+    let trimmed = raw.trim();
+    let normalized = if let Some(rest) = trimmed
+        .strip_prefix("socks://")
+        .or_else(|| trimmed.strip_prefix("SOCKS://"))
+    {
+        format!("socks5://{rest}")
+    } else if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("socks5://{trimmed}")
+    };
+    parse_proxy_endpoint(&normalized)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn parse_wininet_proxy_settings(
+    enabled: u32,
+    server: &str,
+    bypass: &str,
+) -> Option<OsProxySnapshot> {
+    if enabled == 0 {
         return None;
     }
-    let candidate = root_path.join("System32").join("reg.exe");
-    candidate.is_file().then_some(candidate)
+    let trimmed_server = server.trim();
+    if trimmed_server.is_empty() {
+        return None;
+    }
+    let mut snap = OsProxySnapshot {
+        no_proxy: bypass.trim().to_owned(),
+        ..OsProxySnapshot::default()
+    };
+    let mut saw_scheme_entry = false;
+    for item in trimmed_server.split(|c: char| c == ';' || c.is_ascii_whitespace()) {
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = item.split_once('=')
+            && is_wininet_scheme_prefix(k)
+        {
+            saw_scheme_entry = true;
+            if k.eq_ignore_ascii_case("https") {
+                let norm = v
+                    .strip_prefix("https://")
+                    .or_else(|| v.strip_prefix("HTTPS://"))
+                    .unwrap_or(v);
+                snap.https = parse_proxy_endpoint(norm);
+            } else if k.eq_ignore_ascii_case("http") {
+                snap.http = parse_proxy_endpoint(v);
+            } else if k.eq_ignore_ascii_case("socks") || k.eq_ignore_ascii_case("socks5") {
+                snap.socks = parse_wininet_socks_endpoint(v);
+            }
+        }
+    }
+    if !saw_scheme_entry {
+        let ep = if trimmed_server
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("socks://"))
+        {
+            parse_wininet_socks_endpoint(trimmed_server)
+        } else {
+            parse_proxy_endpoint(trimmed_server)
+        };
+        if let Some(ep) = ep {
+            if ep.proto == super::ProxyProto::Socks5 {
+                snap.socks = Some(ep);
+            } else {
+                snap.https = Some(ep.clone());
+                snap.http = Some(ep);
+            }
+        }
+    }
+    Some(snap)
 }
 
 #[cfg(target_os = "windows")]
 fn probe_windows_registry() -> Option<OsProxySnapshot> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let reg_exe = resolve_windows_reg_exe(std::env::var_os("SystemRoot").as_deref())?;
-    let out = std::process::Command::new(reg_exe)
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut enabled = false;
-    let mut server = String::new();
-    let mut bypass = String::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 3 {
-            match parts[0] {
-                "ProxyEnable" => enabled = parts[2] == "0x1" || parts[2] == "1",
-                "ProxyServer" => server = parts[2..].join(" "),
-                "ProxyOverride" => bypass = parts[2..].join(" "),
-                _ => {}
-            }
-        }
-    }
-    if !enabled || server.is_empty() {
-        return None;
-    }
-    let mut snap = OsProxySnapshot {
-        no_proxy: bypass,
-        ..OsProxySnapshot::default()
+    use std::ptr;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
     };
-    if server.contains('=') {
-        for item in server.split(';') {
-            if let Some((k, v)) = item.split_once('=') {
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "https" => snap.https = parse_proxy_endpoint(v),
-                    "http" => snap.http = parse_proxy_endpoint(v),
-                    "socks" | "socks5" => {
-                        let raw = if v.contains("://") {
-                            v.to_owned()
-                        } else {
-                            format!("socks5://{v}")
-                        };
-                        snap.socks = parse_proxy_endpoint(&raw);
-                    }
-                    _ => {}
+
+    const INTERNET_SETTINGS_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    struct OwnedRegKey(HKEY);
+    impl Drop for OwnedRegKey {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned registry key opened via `RegOpenKeyExW`.
+                unsafe {
+                    RegCloseKey(self.0);
                 }
             }
         }
-    } else if let Some(ep) = parse_proxy_endpoint(&server) {
-        snap.https = Some(ep.clone());
-        snap.http = Some(ep);
     }
-    Some(snap)
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
+        let name_w = to_wide_null(value_name);
+        let mut value_type: u32 = 0;
+        let mut data = [0u8; 4];
+        let mut byte_len: u32 = data.len() as u32;
+        // SAFETY: `name_w` is NUL-terminated UTF-16 and `data` is a 4-byte output buffer.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                data.as_mut_ptr(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || value_type != REG_DWORD || byte_len != 4 {
+            return None;
+        }
+        Some(u32::from_le_bytes(data))
+    }
+
+    fn read_reg_sz(hkey: HKEY, value_name: &str) -> Option<String> {
+        let name_w = to_wide_null(value_name);
+        let mut value_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: First call queries required byte size with a null output buffer.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS
+            || !matches!(value_type, REG_SZ | REG_EXPAND_SZ)
+            || byte_len > 65_536
+        {
+            return None;
+        }
+        if byte_len < 2 {
+            return Some(String::new());
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        // SAFETY: `buf` has exact `byte_len` capacity queried from `RegQueryValueExW`.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                buf.as_mut_ptr(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS
+            || !matches!(value_type, REG_SZ | REG_EXPAND_SZ)
+            || (byte_len as usize) > buf.len()
+        {
+            return None;
+        }
+        let utf16: Vec<u16> = buf[..byte_len as usize]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16(&utf16).ok()
+    }
+
+    let subkey_w = to_wide_null(INTERNET_SETTINGS_SUBKEY);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: Read-only query on `HKCU\...\Internet Settings`.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+    let guard = OwnedRegKey(hkey);
+    let enabled = read_reg_dword(guard.0, "ProxyEnable")?;
+    if enabled == 0 {
+        return None;
+    }
+    let server = read_reg_sz(guard.0, "ProxyServer")?;
+    let bypass = read_reg_sz(guard.0, "ProxyOverride").unwrap_or_default();
+    parse_wininet_proxy_settings(enabled, &server, &bypass)
 }
 
 #[cfg(target_os = "linux")]

@@ -19,143 +19,12 @@ l10n! {
         import_file_btn => ("导入备份文件", "Import Backup");
         copy_bundle_btn => ("复制备份 JSON", "Copy Backup JSON");
         import_clipboard_btn => ("从剪贴板还原", "Restore Clipboard");
-    }
-}
-
-pub(in crate::ui) fn confirm_restore_warning(loc: UiLocale, selection: BackupSelection) -> String {
-    let names = [
-        (selection.settings, settings_label(loc)),
-        (selection.keymap, keymap_label(loc)),
-        (selection.presets, presets_label(loc)),
-        (selection.bookmarks, bookmarks_label(loc)),
-    ]
-    .into_iter()
-    .filter_map(|(active, name)| active.then_some(name))
-    .collect::<Vec<_>>()
-    .join(loc.pick("、", ", "));
-    match loc {
-        UiLocale::ZhHans => format!("再次点击将用备份中包含的项目覆盖当前的{names}。"),
-        UiLocale::En => format!("Click again to overwrite {names} where present in the backup."),
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
         import_dialog_prompt => ("选择 Iris 配置备份文件 (.json)", "Select Iris Config Backup (.json)");
         exported_file_toast => ("已导出配置备份文件", "Configuration backup exported");
         read_backup_file_failed => ("读取备份文件失败", "Failed to read backup file");
         write_backup_file_failed => ("保存备份文件失败", "Failed to save backup file");
         open_save_dialog_failed => ("无法打开保存文件对话框", "Could not open save file dialog");
         open_import_dialog_failed => ("无法打开选择文件对话框", "Could not open file picker");
-    }
-}
-
-pub(in crate::ui) fn restored_summary_toast(loc: UiLocale, summary: &BackupSummary) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if summary.has_settings {
-        parts.push(loc.pick("设置", "settings").to_owned());
-    }
-    if let Some(n) = summary.keymap_override_count {
-        parts.push(match loc {
-            UiLocale::ZhHans => format!("快捷键（{n} 项覆写）"),
-            UiLocale::En => format!("keymap ({n} override(s))"),
-        });
-    }
-    if let Some(n) = summary.preset_count {
-        parts.push(match loc {
-            UiLocale::ZhHans => format!("{n} 个自定义预设"),
-            UiLocale::En => format!("{n} custom preset(s)"),
-        });
-    }
-    if let Some(n) = summary.bookmark_count {
-        parts.push(match loc {
-            UiLocale::ZhHans => format!("{n} 个书签"),
-            UiLocale::En => format!("{n} bookmark(s)"),
-        });
-    }
-    let joined = parts.join(loc.pick("、", ", "));
-    match loc {
-        UiLocale::ZhHans => format!("已还原配置：{joined}"),
-        UiLocale::En => format!("Restored configuration: {joined}"),
-    }
-}
-
-pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> String {
-    match err {
-        BackupError::TooLarge => loc
-            .pick("备份文件超过 2 MiB 上限", "Backup file exceeds 2 MiB limit")
-            .to_owned(),
-        BackupError::InvalidJson => loc
-            .pick(
-                "备份 JSON 格式无效或包含未知/重复字段",
-                "Invalid backup JSON or unknown/duplicate fields",
-            )
-            .to_owned(),
-        BackupError::UnsupportedSchemaVersion(v) => match loc {
-            UiLocale::ZhHans => format!("不支持的备份格式版本（schema_version = {v}）"),
-            UiLocale::En => format!("Unsupported backup schema version (schema_version = {v})"),
-        },
-        BackupError::EmptyBundle => loc
-            .pick(
-                "备份文件中没有可还原的配置项",
-                "Backup contains no restorable sections",
-            )
-            .to_owned(),
-        BackupError::InvalidSettings(_) => loc
-            .pick("备份中的设置内容无效", "Invalid settings section in backup")
-            .to_owned(),
-        BackupError::InvalidKeymap(_) => loc
-            .pick("备份中的快捷键配置无效", "Invalid keymap section in backup")
-            .to_owned(),
-        BackupError::InvalidPresets(_) => loc
-            .pick("备份中的预设无效。取消勾选“自定义预设”可还原其他项目。", "Invalid presets in backup. Uncheck Custom presets to restore the remaining sections.")
-            .to_owned(),
-        BackupError::InvalidBookmarks(_) => loc
-            .pick(
-                "备份中的书签内容无效或包含私密链接",
-                "Invalid bookmarks section or private URI in backup",
-            )
-            .to_owned(),
-        BackupError::WriteBlocked(files) => {
-            let names = files.join(loc.pick("、", ", "));
-            match loc {
-                UiLocale::ZhHans => {
-                    format!(
-                        "操作已中止。{names} 受保护或已更改。请保留原文件，取消勾选对应项目后重试。"
-                    )
-                }
-                UiLocale::En => format!(
-                    "{names} changed or is protected. Keep the original files and try again with those sections unchecked."
-                ),
-            }
-        }
-        BackupError::RollbackIncomplete(files) => {
-            let names = files.join(loc.pick("、", ", "));
-            match loc {
-                UiLocale::ZhHans => {
-                    format!("还原失败，未能恢复 {names} 的原件。当前设置未切换，请先检查磁盘文件。")
-                }
-                UiLocale::En => format!(
-                    "Restore failed. Could not revert {names}. Current settings are unchanged. Check the files on disk."
-                ),
-            }
-        }
-        BackupError::DestinationExists => loc
-            .pick(
-                "同名 JSON 文件已存在。如需替换，请在保存时选中该文件。",
-                "A JSON file with that name already exists. To replace it, select that file in the save dialog.",
-            )
-            .to_owned(),
-        BackupError::Io(_) => loc
-            .pick("备份文件读写失败", "Backup file I/O failed")
-            .to_owned(),
-    }
-}
-
-// ── Portable Mode Config Inheritance (#366) ───────────────────────────────────
-
-l10n! {
-    pub(in crate::ui), {
         portable_import_startup_title => ("发现本机已有 Iris 配置", "Existing Iris Configuration Found");
         portable_import_startup_lead => ("发现本机已有 Iris 配置，是否继承到 portable_data 目录？", "Existing Iris configuration was found on this computer. Import it into portable_data?");
         portable_import_startup_later_hint => ("若选择不继承，之后仍可随时在「设置 → 常规 → 数据与备份」中手动导入。", "If you start fresh now, you can still import later from Settings → General → Data & Backup.");
@@ -171,6 +40,102 @@ l10n! {
         portable_import_source_label => ("来源目录", "Source folder");
         portable_import_items_label => ("将复制以下项目：", "Items to copy:");
         portable_import_none_found_toast => ("本机默认目录中未找到可导入的 Iris 配置", "No eligible Iris configuration found in the default system folder");
+    }
+}
+
+l10n_fmt! {
+    confirm_restore_warning_fmt(names: &str) => (
+        "再次点击将用备份中包含的项目覆盖当前的{names}。",
+        "Click again to overwrite {names} where present in the backup."
+    ),
+    keymap_override_part(n: usize) => ("快捷键（{n} 项覆写）", "keymap ({n} override(s))"),
+    preset_count_part(n: usize) => ("{n} 个自定义预设", "{n} custom preset(s)"),
+    bookmark_count_part(n: usize) => ("{n} 个书签", "{n} bookmark(s)"),
+    restored_summary_fmt(joined: &str) => ("已还原配置：{joined}", "Restored configuration: {joined}"),
+    unsupported_schema_err(v: u32) => (
+        "不支持的备份格式版本（schema_version = {v}）",
+        "Unsupported backup schema version (schema_version = {v})"
+    ),
+    write_blocked_err(names: &str) => (
+        "操作已中止。{names} 受保护或已更改。请保留原文件，取消勾选对应项目后重试。",
+        "{names} changed or is protected. Keep the original files and try again with those sections unchecked."
+    ),
+    rollback_incomplete_err(names: &str) => (
+        "还原失败，未能恢复 {names} 的原件。当前设置未切换，请先检查磁盘文件。",
+        "Restore failed. Could not revert {names}. Current settings are unchanged. Check the files on disk."
+    ),
+    portable_imported_fmt(joined: &str) => ("已继承本机配置：{joined}", "Imported configuration: {joined}"),
+    portable_imported_skipped_fmt(joined: &str, skipped: usize) => (
+        "已继承本机配置：{joined}（已跳过 {skipped} 个符号链接）",
+        "Imported configuration: {joined} (skipped {skipped} symlink(s))"
+    ),
+    portable_write_blocked_err(names: &str) => (
+        "便携目录中的 {names} 处于只读保护状态，已中止导入以保护磁盘原件",
+        "Import aborted: {names} in portable_data is write-protected to preserve disk files"
+    ),
+    portable_unsafe_entry_err(file: &str) => (
+        "便携目录中的 {file} 不是常规文件（可能为目录或符号链接），已拒绝覆写",
+        "Refused to overwrite non-regular entry {file} in portable_data"
+    ),
+    portable_unreadable_err(file: &str) => (
+        "无法安全读取源目录中的 {file}，已中止导入（未改动任何文件）",
+        "Could not safely read source {file}; import aborted with no files written"
+    ),
+    portable_invalid_source_err(file: &str) => (
+        "源目录中的 {file} 内容无效或已损坏，已中止导入（未改动任何文件）",
+        "Source {file} is invalid or corrupted; import aborted with no files written"
+    ),
+    portable_rollback_err(names: &str) => (
+        "导入失败且未能完全回滚 {names}，请检查 portable_data 中的磁盘文件",
+        "Import failed and could not revert {names}; check files in portable_data"
+    ),
+}
+
+pub(in crate::ui) fn confirm_restore_warning(loc: UiLocale, selection: BackupSelection) -> String {
+    let names = [
+        (selection.settings, settings_label(loc)),
+        (selection.keymap, keymap_label(loc)),
+        (selection.presets, presets_label(loc)),
+        (selection.bookmarks, bookmarks_label(loc)),
+    ]
+    .into_iter()
+    .filter_map(|(active, name)| active.then_some(name))
+    .collect::<Vec<_>>()
+    .join(loc.pick("、", ", "));
+    confirm_restore_warning_fmt(loc, &names)
+}
+
+pub(in crate::ui) fn restored_summary_toast(loc: UiLocale, summary: &BackupSummary) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if summary.has_settings {
+        parts.push(loc.pick("设置", "settings").to_owned());
+    }
+    if let Some(n) = summary.keymap_override_count {
+        parts.push(keymap_override_part(loc, n));
+    }
+    if let Some(n) = summary.preset_count {
+        parts.push(preset_count_part(loc, n));
+    }
+    if let Some(n) = summary.bookmark_count {
+        parts.push(bookmark_count_part(loc, n));
+    }
+    restored_summary_fmt(loc, &parts.join(loc.pick("、", ", ")))
+}
+
+pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> String {
+    match err {
+        BackupError::TooLarge => loc.pick("备份文件超过 2 MiB 上限", "Backup file exceeds 2 MiB limit").to_owned(),
+        BackupError::InvalidJson => loc.pick("备份 JSON 格式无效或包含未知/重复字段", "Invalid backup JSON or unknown/duplicate fields").to_owned(),
+        BackupError::UnsupportedSchemaVersion(v) => unsupported_schema_err(loc, *v),
+        BackupError::EmptyBundle => loc.pick("备份文件中没有可还原的配置项", "Backup contains no restorable sections").to_owned(),
+        BackupError::InvalidSettings(_) => loc.pick("备份中的设置内容无效", "Invalid settings section in backup").to_owned(),
+        BackupError::InvalidKeymap(_) => loc.pick("备份中的快捷键配置无效", "Invalid keymap section in backup").to_owned(),
+        BackupError::InvalidPresets(_) => loc.pick("备份中的预设无效。取消勾选“自定义预设”可还原其他项目。", "Invalid presets in backup. Uncheck Custom presets to restore the remaining sections.").to_owned(),
+        BackupError::InvalidBookmarks(_) => loc.pick("备份中的书签内容无效或包含私密链接", "Invalid bookmarks section or private URI in backup").to_owned(),
+        BackupError::WriteBlocked(files) => write_blocked_err(loc, &files.join(loc.pick("、", ", "))),
+        BackupError::RollbackIncomplete(files) => rollback_incomplete_err(loc, &files.join(loc.pick("、", ", "))),
+        BackupError::DestinationExists => loc.pick("同名 JSON 文件已存在。如需替换，请在保存时选中该文件。", "A JSON file with that name already exists. To replace it, select that file in the save dialog.").to_owned(),
+        BackupError::Io(_) => loc.pick("备份文件读写失败", "Backup file I/O failed").to_owned(),
     }
 }
 
@@ -225,20 +190,9 @@ pub(in crate::ui) fn portable_import_success_toast(
 ) -> String {
     let joined = portable_profile_file_summary(loc, &report.copied_files);
     if report.skipped_symlinks.is_empty() {
-        match loc {
-            UiLocale::ZhHans => format!("已继承本机配置：{joined}"),
-            UiLocale::En => format!("Imported configuration: {joined}"),
-        }
+        portable_imported_fmt(loc, &joined)
     } else {
-        let skipped = report.skipped_symlinks.len();
-        match loc {
-            UiLocale::ZhHans => {
-                format!("已继承本机配置：{joined}（已跳过 {skipped} 个符号链接）")
-            }
-            UiLocale::En => {
-                format!("Imported configuration: {joined} (skipped {skipped} symlink(s))")
-            }
-        }
+        portable_imported_skipped_fmt(loc, &joined, report.skipped_symlinks.len())
     }
 }
 
@@ -247,96 +201,17 @@ pub(in crate::ui) fn portable_import_error_message(
     err: &PortableImportError,
 ) -> String {
     match err {
-        PortableImportError::NotPortableMode => loc
-            .pick("当前未处于便携模式", "Iris is not running in portable mode")
-            .to_owned(),
-        PortableImportError::SameDirectory => loc
-            .pick(
-                "来源目录与便携目录相同，无法导入",
-                "Source and portable directories are identical",
-            )
-            .to_owned(),
-        PortableImportError::UnsafeDirectory(_) => loc
-            .pick(
-                "配置目录路径无效或为符号链接，已拒绝导入",
-                "Refused import: configuration directory is invalid or a symlink/reparse point",
-            )
-            .to_owned(),
-        PortableImportError::SourceNotFound | PortableImportError::NothingToImport => loc
-            .pick(
-                "本机默认目录中未找到可导入的常规配置文件",
-                "No eligible regular configuration files were found in the default folder",
-            )
-            .to_owned(),
-        PortableImportError::ConfirmationChanged(_) => loc
-            .pick(
-                "导入文件或覆盖范围已变化。请核对更新后的列表，再确认导入。",
-                "The files to import or overwrite have changed. Review the updated list and confirm again.",
-            )
-            .to_owned(),
-        PortableImportError::PendingProfileRestore(_) => loc
-            .pick(
-                "检测到未完成的配置恢复记录，已中止导入以保护原文件",
-                "Import blocked: an incomplete profile restore record is present",
-            )
-            .to_owned(),
-        PortableImportError::TargetWriteBlocked(files) => {
-            let names = files.join(loc.pick("、", ", "));
-            match loc {
-                UiLocale::ZhHans => {
-                    format!("便携目录中的 {names} 处于只读保护状态，已中止导入以保护磁盘原件")
-                }
-                UiLocale::En => {
-                    format!(
-                        "Import aborted: {names} in portable_data is write-protected to preserve disk files"
-                    )
-                }
-            }
-        }
-        PortableImportError::UnsafeTargetEntry(file) => match loc {
-            UiLocale::ZhHans => {
-                format!("便携目录中的 {file} 不是常规文件（可能为目录或符号链接），已拒绝覆写")
-            }
-            UiLocale::En => {
-                format!("Refused to overwrite non-regular entry {file} in portable_data")
-            }
-        },
-        PortableImportError::UnreadableSource { file, .. } => match loc {
-            UiLocale::ZhHans => {
-                format!("无法安全读取源目录中的 {file}，已中止导入（未改动任何文件）")
-            }
-            UiLocale::En => {
-                format!("Could not safely read source {file}; import aborted with no files written")
-            }
-        },
-        PortableImportError::InvalidSourceFile { file, .. } => match loc {
-            UiLocale::ZhHans => {
-                format!("源目录中的 {file} 内容无效或已损坏，已中止导入（未改动任何文件）")
-            }
-            UiLocale::En => {
-                format!(
-                    "Source {file} is invalid or corrupted; import aborted with no files written"
-                )
-            }
-        },
-        PortableImportError::RollbackIncomplete(files) => {
-            let names = files.join(loc.pick("、", ", "));
-            match loc {
-                UiLocale::ZhHans => {
-                    format!("导入失败且未能完全回滚 {names}，请检查 portable_data 中的磁盘文件")
-                }
-                UiLocale::En => {
-                    format!(
-                        "Import failed and could not revert {names}; check files in portable_data"
-                    )
-                }
-            }
-        }
-        PortableImportError::Io(_) => loc
-            .pick(
-                "复制配置文件时发生读写错误，请检查目录权限后重试",
-                "File I/O error while copying configuration; check folder permissions and retry",
-            )
-            .to_owned(),
+        PortableImportError::NotPortableMode => loc.pick("当前未处于便携模式", "Iris is not running in portable mode").to_owned(),
+        PortableImportError::SameDirectory => loc.pick("来源目录与便携目录相同，无法导入", "Source and portable directories are identical").to_owned(),
+        PortableImportError::UnsafeDirectory(_) => loc.pick("配置目录路径无效或为符号链接，已拒绝导入", "Refused import: configuration directory is invalid or a symlink/reparse point").to_owned(),
+        PortableImportError::SourceNotFound | PortableImportError::NothingToImport => loc.pick("本机默认目录中未找到可导入的常规配置文件", "No eligible regular configuration files were found in the default folder").to_owned(),
+        PortableImportError::ConfirmationChanged(_) => loc.pick("导入文件或覆盖范围已变化。请核对更新后的列表，再确认导入。", "The files to import or overwrite have changed. Review the updated list and confirm again.").to_owned(),
+        PortableImportError::PendingProfileRestore(_) => loc.pick("检测到未完成的配置恢复记录，已中止导入以保护原文件", "Import blocked: an incomplete profile restore record is present").to_owned(),
+        PortableImportError::TargetWriteBlocked(files) => portable_write_blocked_err(loc, &files.join(loc.pick("、", ", "))),
+        PortableImportError::UnsafeTargetEntry(file) => portable_unsafe_entry_err(loc, file),
+        PortableImportError::UnreadableSource { file, .. } => portable_unreadable_err(loc, file),
+        PortableImportError::InvalidSourceFile { file, .. } => portable_invalid_source_err(loc, file),
+        PortableImportError::RollbackIncomplete(files) => portable_rollback_err(loc, &files.join(loc.pick("、", ", "))),
+        PortableImportError::Io(_) => loc.pick("复制配置文件时发生读写错误，请检查目录权限后重试", "File I/O error while copying configuration; check folder permissions and retry").to_owned(),
     }
 }

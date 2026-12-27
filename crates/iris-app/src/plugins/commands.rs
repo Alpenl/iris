@@ -553,7 +553,7 @@ impl PluginController {
         mut intent: ResolveIntent,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.cancel_playback_group();
+        let _ = self.cancel_playback_group_with_player(ctx.player);
         let ResolveEntryParams {
             plugin_id,
             source_id,
@@ -805,7 +805,7 @@ impl PluginController {
         {
             return false;
         }
-        let sources = self.media_sources();
+        let sources = self.window.media_sources();
         owns_media_source(&sources, plugin_id, source_id)
             && actual.is_none_or(|(source, _)| {
                 source == source_id || owns_media_source(&sources, plugin_id, source)
@@ -1309,7 +1309,7 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        self.cancel_playback_group();
+        let _ = self.cancel_playback_group_with_player(ctx.player);
         self.stream.clear_playlist();
         if self.cancel_resolve_load() {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
@@ -1333,20 +1333,11 @@ impl PluginController {
             .broadcast(&iris_api::v2::HostEvent::MediaClosed {
                 generation: self.window.generation(),
             });
-        out.merge(self.apply_poll_report_ref(ctx, closed, now));
+        out.merge(self.apply_poll_report(ctx, closed, now));
         out
     }
 
     pub fn cleanup_playback<P: SessionPort>(
-        &mut self,
-        mut ctx: PluginContext<'_, P>,
-        pid: Option<&str>,
-        sid: Option<&str>,
-    ) -> PluginBatchOutcome {
-        self.cleanup_playback_ref(&mut ctx, pid, sid, Instant::now())
-    }
-
-    pub(super) fn cleanup_playback_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         pid: Option<&str>,

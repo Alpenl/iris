@@ -1,5 +1,9 @@
 use super::{Build, hls_parse, stable_id};
-use crate::stream::{manifest::INPUT_LIMIT, range::decimal, remote::Fetched};
+use crate::stream::{
+    manifest::{INPUT_LIMIT, InitKeyMap},
+    range::decimal,
+    remote::Fetched,
+};
 use hls_parse::map_hls_error;
 use iris_api::v2::{
     ErrorCode, WireU64,
@@ -10,20 +14,27 @@ use std::collections::BTreeMap;
 use url::Url;
 type Attrs = BTreeMap<String, (String, bool)>;
 
-pub(super) fn parse(fetched: &Fetched, build: &mut Build<'_>) -> Result<VirtualHls, ErrorCode> {
+pub(super) fn parse(
+    fetched: &Fetched,
+    build: &mut Build<'_>,
+) -> Result<(VirtualHls, InitKeyMap), ErrorCode> {
     let text = std::str::from_utf8(&fetched.bytes)
         .map_err(|_| ErrorCode::InvalidArgument)?
         .trim_start_matches('\u{feff}');
     let lines =
         parse_lines(text, HlsLineOptions::strict_remote(INPUT_LIMIT)).map_err(map_hls_error)?;
+    let mut init_keys = InitKeyMap::new();
     if !lines.any_line_starts_with("#EXT-X-STREAM-INF:") {
-        let (track, live) = media(fetched, TrackKind::Video, "root", build)?;
-        return Ok(VirtualHls {
-            resources: std::mem::take(&mut build.resources).into_values().collect(),
-            tracks: vec![track],
-            variants: Vec::new(),
-            live,
-        });
+        let (track, live) = media(fetched, TrackKind::Video, "root", build, &mut init_keys)?;
+        return Ok((
+            VirtualHls {
+                resources: std::mem::take(&mut build.resources).into_values().collect(),
+                tracks: vec![track],
+                variants: Vec::new(),
+                live,
+            },
+            init_keys,
+        ));
     }
     let mut tracks: Vec<HlsTrack> = Vec::new();
     let mut variants = Vec::new();
@@ -82,7 +93,7 @@ pub(super) fn parse(fetched: &Fetched, build: &mut Build<'_>) -> Result<VirtualH
                     "media:{}:{group}:{label}",
                     if kind == TrackKind::Audio { "a" } else { "s" }
                 );
-                let (mut track, is_live) = media(&child, kind, &track_key, build)?;
+                let (mut track, is_live) = media(&child, kind, &track_key, build, &mut init_keys)?;
                 if tracks.iter().any(|t| t.id == track.id) {
                     return Err(ErrorCode::InvalidArgument);
                 }
@@ -177,7 +188,8 @@ pub(super) fn parse(fetched: &Fetched, build: &mut Build<'_>) -> Result<VirtualH
         }
         let child = build.child(&fetched.resource, &uri)?;
         let track_key = format!("variant:{index}:{}", bandwidth.0);
-        let (mut track, is_live) = media(&child, TrackKind::Video, &track_key, build)?;
+        let (mut track, is_live) =
+            media(&child, TrackKind::Video, &track_key, build, &mut init_keys)?;
         match live {
             Some(previous) if previous != is_live => return Err(ErrorCode::Unsupported),
             _ => live = Some(is_live),
@@ -194,27 +206,37 @@ pub(super) fn parse(fetched: &Fetched, build: &mut Build<'_>) -> Result<VirtualH
             tracks.push(track);
         }
     }
-    Ok(VirtualHls {
-        resources: std::mem::take(&mut build.resources).into_values().collect(),
-        tracks,
-        variants,
-        live: live.unwrap_or(false),
-    })
+    Ok((
+        VirtualHls {
+            resources: std::mem::take(&mut build.resources).into_values().collect(),
+            tracks,
+            variants,
+            live: live.unwrap_or(false),
+        },
+        init_keys,
+    ))
 }
 fn media(
     fetched: &Fetched,
     kind: TrackKind,
     id_key: &str,
     build: &mut Build<'_>,
+    init_keys: &mut InitKeyMap,
 ) -> Result<(HlsTrack, bool), ErrorCode> {
     let text = std::str::from_utf8(&fetched.bytes).map_err(|_| ErrorCode::InvalidArgument)?;
     let base = Url::parse(&fetched.resource.url).map_err(|_| ErrorCode::InvalidArgument)?;
-    let (mut track, live) = hls_parse::parse_media(text, kind, |uri, res_kind, ext| {
-        build.bind(&fetched.resource, &base, uri, res_kind, ext)
-    })?;
+    let (mut track, seg_init_keys, live) =
+        hls_parse::parse_media_detailed(text, kind, |uri, res_kind, ext| {
+            build.bind(&fetched.resource, &base, uri, res_kind, ext)
+        })?;
     track.id = stable_id("track", id_key);
     track.kind = kind;
     track.default = false;
+    for (idx, key_opt) in seg_init_keys.into_iter().enumerate() {
+        if let Some(k) = key_opt {
+            init_keys.insert((track.id.clone(), idx), k);
+        }
+    }
     Ok((track, live))
 }
 fn take(attrs: &mut Attrs, name: &str, quote: bool) -> Result<String, ErrorCode> {

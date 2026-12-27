@@ -1,7 +1,7 @@
 //! Unified URI-keyed personal records and recent media list (`records.tsv`, `recent.tsv`).
 //! Stored in the application data directory, never beside media files.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -126,17 +126,16 @@ fn parse_record_line(
     if uri.has_forbidden_non_local_char() {
         return RowStatus::Corrupt;
     }
+    if tail.is_some_and(|extra| !valid_extra_tail(extra)) {
+        return RowStatus::Corrupt;
+    }
     if !uri.may_share_identity() {
         return RowStatus::NeedsRewrite;
     }
     let mut needs_rewrite = !canonical_hex_matches(raw, &key);
     if let Some(extra) = tail {
-        if valid_extra_tail(extra) {
-            extras.insert(key.clone(), extra.to_owned());
-        } else {
-            return RowStatus::Corrupt;
-        }
-    } else {
+        extras.insert(key.clone(), extra.to_owned());
+    } else if !extras.is_empty() {
         extras.remove(&key);
     }
     let cost = key.len() * 2 + MAX_RECORD_FIELDS;
@@ -370,8 +369,6 @@ enum SampleState {
 struct RecordsStore {
     playback: Option<PlaybackRecord>,
     records: Records,
-    /// O(1) lookup mirror of `records` for zero-alloc `is_favorite` / `progress_ratio` / `resume`.
-    fast: HashMap<String, Record>,
     edits: BTreeMap<String, RecordEdit>,
     active_flush: Option<ActiveProgressFlush>,
     next_flush_id: CheckedIdCounter,
@@ -384,7 +381,6 @@ impl Default for RecordsStore {
         Self {
             playback: None,
             records: Records::new(),
-            fast: HashMap::new(),
             edits: BTreeMap::new(),
             active_flush: None,
             next_flush_id: CheckedIdCounter::new(1),
@@ -409,7 +405,7 @@ impl RecordsStore {
             return;
         }
         if self
-            .fast
+            .records
             .get(&sample.key)
             .is_some_and(|r| r.position > 0. || r.duration > 0.)
         {
@@ -419,25 +415,15 @@ impl RecordsStore {
         }
     }
 
-    fn rebuild_fast(&mut self) {
-        self.fast.clear();
-        self.fast.reserve(self.records.len());
-        for (k, &v) in &self.records {
-            self.fast.insert(k.clone(), v);
-        }
-        self.observe_playback();
-    }
-
     fn set(&mut self, key: String, record: Record) {
-        self.fast.insert(key.clone(), record);
         self.records.insert(key, record);
         self.observe_playback();
     }
 
     fn remove(&mut self, key: &str) -> Option<Record> {
-        self.fast.remove(key);
+        let removed = self.records.remove(key);
         self.observe_playback();
-        self.records.remove(key)
+        removed
     }
 
     fn abort_active_flush(&mut self) {
@@ -558,7 +544,7 @@ impl Store {
                         log::error!("reading records without the store lock: {e}");
                     }
                 }
-                store.records.rebuild_fast();
+                store.records.observe_playback();
                 let mut ignored_recent_extras = ExtraColumns::new();
                 match read_recent(
                     &dir.join("recent.tsv"),
@@ -912,7 +898,7 @@ impl Store {
                 // sample look like a first play and undo a reset after repair.
                 if self.records.records.is_empty() {
                     self.records.records = records;
-                    self.records.rebuild_fast();
+                    self.records.observe_playback();
                 }
                 self.records.refresh = false;
             }
@@ -973,7 +959,7 @@ impl Store {
         if write.is_ok() || (self.records.refresh && matches!(op, RecordSync::Save)) {
             self.records.write_guard.clear();
             self.records.records = records;
-            self.records.rebuild_fast();
+            self.records.observe_playback();
         }
         write?;
         self.records.clear_in_flight();
@@ -1005,7 +991,7 @@ impl Store {
 
     #[inline]
     fn record_for(&self, uri: &MediaUri) -> Option<Record> {
-        uri.with_uri_str(|key| self.records.fast.get(key).copied())
+        uri.with_uri_str(|key| self.records.records.get(key).copied())
     }
 
     pub fn is_favorite(&self, uri: &MediaUri) -> bool {
@@ -1020,7 +1006,7 @@ impl Store {
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
             return false;
         }
-        let mut r = self.records.fast.get(&key).copied().unwrap_or_default();
+        let mut r = self.records.records.get(&key).copied().unwrap_or_default();
         r.favorite = !r.favorite;
         let fav = r.favorite;
         if !fav && r.position <= 0. && r.duration <= 0. {
@@ -1038,7 +1024,7 @@ impl Store {
             return false;
         }
         let key = uri.to_uri_string();
-        if let Some(mut r) = self.records.fast.get(&key).copied()
+        if let Some(mut r) = self.records.records.get(&key).copied()
             && r.favorite
         {
             r.favorite = false;
@@ -1087,22 +1073,13 @@ impl Store {
     }
 
     pub fn resume_path(&self, path: &Path) -> f64 {
-        #[cfg(unix)]
-        if let Some(raw) = crate::media_uri::clean_unix_file_uri_path(path)
-            && 7 + raw.len() <= 512
-        {
-            let mut buf = [0u8; 512];
-            buf[..7].copy_from_slice(b"file://");
-            buf[7..7 + raw.len()].copy_from_slice(raw.as_bytes());
-            let key = std::str::from_utf8(&buf[..7 + raw.len()]).expect("ASCII file URI");
-            return self
+        MediaUri::with_local_path_uri_str(path, |key| {
+            self.records
                 .records
-                .fast
                 .get(key)
                 .filter(|r| r.position >= 5. && r.position < r.duration - 5.)
-                .map_or(0., |r| r.position);
-        }
-        self.resume(&MediaUri::from(path))
+                .map_or(0., |r| r.position)
+        })
     }
 
     /// Bind the resolved playable identity once per newly opened item.
@@ -1157,7 +1134,7 @@ impl Store {
         {
             return false;
         }
-        let previous = self.records.fast.get(&key).copied();
+        let previous = self.records.records.get(&key).copied();
         let before = previous.map_or((0., 0.), |r| (r.position, r.duration));
         if eof {
             if let Some(r) = previous
@@ -1229,7 +1206,7 @@ impl Store {
 
     fn clear_progress_in_memory(&mut self, op: RecordSync<'_>) -> usize {
         let cleared = clear_record_progress(&mut self.records.records, op);
-        self.records.rebuild_fast();
+        self.records.observe_playback();
         self.records.edits.retain(|key, edit| {
             if !op.clears(key) {
                 return true;

@@ -123,7 +123,7 @@ impl WindowShell {
 
     pub(super) fn reset_item_progress(&mut self, uri: &MediaUri, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
-        match self.app.reset_progress(uri) {
+        match self.app.catalog_mut().reset_progress(uri) {
             Ok(true) => {
                 let wid = self.window_id;
                 cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
@@ -160,7 +160,7 @@ impl WindowShell {
     }
 
     pub(super) fn remove_bookmark(&mut self, bookmark: &PinnedBookmark, cx: &mut Context<Self>) {
-        match self.app.remove_bookmark(bookmark) {
+        match self.app.catalog_mut().remove_bookmark(bookmark) {
             Ok(()) => {
                 let wid = self.window_id;
                 cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
@@ -172,7 +172,7 @@ impl WindowShell {
     }
 
     pub(super) fn pin_current_location(&mut self, cx: &mut Context<Self>) {
-        let result = self.app.pin_current_location();
+        let result = self.app.catalog_mut().pin_current_location();
         self.finish_pin_bookmark(result, cx);
     }
 
@@ -200,7 +200,7 @@ impl WindowShell {
         folder_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let result = self.app.pin_bookmark(name, uri, folder_id);
+        let result = self.app.catalog_mut().pin_bookmark(name, uri, folder_id);
         self.finish_pin_bookmark(result, cx);
     }
 
@@ -263,7 +263,9 @@ impl WindowShell {
 
     pub(super) fn open_catalog_item(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
         if !item.is_folder() && !matches!(item.uri, MediaUri::Plugin { .. }) {
-            self.app.select_playlist_source(item.uri.clone());
+            self.app
+                .catalog_mut()
+                .select_playlist_source(item.uri.clone());
         }
         let variant = item.variants.first().map(|v| v.id.clone());
         match (item.kind, item.uri) {

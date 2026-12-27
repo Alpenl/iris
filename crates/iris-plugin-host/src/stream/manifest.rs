@@ -8,6 +8,9 @@ pub(crate) const RESOURCE_LIMIT: usize = 10_000;
 pub(crate) const INPUT_LIMIT: usize = 4 << 20;
 pub(crate) const OUTPUT_LIMIT: usize = 16 << 20;
 pub(crate) const ROOT: &str = "__iris_root";
+/// Per-segment `#EXT-X-MAP` encryption keys captured during remote HLS parsing,
+/// keyed by `(track_id, segment_index)`. Absent entries denote cleartext init segments.
+pub(crate) type InitKeyMap = BTreeMap<(String, usize), HlsKey>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
     Hls,
@@ -25,9 +28,19 @@ pub(crate) struct Manifest {
 
 /// `local` receives only validated logical identifiers, including host-generated
 /// document IDs. It must return an absolute loopback URL in this session.
+#[cfg(test)]
 pub(crate) fn compile(
     format: ManifestFormat,
     bytes: &[u8],
+    local: &dyn Fn(&str, ResourceExtension) -> Result<String, ErrorCode>,
+) -> Result<Manifest, ErrorCode> {
+    compile_with_init_keys(format, bytes, None, local)
+}
+
+pub(crate) fn compile_with_init_keys(
+    format: ManifestFormat,
+    bytes: &[u8],
+    init_keys: Option<&InitKeyMap>,
     local: &dyn Fn(&str, ResourceExtension) -> Result<String, ErrorCode>,
 ) -> Result<Manifest, ErrorCode> {
     if bytes.len() > INPUT_LIMIT {
@@ -38,7 +51,7 @@ pub(crate) fn compile(
             let input: VirtualHls = iris_core::bounded_json::decode_exact(bytes, INPUT_LIMIT)
                 .map_err(crate::json_error)?;
             let mut build = Build::new(input.resources.clone(), Profile::Hls, local)?;
-            hls::render(input, &mut build)?;
+            hls::render(input, init_keys, &mut build)?;
             build
         }
     };

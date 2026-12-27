@@ -10,8 +10,7 @@ use crate::{
     diagnostics::DiagnosticSource,
     installation::{
         GithubUpgradeDecision, InitFailureCause, Installed, Installer,
-        NORMAL_INIT_FAILURE_THRESHOLD, PackageMetadata, Review, SourceSummaryStore,
-        UpdateCommitState,
+        NORMAL_INIT_FAILURE_THRESHOLD, PackageMetadata, Review, UpdateCommitState,
     },
     instance::{Blob, next_id},
     ledger::{Reservation, Resource},
@@ -352,11 +351,7 @@ impl Worker {
                         }
                         self.apply_installed_record(&record, meta, true);
                         self.publish();
-                        if let Some(window) = self.active_window(window)
-                            && let Err(err) = window.inbox.push(Notice::Installed(record))
-                        {
-                            log::warn!("failed to deliver Installed notice: {err:?}");
-                        }
+                        self.push_window_notice(window, Notice::Installed(record));
                     }
                     Err(error) => self.error(window, None, Some(id), error, None),
                 }
@@ -374,12 +369,7 @@ impl Worker {
                         if let Some(removed) = self.plugins.remove(&plugin)
                             && let Ok(rec) = removed.record
                         {
-                            self.shared
-                                .assets
-                                .invalidate_installation(&rec.installation_id);
-                            self.shared
-                                .subtitle_transfers
-                                .revoke_installation(&rec.installation_id);
+                            self.revoke_installation_resources(&plugin, &rec.installation_id, true);
                         }
                         self.config.disabled.remove(&plugin);
                         self.config.runtime.resources.diagnostics.remove(&plugin);
@@ -422,6 +412,8 @@ impl Worker {
                 let Some(control) = self.plugins.get(&plugin).and_then(Plugin::control) else {
                     return;
                 };
+                let mut outcome = outcome;
+                drop(outcome._memory.take());
                 let (response_blob, attachment, error_code, error_message) = match outcome
                     .response_body
                 {
@@ -532,13 +524,7 @@ impl Worker {
             if let Some(mut plugin) = self.plugins.remove(&id) {
                 plugin.stop_and_retire(&telemetry, &mut self.retiring);
                 if let Ok(rec) = &plugin.record {
-                    self.shared
-                        .assets
-                        .invalidate_installation(&rec.installation_id);
-                    self.shared
-                        .subtitle_transfers
-                        .revoke_installation(&rec.installation_id);
-                    self.fail_plugin_requests(&id, &rec.installation_id, ErrorCode::Cancelled);
+                    self.revoke_installation_resources(&id, &rec.installation_id, true);
                 }
             }
         }
@@ -620,14 +606,12 @@ impl Worker {
                 // Pure declarative packages apply immediately with 0 Wasm.
                 plugin.restart = enabled && is_declarative && !plugin.fault.blocks_auto_start();
                 if let Some(old_inst) = stopped_inst {
-                    let plugin_id = entry.plugin_id.clone();
-                    if plugin.manifest.is_none() || !enabled {
-                        self.shared.assets.invalidate_installation(&old_inst);
-                    }
-                    self.shared
-                        .subtitle_transfers
-                        .revoke_installation(&old_inst);
-                    self.fail_plugin_requests(&plugin_id, &old_inst, ErrorCode::Cancelled);
+                    let invalidate_assets = plugin.manifest.is_none() || !enabled;
+                    self.revoke_installation_resources(
+                        &entry.plugin_id,
+                        &old_inst,
+                        invalidate_assets,
+                    );
                 }
             } else {
                 self.plugins.insert(
@@ -918,20 +902,7 @@ impl Worker {
         }
         let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
         let enabled = !self.config.disabled.contains(&installed.plugin_id);
-        let summaries = if !installed.grants.contains(&Capability::MediaSource) {
-            let _ = SourceSummaryStore::invalidate(
-                &self.config.runtime.state_directory,
-                &installed.installation_id,
-            );
-            BTreeMap::new()
-        } else if installed.commit_state != UpdateCommitState::Confirmed {
-            // Keep `previous_good`'s digest-pinned summary file intact on disk
-            // until the update is confirmed or rolled back.
-            BTreeMap::new()
-        } else {
-            self.summary_store
-                .load_for_version(&installed.installation_id, installed.digest)
-        };
+        let summaries = self.load_or_invalidate_summaries(installed);
         let fault = self.installation_fault(installed);
         let can_start = enabled && !fault.blocks_auto_start();
         let mut old_identity = None;
@@ -968,13 +939,11 @@ impl Worker {
             );
         }
         if let Some((old_id, old_digest)) = old_identity {
-            if old_id != installed.installation_id {
-                self.shared.assets.invalidate_installation(&old_id);
-            } else if old_digest != installed.digest {
+            let same_id = old_id == installed.installation_id;
+            if same_id && old_digest != installed.digest {
                 self.shared.assets.invalidate_version(&old_id, old_digest);
             }
-            self.shared.subtitle_transfers.revoke_installation(&old_id);
-            self.fail_plugin_requests(&installed.plugin_id, &old_id, ErrorCode::Cancelled);
+            self.revoke_installation_resources(&installed.plugin_id, &old_id, !same_id);
         }
         self.dirty = true;
         true

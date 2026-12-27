@@ -66,7 +66,7 @@ pub(in crate::ui) fn render_plugin_overlay(
     cx: &App,
 ) -> Option<impl IntoElement> {
     let m = model.read(cx);
-    render_overlay_nodes(model, m.plugins().overlay_nodes(), cx)
+    render_overlay_nodes(model, m.plugins().window().overlay_nodes(), cx)
 }
 
 pub(in crate::ui) fn render_overlay_nodes<'a>(

@@ -670,22 +670,11 @@ macro_rules! field {
             save: |s| Some(s.$name.clamp($min, $max).to_string()),
         }
     };
-    ($name:ident: clamped_float $ty:ty, $min:expr, $max:expr, fmt = $fmt:literal) => {
+    ($name:ident: clamped_float $ty:ty, $min:expr, $max:expr, default = $default:expr, fmt = $fmt:literal) => {
         Field {
             key: stringify!($name),
             load: |s, v| {
                 if let Some(val) = parse_finite::<$ty>(v) {
-                    s.$name = val.clamp($min, $max);
-                }
-            },
-            save: |s| Some(format!($fmt, s.$name.clamp($min, $max))),
-        }
-    };
-    ($name:ident: clamped_f64 $min:expr, $max:expr, default = $default:expr, fmt = $fmt:literal) => {
-        Field {
-            key: stringify!($name),
-            load: |s, v| {
-                if let Some(val) = parse_finite::<f64>(v) {
                     s.$name = val.clamp($min, $max);
                 }
             },
@@ -698,6 +687,9 @@ macro_rules! field {
                 Some(format!($fmt, val))
             },
         }
+    };
+    ($name:ident: clamped_f64 $min:expr, $max:expr, default = $default:expr, fmt = $fmt:literal) => {
+        field!($name: clamped_float f64, $min, $max, default = $default, fmt = $fmt)
     };
     ($name:ident: load = $load:expr, save = $save:expr) => {
         Field {
@@ -712,7 +704,7 @@ macro_rules! field {
 /// `field_table_covers_every_settings_field`.
 const FIELDS: &[Field] = &[
     field!(directory_side: enum),
-    field!(directory_width: clamped_float f32, MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH, fmt = "{:.0}"),
+    field!(directory_width: clamped_float f32, MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH, default = DEFAULT_DIRECTORY_WIDTH, fmt = "{:.0}"),
     field!(directory_width_auto: bool),
     field!(directory_open: bool),
     field!(sidebar_row_density: enum),
@@ -761,7 +753,7 @@ const FIELDS: &[Field] = &[
     field!(simultaneous_playback: bool),
     field!(sub_visible: bool),
     field!(sub_lang: enum),
-    field!(sub_scale: clamped_float f64, MIN_SUB_SCALE, MAX_SUB_SCALE, fmt = "{:.2}"),
+    field!(sub_scale: clamped_f64 MIN_SUB_SCALE, MAX_SUB_SCALE, default = DEFAULT_SUB_SCALE, fmt = "{:.2}"),
     field!(sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
     field!(secondary_sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
     field!(secondary_sub_follow_primary: bool),
@@ -2117,5 +2109,27 @@ mod tests {
         let saved = std::fs::read_to_string(&file).unwrap();
         assert!(saved.contains("open_window_size = default\n"));
         assert!(saved.contains("future_window_flag = still_here\n"));
+    }
+
+    #[test]
+    fn non_finite_clamped_floats_fall_back_to_defaults_without_writing_nan_or_inf() {
+        for (sub_scale, directory_width) in [
+            (f64::NAN, f32::NAN),
+            (f64::INFINITY, f32::INFINITY),
+            (f64::NEG_INFINITY, f32::NEG_INFINITY),
+        ] {
+            let s = Settings {
+                sub_scale,
+                directory_width,
+                ..Settings::default()
+            };
+            let conf = s.to_conf_text();
+            assert!(!conf.contains("NaN") && !conf.contains("inf"), "{conf}");
+            assert!(conf.contains("sub_scale = 1.00\n"), "{conf}");
+            assert!(conf.contains("directory_width = 288\n"), "{conf}");
+            let parsed = Settings::parse_conf_text(&conf).unwrap();
+            assert_eq!(parsed.sub_scale, super::DEFAULT_SUB_SCALE);
+            assert_eq!(parsed.directory_width, super::DEFAULT_DIRECTORY_WIDTH);
+        }
     }
 }

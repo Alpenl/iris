@@ -162,7 +162,7 @@ impl Mailbox {
         )?;
         let memory = self.ledger.reserve(
             &self.owner,
-            &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
+            &[(Resource::HostBytes, (bytes.len() + 1024) as u64)],
         )?;
         {
             let mut state = self.lock();
@@ -417,7 +417,7 @@ impl Mailbox {
         }
         let memory = self.ledger.reserve(
             &self.owner,
-            &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
+            &[(Resource::HostBytes, (bytes.len() + 1024) as u64)],
         )?;
         let mut state = self.lock();
         if self.cancel.is_cancelled() {
@@ -470,36 +470,19 @@ fn is_media_deliverable_command(command: &HostCommand) -> bool {
 }
 
 fn is_context_deliverable_command(command: &HostCommand) -> bool {
-    matches!(
-        command,
-        HostCommand::RequestOrigin { .. }
-            | HostCommand::ResolveDelivery { .. }
-            | HostCommand::ProvideSourcePage { .. }
-            | HostCommand::SourceError { .. }
-            | HostCommand::SetDockPanel { .. }
-            | HostCommand::OpenDockPanel { .. }
-            | HostCommand::CloseDockPanel { .. }
-            | HostCommand::WriteTextArea { .. }
-            | HostCommand::ResolveTextAreaSubmit { .. }
-            | HostCommand::CollectionBatch { .. }
-            | HostCommand::CollectionChanged { .. }
-            | HostCommand::CollectionError { .. }
-            | HostCommand::ContentResult { .. }
-            | HostCommand::SetSidebar { .. }
-            | HostCommand::SetStatuses { .. }
-            | HostCommand::SetToolbar { .. }
-            | HostCommand::SetOverlay { .. }
-            | HostCommand::OpenModal { .. }
-            | HostCommand::CloseModal { .. }
-            | HostCommand::SetTheme { .. }
-            | HostCommand::SetPreset { .. }
-            | HostCommand::SetWorkbenchRegion { .. }
-            | HostCommand::SetSources { .. }
-            | HostCommand::PublishSourceSummaries { .. }
-            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
-            | HostCommand::SubmitTranslatedSubtitle { .. }
-            | HostCommand::Log { .. }
-    )
+    crate::scope::is_slot_command(command)
+        || matches!(
+            command,
+            HostCommand::RequestOrigin { .. }
+                | HostCommand::ResolveDelivery { .. }
+                | HostCommand::ProvideSourcePage { .. }
+                | HostCommand::SourceError { .. }
+                | HostCommand::SetSources { .. }
+                | HostCommand::PublishSourceSummaries { .. }
+                | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+                | HostCommand::SubmitTranslatedSubtitle { .. }
+                | HostCommand::Log { .. }
+        )
 }
 
 impl super::super::Actor {

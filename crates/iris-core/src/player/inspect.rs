@@ -8,7 +8,8 @@ use crate::media_uri::MediaUri;
 
 use super::Session;
 use super::model::{
-    AudioDevice, BackendDiagnostics, Chapter, MediaStats, MediaTags, Track, TrackKind,
+    AudioDevice, BackendDiagnostics, Chapter, MAX_EXTERNAL_TRACK_URL_BYTES, MediaStats, MediaTags,
+    Track, TrackKind, has_forbidden_external_track_url_char, is_memory_track_url,
 };
 
 const MAX_MPV_JSON_BYTES: usize = 1 << 20;
@@ -545,11 +546,6 @@ impl MediaStats {
         format_audio_codec_label(&self.audio_codec)
     }
 
-    /// Returns a normalized photo format or fallback image encoding classification.
-    pub fn photo_format(&self) -> Option<PhotoFormat> {
-        format_photo_label(&self.file_format, &self.video_codec)
-    }
-
     /// Formats a read-only HDR / color space label from mpv `video-params/*`, or `None` if absent.
     pub fn video_color_summary_text(&self) -> Option<String> {
         VideoColorSummary::from_mpv_params(
@@ -873,8 +869,7 @@ fn is_text_subtitle_codec(codec: &str, external: bool, external_path: Option<&st
         | "mpl2" | "jacosub" | "pjs" | "realtext" | "stl" | "vplayer" | "eia_608" | "cc_dec"
         | "hdmv_text_subtitle" | "lrc" => true,
         _ if external => external_path.is_some_and(|path| {
-            path.get(..9)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"))
+            is_memory_track_url(path)
                 || external_subtitle_extension(path).is_some_and(|ext| {
                     matches!(
                         ext.to_ascii_lowercase().as_str(),
@@ -896,21 +891,23 @@ fn is_text_subtitle_codec(codec: &str, external: bool, external_path: Option<&st
 }
 
 fn valid_external_filename(path: &str) -> bool {
-    if path.is_empty() || path.len() > MAX_METADATA_FIELD_BYTES {
+    if path.is_empty() || has_forbidden_external_track_url_char(path) {
         return false;
     }
-    let memory_payload = path
-        .get(..9)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"));
-    if memory_payload {
-        // Inline subtitle payloads intentionally contain line breaks. NUL and
-        // bidi controls remain forbidden because they can corrupt parsing or UI.
-        !path
-            .chars()
-            .any(|ch| ch == '\0' || crate::text::is_bidi_format(ch))
+    let max_bytes = if is_memory_track_url(path) {
+        MAX_MPV_JSON_BYTES
+    } else if path
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || path
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        MAX_EXTERNAL_TRACK_URL_BYTES
     } else {
-        !crate::text::has_control_or_bidi(path)
-    }
+        MAX_METADATA_FIELD_BYTES
+    };
+    path.len() <= max_bytes
 }
 
 pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
@@ -1507,6 +1504,57 @@ mod tests {
             by_id(16).external_path.as_deref(),
             Some("http://127.0.0.1:9000/sub/ep01.vtt?token=abc")
         );
+
+        // Large (>4 KiB, up to 256 KiB+) `memory://` inline subtitles and 4–16 KiB HTTP(S)
+        // track URLs preserve their full `external_path` and `is_text_codec = true`, while
+        // terminal escape controls inside `memory://` are rejected.
+        let large_vtt = format!(
+            "memory://WEBVTT\n\n{}",
+            "00:00:01.000 --> 00:00:02.000\nLine\ttext\n\n".repeat(4_000)
+        );
+        assert!(large_vtt.len() > 128 * 1024 && large_vtt.len() <= 256 * 1024);
+        let signed_http = format!(
+            "https://cdn.example.test/subs/movie.vtt?sig={}",
+            "x".repeat(8 * 1024)
+        );
+        let payload = serde_json::json!([
+            {
+                "id": 21,
+                "type": "sub",
+                "codec": "",
+                "selected": true,
+                "external": true,
+                "external-filename": large_vtt,
+            },
+            {
+                "id": 22,
+                "type": "sub",
+                "codec": "",
+                "selected": false,
+                "external": true,
+                "external-filename": signed_http,
+            },
+            {
+                "id": 23,
+                "type": "sub",
+                "codec": "",
+                "selected": false,
+                "external": true,
+                "external-filename": "memory://WEBVTT\n\u{001b}[31m",
+            }
+        ])
+        .to_string();
+        let parsed = parse_track_list_json(&payload);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed[0].is_text_codec && parsed[0].is_readable_text_subtitle());
+        assert_eq!(parsed[0].external_path.as_deref(), Some(large_vtt.as_str()));
+        assert!(parsed[1].is_text_codec && parsed[1].is_readable_text_subtitle());
+        assert_eq!(
+            parsed[1].external_path.as_deref(),
+            Some(signed_http.as_str())
+        );
+        assert!(!parsed[2].is_text_codec);
+        assert!(parsed[2].external_path.is_none());
     }
 
     #[test]

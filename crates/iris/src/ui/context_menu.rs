@@ -17,19 +17,15 @@ use iris_core::media_uri::MediaUri;
 use iris_core::settings::{OnEof, Side, SidebarRowDensity, WindowFrame};
 
 use super::WindowShell;
-use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, FrameBack, FrameForward, OpenCommandPalette, OpenFile,
-    OpenFolder, OpenSettings, RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
-    ToggleInfo, TogglePause, TogglePrivacyMode, ToggleWindowFrame,
-};
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
 use super::kit::{IconSize, ellipsis_text, hstack, icon};
 use super::nav::{ListCursor, MenuKeyAction};
 use super::photo_transfer::CopyPhoto;
-use super::state::{BuiltinDialog, PopoverKind};
-use super::strings::settings::media::on_eof_label;
+use super::state::PopoverKind;
+use super::strings::actions::action_title;
+use super::strings::settings::media::effective_on_eof_label;
 use super::views::model_listener;
 use super::window_manager::{WindowLaunchAction, WindowManager};
 use crate::assets::Icon;
@@ -40,37 +36,20 @@ pub(super) use super::state::{ContextMenu, ContextTarget};
 
 #[derive(Clone, Debug)]
 enum ContextAction {
+    Action(&'static str),
     Playlist(Box<PlaylistRowKey>, PlaylistEdit),
-    TogglePause,
     SetPlaybackMode(OnEof),
-    CycleAbLoop,
-    ClearAbLoop,
-    FrameBack,
-    FrameForward,
-    CycleAspect,
-    Photo(&'static str),
     CopyPhoto(CopyPhoto, u64),
     SetDesktopBackground(u64),
     TrashPhoto(u64),
     ExportPhotos,
     CancelPhotoExport,
-    RotateCw,
-    TakeScreenshot,
-    ToggleInfo,
-    OpenFile,
-    OpenFolder,
-    OpenUrl,
-    RefreshDirectory,
     AppendCatalogToQueue,
     QueueLocalFolder(PathBuf),
     OpenBookmark(PinnedBookmark),
-    OpenCommandPalette,
     OpenNotes(bool),
     ToggleDirectory,
     ToggleSidebarRowDensity,
-    TogglePrivacyMode,
-    ToggleAlwaysOnTop,
-    ToggleWindowFrame,
     RevealLocal(PathBuf),
     PluginCommand {
         plugin_id: String,
@@ -89,13 +68,9 @@ enum ContextAction {
         plugin_id: String,
         source_id: String,
     },
-    ReturnDefaultPreset,
     OpenPresetsPopover,
-    OpenSettings,
-    ResetAppearance,
     MinimizeWindow,
     ToggleMaximize,
-    Quit,
     MediaOpen {
         uri: MediaUri,
         catalog_row: Option<Box<MediaUri>>,
@@ -176,6 +151,41 @@ impl ContextEntry {
             checked,
             action,
         }
+    }
+
+    fn action(
+        m: &WindowShell,
+        id: &'static str,
+        glyph: Option<Icon>,
+        action_id: &'static str,
+        active: bool,
+    ) -> Self {
+        Self::item(
+            id,
+            glyph,
+            action_title(m.ui_locale(), action_id),
+            m.key_hint(action_id),
+            active,
+            ContextAction::Action(action_id),
+        )
+    }
+
+    fn action_labeled(
+        m: &WindowShell,
+        id: &'static str,
+        glyph: Option<Icon>,
+        label: impl Into<SharedString>,
+        action_id: &'static str,
+        active: bool,
+    ) -> Self {
+        Self::item(
+            id,
+            glyph,
+            label,
+            m.key_hint(action_id),
+            active,
+            ContextAction::Action(action_id),
+        )
     }
 
     fn is_selectable(&self) -> bool {
@@ -344,7 +354,7 @@ fn build_context_entries(
     // Only the current viewport is a supported plugin context. Browsed
     // files are never passed to a command as an implicit selection grant.
     if matches!(target, ContextTarget::Viewport) {
-        let commands = m.plugins().commands();
+        let commands = m.plugins().window().commands();
         let contributions: Vec<_> = commands
             .into_iter()
             .filter(|(_, _, c)| c.context_menu)
@@ -383,21 +393,20 @@ fn build_context_entries(
             &m.settings().active_preset,
             frameless,
         ));
-        entries.push(ContextEntry::item(
+        entries.push(ContextEntry::action(
+            m,
             "cm-vp-settings",
             Some(Icon::Settings),
-            super::strings::actions::action_title(loc, "open_settings"),
-            m.key_hint("open_settings"),
+            "open_settings",
             false,
-            ContextAction::OpenSettings,
         ));
-        entries.push(ContextEntry::item(
+        entries.push(ContextEntry::action_labeled(
+            m,
             "cm-vp-reset-ui",
             Some(Icon::Sliders),
             super::strings::chrome::reset_appearance_label(loc),
-            m.key_hint("reset_appearance"),
+            "reset_appearance",
             frameless,
-            ContextAction::ResetAppearance,
         ));
         if !platform::IS_MACOS && frameless && !m.is_fullscreen() {
             entries.push(ContextEntry::Divider);
@@ -425,13 +434,12 @@ fn build_context_entries(
                 false,
                 ContextAction::ToggleMaximize,
             ));
-            entries.push(ContextEntry::item(
+            entries.push(ContextEntry::action(
+                m,
                 "cm-vp-quit",
                 Some(Icon::Close),
-                super::strings::actions::action_title(loc, "quit"),
-                m.key_hint("quit"),
+                "quit",
                 false,
-                ContextAction::Quit,
             ));
         }
     }
@@ -453,7 +461,7 @@ fn viewport_preset_escape_entries(
             super::strings::presets::return_default_preset_action(loc),
             None,
             true,
-            ContextAction::ReturnDefaultPreset,
+            ContextAction::Action("preset:default"),
         ));
     }
     if non_default || frameless {
@@ -485,7 +493,7 @@ fn photo_context_entries(
             label,
             key_hint(id),
             active,
-            ContextAction::Photo(id),
+            ContextAction::Action(id),
         ));
     };
     add(
@@ -557,11 +565,7 @@ fn after_playback_context_entries(
         loc.pick("播完后", "After Playback").to_string(),
     ));
     for mode in OnEof::ALL {
-        let label = if in_queue && mode == OnEof::Pause {
-            loc.pick("本曲播完暂停", "Pause After Current")
-        } else {
-            on_eof_label(loc, mode)
-        };
+        let label = effective_on_eof_label(loc, mode, in_queue);
         out.push(ContextEntry::checked_item(
             after_playback_entry_id(mode),
             Some(playback_mode_icon(mode)),
@@ -581,8 +585,7 @@ fn viewport_playback_context_entries(
     if !matches!(state.kind, Some(Kind::Video | Kind::Audio)) {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    out.push(ContextEntry::item(
+    let mut out = vec![ContextEntry::item(
         "cm-vp-play",
         Some(if state.paused {
             Icon::Play
@@ -596,44 +599,31 @@ fn viewport_playback_context_entries(
         },
         key_hint("toggle_pause"),
         false,
-        ContextAction::TogglePause,
-    ));
+        ContextAction::Action("toggle_pause"),
+    )];
     if !state.is_live {
-        out.push(ContextEntry::item(
+        let mut push_act = |id: &'static str, glyph, action_id: &'static str, active| {
+            out.push(ContextEntry::item(
+                id,
+                glyph,
+                action_title(loc, action_id),
+                key_hint(action_id),
+                active,
+                ContextAction::Action(action_id),
+            ));
+        };
+        push_act(
             "cm-vp-ab",
             Some(Icon::Repeat),
-            super::strings::actions::action_title(loc, "cycle_ab_loop"),
-            key_hint("cycle_ab_loop"),
+            "cycle_ab_loop",
             state.ab_start.is_some(),
-            ContextAction::CycleAbLoop,
-        ));
+        );
         if state.ab_start.is_some() || state.ab_end.is_some() {
-            out.push(ContextEntry::item(
-                "cm-vp-ab-clear",
-                None,
-                super::strings::actions::action_title(loc, "clear_ab_loop"),
-                key_hint("clear_ab_loop"),
-                false,
-                ContextAction::ClearAbLoop,
-            ));
+            push_act("cm-vp-ab-clear", None, "clear_ab_loop", false);
         }
         if state.kind == Some(Kind::Video) {
-            out.push(ContextEntry::item(
-                "cm-vp-frame-back",
-                None,
-                super::strings::actions::action_title(loc, "frame_back"),
-                key_hint("frame_back"),
-                false,
-                ContextAction::FrameBack,
-            ));
-            out.push(ContextEntry::item(
-                "cm-vp-frame-forward",
-                None,
-                super::strings::actions::action_title(loc, "frame_forward"),
-                key_hint("frame_forward"),
-                false,
-                ContextAction::FrameForward,
-            ));
+            push_act("cm-vp-frame-back", None, "frame_back", false);
+            push_act("cm-vp-frame-forward", None, "frame_forward", false);
         }
         out.push(ContextEntry::Divider);
         out.extend(after_playback_context_entries(
@@ -722,7 +712,7 @@ fn viewport_context_entries(
         out.push(ContextEntry::item(
             "cm-vp-trash-photo",
             Some(Icon::DeleteImage),
-            super::strings::actions::action_title(loc, "photo_trash"),
+            action_title(loc, "photo_trash"),
             m.key_hint("photo_trash"),
             false,
             ContextAction::TrashPhoto(m.playback().load_generation()),
@@ -756,7 +746,8 @@ fn viewport_context_entries(
     if kind == Some(Kind::Photo) && !session.is_failed() {
         if m.photo_animated() {
             let paused = m.photo_animation_paused();
-            out.push(ContextEntry::item(
+            out.push(ContextEntry::action_labeled(
+                m,
                 "cm-vp-animation",
                 Some(if paused { Icon::Play } else { Icon::Pause }),
                 if paused {
@@ -764,9 +755,8 @@ fn viewport_context_entries(
                 } else {
                     loc.pick("暂停动图", "Pause Animation")
                 },
-                m.key_hint("toggle_pause"),
+                "toggle_pause",
                 false,
-                ContextAction::TogglePause,
             ));
         }
         let playing = m.catalog_ui.slideshow.is_active();
@@ -783,26 +773,25 @@ fn viewport_context_entries(
     }
     if kind == Some(Kind::Video) {
         let aspect_prefix = loc.pick("画面比例", "Aspect Ratio");
-        out.push(ContextEntry::item(
+        out.push(ContextEntry::action_labeled(
+            m,
             "cm-vp-aspect",
             Some(Icon::Aspect),
             format!(
                 "{aspect_prefix} · {}",
                 super::strings::chrome::aspect_label(loc, st.aspect)
             ),
-            m.key_hint("cycle_aspect"),
+            "cycle_aspect",
             false,
-            ContextAction::CycleAspect,
         ));
     }
     if matches!(kind, Some(Kind::Video | Kind::Photo)) {
-        out.push(ContextEntry::item(
+        out.push(ContextEntry::action(
+            m,
             "cm-vp-rot",
             Some(Icon::Rotate),
-            super::strings::actions::action_title(loc, "rotate_cw"),
-            m.key_hint("rotate_cw"),
+            "rotate_cw",
             false,
-            ContextAction::RotateCw,
         ));
     }
     if kind == Some(Kind::Video)
@@ -812,60 +801,55 @@ fn viewport_context_entries(
             && !m.photo_open_failed()
             && (session.native_photo_rotation().is_none() || m.can_copy_photo_pixels()))
     {
-        out.push(ContextEntry::item(
+        out.push(ContextEntry::action(
+            m,
             "cm-vp-shot",
             Some(Icon::Camera),
-            super::strings::actions::action_title(loc, "take_screenshot"),
-            m.key_hint("take_screenshot"),
+            "take_screenshot",
             false,
-            ContextAction::TakeScreenshot,
         ));
     }
     if cur_uri.is_some() {
-        out.push(ContextEntry::item(
+        out.push(ContextEntry::action_labeled(
+            m,
             "cm-vp-info",
             Some(Icon::Info),
             m.info_label(),
-            m.key_hint("toggle_info"),
+            "toggle_info",
             m.overlays.info_open,
-            ContextAction::ToggleInfo,
         ));
         out.push(ContextEntry::Divider);
     }
 
-    out.push(ContextEntry::item(
+    out.push(ContextEntry::action(
+        m,
         "cm-vp-open",
         Some(Icon::FolderOpen),
-        super::strings::actions::action_title(loc, "open_file"),
-        m.key_hint("open_file"),
+        "open_file",
         false,
-        ContextAction::OpenFile,
     ));
     if !can_select_mixed {
-        out.push(ContextEntry::item(
+        out.push(ContextEntry::action(
+            m,
             "cm-vp-open-folder",
             Some(Icon::Folder),
-            super::strings::actions::action_title(loc, "open_folder"),
-            m.key_hint("open_folder"),
+            "open_folder",
             false,
-            ContextAction::OpenFolder,
         ));
     }
-    out.push(ContextEntry::item(
+    out.push(ContextEntry::action(
+        m,
         "cm-vp-url",
         Some(Icon::Globe),
-        super::strings::chrome::open_stream_label(loc),
-        m.key_hint("open_url"),
+        "open_url",
         false,
-        ContextAction::OpenUrl,
     ));
-    out.push(ContextEntry::item(
+    out.push(ContextEntry::action(
+        m,
         "cm-vp-palette",
         Some(Icon::Command),
-        super::strings::actions::action_title(loc, "open_palette"),
-        m.key_hint("open_palette"),
+        "open_palette",
         false,
-        ContextAction::OpenCommandPalette,
     ));
     out.push(ContextEntry::item(
         "cm-vp-notes",
@@ -898,7 +882,8 @@ fn viewport_context_entries(
         false,
         ContextAction::ToggleDirectory,
     ));
-    out.push(ContextEntry::item(
+    out.push(ContextEntry::action_labeled(
+        m,
         "cm-vp-pin",
         Some(Icon::Pin),
         if pinned {
@@ -906,18 +891,17 @@ fn viewport_context_entries(
         } else {
             loc.pick("窗口置顶", "Always on Top")
         },
-        m.key_hint("toggle_always_on_top"),
+        "toggle_always_on_top",
         pinned,
-        ContextAction::ToggleAlwaysOnTop,
     ));
     let frameless = m.settings().window_frame == WindowFrame::Frameless;
-    out.push(ContextEntry::item(
+    out.push(ContextEntry::action_labeled(
+        m,
         "cm-vp-frameless",
         Some(Icon::Frameless),
         super::strings::chrome::frame_toggle_label(loc, frameless),
-        m.key_hint("toggle_window_frame"),
+        "toggle_window_frame",
         frameless,
-        ContextAction::ToggleWindowFrame,
     ));
     if let Some(p) = cur_local {
         out.push(ContextEntry::Divider);
@@ -998,30 +982,27 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
     let loc = m.ui_locale();
     let mut out = Vec::new();
     if !can_select_mixed {
-        out.push(ContextEntry::item(
+        out.push(ContextEntry::action(
+            m,
             "cm-sbf-open-folder",
             Some(Icon::Folder),
-            super::strings::actions::action_title(loc, "open_folder"),
-            m.key_hint("open_folder"),
+            "open_folder",
             false,
-            ContextAction::OpenFolder,
         ));
     }
-    out.push(ContextEntry::item(
+    out.push(ContextEntry::action(
+        m,
         "cm-sbf-open-file",
         Some(Icon::FolderOpen),
-        super::strings::actions::action_title(loc, "open_file"),
-        m.key_hint("open_file"),
+        "open_file",
         false,
-        ContextAction::OpenFile,
     ));
-    out.push(ContextEntry::item(
+    out.push(ContextEntry::action(
+        m,
         "cm-sbf-open-url",
         Some(Icon::Globe),
-        super::strings::chrome::open_stream_label(loc),
-        m.key_hint("open_url"),
+        "open_url",
         false,
-        ContextAction::OpenUrl,
     ));
 
     let local_folder = match m.catalog().active_source() {
@@ -1045,13 +1026,12 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
 
     if has_active_dir {
         out.push(ContextEntry::Divider);
-        out.push(ContextEntry::item(
+        out.push(ContextEntry::action(
+            m,
             "cm-sbf-refresh",
             Some(Icon::Refresh),
-            super::strings::actions::action_title(loc, "refresh_directory"),
-            m.key_hint("refresh_directory"),
+            "refresh_directory",
             false,
-            ContextAction::RefreshDirectory,
         ));
         if has_playable_items {
             out.push(ContextEntry::item(
@@ -1090,7 +1070,8 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
         comfortable_rows,
         ContextAction::ToggleSidebarRowDensity,
     ));
-    out.push(ContextEntry::item(
+    out.push(ContextEntry::action_labeled(
+        m,
         "cm-sbf-privacy-mode",
         Some(if privacy_mode {
             Icon::Check
@@ -1102,9 +1083,8 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
         } else {
             loc.pick("开启隐私模式", "Enable Privacy Mode")
         },
-        m.key_hint("toggle_privacy_mode"),
+        "toggle_privacy_mode",
         privacy_mode,
-        ContextAction::TogglePrivacyMode,
     ));
 
     let bookmarks = m.catalog().bookmarks();
@@ -1343,7 +1323,7 @@ impl WindowShell {
             ContextAction::TrashPhoto(_) => "trash",
             ContextAction::ExportPhotos => "export",
             ContextAction::CancelPhotoExport => "cancel",
-            ContextAction::TakeScreenshot => "screenshot",
+            ContextAction::Action("take_screenshot") => "screenshot",
             _ => "other",
         }
     }
@@ -1462,95 +1442,19 @@ impl WindowShell {
     ) {
         self.dismiss_context_menu(cx);
         match action {
-            ContextAction::TogglePause
-            | ContextAction::SetPlaybackMode(_)
-            | ContextAction::CycleAbLoop
-            | ContextAction::ClearAbLoop
-            | ContextAction::FrameBack
-            | ContextAction::FrameForward
-            | ContextAction::CycleAspect
-            | ContextAction::Photo(_)
-            | ContextAction::CopyPhoto(..)
-            | ContextAction::SetDesktopBackground(_)
-            | ContextAction::TrashPhoto(_)
-            | ContextAction::ExportPhotos
-            | ContextAction::CancelPhotoExport
-            | ContextAction::RotateCw
-            | ContextAction::TakeScreenshot
-            | ContextAction::ToggleInfo => {
-                self.execute_playback_context_action(action, w, cx);
-            }
-            ContextAction::PluginCommand { .. }
-            | ContextAction::PluginSourceRefresh { .. }
-            | ContextAction::PluginSourceEdit { .. }
-            | ContextAction::PluginSourceRemove { .. } => {
-                self.execute_plugin_context_action(action, w, cx);
-            }
-            ContextAction::Playlist(key, edit) => {
-                if edit == PlaylistEdit::Remove {
-                    self.remove_playlist_queue_row(&key, false, Some(w), cx);
-                } else if self.activate_playlist_row(&key, edit, cx) && edit != PlaylistEdit::Play {
-                    self.clamp_playlist_focus();
-                    self.broadcast_queue_changed_now(Some(w), cx);
-                    self.notify_ui(cx);
-                }
-            }
-            ContextAction::MediaOpen { .. }
-            | ContextAction::MediaOpenInNewWindow { .. }
-            | ContextAction::MediaToggleQueue { .. }
-            | ContextAction::MediaPinBookmark { .. }
-            | ContextAction::MediaToggleFavorite(_)
-            | ContextAction::MediaResetProgress(_)
-            | ContextAction::CopyText(_) => {
-                self.execute_media_context_action(action, w, cx);
-            }
-            other => {
-                self.execute_workspace_context_action(other, w, cx);
-            }
-        }
-        self.reconcile_input_focus(w, cx);
-    }
-
-    fn execute_playback_context_action(
-        &mut self,
-        action: ContextAction,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            ContextAction::TogglePause => {
+            ContextAction::Action(id) => {
                 self.notify_ui(cx);
-                self.toggle_pause(&TogglePause, w, cx);
+                if !matches!(
+                    id,
+                    "fit_image" | "toggle_image_size" | "toggle_filmstrip" | "toggle_slideshow"
+                ) || self.playback_view().kind() == Some(Kind::Photo)
+                {
+                    self.dispatch_action_id(id, w, cx);
+                }
             }
             ContextAction::SetPlaybackMode(mode) => {
                 self.notify_ui(cx);
                 self.apply_playback_mode_selection(mode, Some(w), cx);
-            }
-            ContextAction::CycleAbLoop => {
-                self.notify_ui(cx);
-                self.cycle_ab_loop(&CycleAbLoop, w, cx);
-            }
-            ContextAction::ClearAbLoop => {
-                self.notify_ui(cx);
-                self.clear_ab_loop(&ClearAbLoop, w, cx);
-            }
-            ContextAction::FrameBack => {
-                self.notify_ui(cx);
-                self.frame_back(&FrameBack, w, cx);
-            }
-            ContextAction::FrameForward => {
-                self.notify_ui(cx);
-                self.frame_forward(&FrameForward, w, cx);
-            }
-            ContextAction::CycleAspect => {
-                self.notify_ui(cx);
-                self.cycle_aspect(&CycleAspect, w, cx);
-            }
-            ContextAction::Photo(id) => {
-                self.notify_ui(cx);
-                if self.playback_view().kind() == Some(Kind::Photo) {
-                    self.dispatch_action_id(id, w, cx);
-                }
             }
             ContextAction::CopyPhoto(kind, generation) => {
                 self.notify_ui(cx);
@@ -1578,43 +1482,29 @@ impl WindowShell {
                 let _ = self.photo_transfer.cancel_export();
                 self.notify_ui(cx);
             }
-            ContextAction::RotateCw => {
-                self.notify_ui(cx);
-                self.rotate_cw(&RotateCw, w, cx);
+            ContextAction::PluginCommand { .. }
+            | ContextAction::PluginSourceRefresh { .. }
+            | ContextAction::PluginSourceEdit { .. }
+            | ContextAction::PluginSourceRemove { .. } => {
+                self.execute_plugin_context_action(action, w, cx);
             }
-            ContextAction::TakeScreenshot => {
-                self.notify_ui(cx);
-                self.take_screenshot(&TakeScreenshot, w, cx);
+            ContextAction::Playlist(key, edit) => {
+                if edit == PlaylistEdit::Remove {
+                    self.remove_playlist_queue_row(&key, false, Some(w), cx);
+                } else if self.activate_playlist_row(&key, edit, cx) && edit != PlaylistEdit::Play {
+                    self.clamp_playlist_focus();
+                    self.broadcast_queue_changed_now(Some(w), cx);
+                    self.notify_ui(cx);
+                }
             }
-            ContextAction::ToggleInfo => {
-                self.notify_ui(cx);
-                self.toggle_info(&ToggleInfo, w, cx);
-            }
-            _ => unreachable!("non-playback context action"),
-        }
-    }
-
-    fn execute_workspace_context_action(
-        &mut self,
-        action: ContextAction,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            ContextAction::OpenFile => {
-                self.notify_ui(cx);
-                self.open_file(&OpenFile, w, cx);
-            }
-            ContextAction::OpenFolder => {
-                self.notify_ui(cx);
-                self.open_folder(&OpenFolder, w, cx);
-            }
-            ContextAction::OpenUrl => {
-                self.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
-            }
-            ContextAction::RefreshDirectory => {
-                self.notify_ui(cx);
-                self.refresh_directory(&RefreshDirectory, w, cx);
+            ContextAction::MediaOpen { .. }
+            | ContextAction::MediaOpenInNewWindow { .. }
+            | ContextAction::MediaToggleQueue { .. }
+            | ContextAction::MediaPinBookmark { .. }
+            | ContextAction::MediaToggleFavorite(_)
+            | ContextAction::MediaResetProgress(_)
+            | ContextAction::CopyText(_) => {
+                self.execute_media_context_action(action, w, cx);
             }
             ContextAction::AppendCatalogToQueue => {
                 let loc = self.ui_locale();
@@ -1635,9 +1525,6 @@ impl WindowShell {
                 self.open_bookmark(&bm, cx);
             }
             ContextAction::OpenNotes(media) => self.open_notes(media, cx),
-            ContextAction::OpenCommandPalette => {
-                self.open_command_palette(&OpenCommandPalette, w, cx);
-            }
             ContextAction::ToggleDirectory => {
                 self.toggle_directory_with_kb(false, w, cx);
             }
@@ -1657,30 +1544,12 @@ impl WindowShell {
                     cx,
                 );
             }
-            ContextAction::TogglePrivacyMode => {
-                self.toggle_privacy_mode(&TogglePrivacyMode, w, cx);
-            }
-            ContextAction::ToggleAlwaysOnTop => {
-                self.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
-            }
-            ContextAction::ToggleWindowFrame => {
-                self.toggle_window_frame_action(&ToggleWindowFrame, w, cx);
-            }
             ContextAction::RevealLocal(p) => {
                 cx.reveal_path(&p);
                 self.notify_ui(cx);
             }
-            ContextAction::ReturnDefaultPreset => {
-                self.activate_preset("default", Some(w), cx);
-            }
             ContextAction::OpenPresetsPopover => {
                 self.toggle_popover(PopoverKind::Presets, w, cx);
-            }
-            ContextAction::OpenSettings => {
-                self.open_settings(&OpenSettings, w, cx);
-            }
-            ContextAction::ResetAppearance => {
-                self.reset_appearance(w, cx);
             }
             ContextAction::MinimizeWindow => {
                 self.minimize_window(w, cx);
@@ -1689,11 +1558,8 @@ impl WindowShell {
                 platform::toggle_maximize(w);
                 self.notify_ui(cx);
             }
-            ContextAction::Quit => {
-                crate::ui::WindowManager::request_quit(cx);
-            }
-            _ => unreachable!("non-workspace context action"),
         }
+        self.reconcile_input_focus(w, cx);
     }
 
     fn queue_local_folder_async(&mut self, dir_path: PathBuf, cx: &mut Context<Self>) {
@@ -2183,7 +2049,7 @@ mod tests {
         ]) {
             let ContextEntry::Item {
                 label,
-                action: ContextAction::Photo(id),
+                action: ContextAction::Action(id),
                 active_accent,
                 shortcut,
                 ..
@@ -2206,7 +2072,7 @@ mod tests {
             &single[0],
             ContextEntry::Item {
                 active_accent: true,
-                action: ContextAction::Photo("fit_image"),
+                action: ContextAction::Action("fit_image"),
                 ..
             }
         ));
@@ -2252,7 +2118,7 @@ mod tests {
                     id,
                     label,
                     active_accent: true,
-                    action: ContextAction::ReturnDefaultPreset,
+                    action: ContextAction::Action("preset:default"),
                     ..
                 } if id.as_ref() == "cm-vp-return-default-preset"
                     && label.as_ref() == "退回默认预设"

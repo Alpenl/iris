@@ -17,6 +17,20 @@ use std::{
 
 pub(crate) use iris_api::{ENTRY_LIMIT, EXPANDED_LIMIT, PACKAGE_LIMIT, WASM_LIMIT};
 
+pub(super) fn wb_diag(
+    file: impl Into<String>,
+    path: impl Into<String>,
+    code: &'static str,
+    message: impl Into<String>,
+) -> WorkbenchDiagnostic {
+    WorkbenchDiagnostic {
+        file: file.into(),
+        path: path.into(),
+        code,
+        message: message.into(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PackageError {
     pub code: ErrorCode,
@@ -31,22 +45,33 @@ impl PackageError {
         }
     }
 
-    pub(crate) fn format_summary(&self) -> Option<String> {
-        if self.diagnostics.is_empty() {
-            return None;
+    fn single(
+        code: ErrorCode,
+        file: impl Into<String>,
+        path: impl Into<String>,
+        diag_code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            diagnostics: vec![wb_diag(file, path, diag_code, message)],
         }
-        let lines: Vec<String> = self
-            .diagnostics
-            .iter()
-            .take(8)
-            .map(ToString::to_string)
-            .collect();
-        Some(lines.join("\n"))
+    }
+
+    pub(crate) fn format_summary(&self) -> Option<String> {
+        (!self.diagnostics.is_empty()).then(|| {
+            self.diagnostics
+                .iter()
+                .take(8)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
     }
 }
 
 /// Structured offline validation report returned by [`check_archive_bytes`] and
-/// [`check_archive_path`] (used by `iris --check-plugin-archive`).
+/// [`check_archive_path_with_options`] (used by `iris --check-plugin-archive`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveCheckReport {
     pub valid: bool,
@@ -58,12 +83,26 @@ pub struct ArchiveCheckReport {
     pub error_code: Option<ErrorCode>,
 }
 
+impl ArchiveCheckReport {
+    fn failed(code: ErrorCode, diagnostics: Vec<WorkbenchDiagnostic>) -> Self {
+        Self {
+            valid: false,
+            plugin_id: None,
+            version: None,
+            content_digest: None,
+            derived_scope: None,
+            diagnostics,
+            error_code: Some(code),
+        }
+    }
+}
+
 pub(crate) struct Package {
     pub manifest: Manifest,
     pub digest: [u8; 32],
     pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
     assets: PackageAssetMap,
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Arc<[u8]>>,
     _reservation: Option<super::ledger::Reservation>,
 }
 
@@ -100,12 +139,12 @@ impl Package {
         let bytes = self
             .files
             .iter()
-            .map(|(name, bytes)| name.capacity() + bytes.capacity() + 512)
+            .map(|(name, bytes)| name.capacity() + bytes.len() + 512)
             .sum::<usize>()
             + self
                 .assets
-                .iter()
-                .map(|(name, bytes)| name.capacity() + bytes.len())
+                .keys()
+                .map(|name| name.capacity() + 64)
                 .sum::<usize>()
             + MESSAGE_LIMIT * 32;
         self._reservation =
@@ -113,7 +152,10 @@ impl Package {
         Ok(self)
     }
 
-    fn extract_zip_files(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ErrorCode> {
+    fn extract_zip_files_inner(
+        bytes: &[u8],
+        mut budget: Option<(&mut super::ledger::Reservation, usize)>,
+    ) -> Result<BTreeMap<String, Arc<[u8]>>, ErrorCode> {
         if bytes.len() > PACKAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
@@ -160,8 +202,16 @@ impl Package {
             if file.size() > limit as u64 {
                 return Err(ErrorCode::QuotaExceeded);
             }
+            let entry_len = file.size() as usize;
+            if let Some((ref mut reservation, archive_bytes)) = budget {
+                let needed = archive_bytes
+                    .saturating_add(total)
+                    .saturating_add(entry_len)
+                    .saturating_add(65_536);
+                reservation.replace(&[(super::ledger::Resource::HostBytes, needed as u64)])?;
+            }
             // Probe EOF/CRC without growing an already full output buffer.
-            let mut data = vec![0; file.size() as usize];
+            let mut data = vec![0; entry_len];
             file.read_exact(&mut data)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             let mut extra = [0];
@@ -173,12 +223,12 @@ impl Package {
                 return Err(ErrorCode::InvalidArgument);
             }
             total += data.len();
-            files.insert(name, data);
+            files.insert(name, Arc::<[u8]>::from(data));
         }
         Ok(files)
     }
 
-    fn content_digest(files: &BTreeMap<String, Vec<u8>>) -> Result<[u8; 32], ErrorCode> {
+    fn content_digest(files: &BTreeMap<String, Arc<[u8]>>) -> Result<[u8; 32], ErrorCode> {
         let mut hash = Context::new(&SHA256);
         for (path, bytes) in files {
             hash.update(&(path.len() as u64).to_le_bytes());
@@ -190,6 +240,74 @@ impl Package {
             .as_ref()
             .try_into()
             .map_err(|_| ErrorCode::Internal)
+    }
+
+    fn validate_file_paths(files: &BTreeMap<String, Arc<[u8]>>) -> Result<(), PackageError> {
+        // Reject file/directory prefix collisions even on case-insensitive hosts.
+        let folded: BTreeSet<_> = files.keys().map(|s| s.to_ascii_lowercase()).collect();
+        for name in files.keys() {
+            let mut path = name.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if folded.contains(&parent.to_ascii_lowercase()) {
+                    return Err(PackageError::single(
+                        ErrorCode::InvalidArgument,
+                        name.clone(),
+                        "$",
+                        "path_prefix_collision",
+                        format!("path `{name}` collides with parent `{parent}`"),
+                    ));
+                }
+                path = parent;
+            }
+            if name != "plugin.json" && name != "plugin.wasm" && !name.starts_with("assets/") {
+                return Err(PackageError::single(
+                    ErrorCode::Unsupported,
+                    name.clone(),
+                    "$",
+                    "unsupported_package_entry",
+                    format!(
+                        "unexpected entry `{name}` (only plugin.json, plugin.wasm, and assets/* are allowed)"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads an already-installed content-addressed `.irisplugin` archive, verifies its
+    /// single-pass canonical `content_digest == expected_digest`, and returns its immutable
+    /// `assets/*` table without double-hashing or re-validating SFNT/SVG/JSON payloads.
+    /// Charges right-sized transient decode memory directly against `owner`.
+    pub(crate) fn extract_verified_assets(
+        path: &Path,
+        expected_digest: [u8; 32],
+        owner: &str,
+        ledger: &super::ledger::Ledger,
+    ) -> Result<PackageAssetMap, ErrorCode> {
+        let file = open_regular_nofollow(path)?;
+        let file_len = file.metadata().map_err(|_| ErrorCode::IoError)?.len();
+        if file_len > PACKAGE_LIMIT as u64 {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        let initial_reserve = (file_len as usize)
+            .saturating_add(65_536)
+            .min(PACKAGE_LIMIT + 65_536);
+        let mut scratch = ledger.reserve(
+            owner,
+            &[(super::ledger::Resource::HostBytes, initial_reserve as u64)],
+        )?;
+        let bytes = read_bounded(file, PACKAGE_LIMIT)?;
+        let files = Self::extract_zip_files_inner(&bytes, Some((&mut scratch, bytes.len())))?;
+        Self::validate_file_paths(&files).map_err(|err| err.code)?;
+        let computed = Self::content_digest(&files)?;
+        if computed != expected_digest {
+            return Err(ErrorCode::Denied);
+        }
+        let assets: BTreeMap<String, Arc<[u8]>> = files
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("assets/"))
+            .collect();
+        Ok(Arc::new(assets))
     }
 
     pub(crate) fn from_zip(bytes: &[u8], provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
@@ -211,7 +329,7 @@ impl Package {
         } else {
             None
         };
-        let files = Self::extract_zip_files(bytes).map_err(PackageError::code_only)?;
+        let files = Self::extract_zip_files_inner(bytes, None).map_err(PackageError::code_only)?;
         Self::from_files_detailed(files, provenance, archive)
     }
 
@@ -221,102 +339,57 @@ impl Package {
         Self::from_zip(&bytes, provenance)
     }
 
-    pub(crate) fn from_files(
-        files: BTreeMap<String, Vec<u8>>,
-        provenance: Provenance<'_>,
-    ) -> Result<Self, ErrorCode> {
-        Self::from_files_detailed(files, provenance, None).map_err(|err| err.code)
-    }
-
     fn from_files_detailed(
-        files: BTreeMap<String, Vec<u8>>,
+        files: BTreeMap<String, Arc<[u8]>>,
         provenance: Provenance<'_>,
         archive: Option<ring::digest::Digest>,
     ) -> Result<Self, PackageError> {
-        // Reject file/directory prefix collisions even on case-insensitive hosts.
-        let folded: BTreeSet<_> = files.keys().map(|s| s.to_ascii_lowercase()).collect();
-        for name in files.keys() {
-            let mut path = name.as_str();
-            while let Some((parent, _)) = path.rsplit_once('/') {
-                if folded.contains(&parent.to_ascii_lowercase()) {
-                    return Err(PackageError {
-                        code: ErrorCode::InvalidArgument,
-                        diagnostics: vec![WorkbenchDiagnostic {
-                            file: name.clone(),
-                            path: "$".to_owned(),
-                            code: "path_prefix_collision",
-                            message: format!("path `{name}` collides with parent `{parent}`"),
-                        }],
-                    });
-                }
-                path = parent;
-            }
-            if name != "plugin.json" && name != "plugin.wasm" && !name.starts_with("assets/") {
-                return Err(PackageError {
-                    code: ErrorCode::Unsupported,
-                    diagnostics: vec![WorkbenchDiagnostic {
-                        file: name.clone(),
-                        path: "$".to_owned(),
-                        code: "unsupported_package_entry",
-                        message: format!(
-                            "unexpected entry `{name}` (only plugin.json, plugin.wasm, and assets/* are allowed)"
-                        ),
-                    }],
-                });
-            }
-        }
-        let manifest_bytes = files.get("plugin.json").ok_or_else(|| PackageError {
-            code: ErrorCode::InvalidArgument,
-            diagnostics: vec![WorkbenchDiagnostic {
-                file: "plugin.json".to_owned(),
-                path: "$".to_owned(),
-                code: "missing_manifest",
-                message: "package is missing required `plugin.json`".to_owned(),
-            }],
+        Self::validate_file_paths(&files)?;
+        let manifest_bytes = files.get("plugin.json").ok_or_else(|| {
+            PackageError::single(
+                ErrorCode::InvalidArgument,
+                "plugin.json",
+                "$",
+                "missing_manifest",
+                "package is missing required `plugin.json`",
+            )
         })?;
         let manifest: Manifest =
             iris_core::bounded_json::decode_exact(manifest_bytes, MESSAGE_LIMIT).map_err(|e| {
-                PackageError {
-                    code: super::json_error(e),
-                    diagnostics: vec![WorkbenchDiagnostic {
-                        file: "plugin.json".to_owned(),
-                        path: "$".to_owned(),
-                        code: "invalid_manifest_json",
-                        message: "failed to parse strict `plugin.json` manifest".to_owned(),
-                    }],
-                }
+                PackageError::single(
+                    super::json_error(e),
+                    "plugin.json",
+                    "$",
+                    "invalid_manifest_json",
+                    "failed to parse strict `plugin.json` manifest",
+                )
             })?;
         if let Err(reason) = manifest.validate() {
-            return Err(PackageError {
-                code: ErrorCode::InvalidArgument,
-                diagnostics: vec![WorkbenchDiagnostic {
-                    file: "plugin.json".to_owned(),
-                    path: "$".to_owned(),
-                    code: "invalid_manifest",
-                    message: reason.to_owned(),
-                }],
-            });
+            return Err(PackageError::single(
+                ErrorCode::InvalidArgument,
+                "plugin.json",
+                "$",
+                "invalid_manifest",
+                reason,
+            ));
         }
-        super::validation::manifest(&manifest).map_err(|code| PackageError {
-            code,
-            diagnostics: vec![WorkbenchDiagnostic {
-                file: "plugin.json".to_owned(),
-                path: "$".to_owned(),
-                code: "manifest_validation_failed",
-                message: format!("manifest failed host validation ({code:?})"),
-            }],
+        super::validation::manifest(&manifest).map_err(|code| {
+            PackageError::single(
+                code,
+                "plugin.json",
+                "$",
+                "manifest_validation_failed",
+                format!("manifest failed host validation ({code:?})"),
+            )
         })?;
         if manifest.entry.is_some() != files.contains_key("plugin.wasm") {
-            return Err(PackageError {
-                code: ErrorCode::InvalidArgument,
-                diagnostics: vec![WorkbenchDiagnostic {
-                    file: "plugin.json".to_owned(),
-                    path: "entry".to_owned(),
-                    code: "entry_wasm_mismatch",
-                    message: "`entry` declaration does not match presence of `plugin.wasm`"
-                        .to_owned(),
-                }],
-            });
+            return Err(PackageError::single(
+                ErrorCode::InvalidArgument,
+                "plugin.json",
+                "entry",
+                "entry_wasm_mismatch",
+                "`entry` declaration does not match presence of `plugin.wasm`",
+            ));
         }
         let digest = Self::content_digest(&files).map_err(PackageError::code_only)?;
         match provenance {
@@ -354,7 +427,7 @@ impl Package {
         let assets: BTreeMap<String, Arc<[u8]>> = files
             .iter()
             .filter(|(name, _)| name.starts_with("assets/"))
-            .map(|(name, data)| (name.clone(), Arc::<[u8]>::from(data.as_slice())))
+            .map(|(name, data)| (name.clone(), Arc::clone(data)))
             .collect();
         Ok(Self {
             manifest,
@@ -372,7 +445,7 @@ impl Package {
 
     pub(crate) fn wasm(&self) -> Option<&[u8]> {
         (self.manifest.entry.as_deref() == Some("plugin.wasm"))
-            .then(|| self.files.get("plugin.wasm").map(Vec::as_slice))
+            .then(|| self.files.get("plugin.wasm").map(Arc::as_ref))
             .flatten()
     }
 
@@ -424,63 +497,22 @@ impl Package {
 
 const MAX_DEV_DIR_DEPTH: usize = 16;
 
-pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
+pub(crate) use iris_core::fs_util::is_symlink_or_reparse;
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, ErrorCode> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|err| {
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    ErrorCode::Unsupported
-                } else {
-                    ErrorCode::IoError
-                }
-            })?
-    };
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|_| ErrorCode::IoError)?;
-        let meta = file.metadata().map_err(|_| ErrorCode::IoError)?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(ErrorCode::Unsupported);
+    match iris_core::fs_util::open_regular_file(path) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err(ErrorCode::IoError),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            Err(ErrorCode::Unsupported)
         }
-        file
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file = {
-        let meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::IoError)?;
-        if meta.file_type().is_symlink() {
-            return Err(ErrorCode::Unsupported);
-        }
-        std::fs::File::open(path).map_err(|_| ErrorCode::IoError)?
-    };
-    let meta = file.metadata().map_err(|_| ErrorCode::IoError)?;
-    if !meta.is_file() {
-        return Err(ErrorCode::Unsupported);
+        Err(_) => Err(ErrorCode::IoError),
     }
-    Ok(file)
 }
 
 fn collect_dev_dir(
@@ -490,7 +522,7 @@ fn collect_dev_dir(
     entries: &mut usize,
     total: &mut usize,
     names: &mut BTreeSet<String>,
-    files: &mut BTreeMap<String, Vec<u8>>,
+    files: &mut BTreeMap<String, Arc<[u8]>>,
 ) -> Result<(), ErrorCode> {
     if depth > MAX_DEV_DIR_DEPTH {
         return Err(ErrorCode::InvalidArgument);
@@ -538,7 +570,7 @@ fn collect_dev_dir(
             let file = open_regular_nofollow(&path)?;
             let data = read_bounded(file, limit)?;
             *total += data.len();
-            files.insert(rel, data);
+            files.insert(rel, Arc::<[u8]>::from(data));
         } else {
             return Err(ErrorCode::Unsupported);
         }
@@ -645,65 +677,57 @@ pub fn check_archive_bytes_with_options(bytes: &[u8], allow_official: bool) -> A
         Ok(pkg) => pkg,
         Err(err) => {
             let diagnostics = if err.diagnostics.is_empty() {
-                vec![WorkbenchDiagnostic {
-                    file: "<archive>".to_owned(),
-                    path: "$".to_owned(),
-                    code: "invalid_archive",
-                    message: format!("plugin archive validation failed ({:?})", err.code),
-                }]
+                vec![wb_diag(
+                    "<archive>",
+                    "$",
+                    "invalid_archive",
+                    format!("plugin archive validation failed ({:?})", err.code),
+                )]
             } else {
                 err.diagnostics
             };
-            return ArchiveCheckReport {
-                valid: false,
-                plugin_id: None,
-                version: None,
-                content_digest: None,
-                derived_scope: None,
-                diagnostics,
-                error_code: Some(err.code),
-            };
+            return ArchiveCheckReport::failed(err.code, diagnostics);
         }
     };
     let mut diagnostics = Vec::new();
     let mut error_code = None;
     if !allow_official && iris_api::is_reserved_official_id(&package.manifest.id) {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: "plugin.json".to_owned(),
-            path: "id".to_owned(),
-            code: "reserved_official_id",
-            message: format!(
+        diagnostics.push(wb_diag(
+            "plugin.json",
+            "id",
+            "reserved_official_id",
+            format!(
                 "plugin id `{}` uses the reserved `iris.*` namespace",
                 package.manifest.id
             ),
-        });
+        ));
         error_code = Some(ErrorCode::Denied);
     }
     if let Some(wasm) = package.wasm()
         && !wasm.starts_with(b"\0asm\x01\0\0\0")
     {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: "plugin.wasm".to_owned(),
-            path: "$".to_owned(),
-            code: "invalid_wasm_magic",
-            message: "plugin.wasm does not start with valid WebAssembly v1 magic header".to_owned(),
-        });
+        diagnostics.push(wb_diag(
+            "plugin.wasm",
+            "$",
+            "invalid_wasm_magic",
+            "plugin.wasm does not start with valid WebAssembly v1 magic header",
+        ));
         error_code.get_or_insert(ErrorCode::InvalidArgument);
     }
     let compat = package
         .manifest
         .check_api_compatibility(iris_api::PLUGIN_API_VERSION);
     if !compat.is_compatible() {
-        diagnostics.push(WorkbenchDiagnostic {
-            file: "plugin.json".to_owned(),
-            path: "api_version".to_owned(),
-            code: "incompatible_api_version",
-            message: format!(
+        diagnostics.push(wb_diag(
+            "plugin.json",
+            "api_version",
+            "incompatible_api_version",
+            format!(
                 "manifest api_version {:?} is incompatible with host plugin API {}",
                 package.manifest.api_version,
                 iris_api::PLUGIN_API_VERSION
             ),
-        });
+        ));
         error_code.get_or_insert(ErrorCode::Unsupported);
     }
     let derived_scope = package
@@ -731,47 +755,32 @@ pub fn check_archive_path_with_options(path: &Path, allow_official: bool) -> Arc
     let file = match open_regular_nofollow(path) {
         Ok(file) => file,
         Err(code) => {
-            return ArchiveCheckReport {
-                valid: false,
-                plugin_id: None,
-                version: None,
-                content_digest: None,
-                derived_scope: None,
-                diagnostics: vec![WorkbenchDiagnostic {
-                    file: path.display().to_string(),
-                    path: "$".to_owned(),
-                    code: "archive_open_failed",
-                    message: format!("failed to open archive file ({code:?})"),
-                }],
-                error_code: Some(code),
-            };
+            return ArchiveCheckReport::failed(
+                code,
+                vec![wb_diag(
+                    path.display().to_string(),
+                    "$",
+                    "archive_open_failed",
+                    format!("failed to open archive file ({code:?})"),
+                )],
+            );
         }
     };
     let bytes = match read_bounded(file, PACKAGE_LIMIT) {
         Ok(bytes) => bytes,
         Err(code) => {
-            return ArchiveCheckReport {
-                valid: false,
-                plugin_id: None,
-                version: None,
-                content_digest: None,
-                derived_scope: None,
-                diagnostics: vec![WorkbenchDiagnostic {
-                    file: path.display().to_string(),
-                    path: "$".to_owned(),
-                    code: "archive_read_failed",
-                    message: format!("failed to read archive file ({code:?})"),
-                }],
-                error_code: Some(code),
-            };
+            return ArchiveCheckReport::failed(
+                code,
+                vec![wb_diag(
+                    path.display().to_string(),
+                    "$",
+                    "archive_read_failed",
+                    format!("failed to read archive file ({code:?})"),
+                )],
+            );
         }
     };
     check_archive_bytes_with_options(&bytes, allow_official)
-}
-
-/// Validates a `.irisplugin` archive file on disk without instantiating Wasm (rejecting reserved `iris.*`).
-pub fn check_archive_path(path: &Path) -> ArchiveCheckReport {
-    check_archive_path_with_options(path, false)
 }
 
 #[cfg(test)]

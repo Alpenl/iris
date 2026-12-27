@@ -330,19 +330,17 @@ fn reserved_shortcut_label(locale: UiLocale, action_id: &str) -> &'static str {
     }
 }
 
+l10n_fmt! {
+    conflict_plugin_label(plugin_ref: &str) => ("插件命令 ({plugin_ref})", "Plugin Command ({plugin_ref})"),
+    conflict_preset_label(preset_id: &str) => ("工作区预设 ({preset_id})", "Workspace Preset ({preset_id})"),
+}
+
 pub(in crate::ui) fn describe_conflict(locale: UiLocale, target: &ConflictTarget) -> String {
     match target {
         ConflictTarget::Reserved(id) => reserved_shortcut_label(locale, id).to_string(),
         ConflictTarget::Action(id) => action_title(locale, id).to_string(),
-        ConflictTarget::Plugin(plugin_ref) => match locale {
-            UiLocale::ZhHans => format!("插件命令 ({plugin_ref})"),
-            UiLocale::En => format!("Plugin Command ({plugin_ref})"),
-        },
-        ConflictTarget::Preset(preset_id) => match locale {
-            UiLocale::ZhHans => format!("工作区预设 ({preset_id})"),
-            UiLocale::En => format!("Workspace Preset ({preset_id})"),
-        },
-        ConflictTarget::Other(id) => id.clone(),
+        ConflictTarget::Plugin(plugin_ref) => conflict_plugin_label(locale, plugin_ref),
+        ConflictTarget::Preset(preset_id) => conflict_preset_label(locale, preset_id),
     }
 }
 

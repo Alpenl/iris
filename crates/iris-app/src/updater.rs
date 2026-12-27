@@ -681,7 +681,7 @@ mod tests {
             github_api_latest_url: String::new(),
             updates_root: None,
             install_target: InstallTargetKind::Unsupported {
-                reason: "只读测试目录".into(),
+                reason: iris_updater::FallbackReason::Custom("只读测试目录".into()),
             },
             platform_target: None,
             allow_loopback_http: false,

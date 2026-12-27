@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use iris_mpv::Mpv;
 
 use super::machine::{MediaIdentity, OpeningTransport};
+use super::model::{MAX_EXTERNAL_TRACK_URL_BYTES, has_forbidden_external_track_url_char};
 use super::{Chapter, Session};
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
@@ -83,21 +84,9 @@ pub struct ScopedPlayback {
 }
 
 const MAX_SCOPED_ATTACHMENTS: usize = 32;
-const MAX_SCOPED_ATTACHMENT_URL_BYTES: usize = 16 * 1024;
 
 fn has_forbidden_scoped_char(text: &str) -> bool {
     crate::text::has_control_or_bidi(text)
-}
-
-fn has_forbidden_scoped_url_char(url: &str) -> bool {
-    let memory_payload = url
-        .get(..9)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"));
-    if memory_payload {
-        crate::text::has_disallowed_multiline_char(url)
-    } else {
-        crate::text::has_control_or_bidi(url)
-    }
 }
 
 fn validate_scoped_attachments(attachments: &[ScopedAttachment]) -> Result<()> {
@@ -114,8 +103,8 @@ fn validate_scoped_attachments(attachments: &[ScopedAttachment]) -> Result<()> {
         );
         ensure!(
             !attachment.url.is_empty()
-                && attachment.url.len() <= MAX_SCOPED_ATTACHMENT_URL_BYTES
-                && !has_forbidden_scoped_url_char(&attachment.url),
+                && attachment.url.len() <= MAX_EXTERNAL_TRACK_URL_BYTES
+                && !has_forbidden_external_track_url_char(&attachment.url),
             "invalid scoped attachment URL"
         );
         ensure!(

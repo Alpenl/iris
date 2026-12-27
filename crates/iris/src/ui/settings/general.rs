@@ -23,6 +23,7 @@ use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use super::backup::render_backup_section;
 use super::file_associations::render_file_associations_section;
+use super::{confirm_button, wb_segmented_row};
 use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -63,8 +64,6 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.general_view = view;
-        self.blur_modal_form_focus(window, cx);
-        self.overlays.reset_settings_scroll();
         if view == GeneralView::Basic {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
@@ -77,7 +76,7 @@ impl WindowShell {
         } else {
             self.refresh_portable_import_probe();
         }
-        self.notify_ui(cx);
+        self.switch_settings_sub_view(window, cx);
     }
 }
 
@@ -119,24 +118,38 @@ fn startup_window_section(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    let (win_t, win_h) = s_str::window_startup_copy(loc);
-    setting_row(
-        win_t,
-        win_h,
-        segmented(
-            "set-win-startup",
-            &s_str::window_startup_options(loc),
-            remember_window_size,
-            t,
-            model,
-            |this, val, _, cx| {
-                let wb = this.app.workbench_mut().set_remember_window_size(val);
-                this.apply_workbench_changes(wb, None, cx);
-            },
-        ),
+    wb_segmented_row(
+        model,
+        "set-win-startup",
+        s_str::window_startup_copy(loc),
+        &s_str::window_startup_options(loc),
+        remember_window_size,
         t,
+        |this, val| this.app.workbench_mut().set_remember_window_size(val),
     )
     .into_any_element()
+}
+
+fn clear_recent_button(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    confirm_recent: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    confirm_button(
+        id,
+        s_str::clear_recent_and_taskbar_btn(loc),
+        confirm_recent,
+        ButtonSize::Md,
+        loc,
+        t,
+    )
+    .on_click(model_listener(model, |this, _, _, cx| {
+        if this.confirm_destructive("clear-recent", cx) {
+            this.clear_recent_and_os_history(cx);
+        }
+    }))
 }
 
 fn privacy_mode_section(
@@ -146,24 +159,14 @@ fn privacy_mode_section(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    let clear_btn = confirm_button(
-        "privacy-clear-recent-btn",
-        s_str::clear_recent_and_taskbar_btn(loc),
-        confirm_recent,
-        loc,
-        t,
-    )
-    .on_click(model_listener(model, |this, _, _, cx| {
-        if this.confirm_destructive("clear-recent", cx) {
-            this.clear_recent_and_os_history(cx);
-        }
-    }));
+    let clear_btn = clear_recent_button(model, "privacy-clear-recent-btn", confirm_recent, loc, t);
+    let (priv_t, priv_h) = s_str::privacy_mode_copy(loc);
 
     vstack(8.)
         .w_full()
         .child(setting_row(
-            s_str::privacy_mode_title(loc),
-            s_str::privacy_mode_hint(loc),
+            priv_t,
+            priv_h,
             segmented(
                 "set-privacy-mode",
                 &s_str::privacy_mode_options(loc),
@@ -237,22 +240,6 @@ fn reveal_path_row(
         )
 }
 
-/// Two-click destructive button: the first click arms it, the second confirms.
-fn confirm_button(
-    id: &'static str,
-    label: &'static str,
-    confirming: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> Button {
-    let (text, variant) = if confirming {
-        (s_str::confirm_again(loc), ButtonVariant::Danger)
-    } else {
-        (label, ButtonVariant::Secondary)
-    };
-    Button::text(id, text, variant, ButtonSize::Md, t)
-}
-
 fn data_section(
     model: &Entity<WindowShell>,
     loc: UiLocale,
@@ -264,7 +251,7 @@ fn data_section(
     let confirm_recent = m.is_confirming("clear-recent");
     let confirm_progress = m.is_confirming("clear-progress");
     let portable_import_probe = m.overlays.portable_import_probe.as_ref();
-    let has_deferred_save = m.app.has_deferred_memory_save();
+    let has_deferred_save = m.app.workbench().has_deferred_save();
     let log_files = [
         (
             "reveal-log",
@@ -301,34 +288,25 @@ fn data_section(
         "prune-missing-btn",
         s_str::prune_missing_btn(loc),
         confirm_prune,
+        ButtonSize::Md,
         loc,
         t,
     )
     .on_click(model_listener(model, |this, _, _, cx| {
         this.confirm_prune_missing(cx);
     }));
-    let clear_recent = confirm_button(
-        "clear-recent-btn",
-        s_str::clear_recent_and_taskbar_btn(loc),
-        confirm_recent,
-        loc,
-        t,
-    )
-    .on_click(model_listener(model, |this, _, _, cx| {
-        if this.confirm_destructive("clear-recent", cx) {
-            this.clear_recent_and_os_history(cx);
-        }
-    }));
+    let clear_recent = clear_recent_button(model, "clear-recent-btn", confirm_recent, loc, t);
     let clear_progress = confirm_button(
         "clear-progress",
         s_str::clear_progress_btn(loc),
         confirm_progress,
+        ButtonSize::Md,
         loc,
         t,
     )
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-progress", cx) {
-            let n = match this.app.clear_progress() {
+            let n = match this.app.catalog_mut().clear_progress() {
                 Ok(n) => n,
                 Err(err) => {
                     log::warn!("clearing playback progress failed: {err}");
@@ -386,7 +364,7 @@ fn data_section(
             .on_click(model_listener(model, |this, _, window, cx| {
                 this.refresh_portable_import_probe();
                 if let Some(mut candidate) = this.overlays.portable_import_probe.clone() {
-                    candidate.target_has_existing_data |= this.app.has_deferred_memory_save();
+                    candidate.target_has_existing_data |= this.app.workbench().has_deferred_save();
                     this.open_builtin_dialog(
                         BuiltinDialog::PortableConfigImport {
                             mode: PortableImportPromptMode::SettingsManual,
@@ -425,26 +403,23 @@ fn data_section(
                 .children(portable_import_row)
                 .children(log_rows),
         )
-        .child(
+        .child({
+            let (rec_t, rec_h) = s_str::recent_history_copy(loc);
+            let (prog_t, prog_h) = s_str::progress_history_copy(loc);
             vstack(10.)
                 .w_full()
                 .child(section_label(s_str::history_cleanup_section_label(loc), t))
                 .child(setting_row(
-                    s_str::recent_history_title(loc),
-                    s_str::recent_history_hint(loc),
+                    rec_t,
+                    rec_h,
                     hstack(6.)
                         .flex_wrap()
                         .child(prune_missing)
                         .child(clear_recent),
                     t,
                 ))
-                .child(setting_row(
-                    s_str::progress_history_title(loc),
-                    s_str::progress_history_hint(loc),
-                    clear_progress,
-                    t,
-                )),
-        )
+                .child(setting_row(prog_t, prog_h, clear_progress, t))
+        })
         .into_any_element()
 }
 

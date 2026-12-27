@@ -214,7 +214,7 @@ fn estimate_flac_offset(
 
 #[derive(Default)]
 struct FlacScratch {
-    channels: Vec<Vec<i32>>,
+    channels: Vec<Vec<i64>>,
 }
 
 fn find_and_decode_flac_frame(
@@ -393,10 +393,10 @@ fn decode_flac_frame_at(
             10 => {
                 // mid-side
                 for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-                    let side = i64::from(*r);
-                    let mid = (i64::from(*l) << 1) | (side & 1);
-                    *l = ((mid + side) >> 1) as i32;
-                    *r = ((mid - side) >> 1) as i32;
+                    let side = *r;
+                    let mid = (*l << 1) | (side & 1);
+                    *l = mid.wrapping_add(side) >> 1;
+                    *r = mid.wrapping_sub(side) >> 1;
                 }
             }
             _ => {}
@@ -408,7 +408,7 @@ fn decode_flac_frame_at(
     let mut count = 0_u64;
     for ch in &scratch.channels[..ch_count] {
         for &s in &ch[..block_size] {
-            let v = f64::from(s) / scale;
+            let v = (s as f64) / scale;
             sum += v * v;
             count += 1;
         }
@@ -417,7 +417,7 @@ fn decode_flac_frame_at(
     Some((sample_pos, rms))
 }
 
-fn decode_subframe(br: &mut BitReader<'_>, out: &mut [i32], mut bps: u8) -> Option<()> {
+fn decode_subframe(br: &mut BitReader<'_>, out: &mut [i64], mut bps: u8) -> Option<()> {
     if br.read_bits(1)? != 0 {
         return None;
     }
@@ -474,7 +474,7 @@ fn decode_subframe(br: &mut BitReader<'_>, out: &mut [i32], mut bps: u8) -> Opti
             }
             let mut coeffs = [0_i64; 32];
             for coeff in &mut coeffs[..order] {
-                *coeff = i64::from(br.read_signed(precision)?);
+                *coeff = br.read_signed(precision)?;
             }
             decode_residual(br, out, order)?;
             restore_lpc(out, &coeffs[..order], shift as u32);
@@ -490,7 +490,7 @@ fn decode_subframe(br: &mut BitReader<'_>, out: &mut [i32], mut bps: u8) -> Opti
     Some(())
 }
 
-fn decode_residual(br: &mut BitReader<'_>, out: &mut [i32], order: usize) -> Option<()> {
+fn decode_residual(br: &mut BitReader<'_>, out: &mut [i64], order: usize) -> Option<()> {
     let method = br.read_bits(2)?;
     let (param_bits, escape_code) = match method {
         0 => (4u8, 15u32),
@@ -531,9 +531,9 @@ fn decode_residual(br: &mut BitReader<'_>, out: &mut [i32], order: usize) -> Opt
                 } else {
                     0
                 };
-                let folded = (u64::from(q) << param) | u64::from(r);
+                let folded = u64::from(q).checked_shl(param)? | u64::from(r);
                 let signed = ((folded >> 1) as i64) ^ -((folded & 1) as i64);
-                *slot = signed as i32;
+                *slot = signed;
             }
         }
         idx += count;
@@ -541,7 +541,7 @@ fn decode_residual(br: &mut BitReader<'_>, out: &mut [i32], order: usize) -> Opt
     Some(())
 }
 
-fn restore_fixed(out: &mut [i32], order: usize) {
+fn restore_fixed(out: &mut [i64], order: usize) {
     match order {
         0 => {}
         1 => {
@@ -551,37 +551,41 @@ fn restore_fixed(out: &mut [i32], order: usize) {
         }
         2 => {
             for i in 2..out.len() {
-                let pred = 2 * i64::from(out[i - 1]) - i64::from(out[i - 2]);
-                out[i] = (i64::from(out[i]) + pred) as i32;
+                let pred = 2_i64.wrapping_mul(out[i - 1]).wrapping_sub(out[i - 2]);
+                out[i] = out[i].wrapping_add(pred);
             }
         }
         3 => {
             for i in 3..out.len() {
-                let pred =
-                    3 * i64::from(out[i - 1]) - 3 * i64::from(out[i - 2]) + i64::from(out[i - 3]);
-                out[i] = (i64::from(out[i]) + pred) as i32;
+                let pred = 3_i64
+                    .wrapping_mul(out[i - 1])
+                    .wrapping_sub(3_i64.wrapping_mul(out[i - 2]))
+                    .wrapping_add(out[i - 3]);
+                out[i] = out[i].wrapping_add(pred);
             }
         }
         4 => {
             for i in 4..out.len() {
-                let pred = 4 * i64::from(out[i - 1]) - 6 * i64::from(out[i - 2])
-                    + 4 * i64::from(out[i - 3])
-                    - i64::from(out[i - 4]);
-                out[i] = (i64::from(out[i]) + pred) as i32;
+                let pred = 4_i64
+                    .wrapping_mul(out[i - 1])
+                    .wrapping_sub(6_i64.wrapping_mul(out[i - 2]))
+                    .wrapping_add(4_i64.wrapping_mul(out[i - 3]))
+                    .wrapping_sub(out[i - 4]);
+                out[i] = out[i].wrapping_add(pred);
             }
         }
         _ => {}
     }
 }
 
-fn restore_lpc(out: &mut [i32], coeffs: &[i64], shift: u32) {
+fn restore_lpc(out: &mut [i64], coeffs: &[i64], shift: u32) {
     let order = coeffs.len();
     for i in order..out.len() {
-        let mut acc = 0_i64;
+        let mut acc = 0_i128;
         for (k, &c) in coeffs.iter().enumerate() {
-            acc = acc.wrapping_add(c.wrapping_mul(i64::from(out[i - 1 - k])));
+            acc += i128::from(c) * i128::from(out[i - 1 - k]);
         }
-        out[i] = (i64::from(out[i]) + (acc >> shift)) as i32;
+        out[i] = out[i].wrapping_add((acc >> shift) as i64);
     }
 }
 
@@ -670,10 +674,10 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
-    fn read_signed(&mut self, n: u8) -> Option<i32> {
+    fn read_signed(&mut self, n: u8) -> Option<i64> {
         let raw = self.read_bits(n)?;
         let shift = 64 - n;
-        Some((((raw << shift) as i64) >> shift) as i32)
+        Some(((raw << shift) as i64) >> shift)
     }
 
     #[inline]
@@ -698,5 +702,57 @@ impl<'a> BitReader<'a> {
                 return None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FlacScratch, FlacStreamInfo, decode_flac_frame_at, flac_crc8};
+
+    #[test]
+    fn decodes_32bit_stereo_mid_side_33bit_side_subframe_without_i32_truncation() {
+        // Construct an RFC 9639 32-bit stereo mid-side frame (`ch_code = 10`, `bps = 32`,
+        // `block_size = 4`, `sample_rate = 48_000`) where `L = i32::MAX` and `R = i32::MIN`,
+        // requiring `mid = -1` (32-bit) and `side = +4_294_967_295` (33-bit signed!).
+        let info = FlacStreamInfo {
+            min_block_size: 4,
+            max_block_size: 4,
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            total_samples: 4,
+        };
+        let mut frame = vec![
+            0xFF, 0xF8, // fixed-block sync
+            0x6A, // bs_code=6 (8-bit block_size-1), sr_code=10 (48kHz)
+            0xAE, // ch_code=10 (mid-side), bps_code=7 (32-bit)
+            0x00, // frame 0
+            0x03, // block_size = 4
+        ];
+        let crc = flac_crc8(&frame);
+        frame.push(crc);
+
+        // Subframe 0 (mid, 32-bit CONSTANT = -1): header 0x00 + 0xFFFF_FFFF
+        frame.push(0x00);
+        frame.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+
+        // Subframe 1 (side, 33-bit CONSTANT = +4_294_967_295 = 0b0_1111...1111):
+        // header 0x00 + 33 bits (MSB 0 followed by 32 ones, 7 zero pad bits)
+        frame.push(0x00);
+        frame.extend_from_slice(&[0x7F, 0xFF, 0xFF, 0xFF, 0x80]);
+
+        // Trailing CRC-16 placeholder bytes so frame >= 12 bytes
+        frame.extend_from_slice(&[0x00, 0x00]);
+
+        let mut scratch = FlacScratch::default();
+        let (pos, rms) =
+            decode_flac_frame_at(&frame, &info, &mut scratch).expect("valid 32-bit mid-side frame");
+        assert_eq!(pos, 0);
+        assert_eq!(&scratch.channels[0][..4], &[i64::from(i32::MAX); 4]);
+        assert_eq!(&scratch.channels[1][..4], &[i64::from(i32::MIN); 4]);
+        assert!(
+            (rms - 1.0).abs() < 1e-6,
+            "expected full-scale RMS ~1.0, got {rms}"
+        );
     }
 }

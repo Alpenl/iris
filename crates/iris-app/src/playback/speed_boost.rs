@@ -364,16 +364,11 @@ impl TemporarySpeedBoost {
                 (Some(pre_boost_speed), true)
             }
             (
-                SpeedBoostState::Active {
-                    trigger,
-                    key,
-                    pre_boost_speed,
-                    ..
-                },
+                SpeedBoostState::Active { trigger, key, .. },
                 SpeedBoostCancelReason::SupersededByExplicitSpeedChange,
             ) => {
                 self.state = SpeedBoostState::SuppressedUntilRelease { trigger, key };
-                (Some(pre_boost_speed), true)
+                (None, true)
             }
             (
                 SpeedBoostState::SuppressedUntilRelease { .. },
@@ -448,5 +443,35 @@ mod tests {
         assert!(chord.matches_key_up("control"));
         assert!(chord.matches_modifiers_released(false, false, false, false));
         assert!(!chord.matches_modifiers_released(false, true, false, false));
+    }
+
+    #[test]
+    fn cancel_superseded_by_explicit_speed_change_reports_was_active_without_restore() {
+        let key = HeldBoostKey::from_parts("d", false, false, false, false);
+        let mut boost = TemporarySpeedBoost::default();
+        assert_eq!(
+            boost.cancel(SpeedBoostCancelReason::SupersededByExplicitSpeedChange),
+            (None, false)
+        );
+
+        boost.enter_active(
+            SpeedBoostTrigger::HoldShortcut,
+            key.clone(),
+            1.25,
+            HoldSpeedBoostRate::Two,
+        );
+        assert!(boost.is_active());
+        assert_eq!(
+            boost.cancel(SpeedBoostCancelReason::SupersededByExplicitSpeedChange),
+            (None, true)
+        );
+        assert!(!boost.is_active());
+        assert!(matches!(
+            boost.state(),
+            SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldShortcut,
+                key: held,
+            } if *held == key
+        ));
     }
 }

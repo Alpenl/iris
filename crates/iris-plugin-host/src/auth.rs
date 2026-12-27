@@ -168,12 +168,19 @@ impl AuthExecutor {
                 completion: Mutex::new(None),
                 _reservation: reservation,
             });
+            let id = transaction.id.0;
+            let discard_weak = Arc::downgrade(&this.0);
+            let discard_window = context.window;
             let result = IoOutcome::new(
                 serde_json::json!({"transaction":transaction.id,"redirect_uri":transaction.redirect.as_str(),
                 "state":transaction.state,"code_challenge":transaction.challenge,"code_challenge_method":"S256","expires_in":this.0.ttl.as_secs()}),
                 None,
-            );
-            let id = transaction.id.0;
+            )
+            .on_discard(move || {
+                if let Some(inner) = discard_weak.upgrade() {
+                    let _ = Self(inner).close_in(discard_window, id);
+                }
+            });
             {
                 let mut state = this.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 let scope_gen = match transaction.window {

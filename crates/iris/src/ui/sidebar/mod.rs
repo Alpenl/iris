@@ -438,7 +438,7 @@ impl WindowShell {
         self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
-        self.app.set_sidebar_mode(SidebarMode::Browse);
+        self.app.catalog_mut().set_sidebar_mode(SidebarMode::Browse);
         self.focus_native_panel(SidebarMode::Browse, cx);
         self.sync_exclusive_sidebar_location(cx);
         self.sync_view_timer(cx);
@@ -514,7 +514,7 @@ pub(in crate::ui) fn render_panel(
             model,
             move |this, ev: &MouseDownEvent, w, cx| {
                 if ev.button == MouseButton::Left && !this.has_blocking_overlay() {
-                    this.app.set_sidebar_mode(mode);
+                    this.app.catalog_mut().set_sidebar_mode(mode);
                     if mode == SidebarMode::Browse && this.catalog_ui.sidebar_kb_active {
                         this.catalog_ui.sidebar_kb_active = false;
                         this.notify_ui(cx);

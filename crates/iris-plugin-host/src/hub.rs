@@ -197,13 +197,17 @@ impl PluginInfo {
             })
     }
 
-    /// Returns whether the installed or live binding for this plugin currently holds `capability`.
-    pub fn has_capability(&self, capability: Capability) -> bool {
+    pub(crate) fn effective_installed(&self) -> Option<&Installed> {
         self.binding
             .as_ref()
             .filter(|b| b.is_live())
             .map(|b| &b.installed)
             .or(self.installed.as_ref())
+    }
+
+    /// Returns whether the installed or live binding for this plugin currently holds `capability`.
+    pub fn has_capability(&self, capability: Capability) -> bool {
+        self.effective_installed()
             .is_some_and(|installed| installed.grants.contains(&capability))
     }
 

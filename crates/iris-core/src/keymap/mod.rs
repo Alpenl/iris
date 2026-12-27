@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::fs_util;
-use crate::text::{has_control_or_bidi, is_control_or_bidi};
+use crate::text::{contains_lowercased_needle, has_control_or_bidi, is_control_or_bidi};
 use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
 
 pub(crate) const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
@@ -37,7 +37,6 @@ pub enum ConflictTarget {
     Action(&'static str),
     Preset(String),
     Plugin(String),
-    Other(String),
 }
 
 /// Structured error returned when validating or applying an imported `keymap.json` payload.
@@ -219,7 +218,7 @@ struct ModFlags {
     explicit_ctrl: bool,
 }
 
-fn parse_mod_flags(mods: Option<&str>, is_macos: bool) -> Option<ModFlags> {
+fn parse_mod_flags(mods: Option<&str>) -> Option<ModFlags> {
     let mut flags = ModFlags::default();
     let Some(prefix) = mods else {
         return Some(flags);
@@ -227,11 +226,7 @@ fn parse_mod_flags(mods: Option<&str>, is_macos: bool) -> Option<ModFlags> {
     for m in prefix.split('-') {
         if m.eq_ignore_ascii_case("secondary") {
             flags.secondary = true;
-            if is_macos {
-                flags.cmd = true;
-            } else {
-                flags.ctrl = true;
-            }
+            flags.ctrl = true;
         } else if m.eq_ignore_ascii_case("cmd")
             || m.eq_ignore_ascii_case("command")
             || m.eq_ignore_ascii_case("platform")
@@ -319,28 +314,32 @@ fn normalize_key_cow(raw: &str) -> Option<Cow<'_, str>> {
     }
 }
 
-/// Normalizes spelling and rejects malformed chords for storage and conflict checks.
-pub fn canonical_binding(spec: &str) -> Option<String> {
+fn parse_normalized_chord(spec: &str) -> Option<(ModFlags, Cow<'_, str>)> {
     let (mods, raw_key) = split_keystroke_parts(spec)?;
-    let mut flags = parse_mod_flags(mods, false)?;
-    let normalized_key = normalize_key_cow(raw_key)?;
-    let mut key = normalized_key.as_ref();
+    let mut flags = parse_mod_flags(mods)?;
+    let mut key = normalize_key_cow(raw_key)?;
     flags.shift |= raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_uppercase();
     if flags.cmd || flags.ctrl || flags.alt {
         // Modified glyph aliases carry an implicit Shift: Ctrl+? is Ctrl+Shift+/.
-        if let Some(base) = punctuation_equivalent(key, SHIFTED_KEYS, UNSHIFTED_KEYS) {
-            key = base;
+        if let Some(base) = punctuation_equivalent(&key, SHIFTED_KEYS, UNSHIFTED_KEYS) {
+            key = Cow::Borrowed(base);
             flags.shift = true;
         }
     } else if flags.shift {
         // Bare symbols keep their glyph spelling (e.g. the default + binding).
-        if let Some(glyph) = punctuation_equivalent(key, UNSHIFTED_KEYS, SHIFTED_KEYS) {
-            key = glyph;
+        if let Some(glyph) = punctuation_equivalent(&key, UNSHIFTED_KEYS, SHIFTED_KEYS) {
+            key = Cow::Borrowed(glyph);
             flags.shift = false;
-        } else if key.len() == 1 && SHIFTED_KEYS.contains(key) {
+        } else if key.len() == 1 && SHIFTED_KEYS.contains(key.as_ref()) {
             flags.shift = false;
         }
     }
+    Some((flags, key))
+}
+
+/// Normalizes spelling and rejects malformed chords for storage and conflict checks.
+pub fn canonical_binding(spec: &str) -> Option<String> {
+    let (flags, key) = parse_normalized_chord(spec)?;
     let mut out = String::with_capacity(spec.len());
     for (on, prefix) in [
         (flags.secondary, "secondary-"),
@@ -353,7 +352,7 @@ pub fn canonical_binding(spec: &str) -> Option<String> {
             out.push_str(prefix);
         }
     }
-    out.push_str(key);
+    out.push_str(&key);
     Some(out)
 }
 
@@ -522,48 +521,21 @@ struct CanonicalChord<'a> {
 }
 
 fn canonicalize_for_host<'a>(spec: &'a str, is_macos: bool) -> Option<CanonicalChord<'a>> {
-    let (mods, raw_key) = split_keystroke_parts(spec)?;
-    let mut flags = parse_mod_flags(mods, false)?;
-    let mut key = normalize_key_cow(raw_key)?;
-    flags.shift |= raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_uppercase();
-    if flags.cmd || flags.ctrl || flags.alt {
-        if let Some(base) = punctuation_equivalent(&key, SHIFTED_KEYS, UNSHIFTED_KEYS) {
-            key = Cow::Borrowed(base);
-            flags.shift = true;
-        }
-    } else if flags.shift {
-        if let Some(glyph) = punctuation_equivalent(&key, UNSHIFTED_KEYS, SHIFTED_KEYS) {
-            key = Cow::Borrowed(glyph);
-            flags.shift = false;
-        } else if key.len() == 1 && SHIFTED_KEYS.contains(key.as_ref()) {
-            flags.shift = false;
-        }
-    }
-    let cmd = flags.cmd || (flags.secondary && is_macos);
-    let ctrl = flags.explicit_ctrl || (flags.secondary && !is_macos);
+    let (flags, key) = parse_normalized_chord(spec)?;
     Some(CanonicalChord {
-        cmd,
-        ctrl,
+        cmd: flags.cmd || (flags.secondary && is_macos),
+        ctrl: flags.explicit_ctrl || (flags.secondary && !is_macos),
         alt: flags.alt,
         shift: flags.shift,
         key,
     })
 }
 
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    let hb = haystack.as_bytes();
-    let n = needle_lower.len();
-    if n > hb.len() {
-        return false;
-    }
-    hb.windows(n).any(|w| w.eq_ignore_ascii_case(needle_lower))
-}
-
 pub(super) fn scope_mask_for_context(ctx: &str) -> u8 {
-    let has_v = contains_ascii_ci(ctx, b"video");
-    let has_a = contains_ascii_ci(ctx, b"audio");
-    let has_i = contains_ascii_ci(ctx, b"image") || contains_ascii_ci(ctx, b"photo");
+    let has_v = contains_lowercased_needle(ctx, "video");
+    let has_a = contains_lowercased_needle(ctx, "audio");
+    let has_i =
+        contains_lowercased_needle(ctx, "image") || contains_lowercased_needle(ctx, "photo");
     if !has_v && !has_a && !has_i {
         return 0b1111;
     }
@@ -629,6 +601,27 @@ fn has_no_scheme_default(target: &str) -> bool {
             .iter()
             .all(|&s| entry.key_for_scheme(s).is_empty())
     })
+}
+
+fn push_unique_host_key<'a, T: AsRef<str>>(
+    out: &mut Vec<T>,
+    spec: &'a str,
+    is_macos: bool,
+    convert: impl FnOnce(&'a str) -> T,
+) {
+    if out.len() >= MAX_BINDINGS_PER_ACTION || spec.is_empty() {
+        return;
+    }
+    let Some(chord) = canonicalize_for_host(spec, is_macos) else {
+        return;
+    };
+    if reserved_for_chord(&chord, is_macos).is_none()
+        && !out.iter().any(|existing| {
+            canonicalize_for_host(existing.as_ref(), is_macos).as_ref() == Some(&chord)
+        })
+    {
+        out.push(convert(spec));
+    }
 }
 
 fn set_empty_primary(overrides: &mut BTreeMap<String, String>, target: &str) {
@@ -890,27 +883,16 @@ impl Keymap {
     }
 
     fn effective_keys_for_os(&self, target_id: &str, is_macos: bool) -> Vec<String> {
-        let mut keys: Vec<String> = Vec::new();
-        let mut push_unique = |spec: &str| {
-            if keys.len() >= MAX_BINDINGS_PER_ACTION || spec.is_empty() {
-                return;
-            }
-            let Some(chord) = canonicalize_for_host(spec, is_macos) else {
-                return;
-            };
-            if reserved_for_chord(&chord, is_macos).is_some()
-                || keys.iter().any(|existing| {
-                    canonicalize_for_host(existing, is_macos).as_ref() == Some(&chord)
-                })
-            {
-                return;
-            }
-            keys.push(spec.to_owned());
-        };
-        push_unique(self.primary_key_raw(target_id, is_macos));
+        let mut keys = Vec::new();
+        push_unique_host_key(
+            &mut keys,
+            self.primary_key_raw(target_id, is_macos),
+            is_macos,
+            str::to_owned,
+        );
         if let Some(extras) = self.extra_bindings.get(target_id) {
             for spec in extras {
-                push_unique(spec);
+                push_unique_host_key(&mut keys, spec, is_macos, str::to_owned);
             }
         }
         keys
@@ -919,24 +901,21 @@ impl Keymap {
     /// Returns the primary display key for `action_id` (first active binding, or `""`).
     pub fn effective_key(&self, action_id: &str) -> String {
         let is_macos = cfg!(target_os = "macos");
-        let primary = self.primary_key_raw(action_id, is_macos);
-        if !primary.is_empty()
-            && canonicalize_for_host(primary, is_macos)
-                .is_some_and(|chord| reserved_for_chord(&chord, is_macos).is_none())
-        {
-            return primary.to_owned();
-        }
-        self.extra_bindings
-            .get(action_id)
-            .and_then(|extras| {
-                extras.iter().find(|spec| {
-                    !spec.is_empty()
-                        && canonicalize_for_host(spec, is_macos)
-                            .is_some_and(|chord| reserved_for_chord(&chord, is_macos).is_none())
-                })
+        std::iter::once(self.primary_key_raw(action_id, is_macos))
+            .chain(
+                self.extra_bindings
+                    .get(action_id)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            )
+            .find(|spec| {
+                !spec.is_empty()
+                    && canonicalize_for_host(spec, is_macos)
+                        .is_some_and(|chord| reserved_for_chord(&chord, is_macos).is_none())
             })
-            .cloned()
             .unwrap_or_default()
+            .to_owned()
     }
 
     fn primary_key_raw(&self, target_id: &str, is_macos: bool) -> &str {
@@ -1034,9 +1013,6 @@ impl Keymap {
                 }
                 ConflictTarget::Plugin(pref) => {
                     self.remove_key_from_target(&format!("plugin:{pref}"), &needle, is_macos)
-                }
-                ConflictTarget::Other(other) => {
-                    self.remove_key_from_target(&other, &needle, is_macos)
                 }
             };
             if !removed {
@@ -1150,49 +1126,74 @@ impl Keymap {
         false
     }
 
-    pub fn set_binding(&mut self, target_id: &str, keystroke: String) -> bool {
+    fn mutate_target_binding(
+        &mut self,
+        target_id: &str,
+        keystroke: &str,
+        allow_empty_key: bool,
+        force_context: Option<&str>,
+        edit: impl FnOnce(&mut Self, &Self, &str, String, bool) -> Option<bool>,
+    ) -> bool {
         let target = target_id.trim();
-        if target.is_empty() || has_control_or_bidi(target) {
+        if target.is_empty()
+            || has_control_or_bidi(target)
+            || (force_context.is_some() && override_scope(target).is_none())
+        {
             return false;
         }
-        let clean = if keystroke.trim().is_empty() {
+        let clean = if allow_empty_key && keystroke.trim().is_empty() {
             String::new()
-        } else if let Some(spec) = canonical_binding(&keystroke) {
+        } else {
+            let Some(spec) = canonical_binding(keystroke) else {
+                return false;
+            };
             if reserved_shortcut(&spec).is_some() {
                 return false;
             }
             spec
-        } else {
-            return false;
         };
+        let is_macos = cfg!(target_os = "macos");
         let mut next = self.clone();
-        next.apply_set_primary(target, clean, cfg!(target_os = "macos"));
-        self.commit(self.scheme, next.overrides, next.extra_bindings)
-            .is_ok()
+        if let Some(ctx) = force_context
+            && !next.clear_conflicts(target, ctx, &clean, is_macos)
+        {
+            return false;
+        }
+        match edit(&mut next, self, target, clean, is_macos) {
+            None => false,
+            Some(false) if force_context.is_none() => !self.is_write_blocked(),
+            Some(_) => self
+                .commit(self.scheme, next.overrides, next.extra_bindings)
+                .is_ok(),
+        }
+    }
+
+    pub fn set_binding(&mut self, target_id: &str, keystroke: String) -> bool {
+        self.mutate_target_binding(
+            target_id,
+            &keystroke,
+            true,
+            None,
+            |next, _, target, clean, is_macos| {
+                next.apply_set_primary(target, clean, is_macos);
+                Some(true)
+            },
+        )
     }
 
     /// Adds an additional key binding to `target_id` (or sets its primary binding if currently
     /// unbound), up to [`MAX_BINDINGS_PER_ACTION`]. Returns `false` if invalid, reserved,
     /// already at capacity, or cannot be saved.
     pub fn add_binding(&mut self, target_id: &str, keystroke: String) -> bool {
-        let target = target_id.trim();
-        if target.is_empty() || has_control_or_bidi(target) {
-            return false;
-        }
-        let Some(clean) = canonical_binding(&keystroke) else {
-            return false;
-        };
-        if reserved_shortcut(&clean).is_some() {
-            return false;
-        }
-        let mut next = self.clone();
-        match next.apply_add_binding(self, target, clean, cfg!(target_os = "macos")) {
-            None => false,
-            Some(false) => !self.is_write_blocked(),
-            Some(true) => self
-                .commit(self.scheme, next.overrides, next.extra_bindings)
-                .is_ok(),
-        }
+        self.mutate_target_binding(
+            target_id,
+            &keystroke,
+            false,
+            None,
+            |next, before, target, clean, is_macos| {
+                next.apply_add_binding(before, target, clean, is_macos)
+            },
+        )
     }
 
     /// Replaces one specific bound key (`old_key`) on `target_id` with `new_key` in place.
@@ -1201,22 +1202,16 @@ impl Keymap {
         if new_key.trim().is_empty() {
             return self.remove_binding(target_id, old_key);
         }
-        let target = target_id.trim();
-        if target.is_empty() || has_control_or_bidi(target) {
-            return false;
-        }
-        let Some(clean) = canonical_binding(&new_key) else {
-            return false;
-        };
-        if reserved_shortcut(&clean).is_some() {
-            return false;
-        }
-        let mut next = self.clone();
-        if !next.apply_replace_binding(self, target, old_key, clean, cfg!(target_os = "macos")) {
-            return false;
-        }
-        self.commit(self.scheme, next.overrides, next.extra_bindings)
-            .is_ok()
+        self.mutate_target_binding(
+            target_id,
+            &new_key,
+            false,
+            None,
+            |next, before, target, clean, is_macos| {
+                next.apply_replace_binding(before, target, old_key, clean, is_macos)
+                    .then_some(true)
+            },
+        )
     }
 
     /// Removes one specific key binding from `target_id`. If the removed key was the primary
@@ -1246,53 +1241,31 @@ impl Keymap {
     /// non-reserved key bindings in overlapping scopes (promoting extras on other targets).
     /// Returns `false` if `keystroke` is invalid, reserved, or cannot be saved.
     pub fn force_set_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
-        let target = target_id.trim();
-        if has_control_or_bidi(target) || override_scope(target).is_none() {
-            return false;
-        }
-        let Some(spec) = canonical_binding(&keystroke) else {
-            return false;
-        };
-        if reserved_shortcut(&spec).is_some() {
-            return false;
-        }
-        let is_macos = cfg!(target_os = "macos");
-        let mut next = self.clone();
-        if !next.clear_conflicts(target, context, &spec, is_macos) {
-            return false;
-        }
-        next.apply_set_primary(target, spec, is_macos);
-        self.commit(self.scheme, next.overrides, next.extra_bindings)
-            .is_ok()
+        self.mutate_target_binding(
+            target_id,
+            &keystroke,
+            false,
+            Some(context),
+            |next, _, target, clean, is_macos| {
+                next.apply_set_primary(target, clean, is_macos);
+                Some(true)
+            },
+        )
     }
 
     /// Adds `keystroke` as an additional binding on `target_id`, automatically removing any
     /// conflicting non-reserved key bindings in overlapping scopes (from either primary or extra
     /// slots on other targets).
     pub fn force_add_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
-        let target = target_id.trim();
-        if has_control_or_bidi(target) || override_scope(target).is_none() {
-            return false;
-        }
-        let Some(spec) = canonical_binding(&keystroke) else {
-            return false;
-        };
-        if reserved_shortcut(&spec).is_some() {
-            return false;
-        }
-        let is_macos = cfg!(target_os = "macos");
-        let mut next = self.clone();
-        if !next.clear_conflicts(target, context, &spec, is_macos) {
-            return false;
-        }
-        if next
-            .apply_add_binding(self, target, spec, is_macos)
-            .is_none()
-        {
-            return false;
-        }
-        self.commit(self.scheme, next.overrides, next.extra_bindings)
-            .is_ok()
+        self.mutate_target_binding(
+            target_id,
+            &keystroke,
+            false,
+            Some(context),
+            |next, before, target, clean, is_macos| {
+                next.apply_add_binding(before, target, clean, is_macos)
+            },
+        )
     }
 
     /// Replaces `old_key` on `target_id` with `new_key`, automatically removing any conflicting
@@ -1304,26 +1277,16 @@ impl Keymap {
         old_key: &str,
         new_key: String,
     ) -> bool {
-        let target = target_id.trim();
-        if has_control_or_bidi(target) || override_scope(target).is_none() {
-            return false;
-        }
-        let Some(spec) = canonical_binding(&new_key) else {
-            return false;
-        };
-        if reserved_shortcut(&spec).is_some() {
-            return false;
-        }
-        let is_macos = cfg!(target_os = "macos");
-        let mut next = self.clone();
-        if !next.clear_conflicts(target, context, &spec, is_macos) {
-            return false;
-        }
-        if !next.apply_replace_binding(self, target, old_key, spec, is_macos) {
-            return false;
-        }
-        self.commit(self.scheme, next.overrides, next.extra_bindings)
-            .is_ok()
+        self.mutate_target_binding(
+            target_id,
+            &new_key,
+            false,
+            Some(context),
+            |next, before, target, clean, is_macos| {
+                next.apply_replace_binding(before, target, old_key, clean, is_macos)
+                    .then_some(true)
+            },
+        )
     }
 
     pub fn export_json(&self) -> std::io::Result<String> {
@@ -1441,74 +1404,49 @@ impl Keymap {
     }
 
     fn custom_target_keys<'a>(&'a self, id: &'a str, is_macos: bool) -> Vec<&'a str> {
-        let mut out: Vec<&'a str> = Vec::new();
-        let mut push_unique = |spec: &'a str| {
-            if out.len() >= MAX_BINDINGS_PER_ACTION || spec.is_empty() {
-                return;
-            }
-            let Some(chord) = canonicalize_for_host(spec, is_macos) else {
-                return;
-            };
-            if reserved_for_chord(&chord, is_macos).is_some()
-                || out.iter().any(|existing| {
-                    canonicalize_for_host(existing, is_macos).as_ref() == Some(&chord)
-                })
-            {
-                return;
-            }
-            out.push(spec);
-        };
+        let mut out = Vec::new();
         if let Some(primary) = self.overrides.get(id) {
-            push_unique(primary.as_str());
+            push_unique_host_key(&mut out, primary, is_macos, |s| s);
         }
         if let Some(extras) = self.extra_bindings.get(id) {
             for spec in extras {
-                push_unique(spec.as_str());
+                push_unique_host_key(&mut out, spec, is_macos, |s| s);
+            }
+        }
+        out
+    }
+
+    fn bindings_with_prefix<'a, T: 'a, R>(
+        &'a self,
+        parse_id: impl Fn(&'a str) -> Option<T>,
+        mut map_pair: impl FnMut(&T, &'a str) -> R,
+    ) -> Vec<R> {
+        let is_macos = cfg!(target_os = "macos");
+        let ids: BTreeSet<&str> = self
+            .overrides
+            .keys()
+            .chain(self.extra_bindings.keys())
+            .map(String::as_str)
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(parsed) = parse_id(id) {
+                for key in self.custom_target_keys(id, is_macos) {
+                    out.push(map_pair(&parsed, key));
+                }
             }
         }
         out
     }
 
     pub fn preset_bindings(&self) -> Vec<(&str, &str)> {
-        let is_macos = cfg!(target_os = "macos");
-        let ids: BTreeSet<&str> = self
-            .overrides
-            .keys()
-            .chain(self.extra_bindings.keys())
-            .map(String::as_str)
-            .filter(|id| preset_target(id).is_some())
-            .collect();
-        let mut out = Vec::new();
-        for id in ids {
-            let Some(preset_id) = preset_target(id) else {
-                continue;
-            };
-            for key in self.custom_target_keys(id, is_macos) {
-                out.push((preset_id, key));
-            }
-        }
-        out
+        self.bindings_with_prefix(preset_target, |&preset_id, key| (preset_id, key))
     }
 
     pub fn plugin_bindings(&self) -> Vec<(&str, &str, &str)> {
-        let is_macos = cfg!(target_os = "macos");
-        let ids: BTreeSet<&str> = self
-            .overrides
-            .keys()
-            .chain(self.extra_bindings.keys())
-            .map(String::as_str)
-            .filter(|id| plugin_target(id).is_some())
-            .collect();
-        let mut out = Vec::new();
-        for id in ids {
-            let Some((plugin_id, cmd_id)) = plugin_target(id) else {
-                continue;
-            };
-            for key in self.custom_target_keys(id, is_macos) {
-                out.push((plugin_id, cmd_id, key));
-            }
-        }
-        out
+        self.bindings_with_prefix(plugin_target, |&(plugin_id, cmd_id), key| {
+            (plugin_id, cmd_id, key)
+        })
     }
 
     pub fn find_conflict(

@@ -9,9 +9,12 @@ fn response(text: &str) -> Vec<u8> {
     .into_bytes()
 }
 fn render(converted: &Converted) -> Result<manifest::Manifest, ErrorCode> {
-    manifest::compile(converted.format, &converted.bytes, &|id, _| {
-        Ok(format!("http://127.0.0.1:50123/token/{id}"))
-    })
+    manifest::compile_with_init_keys(
+        converted.format,
+        &converted.bytes,
+        Some(&converted.init_keys),
+        &|id, _| Ok(format!("http://127.0.0.1:50123/token/{id}")),
+    )
 }
 #[test]
 fn remote_hls_resolves_audio_groups_keys_relative_signed_urls_and_emits_only_local_references() {
@@ -498,4 +501,107 @@ fn live_hls_hints_cannot_introduce_references_or_unknown_extensions() {
             "{hint}"
         );
     }
+}
+
+#[test]
+fn cleartext_fmp4_init_map_stays_unencrypted_and_accepts_implicit_iv_while_encrypted_init_requires_iv()
+ {
+    // 1. Standard CMAF/fMP4 HLS: cleartext #EXT-X-MAP declared BEFORE #EXT-X-KEY:METHOD=AES-128
+    //    (with implicit sequence IV) must serialize #EXT-X-MAP BEFORE #EXT-X-KEY!
+    let cleartext_init_playlist = concat!(
+        "#EXTM3U\n",
+        "#EXT-X-VERSION:7\n",
+        "#EXT-X-TARGETDURATION:4\n",
+        "#EXT-X-MEDIA-SEQUENCE:5\n",
+        "#EXT-X-MAP:URI=\"init.mp4\"\n",
+        "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
+        "#EXTINF:4.0,\n",
+        "seg5.m4s\n",
+        "#EXTINF:4.0,\n",
+        "seg6.m4s\n",
+        "#EXT-X-ENDLIST\n",
+    );
+    let (factory_a, grant_a, ledger_a) = factory();
+    let (url_a, rx_a, th_a) = server(vec![response(cleartext_init_playlist)]);
+    let converted_a = convert(
+        &factory_a,
+        &resource(&grant_a, &url_a),
+        &HttpCancel::default(),
+    )
+    .unwrap();
+    let rendered_a = render(&converted_a).unwrap();
+    let out_a = std::str::from_utf8(&rendered_a.documents[0].bytes).unwrap();
+    let map_pos_a = out_a.find("#EXT-X-MAP:URI=").expect("missing EXT-X-MAP");
+    let key_pos_a = out_a
+        .find("#EXT-X-KEY:METHOD=AES-128")
+        .expect("missing EXT-X-KEY");
+    assert!(
+        map_pos_a < key_pos_a,
+        "cleartext #EXT-X-MAP must be serialized BEFORE #EXT-X-KEY so mpv/FFmpeg never AES-decrypts cleartext ftyp/moov:\n{out_a}"
+    );
+    assert!(
+        out_a.contains("IV=0x00000000000000000000000000000005"),
+        "implicit sequence IV must be accepted and synthesized for segments after cleartext #EXT-X-MAP:\n{out_a}"
+    );
+    assert!(
+        out_a.contains("IV=0x00000000000000000000000000000006"),
+        "second segment implicit sequence IV must advance to 6:\n{out_a}"
+    );
+    rx_a.recv().unwrap();
+    th_a.join().unwrap();
+    drop((rendered_a, converted_a, factory_a, grant_a));
+    assert_eq!(ledger_a.used(None, Resource::HostBytes), 0);
+
+    // 2. Encrypted #EXT-X-MAP declared AFTER #EXT-X-KEY with explicit IV must serialize #EXT-X-KEY BEFORE #EXT-X-MAP.
+    let encrypted_init_playlist = concat!(
+        "#EXTM3U\n",
+        "#EXT-X-VERSION:7\n",
+        "#EXT-X-TARGETDURATION:4\n",
+        "#EXT-X-MEDIA-SEQUENCE:1\n",
+        "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x0123456789abcdef0123456789abcdef\n",
+        "#EXT-X-MAP:URI=\"enc-init.mp4\"\n",
+        "#EXTINF:4.0,\n",
+        "seg1.m4s\n",
+        "#EXT-X-ENDLIST\n",
+    );
+    let (factory_b, grant_b, ledger_b) = factory();
+    let (url_b, rx_b, th_b) = server(vec![response(encrypted_init_playlist)]);
+    let converted_b = convert(
+        &factory_b,
+        &resource(&grant_b, &url_b),
+        &HttpCancel::default(),
+    )
+    .unwrap();
+    let rendered_b = render(&converted_b).unwrap();
+    let out_b = std::str::from_utf8(&rendered_b.documents[0].bytes).unwrap();
+    let key_pos_b = out_b
+        .find("#EXT-X-KEY:METHOD=AES-128")
+        .expect("missing EXT-X-KEY");
+    let map_pos_b = out_b.find("#EXT-X-MAP:URI=").expect("missing EXT-X-MAP");
+    assert!(
+        key_pos_b < map_pos_b,
+        "encrypted #EXT-X-MAP must be serialized AFTER its active #EXT-X-KEY:\n{out_b}"
+    );
+    rx_b.recv().unwrap();
+    th_b.join().unwrap();
+    drop((rendered_b, converted_b, factory_b, grant_b));
+    assert_eq!(ledger_b.used(None, Resource::HostBytes), 0);
+
+    // 3. Encrypted #EXT-X-MAP without explicit IV remains rejected per RFC 8216 §4.3.2.5.
+    let missing_iv_encrypted_init = concat!(
+        "#EXTM3U\n",
+        "#EXT-X-VERSION:7\n",
+        "#EXT-X-TARGETDURATION:4\n",
+        "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
+        "#EXT-X-MAP:URI=\"enc-init.mp4\"\n",
+        "#EXTINF:4.0,\n",
+        "seg1.m4s\n",
+    );
+    assert!(
+        hls_parse::parse_media(missing_iv_encrypted_init, TrackKind::Video, |_, _, _| {
+            Ok("id".into())
+        })
+        .is_err(),
+        "encrypted #EXT-X-MAP without explicit IV must be rejected per RFC 8216 §4.3.2.5"
+    );
 }

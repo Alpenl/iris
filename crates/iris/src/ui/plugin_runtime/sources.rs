@@ -96,7 +96,7 @@ pub(in crate::ui) fn render_url_resolver_choice(
                 .into(),
         ),
     ];
-    choices.extend(m.plugins().url_resolvers(None));
+    choices.extend(m.plugins().window().url_resolvers(None));
     let selected = m.form_value("url-resolver");
     let active_id = choices
         .iter()

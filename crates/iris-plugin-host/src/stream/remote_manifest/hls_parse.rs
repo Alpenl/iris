@@ -31,11 +31,13 @@ struct MediaParser<F> {
     fragmented: bool,
     bind: F,
     track: HlsTrack,
+    seg_init_keys: Vec<Option<HlsKey>>,
     seen: BTreeSet<&'static str>,
     target: Option<u64>,
     duration: Option<u64>,
     range: Option<(u64, Option<u64>)>,
     init: Option<ResourceSpan>,
+    init_key: Option<HlsKey>,
     key: Option<(String, Option<String>)>,
     discontinuity: bool,
     ended: bool,
@@ -62,11 +64,13 @@ where
                 discontinuity_sequence: WireU64(0),
                 segments: Vec::new(),
             },
+            seg_init_keys: Vec::new(),
             seen: BTreeSet::new(),
             target: None,
             duration: None,
             range: None,
             init: None,
+            init_key: None,
             key: None,
             discontinuity: false,
             ended: false,
@@ -97,9 +101,7 @@ where
             .0
             .checked_add(self.track.segments.len() as u64)
             .ok_or(ErrorCode::RangeInvalid)?;
-        if self.init.is_some() && self.key.as_ref().is_some_and(|(_, iv)| iv.is_none()) {
-            return Err(ErrorCode::InvalidArgument);
-        }
+        self.seg_init_keys.push(self.init_key.clone());
         self.track.segments.push(HlsSegment {
             resource: ResourceSpan { resource_id, range },
             duration_ms: WireU64(self.duration.take().ok_or(ErrorCode::InvalidArgument)?),
@@ -202,7 +204,17 @@ where
         if !attrs.is_empty() {
             return Err(ErrorCode::Unsupported);
         }
+        let init_key = match &self.key {
+            None => None,
+            Some((key_res_id, Some(iv))) => Some(HlsKey {
+                resource_id: key_res_id.clone(),
+                iv: iv.clone(),
+            }),
+            // RFC 8216 §4.3.2.5 requires an explicit IV when EXT-X-KEY applies to EXT-X-MAP.
+            Some((_, None)) => return Err(ErrorCode::InvalidArgument),
+        };
         self.init = Some(ResourceSpan { resource_id, range });
+        self.init_key = init_key;
         Ok(())
     }
 
@@ -311,7 +323,7 @@ where
         }
     }
 
-    fn finish(self) -> Result<(HlsTrack, bool), ErrorCode> {
+    fn finish(self) -> Result<(HlsTrack, Vec<Option<HlsKey>>, bool), ErrorCode> {
         let target = self.target.ok_or(ErrorCode::InvalidArgument)?;
         if self.duration.is_some()
             || self.range.is_some()
@@ -327,15 +339,24 @@ where
         {
             return Err(ErrorCode::InvalidArgument);
         }
-        Ok((self.track, !self.ended))
+        Ok((self.track, self.seg_init_keys, !self.ended))
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_media(
     text: &str,
     kind: TrackKind,
     bind: impl FnMut(&str, ResourceKind, ResourceExtension) -> Result<String, ErrorCode>,
 ) -> Result<(HlsTrack, bool), ErrorCode> {
+    parse_media_detailed(text, kind, bind).map(|(track, _, live)| (track, live))
+}
+
+pub(super) fn parse_media_detailed(
+    text: &str,
+    kind: TrackKind,
+    bind: impl FnMut(&str, ResourceKind, ResourceExtension) -> Result<String, ErrorCode>,
+) -> Result<(HlsTrack, Vec<Option<HlsKey>>, bool), ErrorCode> {
     let lines =
         parse_lines(text, HlsLineOptions::strict_remote(INPUT_LIMIT)).map_err(map_hls_error)?;
     if lines.any_line_starts_with("#EXT-X-STREAM-INF:")

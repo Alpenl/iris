@@ -2,7 +2,8 @@ use super::{AddressKind, address_kind};
 use crate::instance::next_id;
 use crate::ledger::{Activity, ActivityLease, Ledger, Reservation, Resource};
 use crate::url_resolver::{
-    Origin, TransportKind, matches_host, normalize_url, validate_declaration,
+    Origin, TransportKind, is_non_public_transfer_host, is_public_host_str, matches_host,
+    normalize_url, validate_declaration,
 };
 use iris_api::v2::{Capability, ErrorCode, Id, NetworkDeclaration};
 use iris_base::net::http_client::{
@@ -411,11 +412,7 @@ impl NetworkGrant {
         if !self.has_capability(Capability::NetHttp) && !self.has_capability(Capability::NetWs) {
             return false;
         }
-        if domain.parse::<IpAddr>().is_ok()
-            || domain == "localhost"
-            || domain.ends_with(".localhost")
-            || domain.ends_with(".local")
-        {
+        if !is_public_host_str(domain) {
             return false;
         }
         let declaration = &self.0.declaration;
@@ -458,7 +455,7 @@ impl NetworkGrant {
         let Ok(origin) = Origin::of(url) else {
             return false;
         };
-        if is_non_public_url_host(url, &origin) {
+        if is_non_public_transfer_host(url) {
             return false;
         }
         let http_origin = origin.http_equivalent();
@@ -627,7 +624,7 @@ impl RequestGrant {
         {
             return Ok(());
         }
-        if !confirmed && is_non_public_url_host(&url, &origin) {
+        if !confirmed && is_non_public_transfer_host(&url) {
             return Err(ErrorCode::Denied);
         }
         if let TransportKind::Tcp { tls } = self.kind {
@@ -744,7 +741,7 @@ impl RequestGrant {
         }
         let allowed_public_https = next_origin.scheme == "https"
             && next_origin.port == 443
-            && !is_non_public_url_host(&next, &next_origin)
+            && !is_non_public_transfer_host(&next)
             && !self.network.is_private_confirmed_origin(&next_http);
         #[cfg(test)]
         let allowed = allowed_public_https || self.network.is_test_redirect_target(&next_origin);
@@ -882,18 +879,6 @@ impl iris_base::net::http_client::ConnectionPolicy for RequestGrant {
     fn bypass_proxy(&self, url: &Url) -> bool {
         RequestGrant::bypass_proxy(self, url)
     }
-}
-
-fn is_non_public_url_host(url: &Url, origin: &Origin) -> bool {
-    let literal = match url.host() {
-        Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-        Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-        _ => None,
-    };
-    literal.is_some_and(|ip| address_kind(ip) != AddressKind::Public)
-        || origin.host == "localhost"
-        || origin.host.ends_with(".localhost")
-        || origin.host.ends_with(".local")
 }
 
 pub(super) fn validate_pins(

@@ -260,19 +260,37 @@ pub(crate) fn validate_headers(headers: &[(String, String)]) -> Result<(), Error
     )
 }
 
+pub(crate) fn http_wire_bytes(wire: &str) -> std::borrow::Cow<'_, [u8]> {
+    if wire.is_ascii() {
+        std::borrow::Cow::Borrowed(wire.as_bytes())
+    } else {
+        std::borrow::Cow::Owned(wire.chars().map(|c| c as u8).collect())
+    }
+}
+
+pub(crate) fn is_public_host_str(host: &str) -> bool {
+    let base = host.strip_prefix("*.").unwrap_or(host);
+    let trimmed = base
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(base);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return address_kind(ip) == AddressKind::Public;
+    }
+    let d = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    !d.is_empty()
+        && d != "localhost"
+        && !d.ends_with(".localhost")
+        && !d.ends_with(".local")
+        && !d.ends_with(".internal")
+        && d.contains('.')
+}
+
 pub(crate) fn is_non_public_transfer_host(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(v4)) => address_kind(IpAddr::V4(v4)) != AddressKind::Public,
         Some(Host::Ipv6(v6)) => address_kind(IpAddr::V6(v6)) != AddressKind::Public,
-        Some(Host::Domain(domain)) => {
-            let d = domain.trim_end_matches('.').to_ascii_lowercase();
-            d.is_empty()
-                || d == "localhost"
-                || d.ends_with(".localhost")
-                || d.ends_with(".local")
-                || d.ends_with(".internal")
-                || !d.contains('.')
-        }
+        Some(Host::Domain(domain)) => !is_public_host_str(domain),
         None => true,
     }
 }

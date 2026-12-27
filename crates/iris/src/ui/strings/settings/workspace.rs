@@ -104,13 +104,7 @@ pub(in crate::ui) const fn plugin_origin_label(
 }
 
 l10n!(pub(in crate::ui) plugin_status_stopping => ("正在停止", "Stopping"););
-
-pub(in crate::ui) fn plugin_status_failed(loc: UiLocale, detail: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("异常：{detail}"),
-        UiLocale::En => format!("Error: {detail}"),
-    }
-}
+l10n_fmt!(plugin_status_failed(detail: &str) => ("异常：{detail}", "Error: {detail}"));
 
 pub(in crate::ui) const fn plugin_runtime_state_badge(
     loc: UiLocale,
@@ -234,13 +228,7 @@ pub(in crate::ui) fn plugin_fault_suspended_desc(loc: UiLocale, version: &str) -
 }
 
 l10n!(pub(in crate::ui) plugin_retry_version_btn => ("重试此版本", "Retry This Version"););
-
-pub(in crate::ui) fn plugin_retry_started_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已发起「{name}」的单次重试"),
-        UiLocale::En => format!("Triggered one-shot retry for \"{name}\""),
-    }
-}
+l10n_fmt!(plugin_retry_started_toast(name: &str) => ("已发起「{name}」的单次重试", "Triggered one-shot retry for \"{name}\""));
 
 l10n! {
     pub(in crate::ui), {
@@ -320,26 +308,6 @@ l10n! {
     pub(in crate::ui), {
         safe_mode_relaunch_normal_btn => ("正常重新启动", "Relaunch Normally");
         safe_mode_inventory_heading => ("已安装插件清单（只读核查）", "Installed Plugins (Read-Only)");
-    }
-}
-
-pub(in crate::ui) fn safe_mode_inventory_summary(
-    loc: UiLocale,
-    total: usize,
-    disabled_next: usize,
-) -> String {
-    match loc {
-        UiLocale::ZhHans => {
-            format!("{total} 个已记录插件 · {disabled_next} 个已设为下次启动禁用")
-        }
-        UiLocale::En => {
-            format!("{total} recorded plugin(s) · {disabled_next} disabled for next launch")
-        }
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
         safe_mode_inventory_empty => ("插件目录中没有已安装的第三方插件记录。官方内置插件在本次安全模式会话中也已全部跳过。", "No installed third-party plugin records found in the plugins folder. Bundled official plugins are also skipped during Safe Mode.");
         safe_mode_corrupt_title => ("插件目录读取异常（已 Fail-Closed 保留原件）", "Plugin Directory Error (Fail-Closed Protection)");
         safe_mode_corrupt_desc => ("部分或全部插件安装记录无法安全解析。Iris 已保留磁盘原件且不做任何自动覆写，请检查插件目录后再正常启动。", "Some or all plugin records could not be safely read. Iris preserved the files on disk without overwriting them; inspect the plugins folder before relaunching normally.");
@@ -349,35 +317,19 @@ l10n! {
         safe_mode_already_disabled_btn => ("已禁用", "Disabled");
         safe_mode_uninstall_btn => ("卸载", "Uninstall");
         safe_mode_uninstall_confirm_btn => ("再次点击确认卸载", "Click Again to Uninstall");
-    }
-}
-
-pub(in crate::ui) fn safe_mode_record_corrupt_badge(loc: UiLocale, detail: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("记录损坏 · {detail}"),
-        UiLocale::En => format!("Corrupt Record · {detail}"),
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
         safe_mode_pending_first_use_badge => ("待首次验证", "Pending First Use");
         safe_mode_official_readonly_note => ("内置官方插件不可卸载，可设为下次启动禁用", "Bundled official plugin cannot be uninstalled; disable for next launch instead");
     }
 }
 
-pub(in crate::ui) fn safe_mode_disabled_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已将「{name}」设为下次启动禁用"),
-        UiLocale::En => format!("Marked \"{name}\" as disabled for next launch"),
-    }
-}
-
-pub(in crate::ui) fn safe_mode_uninstalled_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已在安全模式下卸载「{name}」（已保留数据）"),
-        UiLocale::En => format!("Uninstalled \"{name}\" in Safe Mode (data preserved)"),
-    }
+l10n_fmt! {
+    safe_mode_inventory_summary(total: usize, disabled_next: usize) => (
+        "{total} 个已记录插件 · {disabled_next} 个已设为下次启动禁用",
+        "{total} recorded plugin(s) · {disabled_next} disabled for next launch"
+    ),
+    safe_mode_record_corrupt_badge(detail: &str) => ("记录损坏 · {detail}", "Corrupt Record · {detail}"),
+    safe_mode_disabled_toast(name: &str) => ("已将「{name}」设为下次启动禁用", "Marked \"{name}\" as disabled for next launch"),
+    safe_mode_uninstalled_toast(name: &str) => ("已在安全模式下卸载「{name}」（已保留数据）", "Uninstalled \"{name}\" in Safe Mode (data preserved)"),
 }
 
 // ── Subtitle transfer consent ─────────────────────────────────────────────────
@@ -394,12 +346,7 @@ l10n! {
     }
 }
 
-pub(in crate::ui) fn plugin_author_label(loc: UiLocale, author: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("作者 {author}"),
-        UiLocale::En => format!("by {author}"),
-    }
-}
+l10n_fmt!(plugin_author_label(author: &str) => ("作者 {author}", "by {author}"));
 
 l10n! {
     pub(in crate::ui), {
@@ -434,29 +381,28 @@ pub(in crate::ui) fn plugin_sources_desc(
     }
 }
 
-pub(in crate::ui) fn plugin_sources_summary_more(loc: UiLocale, remaining: usize) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("+{remaining} 项"),
-        UiLocale::En => format!("+{remaining} more"),
-    }
+l10n_fmt! {
+    plugin_sources_summary_more(remaining: usize) => ("+{remaining} 项", "+{remaining} more"),
+    plugin_commands_desc(count: usize) => (
+        "提供 {count} 个命令，可在「快捷键」中绑定按键",
+        "{count} command(s); bind keys to them in Shortcuts"
+    ),
+    plugin_gh_review_btn(version: &str) => ("审核新权限 v{version}", "Review Permissions v{version}"),
+    plugin_gh_pending_idle_badge(version: &str) => ("v{version} 播完生效", "v{version} After Playback"),
+}
+
+l10n_copy! {
+    developer_mode_copy => (
+        "开发者模式", "Developer Mode";
+        "给插件作者用：从本地开发目录载入插件，改完一键热重载。载入仍会弹出权限审核，权限变多时重新审核。只载入你自己写或信任的代码。",
+        "For plugin authors: load a plugin from a local dev folder and hot-reload it after edits. Loading still opens a permission review, and a reload that asks for more permissions is reviewed again. Only load code you wrote or trust."
+    ),
 }
 
 l10n! {
     pub(in crate::ui), {
         plugin_open_sources_btn => ("浏览侧栏管理 →", "Browse Sidebar →");
         plugin_contrib_commands_title => ("命令", "Commands");
-    }
-}
-
-pub(in crate::ui) fn plugin_commands_desc(loc: UiLocale, count: usize) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("提供 {count} 个命令，可在「快捷键」中绑定按键"),
-        UiLocale::En => format!("{count} command(s); bind keys to them in Shortcuts"),
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
         plugin_open_shortcuts_btn => ("前往快捷键 →", "Shortcuts →");
         plugin_perms_title => ("已授予权限", "Granted Permissions");
         plugin_no_perms => ("未授予任何权限", "No permissions granted");
@@ -469,47 +415,13 @@ l10n! {
         plugin_settings_btn => ("插件设置", "Settings");
         plugin_remove_btn => ("删除", "Remove");
         plugin_official_note => ("官方插件随 Iris 内置，可以停用，但不能删除。", "Official plugins ship with Iris; they can be disabled but not removed.");
-    }
-}
-
-pub(in crate::ui) const fn developer_mode_copy(loc: UiLocale) -> (&'static str, &'static str) {
-    match loc {
-        UiLocale::ZhHans => (
-            "开发者模式",
-            "给插件作者用：从本地开发目录载入插件，改完一键热重载。载入仍会弹出权限审核，权限变多时重新审核。只载入你自己写或信任的代码。",
-        ),
-        UiLocale::En => (
-            "Developer Mode",
-            "For plugin authors: load a plugin from a local dev folder and hot-reload it after edits. Loading still opens a permission review, and a reload that asks for more permissions is reviewed again. Only load code you wrote or trust.",
-        ),
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
         dev_plugin_dir_btn => ("开发目录", "Dev Folder");
         dev_plugin_dir_prompt => ("选择插件开发目录", "Choose Plugin Dev Folder");
         dev_plugin_reload_btn => ("热重载", "Hot Reload");
+        // ── Plugin GitHub provenance row ──────────────────────────────────────────────
+        plugin_gh_unpin_btn => ("解除版本锁定", "Unpin Version");
     }
 }
-
-// ── Plugin GitHub provenance row ──────────────────────────────────────────────
-
-pub(in crate::ui) fn plugin_gh_review_btn(loc: UiLocale, version: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("审核新权限 v{version}"),
-        UiLocale::En => format!("Review Permissions v{version}"),
-    }
-}
-
-pub(in crate::ui) fn plugin_gh_pending_idle_badge(loc: UiLocale, version: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("v{version} 播完生效"),
-        UiLocale::En => format!("v{version} After Playback"),
-    }
-}
-
-l10n!(pub(in crate::ui) plugin_gh_unpin_btn => ("解除版本锁定", "Unpin Version"););
 
 pub(in crate::ui) const fn plugin_gh_auto_update_btn(loc: UiLocale, enabled: bool) -> &'static str {
     if enabled {
@@ -537,12 +449,7 @@ pub(in crate::ui) const fn diagnostic_source_label(
     }
 }
 
-pub(in crate::ui) fn diag_instance_badge(loc: UiLocale, short: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("实例 {short}"),
-        UiLocale::En => format!("Instance {short}"),
-    }
-}
+l10n_fmt!(diag_instance_badge(short: &str) => ("实例 {short}", "Instance {short}"));
 
 l10n! {
     pub(in crate::ui), {
@@ -597,18 +504,12 @@ l10n! {
     }
 }
 
-pub(in crate::ui) fn diag_recent_logs_heading(loc: UiLocale, count: usize, max: usize) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("最近日志（{count}/{max}，最新在前）"),
-        UiLocale::En => format!("Recent Logs ({count}/{max}, newest first)"),
-    }
-}
-
-pub(in crate::ui) fn diag_dropped_badge(loc: UiLocale, dropped: u64) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("限流丢弃 {dropped} 条"),
-        UiLocale::En => format!("{dropped} rate-limited"),
-    }
+l10n_fmt! {
+    diag_recent_logs_heading(count: usize, max: usize) => (
+        "最近日志（{count}/{max}，最新在前）",
+        "Recent Logs ({count}/{max}, newest first)"
+    ),
+    diag_dropped_badge(dropped: u64) => ("限流丢弃 {dropped} 条", "{dropped} rate-limited"),
 }
 
 l10n!(pub(in crate::ui) diag_empty_logs => ("暂无该插件日志或错误记录", "No logs or errors recorded for this plugin"););
@@ -632,18 +533,26 @@ pub(in crate::ui) const fn shortcut_scope_label(
     }
 }
 
-pub(in crate::ui) fn shortcut_conflict_msg(loc: UiLocale, display: &str, other: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("无法绑定 {display}：与「{other}」冲突"),
-        UiLocale::En => format!("Cannot bind {display}: conflicts with \"{other}\""),
-    }
-}
-
-pub(in crate::ui) fn shortcut_bound_toast(loc: UiLocale, display: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已绑定快捷键 · {display}"),
-        UiLocale::En => format!("Shortcut bound · {display}"),
-    }
+l10n_fmt! {
+    shortcut_conflict_msg(display: &str, other: &str) => (
+        "无法绑定 {display}：与「{other}」冲突",
+        "Cannot bind {display}: conflicts with \"{other}\""
+    ),
+    shortcut_bound_toast(display: &str) => ("已绑定快捷键 · {display}", "Shortcut bound · {display}"),
+    keymap_imported_toast(count: usize) => (
+        "已导入快捷键方案（{count} 项自定义覆盖）",
+        "Imported keymap ({count} custom override(s))"
+    ),
+    keymap_scheme_switched_toast(name: &str) => ("已切换快捷键方案 · {name}", "Keymap scheme · {name}"),
+    recording_banner_text(label: &str) => (
+        "正在录制「{label}」：请直接按下目标按键或组合键，按 Esc 取消",
+        "Recording \"{label}\": press a key or combo, or Esc to cancel"
+    ),
+    recording_add_banner_text(label: &str) => (
+        "正在为「{label}」添加按键：请直接按下目标按键或组合键，按 Esc 取消",
+        "Adding binding for \"{label}\": press a key or combo, or Esc to cancel"
+    ),
+    overrode_shortcut_toast(display: &str) => ("已覆盖并绑定 · {display}", "Overrode & bound · {display}"),
 }
 
 l10n! {
@@ -654,63 +563,12 @@ l10n! {
         reset_all_shortcuts_toast => ("已将全部快捷键恢复为当前方案默认值", "Reset all shortcuts to scheme defaults");
         shortcuts_heading => ("快捷键方案与自定义录制", "Keymap Schemes & Custom Recording");
         keymap_exported_toast => ("已复制快捷键方案 JSON 到剪贴板", "Copied keymap JSON to clipboard");
-    }
-}
-
-pub(in crate::ui) fn keymap_imported_toast(loc: UiLocale, count: usize) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已导入快捷键方案（{count} 项自定义覆盖）"),
-        UiLocale::En => format!("Imported keymap ({count} custom override(s))"),
-    }
-}
-
-pub(in crate::ui) fn keymap_scheme_switched_toast(loc: UiLocale, name: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已切换快捷键方案 · {name}"),
-        UiLocale::En => format!("Keymap scheme · {name}"),
-    }
-}
-
-pub(in crate::ui) fn recording_banner_text(loc: UiLocale, label: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => {
-            format!("正在录制「{label}」：请直接按下目标按键或组合键，按 Esc 取消")
-        }
-        UiLocale::En => format!("Recording \"{label}\": press a key or combo, or Esc to cancel"),
-    }
-}
-
-pub(in crate::ui) fn recording_add_banner_text(loc: UiLocale, label: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => {
-            format!("正在为「{label}」添加按键：请直接按下目标按键或组合键，按 Esc 取消")
-        }
-        UiLocale::En => {
-            format!("Adding binding for \"{label}\": press a key or combo, or Esc to cancel")
-        }
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
         unbind_btn => ("解绑", "Unbind");
         reset_btn => ("重置", "Reset");
         add_shortcut_binding_tip => ("添加按键绑定", "Add key binding");
         remove_shortcut_binding_tip => ("移除该按键绑定", "Remove this key binding");
         unbound_shortcut_toast => ("已解绑该快捷键", "Unbound shortcut");
         override_conflict_btn => ("覆盖原绑定", "Override Existing");
-    }
-}
-
-pub(in crate::ui) fn overrode_shortcut_toast(loc: UiLocale, display: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("已覆盖并绑定 · {display}"),
-        UiLocale::En => format!("Overrode & bound · {display}"),
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
         locate_conflict_btn => ("定位冲突项", "Locate Conflict");
         dismiss_btn => ("知道了", "Dismiss");
     }
@@ -855,18 +713,9 @@ l10n! {
     }
 }
 
-pub(in crate::ui) fn plugin_dir_requires_version(loc: UiLocale, min_ver: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("需要 v{min_ver}+"),
-        UiLocale::En => format!("Requires v{min_ver}+"),
-    }
-}
-
-pub(in crate::ui) fn plugin_dir_updated_label(loc: UiLocale, date: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("更新于 {date}"),
-        UiLocale::En => format!("Updated {date}"),
-    }
+l10n_fmt! {
+    plugin_dir_requires_version(min_ver: &str) => ("需要 v{min_ver}+", "Requires v{min_ver}+"),
+    plugin_dir_updated_label(date: &str) => ("更新于 {date}", "Updated {date}"),
 }
 
 pub(in crate::ui) fn audit_plugin_pill_label(loc: UiLocale, name: &str, enabled: bool) -> String {
@@ -939,11 +788,9 @@ pub(in crate::ui) fn plugin_dependency_status(
     }
 }
 
-pub(in crate::ui) fn plugin_feature_impact(loc: UiLocale, name: &str, feature: &str) -> String {
-    match loc {
-        UiLocale::ZhHans => format!("停用或卸载后，{name} 的「{feature}」将不可用。"),
-        UiLocale::En => {
-            format!("Disabling or removing this plugin will turn off “{feature}” in {name}.")
-        }
-    }
+l10n_fmt! {
+    plugin_feature_impact(name: &str, feature: &str) => (
+        "停用或卸载后，{name} 的「{feature}」将不可用。",
+        "Disabling or removing this plugin will turn off “{feature}” in {name}."
+    ),
 }

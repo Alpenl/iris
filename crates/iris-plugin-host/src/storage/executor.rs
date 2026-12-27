@@ -48,14 +48,7 @@ impl StorageExecutor {
             CredentialBucket::Origin { origin_grant } => {
                 let origin = self.0.network.confirmed_origin(*origin_grant)?.display();
                 let digest = ring::digest::digest(&ring::digest::SHA256, origin.as_bytes());
-                format!(
-                    "o.{}",
-                    digest
-                        .as_ref()
-                        .iter()
-                        .map(|v| format!("{v:02x}"))
-                        .collect::<String>()
-                )
+                format!("o.{}", crate::hex_encode(digest.as_ref()))
             }
         };
         Ok(format!("{prefix}.{key}"))

@@ -17,14 +17,14 @@ use crate::fs_util;
 use crate::locale::UiLocale;
 use crate::player::AspectMode;
 use crate::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
-    DockStyle, FitWindowToVideoPreference, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, DockStyle,
+    FitWindowToVideoPreference, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY,
     MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH,
     MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
     MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault, Settings, Side, UiSize, WindowFrame,
     sanitize_sub_font,
 };
-use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
+use crate::write_guard::{WriteGuard, save_fail_closed_json};
 
 pub use runtime::PresetRuntime;
 
@@ -175,17 +175,6 @@ impl WorkspacePreset {
 
     pub fn is_plugin(&self) -> bool {
         matches!(self.origin, PresetOrigin::Plugin { .. })
-    }
-
-    pub fn plugin_origin(&self) -> Option<(&str, &str, Option<&str>)> {
-        match &self.origin {
-            PresetOrigin::Plugin {
-                plugin_id,
-                plugin_name,
-                icon,
-            } => Some((plugin_id.as_str(), plugin_name.as_str(), icon.as_deref())),
-            _ => None,
-        }
     }
 
     /// Returns the display name for `locale`, localizing built-in presets while
@@ -706,11 +695,8 @@ impl PresetManager {
                 lp.dock_precision_controls = Some(active.dock_precision_controls);
                 lp.fit_window_to_video = Some(active.fit_window_to_video);
                 lp.directory_side = Some(active.directory_side);
-                lp.directory_width = (!active.directory_width_auto).then(|| {
-                    active
-                        .directory_width
-                        .clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
-                });
+                lp.directory_width =
+                    (!active.directory_width_auto).then_some(active.directory_width);
                 lp.directory_open = Some(active.directory_open);
                 lp.sidebar_mode = Some(layout_snap.sidebar_mode);
                 lp.always_on_top =
@@ -722,34 +708,21 @@ impl PresetManager {
             if scope.window_size {
                 lp.window_size = layout_snap
                     .window_size
-                    .or_else(|| active.window_width.zip(active.window_height))
-                    .map(|(w, h)| (w.clamp(480., 7680.), h.clamp(300., 4320.)));
+                    .or_else(|| active.window_width.zip(active.window_height));
             }
             lp
         });
 
         let playback = scope.playback.then(|| PlaybackPatch {
-            speed: Some(layout_snap.speed.clamp(MIN_SPEED, MAX_SPEED)),
+            speed: Some(layout_snap.speed),
             on_eof: Some(active.on_eof),
-            seek_step: Some(active.seek_step.clamp(1.0, 60.0)),
-            sub_scale: Some(active.sub_scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)),
-            sub_pos: Some(active.sub_pos.clamp(MIN_SUB_POS, MAX_SUB_POS)),
-            sub_font: Some(sanitize_sub_font(&active.sub_font)),
-            sub_border_size: Some(
-                active
-                    .sub_border_size
-                    .clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE),
-            ),
-            sub_shadow_offset: Some(
-                active
-                    .sub_shadow_offset
-                    .clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET),
-            ),
-            sub_back_opacity: Some(
-                active
-                    .sub_back_opacity
-                    .clamp(MIN_SUB_BACK_OPACITY, MAX_SUB_BACK_OPACITY),
-            ),
+            seek_step: Some(active.seek_step),
+            sub_scale: Some(active.sub_scale),
+            sub_pos: Some(active.sub_pos),
+            sub_font: Some(active.sub_font.clone()),
+            sub_border_size: Some(active.sub_border_size),
+            sub_shadow_offset: Some(active.sub_shadow_offset),
+            sub_back_opacity: Some(active.sub_back_opacity),
             sub_ass_override: Some(active.sub_ass_override),
             deinterlace: Some(active.deinterlace),
             audio_channels: Some(active.audio_channels),
@@ -923,24 +896,6 @@ impl PresetManager {
         })
     }
 
-    /// Replace the custom presets after their individual save succeeds.
-    pub fn replace_custom_presets(
-        &mut self,
-        incoming: Vec<WorkspacePreset>,
-    ) -> Result<usize, String> {
-        let count = incoming.len();
-        let candidate = commit_shadow_write(&self.write_guard, |candidate_guard| {
-            let candidate = self.with_custom_presets(incoming)?;
-            if let Err(err) = candidate.save() {
-                candidate_guard.merge_from(&candidate.write_guard);
-                return Err(err);
-            }
-            Ok(candidate)
-        })?;
-        *self = candidate;
-        Ok(count)
-    }
-
     pub fn save(&self) -> Result<(), String> {
         if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
@@ -1037,10 +992,6 @@ fn read_custom_presets(bytes: &[u8], out: &mut Vec<WorkspacePreset>) -> Result<(
         return Err("invalid or duplicate custom preset".into());
     }
     Ok(())
-}
-
-pub(super) const fn default_directory_width() -> f32 {
-    DEFAULT_DIRECTORY_WIDTH
 }
 
 #[cfg(test)]
@@ -1807,5 +1758,103 @@ mod tests {
         cold_rt.apply_startup_preset(cinema, &mut reloaded, PresetLayout::default());
         assert_eq!(reloaded.on_eof, OnEof::RepeatAll);
         assert!(!cold_rt.is_modified(&reloaded));
+    }
+
+    #[test]
+    fn sync_external_runtime_keeps_window_local_previous_layout_and_unapplied_window_fields_isolated()
+     {
+        let base = Settings {
+            theme_id: "graphite".into(),
+            directory_open: false,
+            speed: Some(1.0),
+            ..Settings::default()
+        };
+        let mut win1_settings = base.clone();
+        let mut win1_rt =
+            PresetRuntime::new(base.clone(), None, crate::write_guard::WriteBlock::None);
+
+        let mut win2_settings = Settings {
+            directory_open: true,
+            window_width: Some(1280.),
+            window_height: Some(720.),
+            ..base.clone()
+        };
+        let mut win2_rt =
+            PresetRuntime::new(base.clone(), None, crate::write_guard::WriteBlock::None);
+
+        // Window 1 enters a preset with window_size, speed, aspect, sidebar_mode, and open_source
+        // starting from Window 1's own pre-preset layout (1920x1080, 2.0x, 16:9, Playlist, plugin source).
+        let rich_preset = WorkspacePreset {
+            id: "rich-mode".into(),
+            name: "Rich".into(),
+            description: String::new(),
+            origin: PresetOrigin::Custom,
+            layout: Some(LayoutPatch {
+                theme_id: Some("oled".into()),
+                directory_open: Some(false),
+                always_on_top: Some(true),
+                window_size: Some((640., 360.)),
+                sidebar_mode: Some(SidebarMode::Browse),
+                ..Default::default()
+            }),
+            playback: Some(PlaybackPatch {
+                speed: Some(1.5),
+                aspect: Some(AspectMode::Ratio4x3),
+                ..Default::default()
+            }),
+            plugins: None,
+            open_source: Some(("vendor.plug".into(), "feed".into())),
+        };
+        let win1_prev_layout = PresetLayout {
+            sidebar_mode: SidebarMode::Playlist,
+            window_size: Some((1920., 1080.)),
+            speed: 2.0,
+            aspect: AspectMode::Ratio16x9,
+            active_source: Some(("vendor.other".into(), "history".into())),
+        };
+        win1_rt.switch_to_preset(
+            "rich-mode",
+            Some(&rich_preset),
+            &mut win1_settings,
+            win1_prev_layout,
+        );
+        assert!(win1_rt.owns_window_size());
+
+        // Sync shared settings + PresetRuntime to Window 2 while keeping Window 2's local geometry.
+        let mut merged_win2 = win1_settings.clone();
+        merged_win2.directory_open = win2_settings.directory_open;
+        merged_win2.always_on_top_mode = win2_settings.always_on_top_mode;
+        merged_win2.window_width = win2_settings.window_width;
+        merged_win2.window_height = win2_settings.window_height;
+        win2_settings = merged_win2;
+        win2_rt.sync_external_runtime(&win1_rt, &win2_settings);
+
+        assert!(!win2_rt.owns_window_size());
+        assert!(!win2_rt.is_modified(&win2_settings));
+
+        // Reverting to `"default"` on Window 2 must NOT hijack Window 2 with Window 1's
+        // 1920x1080 size, 2.0x speed, 16:9 aspect, Playlist mode, or plugin source.
+        let revert_tr = win2_rt.switch_to_preset(
+            "default",
+            None,
+            &mut win2_settings,
+            PresetLayout {
+                sidebar_mode: SidebarMode::Browse,
+                window_size: Some((1280., 720.)),
+                speed: 1.5,
+                aspect: AspectMode::Original,
+                active_source: None,
+            },
+        );
+        assert_eq!(win2_settings.theme_id, "graphite");
+        assert!(win2_settings.directory_open);
+        assert_eq!(win2_settings.window_width, Some(1280.));
+        assert_eq!(win2_settings.window_height, Some(720.));
+        assert_eq!(revert_tr.window_size, None);
+        assert_eq!(revert_tr.speed, Some(1.0));
+        assert_eq!(revert_tr.sidebar_mode, None);
+        assert_eq!(revert_tr.aspect, None);
+        assert_eq!(revert_tr.open_source, None);
+        assert!(!revert_tr.restore_local_source);
     }
 }

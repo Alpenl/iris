@@ -8,11 +8,6 @@ use super::menus::{
 };
 use super::{PopoverEntry, more, presets, tracks};
 use crate::ui::WindowShell;
-use crate::ui::actions::{
-    AddTimeMarker, ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, JumpToTime,
-    RotateCw, TakeScreenshot, ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize,
-    ToggleInfo, ToggleMute, ToggleSlideshow, ToggleVFlip,
-};
 use crate::ui::nav::{ListCursor, MenuKeyAction};
 use crate::ui::state::PopoverKind;
 use iris_core::player::SubtitleSlot;
@@ -20,6 +15,10 @@ use iris_core::settings::OnEof;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum PopoverAction {
+    Dispatch {
+        id: &'static str,
+        dismiss: bool,
+    },
     SelectSubtitle(i64),
     SelectSecondarySubtitle(i64),
     ClearSubtitleSlot(SubtitleSlot),
@@ -32,9 +31,7 @@ pub(in crate::ui) enum PopoverAction {
     },
     SetSpeed(f64),
     SetPhotoScale(f64),
-    KeepPhotoView,
-    ComparePhotos,
-    Gallery,
+    FitPhotoWidth,
     SetPlaybackMode(OnEof),
     SelectVariant(String),
     PluginToolbar {
@@ -42,31 +39,22 @@ pub(in crate::ui) enum PopoverAction {
         action_id: String,
     },
     OpenPopover(PopoverKind),
-    ToggleMute,
-    ToggleFavorite,
-    FitImage,
-    FitPhotoWidth,
-    ToggleImageSize,
-    ToggleFilmstrip,
-    ToggleSlideshow,
-    ShuffleSlideshow,
-    RotateCw,
-    ToggleHFlip,
-    ToggleVFlip,
-    JumpToTime,
-    AddTimeMarker,
-    CycleAbLoop,
-    ClearAbLoop,
-    FrameBack,
-    FrameForward,
-    TakeScreenshot,
-    ToggleInfo,
     SelectChapter(usize),
     ActivatePreset(String),
     SaveNewPreset,
     UpdateActivePreset(String),
     ReapplyActivePreset,
     ManagePresets,
+}
+
+impl PopoverAction {
+    pub(super) const fn dismiss(id: &'static str) -> Self {
+        Self::Dispatch { id, dismiss: true }
+    }
+
+    pub(super) const fn stay(id: &'static str) -> Self {
+        Self::Dispatch { id, dismiss: false }
+    }
 }
 
 impl WindowShell {
@@ -108,6 +96,15 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         match action {
+            PopoverAction::Dispatch { id, dismiss } => {
+                if dismiss {
+                    self.dismiss_popover(cx);
+                }
+                self.dispatch_action_id(id, window, cx);
+                if dismiss {
+                    self.notify_ui(cx);
+                }
+            }
             PopoverAction::SelectSubtitle(id) => {
                 let (out, wb) = self.app.select_subtitle(id);
                 self.dismiss_popover(cx);
@@ -121,7 +118,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             PopoverAction::ClearSubtitleSlot(SubtitleSlot::Primary) => {
-                let out = self.app.clear_primary_subtitle();
+                let out = self.app.playback_mut().clear_primary_subtitle();
                 self.dismiss_popover(cx);
                 self.apply_playback_action(out, cx);
                 self.notify_ui(cx);
@@ -167,18 +164,6 @@ impl WindowShell {
                 self.apply_remembered_playback_action(out, wb, cx);
                 self.notify_ui(cx);
             }
-            PopoverAction::KeepPhotoView => {
-                self.dismiss_popover(cx);
-                self.toggle_keep_photo_view(cx);
-            }
-            PopoverAction::Gallery => {
-                self.dismiss_popover(cx);
-                self.toggle_gallery(cx);
-            }
-            PopoverAction::ComparePhotos => {
-                self.dismiss_popover(cx);
-                self.toggle_photo_compare(cx);
-            }
             PopoverAction::SetPhotoScale(scale) => {
                 self.dismiss_popover(cx);
                 if let Some(view) = self.photo_view_at_scale(scale) {
@@ -206,13 +191,6 @@ impl WindowShell {
                 self.overlays.reset_menu_scroll();
                 self.notify_ui(cx);
             }
-            PopoverAction::ToggleMute => self.toggle_mute(&ToggleMute, window, cx),
-            PopoverAction::ToggleFavorite => self.toggle_favorite(&ToggleFavorite, window, cx),
-            PopoverAction::FitImage => {
-                self.dismiss_popover(cx);
-                self.fit_image(&FitImage, window, cx);
-                self.notify_ui(cx);
-            }
             PopoverAction::FitPhotoWidth => {
                 self.dismiss_popover(cx);
                 if let Some(view) = self.photo_view_at_width() {
@@ -221,60 +199,6 @@ impl WindowShell {
                     self.active_mut().image = view;
                     self.apply_image_change(previous, cx);
                 }
-                self.notify_ui(cx);
-            }
-            PopoverAction::ToggleImageSize => {
-                self.toggle_image_size(&ToggleImageSize, window, cx);
-            }
-            PopoverAction::ToggleFilmstrip => self.toggle_filmstrip(&ToggleFilmstrip, window, cx),
-            PopoverAction::ShuffleSlideshow => {
-                self.dismiss_popover(cx);
-                self.toggle_slideshow_shuffle(cx);
-            }
-            PopoverAction::ToggleSlideshow => {
-                self.dismiss_popover(cx);
-                self.toggle_slideshow(&ToggleSlideshow, window, cx);
-            }
-            PopoverAction::RotateCw => self.rotate_cw(&RotateCw, window, cx),
-            PopoverAction::ToggleHFlip => self.toggle_hflip(&ToggleHFlip, window, cx),
-            PopoverAction::ToggleVFlip => self.toggle_vflip(&ToggleVFlip, window, cx),
-            PopoverAction::JumpToTime => {
-                self.dismiss_popover(cx);
-                self.jump_to_time(&JumpToTime, window, cx);
-            }
-            PopoverAction::AddTimeMarker => {
-                self.dismiss_popover(cx);
-                self.add_time_marker(&AddTimeMarker, window, cx);
-                self.notify_ui(cx);
-            }
-            PopoverAction::CycleAbLoop => {
-                self.dismiss_popover(cx);
-                self.cycle_ab_loop(&CycleAbLoop, window, cx);
-                self.notify_ui(cx);
-            }
-            PopoverAction::ClearAbLoop => {
-                self.dismiss_popover(cx);
-                self.clear_ab_loop(&ClearAbLoop, window, cx);
-                self.notify_ui(cx);
-            }
-            PopoverAction::FrameBack => {
-                self.dismiss_popover(cx);
-                self.frame_back(&FrameBack, window, cx);
-                self.notify_ui(cx);
-            }
-            PopoverAction::FrameForward => {
-                self.dismiss_popover(cx);
-                self.frame_forward(&FrameForward, window, cx);
-                self.notify_ui(cx);
-            }
-            PopoverAction::TakeScreenshot => {
-                self.dismiss_popover(cx);
-                self.take_screenshot(&TakeScreenshot, window, cx);
-                self.notify_ui(cx);
-            }
-            PopoverAction::ToggleInfo => {
-                self.dismiss_popover(cx);
-                self.toggle_info(&ToggleInfo, window, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::SelectChapter(i) => {
@@ -338,5 +262,57 @@ impl WindowShell {
             }
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PopoverAction;
+    use iris_core::keymap;
+
+    #[test]
+    fn popover_dispatch_constructors_target_registered_keymap_actions() {
+        for id in [
+            "fit_image",
+            "photo_gallery",
+            "photo_keep_view",
+            "photo_compare",
+            "toggle_slideshow",
+            "photo_shuffle",
+            "rotate_cw",
+            "toggle_hflip",
+            "toggle_vflip",
+            "jump_to_time",
+            "add_time_marker",
+            "cycle_ab_loop",
+            "clear_ab_loop",
+            "frame_back",
+            "frame_forward",
+            "take_screenshot",
+            "toggle_info",
+            "toggle_mute",
+            "toggle_favorite",
+            "toggle_image_size",
+            "toggle_filmstrip",
+        ] {
+            assert!(
+                keymap::find_action(id).is_some(),
+                "unregistered popover action id: {id}"
+            );
+        }
+        assert_eq!(
+            PopoverAction::dismiss("fit_image"),
+            PopoverAction::Dispatch {
+                id: "fit_image",
+                dismiss: true,
+            }
+        );
+        assert_eq!(
+            PopoverAction::stay("toggle_mute"),
+            PopoverAction::Dispatch {
+                id: "toggle_mute",
+                dismiss: false,
+            }
+        );
     }
 }

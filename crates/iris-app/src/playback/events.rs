@@ -657,7 +657,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.subtitle_track_revisions.clear();
         self.load.failed_photo = None;
         self.load.pending_local = None;
-        self.load.generation += 1;
+        self.load.generation = self.load.generation.wrapping_add(1);
         self.load.committed_generation = self.load.generation;
         self.load.loading_visible = false;
         self.load.pending_photo_actual = false;

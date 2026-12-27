@@ -13,8 +13,8 @@ use crate::{
     actor::Status,
     diagnostics::DiagnosticSource,
     installation::{
-        FaultStore, InitFailureCause, NORMAL_INIT_FAILURE_THRESHOLD, Review, SourceSummaryStore,
-        UPDATE_CANDIDATE_FAILURE_THRESHOLD, UpdateCommitState,
+        FaultStore, InitFailureCause, Installed, NORMAL_INIT_FAILURE_THRESHOLD, Review,
+        SourceSummaryStore, UPDATE_CANDIDATE_FAILURE_THRESHOLD, UpdateCommitState,
     },
     ledger::Resource,
     network::consent::OriginReview,
@@ -123,7 +123,7 @@ pub(super) struct Worker {
 }
 impl Worker {
     pub(crate) fn new(shared: Arc<Shared>, config: Config) -> Result<Self, ErrorCode> {
-        let fault_store = FaultStore::new(config.installer.root());
+        let fault_store = config.installer.fault_store().clone();
         let summary_store = SourceSummaryStore::new(config.runtime.state_directory.clone());
         let last_published = shared
             .catalog
@@ -840,16 +840,7 @@ impl Worker {
                             meta.assets.clone(),
                         );
                     }
-                    let summaries = if restored.grants.contains(&Capability::MediaSource) {
-                        self.summary_store
-                            .load_for_version(&restored.installation_id, restored.digest)
-                    } else {
-                        let _ = SourceSummaryStore::invalidate(
-                            &self.config.runtime.state_directory,
-                            &restored.installation_id,
-                        );
-                        BTreeMap::new()
-                    };
+                    let summaries = self.load_or_invalidate_summaries(&restored);
                     if let Some(plugin) = self.plugins.get_mut(id) {
                         plugin.record = Ok(restored.clone());
                         plugin.manifest = restored_meta.as_ref().map(|m| m.manifest.clone());
@@ -1185,16 +1176,43 @@ impl Worker {
         }
     }
 
+    pub(super) fn load_or_invalidate_summaries(
+        &self,
+        installed: &Installed,
+    ) -> BTreeMap<String, Vec<iris_api::v2::SourceEntrySummary>> {
+        if !installed.grants.contains(&Capability::MediaSource) {
+            let _ = SourceSummaryStore::invalidate(
+                &self.config.runtime.state_directory,
+                &installed.installation_id,
+            );
+            BTreeMap::new()
+        } else if installed.commit_state != UpdateCommitState::Confirmed {
+            // Keep `previous_good`'s digest-pinned summary file intact on disk
+            // until the update is confirmed or rolled back.
+            BTreeMap::new()
+        } else {
+            self.summary_store
+                .load_for_version(&installed.installation_id, installed.digest)
+        }
+    }
+
+    pub(super) fn push_window_notice(&self, window: Id, notice: Notice) {
+        if let Some(win) = self.active_window(window)
+            && let Err(err) = win.inbox.push(notice)
+        {
+            log::warn!("failed to deliver plugin window notice: {err:?}");
+        }
+    }
+
     pub(crate) fn source_error(&self, window: Id, plugin: String, request: Id, error: SourceError) {
-        if let Some(window) = self.active_window(window)
-            && let Err(err) = window.inbox.push(Notice::SourceError {
+        self.push_window_notice(
+            window,
+            Notice::SourceError {
                 plugin,
                 request,
                 error,
-            })
-        {
-            log::warn!("failed to deliver plugin source error notice: {err:?}");
-        }
+            },
+        );
     }
 
     pub(crate) fn error(
@@ -1205,16 +1223,15 @@ impl Worker {
         code: ErrorCode,
         message: Option<String>,
     ) {
-        if let Some(window) = self.active_window(window)
-            && let Err(err) = window.inbox.push(Notice::Error {
+        self.push_window_notice(
+            window,
+            Notice::Error {
                 plugin,
                 request,
                 code,
                 message,
-            })
-        {
-            log::warn!("failed to deliver plugin error notice ({code:?}): {err:?}");
-        }
+            },
+        );
     }
 
     pub(crate) fn fail_plugin(&mut self, id: &str, error: ErrorCode) {
@@ -1305,6 +1322,19 @@ impl Worker {
                 job.cancel.cancel();
             }
         }
+    }
+
+    pub(crate) fn revoke_installation_resources(
+        &self,
+        plugin_id: &str,
+        inst_id: &str,
+        invalidate_assets: bool,
+    ) {
+        if invalidate_assets {
+            self.shared.assets.invalidate_installation(inst_id);
+        }
+        self.shared.subtitle_transfers.revoke_installation(inst_id);
+        self.fail_plugin_requests(plugin_id, inst_id, ErrorCode::Cancelled);
     }
 
     pub(crate) fn fail_plugin_requests(&self, id: &str, installation_id: &str, error: ErrorCode) {

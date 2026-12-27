@@ -758,8 +758,8 @@ fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
         }
     }
 
-    entries.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
-    subfolders.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
+    sort_by_indices(&mut entries, |a, b| natural_cmp(&a.name, &b.name));
+    sort_by_indices(&mut subfolders, |a, b| natural_cmp(&a.name, &b.name));
     Some(ScanResult {
         entries,
         subfolders,
@@ -873,8 +873,8 @@ fn scan_dir_read_dir(dir: &Path, slow_share: bool) -> ScanResult {
         }
     }
 
-    entries.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
-    subfolders.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
+    sort_by_indices(&mut entries, |a, b| natural_cmp(&a.name, &b.name));
+    sort_by_indices(&mut subfolders, |a, b| natural_cmp(&a.name, &b.name));
     ScanResult {
         entries,
         subfolders,
@@ -895,8 +895,36 @@ pub fn scan_local_or_share(dir: &Path) -> ScanResult {
     scan_dir_with_mode(dir, is_slow_network_path(dir))
 }
 
+/// Sorts `items` stably via a `u32` index permutation whenever `items.len() >= 64`,
+/// avoiding `O(N log N)` swaps of large directory/catalog structs.
+pub(crate) fn sort_by_indices<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    let n = items.len();
+    if n < 64 || n >= u32::MAX as usize {
+        items.sort_by(cmp);
+        return;
+    }
+    let mut indices: Vec<u32> = (0..n as u32).collect();
+    indices.sort_by(|&a, &b| cmp(&items[a as usize], &items[b as usize]));
+    for start in 0..n {
+        let mut cur = start;
+        loop {
+            let next = indices[cur];
+            if next == u32::MAX {
+                break;
+            }
+            indices[cur] = u32::MAX;
+            let next = next as usize;
+            if next == start {
+                break;
+            }
+            items.swap(cur, next);
+            cur = next;
+        }
+    }
+}
+
 pub fn sort_entries(entries: &mut [Entry], by: SortBy, order: SortOrder) {
-    entries.sort_by(|a, b| {
+    sort_by_indices(entries, |a, b| {
         let ord = match by {
             SortBy::Name => natural_cmp(&a.name, &b.name),
             SortBy::DateTaken => return natural_cmp(&a.name, &b.name),

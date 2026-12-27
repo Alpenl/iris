@@ -368,7 +368,7 @@ impl AppRig {
         report.changes.loaded = true;
         report.changes.loaded_or_reconfigured = true;
         self.ctrl
-            .confirm_new_stream_item(&self.player, &mut report)
+            .confirm_new_stream_item(&mut self.player, &mut report)
             .is_some()
     }
 
@@ -425,11 +425,11 @@ impl AppRig {
 
     pub fn install_zip(&mut self, name: &str, bytes: &[u8]) {
         self.install_zip_dormant(name, bytes);
-        if !self.ctrl.is_ready(name) {
+        if !self.ctrl.window().is_ready(name) {
             let _ = self.ctrl.activate_plugin(name, &self.player, &self.store);
         }
         wait_until("plugin ready", || {
-            let live_ready = self.ctrl.is_ready(name);
+            let live_ready = self.ctrl.window().is_ready(name);
             let _ = self.poll(Instant::now());
             live_ready
                 && !self.ctrl.has_host_consent()
@@ -466,6 +466,7 @@ impl AppRig {
             !self.ctrl.has_host_consent()
                 && self
                     .ctrl
+                    .window()
                     .active_modal()
                     .is_some_and(|(p, m)| p == plugin_id && m.id == "origin_ack")
         });

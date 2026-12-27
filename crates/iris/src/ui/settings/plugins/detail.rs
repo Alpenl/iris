@@ -142,6 +142,52 @@ pub(super) fn render_plugin_detail(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn workbench_toggle_button(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    f: &PluginFacts<'_>,
+    exit_id: &'static str,
+    open_id: &'static str,
+    exit_variant: ButtonVariant,
+    open_variant: ButtonVariant,
+    include_name_in_open_aria: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> Option<AnyElement> {
+    if !f.has_workbench {
+        return None;
+    }
+    if f.is_active_workbench(m) {
+        let label = s_ws::plugin_workbench_exit_btn(loc);
+        Some(
+            a11y_action_button(exit_id, label, label, exit_variant, t)
+                .on_click(player_listener(model, |this, _, w, cx| {
+                    this.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, w, cx);
+                }))
+                .into_any_element(),
+        )
+    } else if f.info.enabled && !f.needs_attention() {
+        let pid_wb = f.info.id.clone();
+        let label = s_ws::plugin_workbench_switch_btn(loc);
+        let aria = if include_name_in_open_aria {
+            format!("{label} · {}", f.name)
+        } else {
+            label.to_owned()
+        };
+        Some(
+            a11y_action_button(open_id, label, aria, open_variant, t)
+                .on_click(player_listener(model, move |this, _, w, cx| {
+                    this.close_settings_panel();
+                    this.open_custom_workbench_from_ui(&pid_wb, w, cx);
+                }))
+                .into_any_element(),
+        )
+    } else {
+        None
+    }
+}
+
 fn detail_header_actions(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -153,41 +199,19 @@ fn detail_header_actions(
     let attention = f.needs_attention();
     let mut buttons: Vec<AnyElement> = Vec::new();
 
-    if f.has_workbench {
-        if f.is_active_workbench(m) {
-            let label = s_ws::plugin_workbench_exit_btn(loc);
-            buttons.push(
-                a11y_action_button(
-                    "plugin-detail-workbench-exit",
-                    label,
-                    label,
-                    ButtonVariant::Secondary,
-                    t,
-                )
-                .on_click(player_listener(model, |this, _, w, cx| {
-                    this.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, w, cx);
-                }))
-                .into_any_element(),
-            );
-        } else if enabled && !attention {
-            let pid_wb = f.info.id.clone();
-            let label = s_ws::plugin_workbench_switch_btn(loc);
-            let aria = format!("{label} · {}", f.name);
-            buttons.push(
-                a11y_action_button(
-                    "plugin-detail-workbench-open",
-                    label,
-                    aria,
-                    ButtonVariant::Primary,
-                    t,
-                )
-                .on_click(player_listener(model, move |this, _, w, cx| {
-                    this.close_settings_panel();
-                    this.open_custom_workbench_from_ui(&pid_wb, w, cx);
-                }))
-                .into_any_element(),
-            );
-        }
+    if let Some(wb_btn) = workbench_toggle_button(
+        model,
+        m,
+        f,
+        "plugin-detail-workbench-exit",
+        "plugin-detail-workbench-open",
+        ButtonVariant::Secondary,
+        ButtonVariant::Primary,
+        true,
+        loc,
+        t,
+    ) {
+        buttons.push(wb_btn);
     }
 
     let component_provider = m.plugins().window().has_dynamic_components(&f.info.id);
@@ -208,7 +232,7 @@ fn detail_header_actions(
                 t,
             )
             .on_click(model_listener(model, move |this, _, _, cx| {
-                if let Err(code) = this.app.set_component_native(&pid, !active) {
+                if let Err(code) = this.app.plugins_mut().set_component_native(&pid, !active) {
                     this.show_error_toast(
                         iris_app::error_code_label(this.ui_locale(), code).to_owned(),
                         cx,
@@ -227,7 +251,7 @@ fn detail_header_actions(
         && matches!(f.info.status, PluginStatus::Dormant | PluginStatus::Ready)
         && f.manifest.is_some_and(|mf| mf.entry.is_some())
         && !component_provider
-        && !m.plugins().is_ready(&f.info.id)
+        && !m.plugins().window().is_ready(&f.info.id)
     {
         let pid = f.info.id.clone();
         let label = s_ws::plugin_start_btn(loc);
@@ -491,6 +515,75 @@ fn render_detail_header(
         .into_any_element()
 }
 
+fn diag_toggle_button(
+    model: &Entity<WindowShell>,
+    id: &'static str,
+    pid: String,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    let diag_label = s_ws::plugin_view_diag_btn(loc);
+    a11y_action_button(id, diag_label, diag_label, ButtonVariant::Chip, t)
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            this.toggle_plugin_diagnostics(&pid, cx);
+        }))
+        .into_any_element()
+}
+
+fn status_alert_card(
+    title: impl Into<SharedString>,
+    desc: Option<SharedString>,
+    tone: gpui::Rgba,
+    inline_action: Option<AnyElement>,
+    footer_actions: Option<Div>,
+    t: ThemeTokens,
+) -> AnyElement {
+    if desc.is_none() && footer_actions.is_none() {
+        return hbetween(10.)
+            .w_full()
+            .px(px(PAD_CARD))
+            .py(px(SPACE_SM))
+            .rounded(t.radius_md)
+            .bg(t.panel)
+            .border_1()
+            .border_color(tone)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(t.text_sm)
+                    .text_color(tone)
+                    .child(title.into()),
+            )
+            .when_some(inline_action, |d, el| d.child(el))
+            .into_any_element();
+    }
+    surface_card(if footer_actions.is_some() { 8. } else { 4. }, t)
+        .p(px(PAD_CARD))
+        .border_color(tone)
+        .child(
+            vstack(3.)
+                .w_full()
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tone)
+                        .child(title.into()),
+                )
+                .when_some(desc, |d, text| {
+                    d.child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(text),
+                    )
+                }),
+        )
+        .when_some(footer_actions, |d, row| d.child(row))
+        .into_any_element()
+}
+
 fn render_fault_suspended_banner(
     model: &Entity<WindowShell>,
     f: &PluginFacts<'_>,
@@ -500,101 +593,59 @@ fn render_fault_suspended_banner(
 ) -> AnyElement {
     let pid_retry = f.info.id.clone();
     let name_retry = f.name.clone();
-    let pid_diag = f.info.id.clone();
     let retry_label = s_ws::plugin_retry_version_btn(loc);
-    let retry_aria = format!("{retry_label} · {}", f.name);
-    let diag_label = s_ws::plugin_view_diag_btn(loc);
+    let actions = hstack(6.)
+        .flex_wrap()
+        .child(
+            a11y_action_button(
+                "plugin-detail-retry-suspended",
+                retry_label,
+                format!("{retry_label} · {}", f.name),
+                ButtonVariant::Primary,
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                let cur = this.ui_locale();
+                match this.plugins().retry_suspended_plugin(&pid_retry) {
+                    Ok(()) => {
+                        this.show_toast(s_ws::plugin_retry_started_toast(cur, &name_retry), cx);
+                    }
+                    Err(code) => {
+                        this.show_error_toast(iris_app::error_code_label(cur, code), cx);
+                    }
+                }
+                this.notify_ui(cx);
+            })),
+        )
+        .when(!diag_open, |row| {
+            row.child(diag_toggle_button(
+                model,
+                "plugin-detail-fault-diag",
+                f.info.id.clone(),
+                loc,
+                t,
+            ))
+        });
 
-    surface_card(8., t)
-        .p(px(PAD_CARD))
-        .border_color(t.danger)
-        .child(
-            vstack(3.)
-                .w_full()
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.danger)
-                        .child(s_ws::plugin_fault_suspended_title(
-                            loc,
-                            f.version(),
-                            f.fault_init_failures,
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(s_ws::plugin_fault_suspended_desc(loc, f.version())),
-                ),
-        )
-        .child(
-            hstack(6.)
-                .flex_wrap()
-                .child(
-                    a11y_action_button(
-                        "plugin-detail-retry-suspended",
-                        retry_label,
-                        retry_aria,
-                        ButtonVariant::Primary,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        let cur = this.ui_locale();
-                        match this.app.retry_suspended_plugin(&pid_retry) {
-                            Ok(()) => {
-                                this.show_toast(
-                                    s_ws::plugin_retry_started_toast(cur, &name_retry),
-                                    cx,
-                                );
-                            }
-                            Err(code) => {
-                                this.show_error_toast(iris_app::error_code_label(cur, code), cx);
-                            }
-                        }
-                        this.notify_ui(cx);
-                    })),
-                )
-                .when(!diag_open, |row| {
-                    row.child(
-                        a11y_action_button(
-                            "plugin-detail-fault-diag",
-                            diag_label,
-                            diag_label,
-                            ButtonVariant::Chip,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, _, cx| {
-                                this.toggle_plugin_diagnostics(&pid_diag, cx);
-                            },
-                        )),
-                    )
-                }),
-        )
-        .into_any_element()
+    status_alert_card(
+        s_ws::plugin_fault_suspended_title(loc, f.version(), f.fault_init_failures),
+        Some(s_ws::plugin_fault_suspended_desc(loc, f.version()).into()),
+        t.danger,
+        None,
+        Some(actions),
+        t,
+    )
 }
 
 fn render_auto_paused_banner(loc: UiLocale, t: ThemeTokens) -> AnyElement {
-    surface_card(4., t)
-        .p(px(PAD_CARD))
-        .border_color(t.accent)
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.accent)
-                .child(s_ws::plugin_auto_paused_title(loc)),
-        )
-        .child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .child(s_ws::plugin_auto_paused_desc(loc)),
-        )
-        .into_any_element()
+    status_alert_card(
+        s_ws::plugin_auto_paused_title(loc),
+        Some(s_ws::plugin_auto_paused_desc(loc).into()),
+        t.accent,
+        None,
+        None,
+        t,
+    )
 }
 
 fn render_failure_banner(
@@ -604,54 +655,13 @@ fn render_failure_banner(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    let pid = f.info.id.clone();
-    let diag_label = s_ws::plugin_view_diag_btn(loc);
-    hbetween(10.)
-        .w_full()
-        .px(px(PAD_CARD))
-        .py(px(SPACE_SM))
-        .rounded(t.radius_md)
-        .bg(t.panel)
-        .border_1()
-        .border_color(t.danger)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(t.text_sm)
-                .text_color(t.danger)
-                .child(f.runtime_detail.clone()),
-        )
-        .when(!diag_open, |d| {
-            d.child(
-                a11y_action_button(
-                    "plugin-detail-view-diag",
-                    diag_label,
-                    diag_label,
-                    ButtonVariant::Chip,
-                    t,
-                )
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.toggle_plugin_diagnostics(&pid, cx);
-                })),
-            )
-        })
-        .into_any_element()
+    let diag = (!diag_open)
+        .then(|| diag_toggle_button(model, "plugin-detail-view-diag", f.info.id.clone(), loc, t));
+    status_alert_card(f.runtime_detail.clone(), None, t.danger, diag, None, t)
 }
 
 fn render_api_incompat_banner(message: &str, t: ThemeTokens) -> AnyElement {
-    div()
-        .w_full()
-        .px(px(PAD_CARD))
-        .py(px(SPACE_SM))
-        .rounded(t.radius_md)
-        .bg(t.panel)
-        .border_1()
-        .border_color(t.danger)
-        .text_size(t.text_sm)
-        .text_color(t.danger)
-        .child(message.to_owned())
-        .into_any_element()
+    status_alert_card(message.to_owned(), None, t.danger, None, None, t)
 }
 
 fn render_contributions(
@@ -667,41 +677,18 @@ fn render_contributions(
 
     if f.has_workbench {
         let is_active_wb = f.is_active_workbench(m);
-        let action: Option<AnyElement> = if is_active_wb {
-            let label = s_ws::plugin_workbench_exit_btn(loc);
-            Some(
-                a11y_action_button(
-                    "plugin-contrib-workbench-exit",
-                    label,
-                    label,
-                    ButtonVariant::Chip,
-                    t,
-                )
-                .on_click(player_listener(model, |this, _, w, cx| {
-                    this.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, w, cx);
-                }))
-                .into_any_element(),
-            )
-        } else if enabled && !f.needs_attention() {
-            let pid_wb = f.info.id.clone();
-            let label = s_ws::plugin_workbench_switch_btn(loc);
-            Some(
-                a11y_action_button(
-                    "plugin-contrib-workbench-open",
-                    label,
-                    label,
-                    ButtonVariant::Chip,
-                    t,
-                )
-                .on_click(player_listener(model, move |this, _, w, cx| {
-                    this.close_settings_panel();
-                    this.open_custom_workbench_from_ui(&pid_wb, w, cx);
-                }))
-                .into_any_element(),
-            )
-        } else {
-            None
-        };
+        let action = workbench_toggle_button(
+            model,
+            m,
+            f,
+            "plugin-contrib-workbench-exit",
+            "plugin-contrib-workbench-open",
+            ButtonVariant::Chip,
+            ButtonVariant::Chip,
+            false,
+            loc,
+            t,
+        );
         rows.push(contribution_row(
             s_ws::plugin_workbench_kind_label(loc),
             s_ws::plugin_workbench_desc(loc, is_active_wb, f.workbench_aux_count, enabled),
@@ -780,7 +767,7 @@ fn render_contributions(
     }
 
     let active_preset = if enabled {
-        m.plugins().preset_for_plugin(&f.info.id)
+        m.plugins().window().preset_for(&f.info.id).cloned()
     } else {
         f.manifest.and_then(|mf| mf.preset.clone())
     };

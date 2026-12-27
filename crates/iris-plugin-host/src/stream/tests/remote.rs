@@ -1564,3 +1564,164 @@ fn webdav_lan_quirky_identical_duplicate_headers_and_head_fallbacks_stream_clean
     assert_eq!(ledger_c.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger_c.used(None, Resource::Http), 0);
 }
+
+#[test]
+fn fetched_bytes_right_sizes_host_bytes_reservation_to_payload() {
+    let (factory, grant, ledger) = factory();
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\nRight-sized subtitle memory\n".repeat(32);
+    let mut resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        srt.len()
+    )
+    .into_bytes();
+    resp.extend_from_slice(srt.as_bytes());
+    let (url, rx, th) = server(vec![resp]);
+    let res = resource(&grant, &url);
+    let baseline = ledger.used(None, Resource::HostBytes);
+
+    // Fetch with a 10 MiB limit (previously retained 20.06 MiB for a ~2 KB payload!).
+    let fetched = factory
+        .fetch_bytes(&res, &HttpCancel::default(), 10 << 20)
+        .unwrap();
+    let delta = ledger
+        .used(None, Resource::HostBytes)
+        .saturating_sub(baseline);
+    assert!(
+        delta <= (srt.len() as u64) + 1024 && delta < 16_384,
+        "FetchedBytes must shrink reservation to actual payload ({} bytes), got {delta}",
+        srt.len()
+    );
+    let raw = fetched.into_bytes();
+    assert_eq!(raw, srt.as_bytes());
+    assert_eq!(
+        ledger.used(None, Resource::HostBytes),
+        baseline,
+        "into_bytes() must release FetchedBytes reservation immediately without cloning"
+    );
+
+    rx.recv().unwrap();
+    th.join().unwrap();
+    drop((factory, grant));
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+}
+
+#[test]
+fn bounded_range_against_chunked_200_upstream_never_truncates_content_length() {
+    use crate::stream::relay::BoundRelay;
+
+    fn chunked_200(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut out =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for chunk in chunks {
+            out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    // Case 1: Small bounded probe `Range: bytes=0-4095` against a 500-byte multi-chunk `200 OK`
+    //         without Content-Length discovers exact EOF (500 < 4096) and frames exact `206` (500 bytes).
+    {
+        let (factory, grant, ledger) = factory();
+        let part1 = vec![b'A'; 200];
+        let part2 = vec![b'B'; 300];
+        let head_405 =
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let (url, rx, th) = server(vec![head_405, chunked_200(&[&part1, &part2])]);
+        let reader: Arc<dyn Reader> = factory.reader(&resource(&grant, &url), None).unwrap();
+        let bound = BoundRelay::bind().unwrap();
+        let sess = session(factory, bound.authority().unwrap());
+        sess.commit(sess.prepare_reader(reader).unwrap()).unwrap();
+        let relay = bound.start(sess.clone()).unwrap();
+
+        let got = request(&sess.root_url().unwrap(), "GET", "Range: bytes=0-4095\r\n");
+        let split = got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+        let head = std::str::from_utf8(&got[..split]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(head.contains("Content-Length: 500\r\n"), "{head}");
+        assert!(
+            head.contains("Content-Range: bytes 0-499/500\r\n"),
+            "{head}"
+        );
+        assert_eq!(got[split..].len(), 500);
+        assert_eq!(&got[split..split + 200], part1.as_slice());
+        assert_eq!(&got[split + 200..], part2.as_slice());
+
+        assert!(rx.recv().unwrap().starts_with("HEAD "));
+        assert!(rx.recv().unwrap().starts_with("GET "));
+        relay.stop();
+        until(|| relay.is_quiescent());
+        th.join().unwrap();
+        drop((relay, sess, grant));
+        assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+        assert_eq!(ledger.used(None, Resource::Http), 0);
+    }
+
+    // Case 2: Large bounded `Range: bytes=0-1048575` (1 MiB) against a 100 KiB chunked `200 OK`
+    //         without Content-Length must downgrade to chunked `200 OK` instead of committing
+    //         `Content-Length: 1048576` and aborting mid-body at 100 KiB!
+    {
+        let (factory, grant, ledger) = factory();
+        let c1 = vec![0x11u8; 40 << 10];
+        let c2 = vec![0x22u8; 40 << 10];
+        let c3 = vec![0x33u8; 20 << 10];
+        let head_405 =
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let (url, rx, th) = server(vec![head_405, chunked_200(&[&c1, &c2, &c3])]);
+        let reader: Arc<dyn Reader> = factory.reader(&resource(&grant, &url), None).unwrap();
+        let bound = BoundRelay::bind().unwrap();
+        let sess = session(factory, bound.authority().unwrap());
+        sess.commit(sess.prepare_reader(reader).unwrap()).unwrap();
+        let relay = bound.start(sess.clone()).unwrap();
+
+        let got = request(
+            &sess.root_url().unwrap(),
+            "GET",
+            "Range: bytes=0-1048575\r\n",
+        );
+        let split = got.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+        let head = std::str::from_utf8(&got[..split]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("transfer-encoding: chunked\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains("Content-Length:"), "{head}");
+        assert!(got[split..].ends_with(b"0\r\n\r\n"));
+
+        // Decode chunked body and confirm exact 100 KiB payload arrived intact.
+        let mut decoded = Vec::new();
+        let mut rest = &got[split..];
+        loop {
+            let crlf = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+            let len =
+                usize::from_str_radix(std::str::from_utf8(&rest[..crlf]).unwrap(), 16).unwrap();
+            rest = &rest[crlf + 2..];
+            if len == 0 {
+                assert_eq!(rest, b"\r\n");
+                break;
+            }
+            decoded.extend_from_slice(&rest[..len]);
+            assert_eq!(&rest[len..len + 2], b"\r\n");
+            rest = &rest[len + 2..];
+        }
+        assert_eq!(decoded.len(), 100 << 10);
+        assert_eq!(&decoded[..40 << 10], c1.as_slice());
+        assert_eq!(&decoded[40 << 10..80 << 10], c2.as_slice());
+        assert_eq!(&decoded[80 << 10..], c3.as_slice());
+
+        assert!(rx.recv().unwrap().starts_with("HEAD "));
+        assert!(rx.recv().unwrap().starts_with("GET "));
+        relay.stop();
+        until(|| relay.is_quiescent());
+        th.join().unwrap();
+        drop((relay, sess, grant));
+        assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+        assert_eq!(ledger.used(None, Resource::Http), 0);
+    }
+}

@@ -284,13 +284,18 @@ fn dispatch_widget_value(
     let pid = target.plugin.as_str();
     let explicit_act = action_id.filter(|a| !a.is_empty());
     if let Some(mk) = modal_key {
-        if !this.plugins().active_modal().is_some_and(|(owner, modal)| {
-            owner == pid && mk == format!("modal:{pid}:{}:{id}", modal.id)
-        }) || this
-            .text_inputs
-            .form_fields
-            .get(mk)
-            .is_none_or(|field| field.text() == next_val)
+        if !this
+            .plugins()
+            .window()
+            .active_modal()
+            .is_some_and(|(owner, modal)| {
+                owner == pid && mk == format!("modal:{pid}:{}:{id}", modal.id)
+            })
+            || this
+                .text_inputs
+                .form_fields
+                .get(mk)
+                .is_none_or(|field| field.text() == next_val)
         {
             return;
         }
@@ -453,28 +458,21 @@ fn qr_canvas_metrics(dim: usize, max_logical: f32, scale_factor: f32) -> (f32, f
     (mod_dev, total_logical)
 }
 
-struct PixelGridSpec {
-    max_logical_side: f32,
-    scale_factor: f32,
-    label: String,
-    rows: Vec<String>,
-    copy_text: Option<String>,
-    caption: Option<String>,
-}
-
 fn render_pixel_grid_widget(
     ctx: &WidgetCx<'_>,
-    spec: PixelGridSpec,
+    (max_logical_side, scale_factor): (f32, f32),
+    widget: Widget,
     mono_font: SharedString,
 ) -> AnyElement {
-    let PixelGridSpec {
-        max_logical_side,
-        scale_factor,
+    let Widget::PixelGrid {
         label,
         rows,
         copy_text,
         caption,
-    } = spec;
+    } = widget
+    else {
+        return div().into_any_element();
+    };
     let model = ctx.model;
     let scope = &ctx.scope;
     let loc = ctx.loc;
@@ -634,6 +632,113 @@ impl WidgetCx<'_> {
             self.t.control_h_sm
         }
     }
+
+    pub(super) fn render_plugin_button_item(
+        &self,
+        btn: iris_api::ButtonSpec,
+        placement: PluginButtonPlacement,
+    ) -> AnyElement {
+        let t = self.t;
+        let icon_path = btn
+            .icon
+            .as_deref()
+            .and_then(crate::assets::custom_icon_path);
+        let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+        let (elem_id, height, quiet) = match &placement {
+            PluginButtonPlacement::Single(_) => (
+                widget_element_id("pl-btn", &self.scope, None),
+                t.control_h_md,
+                false,
+            ),
+            PluginButtonPlacement::Group { index, toolbar } => (
+                widget_element_id("pl-gbtn", &self.scope, Some(&index.to_string())),
+                t.control_h_sm,
+                *toolbar && !btn.accent && custom_col.is_none(),
+            ),
+            PluginButtonPlacement::RowSecondary { item_id } => (
+                widget_element_id("pl-li-sec", &self.scope, Some(item_id)),
+                px((f32::from(t.control_h_sm) - 2.).max(20.)),
+                false,
+            ),
+        };
+        let disabled = btn.disabled;
+        let action_id = btn.action_id;
+        let mut button = icon_pill_button(
+            elem_id,
+            btn.label,
+            PillButtonStyle {
+                icon_path,
+                accent: btn.accent,
+                color: custom_col,
+                disabled,
+                tooltip: btn.tooltip,
+            },
+            height,
+            self.rest_bg,
+            t,
+            self.loc,
+        )
+        .when(quiet, |b| {
+            b.border_0().px(px(4.)).text_size(t.text_xs).rounded(px(5.))
+        });
+        let pid_owned = self.target.clone();
+        match placement {
+            PluginButtonPlacement::Single(origin) => {
+                button = button.busy(
+                    origin
+                        .as_ref()
+                        .is_some_and(|src| src.busy(self.model.read(self.cx), &action_id)),
+                );
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                if origin.is_none() {
+                    let id = action_id.clone();
+                    button = button.relative().child(super::content::probe(
+                        self.model.read(self.cx),
+                        move |p, b| {
+                            p.buttons.insert(id, b);
+                        },
+                    ));
+                }
+                button.on_click(model_listener(self.model, move |this, _, w, cx| {
+                    if disabled {
+                        return;
+                    }
+                    if let Some(origin) = &origin {
+                        origin.activate(
+                            this,
+                            iris_api::content::TextAction::Plugin {
+                                action_id: action_id.clone(),
+                            },
+                            w,
+                            cx,
+                        );
+                    } else {
+                        pid_owned.button(this, &action_id, w, cx);
+                    }
+                }))
+            }
+            PluginButtonPlacement::Group { .. } => {
+                button.on_click(model_listener(self.model, move |this, _, w, cx| {
+                    if !disabled {
+                        pid_owned.button(this, &action_id, w, cx);
+                    }
+                }))
+            }
+            PluginButtonPlacement::RowSecondary { .. } => button.flex_none().on_click_in_row(
+                model_listener(self.model, move |this, _, w, cx| {
+                    if !disabled {
+                        pid_owned.button(this, &action_id, w, cx);
+                    }
+                }),
+            ),
+        }
+    }
+}
+
+pub(super) enum PluginButtonPlacement {
+    Single(Option<super::content::Origin>),
+    Group { index: usize, toolbar: bool },
+    RowSecondary { item_id: String },
 }
 
 pub(super) fn render_plugin_widget(
@@ -645,39 +750,45 @@ pub(super) fn render_plugin_widget(
     render_widget_node(rctx, scope, 0, RowMode::Stacked, widget)
 }
 
-struct LabelSpec {
-    text: String,
-    muted: bool,
-    mono: bool,
-    color: Option<iris_api::Color>,
-    size: Option<f32>,
-    bold: bool,
+fn render_label_widget(
+    widget: Widget,
     boxed_modal_root: bool,
     inline_sidebar_modal: bool,
-}
-
-fn render_label_widget(spec: LabelSpec, fonts: &ThemeFonts, t: ThemeTokens) -> AnyElement {
-    let col = spec
-        .color
+    fonts: &ThemeFonts,
+    t: ThemeTokens,
+) -> AnyElement {
+    let Widget::Label {
+        text,
+        muted,
+        mono,
+        color,
+        size,
+        bold,
+        ..
+    } = widget
+    else {
+        return div().into_any_element();
+    };
+    let col = color
         .as_ref()
         .map(|c| resolve_overlay_color(c, 1.0, t))
-        .unwrap_or(if spec.muted { t.text_dim } else { t.text });
-    let sz = spec.size.filter(|s| s.is_finite()).map_or(
-        if spec.inline_sidebar_modal && spec.muted {
+        .unwrap_or(if muted { t.text_dim } else { t.text });
+    let sz = size.filter(|s| s.is_finite()).map_or(
+        if inline_sidebar_modal && muted {
             t.text_xs
         } else {
             t.text_sm
         },
         |s| px(s.clamp(8., 64.)),
     );
-    txt(spec.text, sz, col)
-        .font_family(if spec.mono {
+    txt(text, sz, col)
+        .font_family(if mono {
             fonts.mono.clone()
         } else {
             fonts.ui.clone()
         })
-        .when(spec.bold, |d| d.font_weight(FontWeight::BOLD))
-        .when(spec.boxed_modal_root, |d| {
+        .when(bold, |d| d.font_weight(FontWeight::BOLD))
+        .when(boxed_modal_root, |d| {
             d.p(px(SPACE_SM))
                 .rounded(t.radius_md)
                 .bg(t.window_bg)
@@ -760,42 +871,13 @@ fn render_button_group_widget(
     buttons: Vec<iris_api::ButtonSpec>,
     toolbar: bool,
 ) -> AnyElement {
-    let t = ctx.t;
     div()
         .when(!toolbar, |d| d.w_full())
         .flex()
         .flex_wrap()
         .gap(px(if toolbar { 1. } else { SPACE_XS }))
-        .children(buttons.into_iter().enumerate().map(|(bi, btn)| {
-            let (pid_b, act, disabled) = (ctx.target.clone(), btn.action_id, btn.disabled);
-            let icon_path = btn
-                .icon
-                .as_deref()
-                .and_then(crate::assets::custom_icon_path);
-            let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-            let bid = widget_element_id("pl-gbtn", &ctx.scope, Some(&bi.to_string()));
-            let quiet = toolbar && !btn.accent && custom_col.is_none();
-            icon_pill_button(
-                bid,
-                btn.label,
-                PillButtonStyle {
-                    icon_path,
-                    accent: btn.accent,
-                    color: custom_col,
-                    disabled,
-                    tooltip: btn.tooltip,
-                },
-                t.control_h_sm,
-                ctx.rest_bg,
-                t,
-                ctx.loc,
-            )
-            .when(quiet, |b| {
-                b.border_0().px(px(4.)).text_size(t.text_xs).rounded(px(5.))
-            })
-            .on_click(model_listener(ctx.model, move |this, _, w, cx| {
-                pid_b.button(this, &act, w, cx);
-            }))
+        .children(buttons.into_iter().enumerate().map(|(index, btn)| {
+            ctx.render_plugin_button_item(btn, PluginButtonPlacement::Group { index, toolbar })
         }))
         .into_any_element()
 }
@@ -840,74 +922,6 @@ fn render_divider_widget(row_mode: RowMode, t: ThemeTokens) -> AnyElement {
             .bg(t.line)
             .into_any_element()
     }
-}
-
-fn render_single_button_widget(
-    ctx: &WidgetCx<'_>,
-    label: String,
-    action_id: String,
-    icon_name: Option<String>,
-    style_flags: (bool, Option<iris_api::Color>, bool, Option<String>),
-    origin: Option<super::content::Origin>,
-) -> AnyElement {
-    let (accent, color, disabled, tooltip) = style_flags;
-    let t = ctx.t;
-    let pid_owned = ctx.target.clone();
-    let custom_col = color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-    let icon_path = icon_name
-        .as_deref()
-        .and_then(crate::assets::custom_icon_path);
-    let button = icon_pill_button(
-        widget_element_id("pl-btn", &ctx.scope, None),
-        label,
-        PillButtonStyle {
-            icon_path,
-            accent,
-            color: custom_col,
-            disabled,
-            tooltip,
-        },
-        t.control_h_md,
-        ctx.rest_bg,
-        t,
-        ctx.loc,
-    );
-    let button = button.busy(
-        origin
-            .as_ref()
-            .is_some_and(|source| source.busy(ctx.model.read(ctx.cx), &action_id)),
-    );
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let button = if origin.is_none() {
-        let id = action_id.clone();
-        button.relative().child(super::content::probe(
-            ctx.model.read(ctx.cx),
-            move |p, b| {
-                p.buttons.insert(id, b);
-            },
-        ))
-    } else {
-        button
-    };
-    button
-        .on_click(model_listener(ctx.model, move |this, _, w, cx| {
-            if disabled {
-                return;
-            }
-            if let Some(origin) = &origin {
-                origin.activate(
-                    this,
-                    iris_api::content::TextAction::Plugin {
-                        action_id: action_id.clone(),
-                    },
-                    w,
-                    cx,
-                );
-            } else {
-                pid_owned.button(this, &action_id, w, cx);
-            }
-        }))
-        .into_any_element()
 }
 
 pub(super) fn resolve_widget_thumbnail(
@@ -1110,28 +1124,10 @@ pub(super) fn render_widget_node(
             };
             ctx.text_area(area, window)
         }
-        Widget::Label {
-            text,
-            muted,
-            mono,
-            color,
-            size,
-            bold,
-            ..
-        } => render_label_widget(
-            LabelSpec {
-                text,
-                muted,
-                mono,
-                color,
-                size,
-                bold,
-                boxed_modal_root: is_modal
-                    && !inline_sidebar_modal
-                    && depth == 0
-                    && row_mode == RowMode::Stacked,
-                inline_sidebar_modal,
-            },
+        label @ Widget::Label { .. } => render_label_widget(
+            label,
+            is_modal && !inline_sidebar_modal && depth == 0 && row_mode == RowMode::Stacked,
+            inline_sidebar_modal,
             &fonts,
             t,
         ),
@@ -1170,19 +1166,25 @@ pub(super) fn render_widget_node(
         Widget::Button {
             label,
             action_id,
-            icon: icon_name,
+            icon,
             accent,
             color,
             disabled,
             tooltip,
-        } => render_single_button_widget(
-            &ctx,
-            label,
-            action_id,
-            icon_name,
-            (accent, color, disabled, tooltip),
-            matches!(rctx.surface, WidgetSurface::Row { .. })
-                .then(|| super::content::Origin::capture(rctx, None)),
+        } => ctx.render_plugin_button_item(
+            iris_api::ButtonSpec {
+                label,
+                action_id,
+                icon,
+                accent,
+                color,
+                disabled,
+                tooltip,
+            },
+            PluginButtonPlacement::Single(
+                matches!(rctx.surface, WidgetSurface::Row { .. })
+                    .then(|| super::content::Origin::capture(rctx, None)),
+            ),
         ),
         Widget::ButtonGroup { buttons } => render_button_group_widget(&ctx, buttons, toolbar),
         area @ Widget::Document { .. } => {
@@ -1278,27 +1280,12 @@ pub(super) fn render_widget_node(
                 secondary_action,
             })
         }
-        Widget::PixelGrid {
-            label,
-            rows,
-            copy_text,
-            caption,
-        } => {
-            let (max_logical_side, scale_factor) =
-                resolve_pixel_grid_bounds(rctx.surface, rctx.model, rctx.cx);
-            render_pixel_grid_widget(
-                &ctx,
-                PixelGridSpec {
-                    max_logical_side,
-                    scale_factor,
-                    label,
-                    rows,
-                    copy_text,
-                    caption,
-                },
-                fonts.mono,
-            )
-        }
+        grid @ Widget::PixelGrid { .. } => render_pixel_grid_widget(
+            &ctx,
+            resolve_pixel_grid_bounds(rctx.surface, rctx.model, rctx.cx),
+            grid,
+            fonts.mono,
+        ),
         Widget::Link {
             label,
             url,

@@ -730,21 +730,13 @@ pub(super) struct LayoutProbes {
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) filmstrip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) info_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_sub: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_audio: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_speed: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_photo_zoom: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_loop: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_more: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_variants: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) anchor_plugin_overflow: Rc<Cell<Option<Bounds<Pixels>>>>,
+    popover_anchors: [Rc<Cell<Option<Bounds<Pixels>>>>; 9],
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) toolbar_buttons: PluginButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) toolbar_overflow_buttons: PluginButtonProbes,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) status_buttons: PluginButtonProbes,
-    pub(super) anchor_presets: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_frame_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_settings: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) anchor_sidebar_toggle: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -762,14 +754,9 @@ impl LayoutProbes {
         self.dock_bounds.set(None);
         self.filmstrip_bounds.set(None);
         self.info_bounds.set(None);
-        self.anchor_sub.set(None);
-        self.anchor_audio.set(None);
-        self.anchor_speed.set(None);
-        self.anchor_photo_zoom.set(None);
-        self.anchor_loop.set(None);
-        self.anchor_more.set(None);
-        self.anchor_variants.set(None);
-        self.anchor_plugin_overflow.set(None);
+        for slot in &self.popover_anchors {
+            slot.set(None);
+        }
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.directory_covers.borrow_mut().clear();
@@ -780,25 +767,21 @@ impl LayoutProbes {
             self.toolbar_overflow_buttons.borrow_mut().clear();
             self.status_buttons.borrow_mut().clear();
         }
-        self.anchor_presets.set(None);
         self.anchor_frame_toggle.set(None);
         self.anchor_settings.set(None);
         self.anchor_sidebar_toggle.set(None);
         self.anchor_titlebar_app_menu.set(None);
     }
 
+    pub(in crate::ui) fn popover_slot(
+        &self,
+        kind: PopoverKind,
+    ) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.popover_anchors[kind as usize].clone()
+    }
+
     pub(super) fn popover_anchor(&self, kind: PopoverKind) -> Option<Bounds<Pixels>> {
-        match kind {
-            PopoverKind::Subtitles => self.anchor_sub.get(),
-            PopoverKind::Audio => self.anchor_audio.get(),
-            PopoverKind::Speed => self.anchor_speed.get(),
-            PopoverKind::PhotoZoom => self.anchor_photo_zoom.get(),
-            PopoverKind::PlaybackMode => self.anchor_loop.get(),
-            PopoverKind::More => self.anchor_more.get(),
-            PopoverKind::Variants => self.anchor_variants.get(),
-            PopoverKind::PluginOverflow => self.anchor_plugin_overflow.get(),
-            PopoverKind::Presets => self.anchor_presets.get(),
-        }
+        self.popover_anchors[kind as usize].get()
     }
 }
 
@@ -1487,15 +1470,9 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn schedule_sync_window_fit(&self, cx: &mut Context<Self>) {
-        let window_handle = self.window_handle;
-        cx.spawn(async move |this, cx| {
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.sync_window_fit(window, cx);
-                });
-            });
-        })
-        .detach();
+        self.defer_on_player_window(cx, |this, window, cx| {
+            this.sync_window_fit(window, cx);
+        });
     }
 
     pub(super) fn zoom_by_key(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1564,23 +1541,18 @@ impl WindowShell {
             desired.0.max(MIN_WINDOW_SIZE.0),
             desired.1.max(MIN_WINDOW_SIZE.1),
         );
+        let window = window.filter(|w| self.is_player_window(w));
         match plan_normal_window_resize(window.as_deref().map(is_normal_window)) {
             NormalWindowResizePlan::ApplyNow => {
                 self.apply_preset_window_resize(clamped, window, cx);
             }
             NormalWindowResizePlan::Skip => {}
             NormalWindowResizePlan::DeferCheckLiveWindow => {
-                let window_handle = self.window_handle;
-                cx.spawn(async move |this, cx| {
-                    let _ = window_handle.update(cx, |_, window, app| {
-                        let _ = this.update(app, |this, cx| {
-                            if is_normal_window(window) {
-                                this.apply_preset_window_resize(clamped, Some(window), cx);
-                            }
-                        });
-                    });
-                })
-                .detach();
+                self.on_player_window(None, cx, move |this, window, cx| {
+                    if is_normal_window(window) {
+                        this.apply_preset_window_resize(clamped, Some(window), cx);
+                    }
+                });
             }
         }
     }
@@ -1601,16 +1573,10 @@ impl WindowShell {
         {
             return;
         }
-        let Some(window) = window else {
-            let window_handle = self.window_handle;
-            cx.spawn(async move |this, cx| {
-                let _ = window_handle.update(cx, |_, window, app| {
-                    let _ = this.update(app, |this, cx| {
-                        this.apply_window_resize_with_min(desired, min_size, Some(window), cx);
-                    });
-                });
-            })
-            .detach();
+        let Some(window) = window.filter(|w| self.is_player_window(w)) else {
+            self.on_player_window(None, cx, move |this, window, cx| {
+                this.apply_window_resize_with_min(desired, min_size, Some(window), cx);
+            });
             return;
         };
         let fs = window.is_fullscreen();
@@ -1676,7 +1642,7 @@ impl WindowShell {
             preference: self.settings().open_window_size,
             loaded_video_generation: self.loaded_video_generation(),
             backing_scale: window.scale_factor(),
-            preset_owns_window_size: self.app.preset_owns_window_size(),
+            preset_owns_window_size: self.app.workbench().preset_owns_window_size(),
             custom_workbench: self.app.active_custom_workbench().is_some(),
         };
         match self.chrome.geometry.plan_open_window_size(
@@ -1724,29 +1690,23 @@ impl WindowShell {
     }
 
     fn schedule_enter_fullscreen_for_open(&mut self, generation: u64, cx: &mut Context<Self>) {
-        let window_handle = self.window_handle;
-        cx.spawn(async move |this, cx| {
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    if this.loaded_video_generation() != Some(generation)
-                        || this.settings().open_window_size != OpenWindowSize::Fullscreen
-                        || this.app.preset_owns_window_size()
-                        || this.app.active_custom_workbench().is_some()
-                        || window.is_fullscreen()
-                        || this.chrome.geometry.is_pending_startup_fullscreen()
-                    {
-                        return;
-                    }
-                    this.overlays.close_menus();
-                    if this.chrome.geometry.prepare_manual_fullscreen_toggle(false) {
-                        this.record_windowed_display(window, cx);
-                        platform::sync_window_aspect_lock(window, None);
-                    }
-                    platform::toggle_fullscreen(window, this.always_on_top_target());
-                });
-            });
-        })
-        .detach();
+        self.on_player_window(None, cx, move |this, window, cx| {
+            if this.loaded_video_generation() != Some(generation)
+                || this.settings().open_window_size != OpenWindowSize::Fullscreen
+                || this.app.workbench().preset_owns_window_size()
+                || this.app.active_custom_workbench().is_some()
+                || window.is_fullscreen()
+                || this.chrome.geometry.is_pending_startup_fullscreen()
+            {
+                return;
+            }
+            this.overlays.close_menus();
+            if this.chrome.geometry.prepare_manual_fullscreen_toggle(false) {
+                this.record_windowed_display(window, cx);
+                platform::sync_window_aspect_lock(window, None);
+            }
+            platform::toggle_fullscreen(window, this.always_on_top_target());
+        });
     }
 
     /// Retries Fit-to-Video after native live resize ends. On both platforms the
@@ -1756,18 +1716,11 @@ impl WindowShell {
         if self.chrome.geometry.has_resize_settle_task() {
             return;
         }
-        let window_handle = self.window_handle;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(32))
-                .await;
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.chrome.geometry.clear_resize_settle_task();
-                    this.sync_window_fit(window, cx);
-                });
+        let task =
+            self.spawn_timer_on_player_window(Duration::from_millis(32), cx, |this, window, cx| {
+                this.chrome.geometry.clear_resize_settle_task();
+                this.sync_window_fit(window, cx);
             });
-        });
         self.chrome.geometry.set_resize_settle_task(task);
     }
 
@@ -1801,54 +1754,50 @@ impl WindowShell {
             self.chrome.geometry.clear_settle_task();
             return;
         }
-        let window_handle = self.window_handle;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(140))
-                .await;
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.chrome.geometry.clear_settle_task();
-                    if !is_normal_window(window) || this.panels.drag.is_some() {
-                        return;
-                    }
-                    let Some(video) = this.active_aspect_settle_size() else {
-                        return;
-                    };
-                    let (cw, ch) = this.fit_chrome_insets(window, cx);
-                    if cw <= 0.5 && ch <= 0.5 {
-                        return;
-                    }
-                    let current = bounds_to_window_rect(window.bounds());
-                    if !rect_has_positive_geometry(current) {
-                        return;
-                    }
-                    let raw = active_display_work_bounds(window, cx);
-                    let work = this
-                        .chrome
-                        .geometry
-                        .effective_windowed_display(raw, false, Instant::now())
-                        .usable_work_rect();
-                    let cur_vw = (current.w - cw).max(1.0);
-                    let cur_vh_actual = (current.h - ch).max(1.0);
-                    if aspect_within_deadband((cur_vw, cur_vh_actual), video, FIT_ASPECT_DEADBAND) {
-                        return;
-                    }
-                    let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
-                    let target = compute_fitted_window_rect(
-                        video,
-                        Some((cur_vw, cur_vh)),
-                        (cw, ch),
-                        work,
-                        MIN_WINDOW_SIZE,
-                        WindowFitAnchor::KeepCenter(current),
-                    );
-                    if !rect_approx_eq_within(current, target, 1.0) {
-                        this.schedule_set_window_bounds(window, target, cx);
-                    }
-                });
-            });
-        });
+        let task = self.spawn_timer_on_player_window(
+            Duration::from_millis(140),
+            cx,
+            |this, window, cx| {
+                this.chrome.geometry.clear_settle_task();
+                if !is_normal_window(window) || this.panels.drag.is_some() {
+                    return;
+                }
+                let Some(video) = this.active_aspect_settle_size() else {
+                    return;
+                };
+                let (cw, ch) = this.fit_chrome_insets(window, cx);
+                if cw <= 0.5 && ch <= 0.5 {
+                    return;
+                }
+                let current = bounds_to_window_rect(window.bounds());
+                if !rect_has_positive_geometry(current) {
+                    return;
+                }
+                let raw = active_display_work_bounds(window, cx);
+                let work = this
+                    .chrome
+                    .geometry
+                    .effective_windowed_display(raw, false, Instant::now())
+                    .usable_work_rect();
+                let cur_vw = (current.w - cw).max(1.0);
+                let cur_vh_actual = (current.h - ch).max(1.0);
+                if aspect_within_deadband((cur_vw, cur_vh_actual), video, FIT_ASPECT_DEADBAND) {
+                    return;
+                }
+                let cur_vh = (cur_vw / (video.0 / video.1)).max(1.0);
+                let target = compute_fitted_window_rect(
+                    video,
+                    Some((cur_vw, cur_vh)),
+                    (cw, ch),
+                    work,
+                    MIN_WINDOW_SIZE,
+                    WindowFitAnchor::KeepCenter(current),
+                );
+                if !rect_approx_eq_within(current, target, 1.0) {
+                    this.schedule_set_window_bounds(window, target, cx);
+                }
+            },
+        );
         self.chrome.geometry.set_settle_task(task);
     }
 
@@ -1961,7 +1910,7 @@ impl WindowShell {
             }
             return;
         }
-        self.app.set_window_fullscreen(fs);
+        self.app.plugins_mut().set_window_fullscreen(fs);
         let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
         self.apply_plugin_outcome(fs_out, Some(window), cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
@@ -2114,15 +2063,9 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn schedule_reconcile_dock_hover(&self, cx: &mut Context<Self>) {
-        let window_handle = self.window_handle;
-        cx.spawn(async move |this, cx| {
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.reconcile_dock_hover(window, cx);
-                });
-            });
-        })
-        .detach();
+        self.defer_on_player_window(cx, |this, window, cx| {
+            this.reconcile_dock_hover(window, cx);
+        });
     }
 
     /// Immediately restores OS and UI cursor visibility without re-arming cursor auto-hide.
@@ -2373,6 +2316,24 @@ impl WindowShell {
         self.chrome.feedback.toast_for_media = true;
     }
 
+    fn arm_feedback_clear_timer(
+        &mut self,
+        duration: Duration,
+        clear: impl FnOnce(&mut Self) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |this, cx| {
+                if clear(this) {
+                    this.notify_ui(cx);
+                }
+            });
+        })
+        .detach();
+        self.notify_ui(cx);
+    }
+
     fn push_toast(
         &mut self,
         msg: SharedString,
@@ -2381,16 +2342,11 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let seq = self.chrome.feedback.set_toast(msg, is_error);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.chrome.feedback.clear_toast_if_seq(seq) {
-                    this.notify_ui(cx);
-                }
-            });
-        })
-        .detach();
-        self.notify_ui(cx);
+        self.arm_feedback_clear_timer(
+            duration,
+            move |this| this.chrome.feedback.clear_toast_if_seq(seq),
+            cx,
+        );
     }
 
     pub(super) fn show_osd(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -2404,16 +2360,11 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let seq = self.chrome.feedback.set_osd(msg.into());
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.chrome.feedback.clear_osd_if_seq(seq) {
-                    this.notify_ui(cx);
-                }
-            });
-        })
-        .detach();
-        self.notify_ui(cx);
+        self.arm_feedback_clear_timer(
+            duration,
+            move |this| this.chrome.feedback.clear_osd_if_seq(seq),
+            cx,
+        );
     }
 
     pub(super) fn set_directory_side(&mut self, side: Side, cx: &mut Context<Self>) {

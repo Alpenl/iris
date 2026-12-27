@@ -84,7 +84,7 @@ impl Storage {
         if !valid_identity(&installation) {
             return Err(ErrorCode::InvalidArgument);
         }
-        let digest_hex = hex(&digest);
+        let digest_hex = crate::hex_encode(&digest);
         let path = root.join(format!("{installation}.json"));
         let staged_path = staged_state_path(&root, &installation, &digest_hex);
         let mut base_revision = Id(0);
@@ -172,7 +172,7 @@ impl Storage {
         }
         let path = root.join(format!("{installation}.json"));
         let _lock = lock_state(&path.with_extension("lock"))?;
-        let digest_hex = hex(&digest);
+        let digest_hex = crate::hex_encode(&digest);
         let staged_path = staged_state_path(root, installation, &digest_hex);
         if confirmed
             && let Some(staged) = read_staged_from_path(&staged_path, installation, &digest_hex)?
@@ -318,10 +318,6 @@ impl Storage {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn staged_state_path(root: &Path, installation: &str, digest_hex: &str) -> PathBuf {
     root.join(format!("{installation}.staged.{digest_hex}.json"))
 }
@@ -404,15 +400,13 @@ pub(crate) fn remove_staged_files_locked(root: &Path, installation: &str) -> Res
         Err(_) => return Err(ErrorCode::IoError),
     };
     let prefix = format!("{installation}.staged.");
-    let legacy = format!("{installation}.staged.json");
     for entry in entries {
         let entry = entry.map_err(|_| ErrorCode::IoError)?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        let is_staged = name == legacy || (name.starts_with(&prefix) && name.ends_with(".json"));
-        if is_staged {
+        if name.starts_with(&prefix) && name.ends_with(".json") {
             remove_staged_file(&entry.path())?;
         }
     }

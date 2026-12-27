@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     enhancement::{Attachment, AttachmentSpec},
-    hub::{Binding, Client},
+    hub::Binding,
     lut::MonitorLut,
     overlay::{CueSubmission, OverlayBank, OverlayClock},
     runtime::{BackgroundResult, WindowAccess},
@@ -529,23 +529,21 @@ impl WindowSession {
         if self.enhance.pending_annotation_grants.is_empty() {
             return;
         }
-        let mut stale = Vec::new();
         let mut ready_to_grant = Vec::new();
-        for (plugin_id, (media_gen, _)) in &self.enhance.pending_annotation_grants {
-            let eligible = self.catalog.plugins.iter().any(|p| {
-                p.id == *plugin_id
-                    && self.is_info_available(p)
-                    && p.has_capability(Capability::Annotations)
-            });
+        let mut pending = std::mem::take(&mut self.enhance.pending_annotation_grants);
+        pending.retain(|plugin_id, (media_gen, _)| {
+            let eligible = self
+                .available_info(plugin_id)
+                .is_some_and(|p| p.has_capability(Capability::Annotations));
             if *media_gen != current_media || !eligible {
-                stale.push(plugin_id.clone());
-            } else if self.is_ready(plugin_id) && self.client.access(plugin_id).is_ok() {
+                return false;
+            }
+            if self.is_ready(plugin_id) && self.client.access(plugin_id).is_ok() {
                 ready_to_grant.push(plugin_id.clone());
             }
-        }
-        for plugin_id in stale {
-            self.enhance.pending_annotation_grants.remove(&plugin_id);
-        }
+            true
+        });
+        self.enhance.pending_annotation_grants = pending;
         for plugin_id in ready_to_grant {
             if let Some((_, uris)) = self.enhance.pending_annotation_grants.remove(&plugin_id)
                 && let Some(sub_report) = self.grant_annotations(&plugin_id, uris)
@@ -605,12 +603,7 @@ impl WindowSession {
             HostEvent::AnnotationResult {
                 request_id: *request_id,
                 selection: *selection,
-                result: Reply::Error {
-                    error: GuestError {
-                        code: code as i32,
-                        message: crate::diagnostics::error_code_display(code).to_owned(),
-                    },
-                },
+                result: guest_error_reply(code),
             },
         )
     }
@@ -1210,15 +1203,7 @@ impl WindowSession {
             })();
             let (snapshot, reply) = match result {
                 Ok((snapshot, values)) => (Some(snapshot), Reply::Ok { ok: values }),
-                Err(error) => (
-                    None,
-                    Reply::Error {
-                        error: GuestError {
-                            code: error as i32,
-                            message: crate::diagnostics::error_code_display(error).to_owned(),
-                        },
-                    },
-                ),
+                Err(error) => (None, guest_error_reply(error)),
             };
             Ok(WorkerPayload::Annotations(
                 snapshot,
@@ -1285,7 +1270,7 @@ impl WindowSession {
         let binding = request.binding.clone();
         let generation = request.update.generation;
         let ready = self.enhance.ready.clone();
-        let client_wake = ClientWake::from_client(&self.client);
+        let client_wake = self.client.waker();
         let job_key = key.clone();
         let mut pending_guard = PendingJobGuard {
             ready: ready.clone(),
@@ -1323,8 +1308,8 @@ impl WindowSession {
                     true
                 }
             };
-            if should_wake {
-                client_wake.notify();
+            if should_wake && let Some(wake) = &client_wake {
+                wake();
             }
         });
         if let Err(err) = submit_res {
@@ -1344,16 +1329,11 @@ impl WindowSession {
     }
 }
 
-struct ClientWake(Option<Arc<dyn Fn() + Send + Sync>>);
-
-impl ClientWake {
-    fn from_client(client: &Client) -> Self {
-        Self(client.waker())
-    }
-
-    fn notify(&self) {
-        if let Some(wake) = &self.0 {
-            wake();
-        }
+fn guest_error_reply<T>(code: ErrorCode) -> Reply<T> {
+    Reply::Error {
+        error: GuestError {
+            code: code as i32,
+            message: crate::diagnostics::error_code_display(code).to_owned(),
+        },
     }
 }

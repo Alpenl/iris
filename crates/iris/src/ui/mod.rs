@@ -110,6 +110,64 @@ use views::model_listener;
 use crate::platform::{self, MediaKey, MediaKeyBridge, SleepPreventer};
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
+pub(in crate::ui) struct MediaUriDisplay {
+    pub(in crate::ui) glyph: crate::assets::Icon,
+    pub(in crate::ui) kind: Option<Kind>,
+    pub(in crate::ui) badge: Option<gpui::SharedString>,
+    pub(in crate::ui) setup: Option<&'static str>,
+    pub(in crate::ui) remote: bool,
+}
+
+pub(in crate::ui) fn archive_extension_badge(path: &Path) -> &'static str {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+    {
+        "CBZ"
+    } else {
+        "ZIP"
+    }
+}
+
+fn media_kind_icon(kind: Option<Kind>) -> crate::assets::Icon {
+    use crate::assets::Icon;
+    match kind {
+        Some(Kind::Video) => Icon::Video,
+        Some(Kind::Photo) => Icon::Photo,
+        Some(Kind::Audio) => Icon::Music,
+        None => Icon::Folder,
+    }
+}
+
+pub(in crate::ui) fn register_scoped_font_slots<'a, B: AsRef<[u8]>>(
+    cx: &mut App,
+    plugin_id: &str,
+    content_digest: [u8; 32],
+    generation: u64,
+    slots: impl IntoIterator<Item = (&'a str, B)>,
+) -> (Option<gpui::SharedString>, Option<gpui::SharedString>) {
+    let mut scoped_ui = None;
+    let mut scoped_mono = None;
+    for (slot, bytes) in slots {
+        if let Some(family) = crate::theme::register_scoped_font(
+            cx,
+            plugin_id,
+            content_digest,
+            generation,
+            slot,
+            bytes.as_ref(),
+        ) {
+            match slot {
+                "ui" => scoped_ui = Some(family),
+                "mono" => scoped_mono = Some(family),
+                _ => {}
+            }
+        }
+    }
+    (scoped_ui, scoped_mono)
+}
+
 impl LiveImageSet for plugin_ui::InlineSvgCache {
     fn live_image_revision(&self) -> u64 {
         self.image_revision()
@@ -582,6 +640,7 @@ impl WindowShell {
         let ui_locale = app.set_system_locale_tag(platform::system_locale_tag());
         cx.set_global(ActiveLocale(ui_locale));
         let attach_slot = app
+            .playback_mut()
             .take_video_attach_slot()
             .expect("initial window video attach slot");
         let (video, video_reset_rx) = match crate::video::attach(window, attach_slot) {
@@ -1242,8 +1301,8 @@ impl WindowShell {
         // Record the desktop work area before GPUI's async initial `toggleFullScreen:`, so a
         // fullscreen launch's first exit has Dock-aware bounds.
         self.record_windowed_display(window, cx);
-        if self.plugins().active_modal().is_some() {
-            self.app.mark_plugin_modal_focus_pending();
+        if self.plugins().window().active_modal().is_some() {
+            self.app.plugins_mut().modal_mut().mark_focus_pending();
         }
         self.sync_plugin_modal_focus(window, cx);
         self.sync_theme_tokens(cx);
@@ -1263,6 +1322,60 @@ impl WindowShell {
                     }
                 });
             });
+        }
+    }
+
+    pub(in crate::ui) fn classify_media_uri(
+        &self,
+        uri: &MediaUri,
+        http_badge: &'static str,
+    ) -> MediaUriDisplay {
+        use crate::assets::Icon;
+        match uri {
+            MediaUri::Local(p) => {
+                let kind = library::kind_of(p);
+                MediaUriDisplay {
+                    glyph: media_kind_icon(kind),
+                    kind,
+                    badge: None,
+                    setup: None,
+                    remote: false,
+                }
+            }
+            MediaUri::Archive { archive, entry } => {
+                let kind = library::kind_of(Path::new(entry));
+                MediaUriDisplay {
+                    glyph: media_kind_icon(kind),
+                    kind,
+                    badge: Some(archive_extension_badge(archive).into()),
+                    setup: None,
+                    remote: false,
+                }
+            }
+            MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                ..
+            } => {
+                let setup = self.plugins().source_setup_action(plugin_id);
+                let badge = setup
+                    .map(gpui::SharedString::from)
+                    .unwrap_or_else(|| self.plugin_source_badge(plugin_id, source_id));
+                MediaUriDisplay {
+                    glyph: self.plugin_source_icon(plugin_id, source_id),
+                    kind: Some(Kind::Video),
+                    badge: Some(badge),
+                    setup,
+                    remote: true,
+                }
+            }
+            MediaUri::HttpUrl(_) => MediaUriDisplay {
+                glyph: Icon::Link,
+                kind: Some(Kind::Video),
+                badge: (!http_badge.is_empty()).then(|| http_badge.into()),
+                setup: None,
+                remote: true,
+            },
         }
     }
 
@@ -1299,24 +1412,13 @@ impl WindowShell {
         else {
             return;
         };
-        let mut scoped_ui = None;
-        let mut scoped_mono = None;
-        for (slot, bytes) in &font_assets {
-            if let Some(family) = crate::theme::register_scoped_font(
-                cx,
-                &plugin_id,
-                content_digest,
-                instance_id,
-                slot,
-                bytes,
-            ) {
-                match slot.as_str() {
-                    "ui" => scoped_ui = Some(family),
-                    "mono" => scoped_mono = Some(family),
-                    _ => {}
-                }
-            }
-        }
+        let (scoped_ui, scoped_mono) = register_scoped_font_slots(
+            cx,
+            &plugin_id,
+            content_digest,
+            instance_id,
+            font_assets.iter().map(|(s, b)| (s.as_str(), b)),
+        );
         if scoped_ui.is_some() || scoped_mono.is_some() {
             let user_ui = self.settings().ui_font.clone();
             let user_mono = self.settings().mono_font.clone();
@@ -1379,7 +1481,8 @@ impl WindowShell {
         // Register active component-slot plugins strictly under EACH slot plugin's own
         // content digest so slot SVGs resolve cleanly with zero cross-package contamination.
         let slot_entries: Vec<(String, Arc<iris_plugin_host::ValidatedWorkbenchBundle>)> = self
-            .app
+            .plugins()
+            .window()
             .component_slots(None)
             .into_iter()
             .map(|(pid, _, bundle)| (pid.to_owned(), bundle))
@@ -1429,7 +1532,7 @@ impl WindowShell {
             | WindowLaunchAction::Folder {
                 uri: MediaUri::Plugin { plugin_id, .. },
                 ..
-            } => !self.plugins().is_ready(plugin_id),
+            } => !self.plugins().window().is_ready(plugin_id),
             WindowLaunchAction::UserUrl { resolver, .. } => {
                 resolver != "direct" && self.plugins().list().is_empty()
             }
@@ -1467,7 +1570,7 @@ impl WindowShell {
                     uri: MediaUri::Plugin { plugin_id, .. },
                     ..
                 },
-            ) => self.plugins().is_ready(plugin_id),
+            ) => self.plugins().window().is_ready(plugin_id),
             Some(WindowLaunchAction::UserUrl { .. }) => !self.plugins().list().is_empty(),
             Some(_) => true,
         };
@@ -1545,7 +1648,7 @@ impl WindowShell {
 
     /// Plugin sidebar panels on screen: only the owner's while an exclusive preset is active.
     pub(in crate::ui) fn visible_sidebar_panels(&self) -> Vec<(&str, &iris_api::SidebarPanel)> {
-        let mut panels = self.plugins().sidebar_panels();
+        let mut panels = self.plugins().window().sidebar_panels();
         panels.retain(|(pid, _)| self.app.plugin_surface_visible(pid));
         panels
     }
@@ -1553,14 +1656,14 @@ impl WindowShell {
     /// Plugin toolbar buttons on screen: only the owner's while an exclusive preset is
     /// active, and a source plugin's only while its own stream plays.
     pub(in crate::ui) fn visible_toolbar_buttons(&self) -> Vec<(&str, &iris_api::ToolbarButton)> {
-        let mut buttons = self.plugins().toolbar_buttons();
+        let mut buttons = self.plugins().window().toolbar_buttons();
         buttons.retain(|(pid, _)| self.plugin_control_visible(pid));
         buttons
     }
 
     /// Plugin status badges on screen, filtered like [`Self::visible_toolbar_buttons`].
     pub(in crate::ui) fn visible_status_badges(&self) -> Vec<(&str, &iris_api::StatusBadge)> {
-        let mut badges = self.plugins().status_badges();
+        let mut badges = self.plugins().window().status_badges();
         badges.retain(|(pid, _)| self.plugin_control_visible(pid));
         badges
     }
@@ -1596,7 +1699,7 @@ impl WindowShell {
 
     #[inline]
     pub(in crate::ui) fn keymap(&self) -> &Keymap {
-        self.app.keymap()
+        self.app.workbench().keymap()
     }
 
     #[inline]
@@ -1695,6 +1798,62 @@ impl WindowShell {
         if let Some(err) = out.error {
             log::warn!("secondary subtitle titlebar clearance failed: {err:#}");
         }
+    }
+
+    #[inline]
+    pub(in crate::ui) fn is_player_window(&self, window: &Window) -> bool {
+        window.window_handle().window_id() == self.window_handle.window_id()
+    }
+
+    /// Runs `f` immediately when `window` is this player's native `IrisWindow`,
+    /// or defers onto `self.window_handle` when `window` is `None` or a companion window.
+    pub(in crate::ui) fn on_player_window(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if let Some(window) = window.filter(|w| self.is_player_window(w)) {
+            f(self, window, cx);
+            return;
+        }
+        self.defer_on_player_window(cx, f);
+    }
+
+    pub(in crate::ui) fn defer_on_player_window(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.spawn_after_on_player_window(cx, std::future::ready(()), move |this, (), w, cx| {
+            f(this, w, cx);
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn spawn_timer_on_player_window(
+        &self,
+        delay: Duration,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let timer = cx.background_executor().timer(delay);
+        self.spawn_after_on_player_window(cx, timer, move |this, (), w, cx| f(this, w, cx))
+    }
+
+    pub(in crate::ui) fn spawn_after_on_player_window<T: 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        work: impl std::future::Future<Output = T> + 'static,
+        f: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let out = work.await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| f(this, out, window, cx));
+            });
+        })
     }
 
     #[inline]
@@ -1893,6 +2052,23 @@ impl WindowShell {
         }
     }
 
+    fn with_video_preview_service<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&iris_core::player::VideoPreviewService) -> T,
+    ) -> Option<T> {
+        let (svc, wake_rx) = self.video_preview.ensure_service()?;
+        let out = f(svc);
+        self.install_preview_wake_task(wake_rx, cx);
+        Some(out)
+    }
+
+    fn decoded_frame_to_render_image(
+        frame: Option<Arc<iris_core::player::PreviewFrame>>,
+    ) -> Option<Arc<RenderImage>> {
+        frame.and_then(state::preview_frame_to_render_image)
+    }
+
     pub(in crate::ui) fn cached_timeline_preview(
         &self,
         path: &Path,
@@ -1934,18 +2110,16 @@ impl WindowShell {
         {
             return;
         }
-        let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+        let Some(immediate) =
+            self.with_video_preview_service(cx, |svc| svc.request_hover(path, bucket))
+        else {
             return;
         };
-        let immediate = svc.request_hover(path, bucket);
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.timeline_activity.previews += 1;
         }
-        self.install_preview_wake_task(wake_rx, cx);
-        if let Some(frame) = immediate
-            && let Some(img) = state::preview_frame_to_render_image(frame)
-        {
+        if let Some(img) = Self::decoded_frame_to_render_image(immediate) {
             self.video_preview.insert_hover_image(bucket, img);
             self.notify_ui(cx);
         }
@@ -1982,14 +2156,12 @@ impl WindowShell {
                 {
                     return;
                 }
-                let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+                let Some(immediate) = self
+                    .with_video_preview_service(cx, |svc| svc.request_first_frame(path.clone()))
+                else {
                     return;
                 };
-                let immediate = svc.request_first_frame(path.clone());
-                self.install_preview_wake_task(wake_rx, cx);
-                if let Some(frame) = immediate
-                    && let Some(img) = state::preview_frame_to_render_image(frame)
-                {
+                if let Some(img) = Self::decoded_frame_to_render_image(immediate) {
                     self.video_preview
                         .insert_first_frame_image(path.clone(), img);
                     self.notify_ui(cx);
@@ -2045,21 +2217,22 @@ impl WindowShell {
         if paths.is_empty() {
             return;
         }
-        let Some((svc, wake_rx)) = self.video_preview.ensure_service() else {
+        let Some(ready_now) = self.with_video_preview_service(cx, |svc| {
+            let mut ready = Vec::new();
+            for path in paths {
+                if let Some(frame) = svc.cached_thumbnail(&path) {
+                    ready.push((path, frame));
+                } else {
+                    svc.request_thumbnail(path);
+                }
+            }
+            ready
+        }) else {
             return;
         };
-        let mut ready_now = Vec::new();
-        for path in paths {
-            if let Some(frame) = svc.cached_thumbnail(&path) {
-                ready_now.push((path, frame));
-            } else {
-                svc.request_thumbnail(path);
-            }
-        }
-        self.install_preview_wake_task(wake_rx, cx);
         let mut updated = false;
         for (path, frame) in ready_now {
-            if let Some(img) = state::preview_frame_to_render_image(frame) {
+            if let Some(img) = Self::decoded_frame_to_render_image(Some(frame)) {
                 self.video_preview.insert_thumb_image(path, img);
                 updated = true;
             }
@@ -2261,6 +2434,42 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
             .iter()
             .any(|field| contains_lowercased_needle(field, tok))
     })
+}
+
+pub(super) fn render_drop_target_overlay(
+    label: impl Into<gpui::SharedString>,
+    url_drop_hover: bool,
+    t: ThemeTokens,
+    place: impl FnOnce(gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div>,
+) -> gpui::Stateful<gpui::Div> {
+    let mut tint = t.accent;
+    tint.a = 0.12;
+    place(
+        div()
+            .id("drop-target-overlay")
+            .group("drop-target-overlay")
+            .absolute(),
+    )
+    .flex()
+    .items_center()
+    .justify_center()
+    .border_2()
+    .border_color(t.accent)
+    .bg(tint)
+    .opacity(if url_drop_hover { 1. } else { 0. })
+    .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
+    .child(
+        div()
+            .px(px(14.))
+            .py(px(8.))
+            .rounded(t.radius_lg)
+            .bg(t.overlay)
+            .border_1()
+            .border_color(t.accent)
+            .text_size(t.text_md)
+            .text_color(t.text)
+            .child(label.into()),
+    )
 }
 
 impl Render for IrisWindow {
@@ -2711,38 +2920,12 @@ impl Render for IrisWindow {
             // Fallback drop overlay for custom workbench pages or folded notebook
             // pages where no `#video` viewport surface is mounted.
             .when(show_root_fallback_drop, |d| {
-                let mut tint = t.accent;
-                tint.a = 0.12;
-                d.child(
-                    div()
-                        .id("drop-target-overlay")
-                        .group("drop-target-overlay")
-                        .absolute()
-                        .top(root_drop_top)
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .border_2()
-                        .border_color(t.accent)
-                        .bg(tint)
-                        .opacity(if root_url_drop_hover { 1. } else { 0. })
-                        .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
-                        .child(
-                            div()
-                                .px(px(14.))
-                                .py(px(8.))
-                                .rounded(t.radius_lg)
-                                .bg(t.overlay)
-                                .border_1()
-                                .border_color(t.accent)
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(root_drop_label),
-                        ),
-                )
+                d.child(render_drop_target_overlay(
+                    root_drop_label,
+                    root_url_drop_hover,
+                    t,
+                    |el| el.top(root_drop_top).left_0().right_0().bottom_0(),
+                ))
             })
             // Layer 2: anchored overlays mounted in strict `ActiveOverlayLayer` order
             // (`Popover < AppMenu < ContextMenu`, matching keyboard & `Esc` priority).

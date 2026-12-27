@@ -131,12 +131,7 @@ impl PluginController {
             .is_some_and(|r| r.selected.contains(id))
     }
 
-    pub(crate) fn select_dependency(
-        &mut self,
-        id: iris_api::v2::Id,
-        dependency: &str,
-        selected: bool,
-    ) {
+    pub fn select_dependency(&mut self, id: iris_api::v2::Id, dependency: &str, selected: bool) {
         if self.consent.is_busy(id) {
             return;
         }
@@ -160,7 +155,7 @@ impl PluginController {
         }
     }
 
-    pub(crate) fn dependency_ready(&self) -> bool {
+    pub fn dependency_ready(&self) -> bool {
         if self.safe_mode
             || self.has_host_consent()
             || self.github.active_install.is_some()
@@ -171,14 +166,14 @@ impl PluginController {
         !self.github.dependencies.is_empty()
     }
 
-    pub(crate) fn next_dependency(&mut self) -> Option<iris_api::v2::PluginDependency> {
+    pub fn next_dependency(&mut self) -> Option<iris_api::v2::PluginDependency> {
         if !self.dependency_ready() {
             return None;
         }
         self.github.dependencies.pop_front()
     }
 
-    pub(crate) fn download_dependency(
+    pub fn download_dependency(
         &mut self,
         dep: iris_api::v2::PluginDependency,
     ) -> Result<PluginBatchOutcome, String> {
@@ -282,20 +277,33 @@ impl PluginController {
         changed
     }
 
-    /// Returns the plugin ID(s) currently actively playing media inside this window.
+    /// Returns the plugin ID(s) currently actively playing or opening an admitted
+    /// `ScopedPlayback` stream inside this window.
     pub fn active_playing_plugin_ids<P: SessionPort>(&self, player: &P) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
-        let st = player.state();
-        if !player.is_loaded() || st.ended {
+        if player.state().ended {
             return ids;
         }
-        if let Some(MediaUri::Plugin { plugin_id, .. }) = player.current_media_uri() {
-            ids.insert(plugin_id);
-        }
-        if !self.stream.scoped_released
-            && let Some(pid) = &self.stream.stream_plugin
+        let cur_uri = player.current_media_uri();
+        let uri_pid = match cur_uri.as_ref() {
+            Some(MediaUri::Plugin { plugin_id, .. }) => Some(plugin_id.as_str()),
+            _ => None,
+        };
+        let opening_pid = self
+            .stream
+            .opening
+            .as_ref()
+            .map(|o| o.binding.installed.plugin_id.as_str());
+        for pid in [uri_pid, self.stream.stream_plugin.as_deref(), opening_pid]
+            .into_iter()
+            .flatten()
+            .chain(self.window.list().iter().map(|i| i.id.as_str()))
         {
-            ids.insert(pid.clone());
+            if !ids.contains(pid)
+                && self.is_plugin_actively_playing_with_uri(player, pid, cur_uri.as_ref())
+            {
+                ids.insert(pid.to_owned());
+            }
         }
         ids
     }
@@ -305,10 +313,10 @@ impl PluginController {
     /// whenever the plugin is actively playing in *any* open window.
     pub fn drain_shared_github_updater_events<P: SessionPort>(
         &mut self,
-        mut ctx: PluginContext<'_, P>,
+        ctx: &mut PluginContext<'_, P>,
         active_plugins_elsewhere: &BTreeSet<String>,
     ) -> PluginBatchOutcome {
-        self.drain_github_updater_events_ref(&mut ctx, Some(active_plugins_elsewhere))
+        self.drain_github_updater_events_ref(ctx, Some(active_plugins_elsewhere))
     }
 
     pub fn is_github_installing(&self) -> Option<&str> {
@@ -645,18 +653,41 @@ impl PluginController {
         player: &P,
         plugin_id: &str,
     ) -> bool {
-        let st = player.state();
-        if !player.is_loaded() || st.ended {
+        let cur_uri = player.current_media_uri();
+        self.is_plugin_actively_playing_with_uri(player, plugin_id, cur_uri.as_ref())
+    }
+
+    fn is_plugin_actively_playing_with_uri<P: SessionPort>(
+        &self,
+        player: &P,
+        plugin_id: &str,
+        cur_uri: Option<&MediaUri>,
+    ) -> bool {
+        if player.state().ended {
             return false;
         }
         let owns_uri = matches!(
-            player.current_media_uri(),
-            Some(MediaUri::Plugin { plugin_id: ref p, .. }) if p == plugin_id
+            cur_uri,
+            Some(MediaUri::Plugin { plugin_id: p, .. }) if p == plugin_id
         );
-        let owns_stream = !self.stream.scoped_released
-            && (self.stream.stream_plugin.as_deref() == Some(plugin_id)
-                || self.window.has_active_stream_for(Some(plugin_id)));
-        owns_uri || owns_stream
+        if player.is_loaded() && owns_uri {
+            return true;
+        }
+        if self.stream.scoped_released {
+            return false;
+        }
+        let has_window_stream = self.window.has_active_stream_for(Some(plugin_id));
+        let stream_active =
+            self.stream.opening.is_some() || player.has_scoped_stream() || has_window_stream;
+        stream_active
+            && (has_window_stream
+                || self.stream.stream_plugin.as_deref() == Some(plugin_id)
+                || self
+                    .stream
+                    .opening
+                    .as_ref()
+                    .is_some_and(|o| o.binding.installed.plugin_id == plugin_id)
+                || owns_uri)
     }
 
     /// Poll only this window's downloads and flush its deferred updates through

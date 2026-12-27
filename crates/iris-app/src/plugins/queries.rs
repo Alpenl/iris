@@ -5,23 +5,20 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use iris_api::UiThemeSpec;
 use iris_api::v2::{
-    Capability, ComponentSlotSpec, ErrorCode, Id, SubtitleTransferSpec, WireU64,
+    Capability, ErrorCode, Id, WireU64,
     enhance::{Chapter as ApiChapter, HeatRange, SkipRange},
     source::{
         PlaybackSnapshot, PlaylistEntry, SourceDescriptor, SourceEntry, SourceEntrySummary,
         SourceFilter,
     },
 };
-use iris_api::{
-    CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec, StatusBadge,
-    ToolbarButton, UiThemeSpec, WorkbenchSpec,
-};
 use iris_core::catalog::{QueueOrder, SidebarMode};
 use iris_core::player::{AspectMode, TrackKind};
 use iris_core::settings::Settings;
 use iris_core::store::Store;
-use iris_plugin_host::{OriginSummary, OverlayFrame, ReviewSummary, ValidatedWorkbenchBundle};
+use iris_plugin_host::{OriginSummary, OverlayFrame, ReviewSummary};
 
 use super::directory::{
     PluginThemeOption, PluginThemeStatus, plugin_theme_display_name, plugin_theme_options,
@@ -82,29 +79,6 @@ pub(super) fn readable_audio_track<P: SessionPort>(player: &P, settings: &Settin
 }
 
 impl PluginController {
-    pub fn source_providers(&self) -> Vec<(String, SourceProviderSpec)> {
-        if self.safe_mode {
-            return Vec::new();
-        }
-        self.window.source_providers()
-    }
-
-    pub fn media_sources(&self) -> Vec<(&str, &str, &SourceDescriptor)> {
-        if self.safe_mode {
-            return Vec::new();
-        }
-        self.window.media_sources()
-    }
-
-    /// Returns static source entry summaries published by enabled `MediaSource` plugins
-    /// (including `Dormant` plugins such as WebDAV showing `"家庭 NAS"` without booting Wasm).
-    pub fn source_summaries(&self) -> Vec<(&str, &str, &[SourceEntrySummary])> {
-        if self.safe_mode {
-            return Vec::new();
-        }
-        self.window.source_summaries()
-    }
-
     /// Returns the unified catalog of browsable plugin media sources in stable plugin
     /// catalog order, combining live `media_sources()` with persisted `source_summaries()`
     /// for `Dormant`/`Loading` plugins without duplicating entries already published live.
@@ -169,8 +143,11 @@ impl PluginController {
         }
         // StateChanged deliberately ignores position-only changes. Seed WindowOpened
         // from the confirmed player position even if the last seek happened while paused.
-        self.window
-            .update_snapshot(self.playback_snapshot(player, store))?;
+        let (read_state, read_chapters) = self.plugin_snapshot_caps(plugin_id);
+        if read_state || read_chapters {
+            self.window
+                .update_snapshot(self.playback_snapshot(player, store))?;
+        }
         self.window.activate_plugin(plugin_id)
     }
 
@@ -188,41 +165,6 @@ impl PluginController {
             return Err(ErrorCode::Denied);
         }
         self.window.retry_suspended_plugin(plugin_id)
-    }
-
-    /// Lists enabled plugins declaring a declarative custom workbench.
-    pub fn workbenches(&self) -> Vec<(&str, &str, &WorkbenchSpec)> {
-        if self.safe_mode {
-            return Vec::new();
-        }
-        self.window.workbenches()
-    }
-
-    /// Returns the validated immutable workbench bundle for `plugin_id`, if available.
-    pub fn workbench_bundle(&self, plugin_id: &str) -> Option<Arc<ValidatedWorkbenchBundle>> {
-        if self.safe_mode {
-            return None;
-        }
-        self.window.workbench_bundle(plugin_id)
-    }
-
-    /// Lists validated component slots contributed by enabled plugins (optionally filtered by `slot_kind`).
-    pub fn component_slots(
-        &self,
-        slot_kind: Option<&str>,
-    ) -> Vec<(&str, &ComponentSlotSpec, Arc<ValidatedWorkbenchBundle>)> {
-        if self.safe_mode {
-            return Vec::new();
-        }
-        self.window.component_slots(slot_kind)
-    }
-
-    /// Lists enabled plugins authorized for scoped subtitle translation (`SubtitleTranslate`, zero raw net).
-    pub fn subtitle_translators(&self) -> Vec<(&str, &str, &SubtitleTransferSpec)> {
-        if self.safe_mode {
-            return Vec::new();
-        }
-        self.window.subtitle_translators()
     }
 
     /// Content-addressed immutable package asset lookup strictly keyed by
@@ -276,18 +218,8 @@ impl PluginController {
         (index < self.stream.playlist.len()).then_some(index)
     }
 
-    pub fn commands(&self) -> Vec<(&str, &str, &CommandSpec)> {
-        if self.safe_mode {
-            return Vec::new();
-        }
-        self.window.commands()
-    }
-
     /// Returns all sanitized, capability-enforced workspace presets contributed by enabled plugins.
     pub fn plugin_presets(&self) -> Vec<iris_core::preset::WorkspacePreset> {
-        if self.safe_mode {
-            return Vec::new();
-        }
         presets::plugin_presets_as_workspace(&self.window)
     }
 
@@ -295,55 +227,19 @@ impl PluginController {
         &self,
         full_id: &str,
     ) -> Option<iris_core::preset::WorkspacePreset> {
-        if self.safe_mode {
-            return None;
-        }
         presets::find_plugin_preset(&self.window, full_id)
     }
 
     pub(crate) fn find_plugin_preset_name(&self, full_id: &str) -> Option<String> {
-        if self.safe_mode {
-            return None;
-        }
         presets::find_plugin_preset_name(&self.window, full_id)
     }
 
     pub(crate) fn preset_claims_sidebar(&self, plugin_id: &str) -> bool {
-        if self.safe_mode {
-            return false;
-        }
         presets::preset_claims_sidebar(&self.window, plugin_id)
     }
 
     pub(crate) fn plugin_preset_ids(&self) -> Vec<String> {
-        if self.safe_mode {
-            return Vec::new();
-        }
         presets::plugin_preset_ids(&self.window)
-    }
-
-    /// Raw manifest/runtime preset specification contributed by `plugin_id` (if enabled).
-    pub fn preset_for_plugin(&self, plugin_id: &str) -> Option<iris_api::PresetSpec> {
-        if self.safe_mode {
-            return None;
-        }
-        self.window.preset_for(plugin_id).cloned()
-    }
-
-    pub fn url_resolvers(&self, url: Option<&str>) -> Vec<(String, String)> {
-        self.window.url_resolvers(url)
-    }
-
-    pub fn sidebar_panels(&self) -> Vec<(&str, &SidebarPanel)> {
-        self.window.sidebar_panels()
-    }
-
-    pub fn status_badges(&self) -> Vec<(&str, &StatusBadge)> {
-        self.window.status_badges()
-    }
-
-    pub fn toolbar_buttons(&self) -> Vec<(&str, &ToolbarButton)> {
-        self.window.toolbar_buttons()
     }
 
     /// Whether `plugin_id`'s control-bar contributions (toolbar buttons, status badges)
@@ -357,28 +253,6 @@ impl PluginController {
                     || p.has_capability(Capability::UrlResolver))
         });
         !provides_media || self.window.has_active_stream_for(Some(plugin_id))
-    }
-
-    pub fn overlay_nodes(&self) -> impl Iterator<Item = (&str, &OverlayNode)> {
-        self.window.overlay_nodes()
-    }
-
-    pub fn active_modal(&self) -> Option<(&str, &PluginModal)> {
-        self.window.active_modal()
-    }
-
-    pub fn active_theme(&self) -> Option<UiThemeSpec> {
-        if self.safe_mode {
-            return None;
-        }
-        self.window.active_theme()
-    }
-
-    pub fn active_theme_with_identity(&self) -> Option<iris_plugin_host::ActivePluginTheme> {
-        if self.safe_mode {
-            return None;
-        }
-        self.window.active_theme_with_identity()
     }
 
     pub fn select_theme(&mut self, theme_id: &str) -> Result<Option<UiThemeSpec>, ErrorCode> {
@@ -399,9 +273,6 @@ impl PluginController {
     }
 
     pub fn selectable_plugin_themes(&self) -> Vec<PluginThemeOption> {
-        if self.safe_mode {
-            return Vec::new();
-        }
         plugin_theme_options(self.window.list())
     }
 
@@ -571,13 +442,6 @@ impl PluginController {
             .is_some_and(|r| r.append)
     }
 
-    pub fn timed_text_frame(
-        &self,
-        now: std::time::Instant,
-    ) -> Option<iris_plugin_host::TimedTextFrame<'_>> {
-        self.window.timed_text_frame(now)
-    }
-
     pub(crate) fn change_timed_text(&mut self, key: u64, delta_ms: Option<i64>) -> bool {
         self.window.change_timed_text(key, delta_ms)
     }
@@ -604,6 +468,17 @@ impl PluginController {
 
     pub fn playlist(&self) -> &[PlaylistEntry] {
         &self.stream.playlist
+    }
+
+    pub(crate) fn playlist_episode_grid(&self) -> Option<&crate::state_util::EpisodeGridLayout> {
+        let entries = &self.stream.playlist;
+        self.stream
+            .episode_grid
+            .get_or_init(|| {
+                crate::state_util::EpisodeGridLayout::new(entries.iter().map(|e| e.title.as_str()))
+            })
+            .as_ref()
+            .filter(|grid| grid.slot_len() == entries.len())
     }
 
     pub fn overlay_frame(&self) -> Option<&Arc<OverlayFrame>> {
@@ -650,25 +525,86 @@ impl PluginController {
 
     pub(super) fn clear_last_state_snapshot(&mut self) {
         self.last_state_snapshot = None;
-        self.last_state_media_uri = None;
     }
 
-    pub fn playback_snapshot<P: SessionPort>(&self, player: &P, store: &Store) -> PlaybackSnapshot {
-        let fav = player
-            .current_media_uri()
-            .is_some_and(|u| store.is_favorite(&u));
-        let mut snap = self
+    pub(super) fn plugin_snapshot_caps(&self, plugin_id: &str) -> (bool, bool) {
+        let Some(info) = self
             .window
-            .playback_snapshot(&player.playback_snapshot_input(), fav);
-        let st = player.state();
-        snap.chapters = st
+            .list()
+            .iter()
+            .find(|p| p.id == plugin_id && p.enabled)
+        else {
+            return (false, false);
+        };
+        (
+            info.has_capability(Capability::ReadState),
+            info.has_capability(Capability::ReadChapters),
+        )
+    }
+
+    pub(super) fn any_enabled_snapshot_caps(&self) -> (bool, bool) {
+        let mut read_state = false;
+        let mut read_chapters = false;
+        for info in self.window.list() {
+            if info.enabled {
+                read_state |= info.has_capability(Capability::ReadState);
+                read_chapters |= info.has_capability(Capability::ReadChapters);
+                if read_state && read_chapters {
+                    break;
+                }
+            }
+        }
+        (read_state, read_chapters)
+    }
+
+    pub(super) fn build_api_chapters<P: SessionPort>(player: &P) -> Vec<ApiChapter> {
+        player
+            .state()
             .chapters
             .iter()
             .map(|c| ApiChapter {
                 start_ms: WireU64((c.time.max(0.) * 1000.) as u64),
                 title: c.title.clone(),
             })
-            .collect();
+            .collect()
+    }
+
+    pub(super) fn snapshot_for_plugin<P: SessionPort>(
+        &self,
+        plugin_id: &str,
+        player: &P,
+        store: &Store,
+    ) -> Option<PlaybackSnapshot> {
+        let (read_state, read_chapters) = self.plugin_snapshot_caps(plugin_id);
+        if !read_state && !read_chapters {
+            return None;
+        }
+        if !read_state {
+            return Some(PlaybackSnapshot {
+                duration: player.state().duration,
+                chapters: Self::build_api_chapters(player),
+                ..PlaybackSnapshot::default()
+            });
+        }
+        Some(self.build_playback_snapshot(player, store, read_chapters))
+    }
+
+    pub(super) fn build_playback_snapshot<P: SessionPort>(
+        &self,
+        player: &P,
+        store: &Store,
+        include_chapters: bool,
+    ) -> PlaybackSnapshot {
+        let input = player.playback_snapshot_input();
+        let fav = input
+            .media_uri
+            .as_ref()
+            .is_some_and(|u| store.is_favorite(u));
+        let st = player.state();
+        let mut snap = self.window.playback_snapshot(&input, fav);
+        if include_chapters {
+            snap.chapters = Self::build_api_chapters(player);
+        }
         snap.loop_file = st.loop_file;
         snap.on_eof = Some(self.workspace_meta.on_eof.wire_name().to_owned());
         snap.aspect = Some(aspect_wire_name(st.aspect).to_owned());
@@ -699,18 +635,14 @@ impl PluginController {
         snap
     }
 
+    pub fn playback_snapshot<P: SessionPort>(&self, player: &P, store: &Store) -> PlaybackSnapshot {
+        self.build_playback_snapshot(player, store, true)
+    }
+
     pub fn bind_current_file<P: SessionPort>(&self, player: &P, settings: &Settings) {
         let path = player.current().map(std::path::Path::to_owned);
         let track = readable_audio_track(player, settings);
         self.window.set_current_local_file(path, track);
-    }
-
-    pub fn precheck_capability(
-        &self,
-        plugin_id: &str,
-        capability: Capability,
-    ) -> Result<(), ErrorCode> {
-        self.window.precheck_capability(plugin_id, capability)
     }
 
     pub fn source_badge(&self, plugin_id: &str, source_id: &str) -> String {
@@ -764,7 +696,8 @@ impl PluginController {
         plugin_id: &str,
         source_id: &str,
     ) -> Option<&SourceEntrySummary> {
-        self.source_summaries()
+        self.window
+            .source_summaries()
             .into_iter()
             .filter(|(pid, _, _)| *pid == plugin_id)
             .flat_map(|(_, _, entries)| entries.iter())
@@ -772,7 +705,7 @@ impl PluginController {
     }
 }
 
-pub(super) fn aspect_wire_name(aspect: AspectMode) -> &'static str {
+fn aspect_wire_name(aspect: AspectMode) -> &'static str {
     match aspect {
         AspectMode::Original => "original",
         AspectMode::Ratio16x9 => "ratio16x9",
@@ -782,14 +715,14 @@ pub(super) fn aspect_wire_name(aspect: AspectMode) -> &'static str {
     }
 }
 
-pub(super) fn sidebar_wire_name(mode: SidebarMode) -> &'static str {
+fn sidebar_wire_name(mode: SidebarMode) -> &'static str {
     match mode {
         SidebarMode::Browse => "browse",
         SidebarMode::Playlist => "playlist",
     }
 }
 
-pub(super) fn queue_order_wire_name(order: QueueOrder) -> &'static str {
+fn queue_order_wire_name(order: QueueOrder) -> &'static str {
     match order {
         QueueOrder::Sequential => "sequential",
         QueueOrder::RepeatAll => "repeat_all",

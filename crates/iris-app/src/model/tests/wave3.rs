@@ -251,7 +251,7 @@ fn playback_view_current_sub_text_privacy_and_readable_subtitle_revisions() {
         app.playback_view().current_sub_text(),
         Some("Hello subtitle")
     );
-    let readable = app.readable_subtitle_tracks();
+    let readable = app.playback().readable_subtitle_tracks();
     assert_eq!(readable.len(), 1);
     assert_eq!(readable[0].track.id, 2);
     let rev_initial = readable[0].content_revision;
@@ -274,16 +274,16 @@ fn playback_view_current_sub_text_privacy_and_readable_subtitle_revisions() {
     assert_eq!(gen_after.seek.0, gen_before.seek.0 + 1);
     let _ = app.advance_plugin_seek(std::time::Instant::now());
     assert_eq!(app.plugins().generation(), gen_after);
-    assert_eq!(app.subtitle_track_revision(2), rev_initial);
+    assert_eq!(app.playback().subtitle_track_revision(2), rev_initial);
 
     // Reloading subtitle track bumps monotonic `content_revision`.
     let rev_reloaded = app.notify_subtitle_track_reloaded(2);
     assert!(rev_reloaded > rev_initial);
-    assert_eq!(app.subtitle_track_revision(2), rev_reloaded);
+    assert_eq!(app.playback().subtitle_track_revision(2), rev_reloaded);
 
     // Media open bumps subtitle revisions again cleanly.
     app.finish_media_open();
-    assert!(app.subtitle_track_revision(2) > rev_reloaded);
+    assert!(app.playback().subtitle_track_revision(2) > rev_reloaded);
 
     // SubTextChanged event updates playback state cleanly.
     let report = app.process_session_updates(
@@ -400,13 +400,16 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
         LaunchMode::SafeMode(SafeModeReason::CrashLoopPrompt)
     );
     assert!(app.plugins().github_updater_handle().is_none());
-    assert_eq!(app.check_github_plugin_updates(true, None, now), (false, 0));
+    assert_eq!(
+        app.plugins_mut().check_github_updates(true, None, now),
+        (false, 0)
+    );
     assert!(!app.refresh_plugin_directory());
     assert!(app.install_plugin_from_github("github:user/repo").is_err());
 
     // Skips plugin themes, plugin presets, and plugin workbenches without modifying settings.conf.
     assert!(app.active_plugin_theme().is_none());
-    assert!(app.workbenches().is_empty());
+    assert!(app.plugins().window().workbenches().is_empty());
     assert!(
         app.select_custom_workbench("vendor.safe-target", Some((1280, 800)), None)
             .is_err()
@@ -421,13 +424,13 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
     );
 
     // Safe Mode inventory reads disk metadata with zero Wasm instances.
-    let inv = app.safe_mode_inventory();
+    let inv = app.plugins().safe_mode_inventory();
     assert!(
         inv.plugins
             .iter()
             .any(|p| p.plugin_id == "vendor.safe-target")
     );
-    assert_eq!(app.plugin_lifecycle_telemetry().active_control_instances, 0);
+    assert_eq!(app.plugins().telemetry().active_control_instances, 0);
 
     // Native photo annotations continue working cleanly in Safe Mode!
     let ann_job = app
@@ -436,7 +439,8 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
     assert!(ann_job.is_some());
 
     // Safe Mode Fail-Closed disable: writable path persists cleanly.
-    app.safe_mode_disable_plugin("vendor.safe-target")
+    app.workbench_mut()
+        .safe_mode_disable_plugin("vendor.safe-target")
         .expect("writable settings.conf persists disabled plugin");
     assert!(
         Settings::load_from(&settings_file)
@@ -448,7 +452,11 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
     // Safe Mode Fail-Closed disable: when settings.conf becomes write-blocked, MUST return Err
     // and NOT claim the plugin was disabled!
     app.workbench.preset_rt.block_settings_writes();
-    assert!(app.safe_mode_disable_plugin("vendor.other").is_err());
+    assert!(
+        app.workbench_mut()
+            .safe_mode_disable_plugin("vendor.other")
+            .is_err()
+    );
     assert!(
         !app.settings()
             .disabled_plugins
@@ -489,7 +497,8 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
     app.safe_mode_uninstall_plugin("vendor.safe-target", true)
         .expect("safe mode uninstall succeeds");
     assert!(
-        !app.safe_mode_inventory()
+        !app.plugins()
+            .safe_mode_inventory()
             .plugins
             .iter()
             .any(|p| p.plugin_id == "vendor.safe-target")
@@ -752,7 +761,12 @@ fn failed_decoration_keeps_the_approved_workbench_without_retrying_the_guest() {
     });
     let wb = app.active_custom_workbench().unwrap();
     assert_eq!(wb.workbench_instance_id, instance);
-    assert!(app.workbench_region_nodes(id, "marks").is_empty());
+    assert!(
+        app.plugins()
+            .window()
+            .workbench_region_nodes(id, "marks")
+            .is_empty()
+    );
     assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
     assert!(
         app.request_workbench_region(id, "marks", [240., 240.], 100., &[])
@@ -812,7 +826,8 @@ fn failed_manual_takeover_keeps_the_hold_and_never_saves_the_boost() {
     assert!(app.playback.is_temporary_speed_boost_active());
     assert_eq!(app.playback.effective_baseline_speed(), 1.);
     assert!(
-        !app.playback_ownership()
+        !app.playback()
+            .ownership()
             .is_manual_takeover(ControlledStateKey::PlaybackSpeed)
     );
     app.playback.session_mut().fail_speed_submit = false;
@@ -856,7 +871,7 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     assert_eq!(out_a, AutomationOutcome::Applied);
     assert!(pb_a.is_some());
     assert!(notice_a.is_none());
-    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    assert!(app.playback().ownership().is_speed_owned_by_automation());
     app.playback.session_mut().state.speed = 1.5;
 
     // 2. Shutdown persistence while automation owns speed MUST NOT overwrite user's 1.0x baseline!
@@ -880,10 +895,11 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     assert!(out_manual.error.is_none());
     assert!(wb_manual.changed);
     assert!(
-        app.playback_ownership()
+        app.playback()
+            .ownership()
             .is_manual_takeover(ControlledStateKey::PlaybackSpeed)
     );
-    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert!(!app.playback().ownership().is_speed_owned_by_automation());
     assert_eq!(Settings::load_from(&settings_file).speed, Some(1.5));
 
     // Subsequent automation is suppressed cleanly.
@@ -902,7 +918,7 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     let key = ControlledStateKey::PlaybackSpeed;
     app.resolve_automation_conflict(key, stale, winner.clone())
         .unwrap();
-    assert!(app.playback_ownership().is_manual_takeover(key));
+    assert!(app.playback().ownership().is_manual_takeover(key));
     app.finish_media_open();
     app.apply_plugin_automation_command("vendor.auto-a", "anime", Command::SetSpeed(1.5));
     app.apply_plugin_automation_command("vendor.auto-b", "podcast", Command::SetSpeed(2.0));
@@ -915,7 +931,8 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     assert_eq!(app.playback.session().state().speed, 2.0);
     app.finish_media_open();
     assert_eq!(
-        app.playback_ownership()
+        app.playback()
+            .ownership()
             .preferred_owner(ControlledStateKey::PlaybackSpeed),
         Some(&winner)
     );
@@ -1090,7 +1107,7 @@ fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation
             .iter()
             .filter(|e| matches!(e, crate::plugins::PluginSideEffect::ShowToast { message, .. } if message == "ran"))
             .count();
-        toast_count > 0 && app.plugins().is_ready("vendor.lazy-cmd")
+        toast_count > 0 && app.plugins().window().is_ready("vendor.lazy-cmd")
     });
     assert_eq!(toast_count, 1);
     assert!(app.plugins().pending_intents().is_empty());
@@ -1120,7 +1137,7 @@ fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation
             .iter()
             .any(|p| p.id == "vendor.lazy-cmd" && p.status == PluginStatus::Ready)
     });
-    assert!(!app.plugins().is_ready("vendor.lazy-cmd"));
+    assert!(!app.plugins().window().is_ready("vendor.lazy-cmd"));
     let before = app.plugins().host().telemetry().wasm_instantiations;
     let _ = app.invoke_plugin_command("vendor.lazy-cmd", "ping", Instant::now());
     assert_eq!(app.plugins().pending_intents().len(), 1);
@@ -1206,7 +1223,7 @@ fn dormant_preset_and_dynamic_open_source_trigger_activation_instead_of_deadlock
         || {
             let _ = app.poll_plugins(Instant::now());
             let _ = app.reconcile_plugin_presets(None, Instant::now());
-            app.plugins().is_ready("vendor.dynpreset")
+            app.plugins().window().is_ready("vendor.dynpreset")
                 && matches!(
                     app.catalog().active_source(),
                     crate::plugins::ActiveSource::Plugin(ps)
@@ -1262,7 +1279,7 @@ fn dormant_preset_and_dynamic_open_source_trigger_activation_instead_of_deadlock
         || {
             let _ = app.poll_plugins(Instant::now());
             let _ = app.reconcile_plugin_presets(None, Instant::now());
-            app.plugins().is_ready("vendor.dyn_ps")
+            app.plugins().window().is_ready("vendor.dyn_ps")
                 && app.settings().active_preset == "plugin:vendor.dyn_ps"
                 && app.settings().theme_id == "studio"
         },
@@ -1301,7 +1318,7 @@ fn reconcile_plugin_outcome_releases_automation_ownership_on_disable_and_backup_
     let (out_a, _, _) =
         app.apply_plugin_automation_command("vendor.auto-rel", "rule1", Command::SetSpeed(1.5));
     assert_eq!(out_a, AutomationOutcome::Applied);
-    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    assert!(app.playback().ownership().is_speed_owned_by_automation());
 
     let bundle = br#"{
         "schema_version": 1,
@@ -1320,7 +1337,7 @@ fn reconcile_plugin_outcome_releases_automation_ownership_on_disable_and_backup_
         .import_profile_bundle_bytes(bundle, sel, now)
         .expect("import disabling plugin");
     assert!(
-        !app.playback_ownership().is_speed_owned_by_automation(),
+        !app.playback().ownership().is_speed_owned_by_automation(),
         "disabling owner via profile import must release automation ownership"
     );
 
@@ -1337,22 +1354,22 @@ fn reconcile_plugin_outcome_releases_automation_ownership_on_disable_and_backup_
     let (out_b, _, _) =
         app.apply_plugin_automation_command("vendor.auto-rel", "rule1", Command::SetSpeed(1.25));
     assert_eq!(out_b, AutomationOutcome::Applied);
-    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    assert!(app.playback().ownership().is_speed_owned_by_automation());
 
     let _ = app.toggle_plugin_enabled("vendor.auto-rel", false, now);
-    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert!(!app.playback().ownership().is_speed_owned_by_automation());
 
     // 3. Ownership held by an unknown/uninstalled plugin is also released on `status_changed`.
     let (out_c, _, _) =
         app.apply_plugin_automation_command("vendor.ghost", "rule2", Command::SetSpeed(1.75));
     assert_eq!(out_c, AutomationOutcome::Applied);
-    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    assert!(app.playback().ownership().is_speed_owned_by_automation());
     let mut synthetic = crate::plugins::PluginBatchOutcome {
         status_changed: true,
         ..Default::default()
     };
     app.reconcile_plugin_outcome(&mut synthetic);
-    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert!(!app.playback().ownership().is_speed_owned_by_automation());
 
     app.shutdown_plugins();
 }
@@ -1380,8 +1397,8 @@ fn subtitle_track_revisions_clear_removed_tracks_and_playback_stopped_in_plugin_
 
     app.playback.session_mut().state.tracks = vec![make_sub(2, "Embedded"), make_sub(4, "Sidecar")];
     app.finish_media_open();
-    let rev2_initial = app.subtitle_track_revision(2);
-    let rev4_initial = app.subtitle_track_revision(4);
+    let rev2_initial = app.playback().subtitle_track_revision(2);
+    let rev4_initial = app.playback().subtitle_track_revision(4);
     assert_eq!(app.plugins().subtitle_track_revision(2), Some(rev2_initial));
     assert_eq!(app.plugins().subtitle_track_revision(4), Some(rev4_initial));
 
@@ -1389,7 +1406,7 @@ fn subtitle_track_revisions_clear_removed_tracks_and_playback_stopped_in_plugin_
     // `PluginController::subtitle_track_revisions` instead of leaving a stale entry.
     app.playback.session_mut().state.tracks = vec![make_sub(2, "Embedded")];
     let _ = app.process_session_updates(vec![SessionEvent::TracksChanged], false, now);
-    let rev2_bumped = app.subtitle_track_revision(2);
+    let rev2_bumped = app.playback().subtitle_track_revision(2);
     assert!(rev2_bumped > rev2_initial);
     assert_eq!(app.plugins().subtitle_track_revision(2), Some(rev2_bumped));
     assert_eq!(
@@ -1436,7 +1453,7 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
     let _ = app.approve_host_consent();
     wait_until_app("bar-cancel ready", || {
         let _ = app.poll_plugins(Instant::now());
-        app.plugins().is_ready("vendor.bar-cancel")
+        app.plugins().window().is_ready("vendor.bar-cancel")
     });
 
     let prompt = match app
@@ -1539,10 +1556,11 @@ fn wasm_speed_release_restores_user_speed_before_shutdown() {
         app.playback.session().state().speed == 1.5
     });
 
-    assert!(app.playback_ownership().is_speed_owned_by_automation());
+    assert!(app.playback().ownership().is_speed_owned_by_automation());
     let (installation, digest) = app.plugins().plugin_identity("vendor.auto-rel").unwrap();
     assert_eq!(
-        app.playback_ownership()
+        app.playback()
+            .ownership()
             .active_owner(ControlledStateKey::PlaybackSpeed),
         Some(
             &AutomationOwner::new("vendor.auto-rel", "podcast")
@@ -1554,7 +1572,7 @@ fn wasm_speed_release_restores_user_speed_before_shutdown() {
     assert_eq!(Settings::load_from(&settings_file).speed, Some(1.0));
 
     let _ = app.toggle_plugin_enabled("vendor.auto-rel", false, now);
-    assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert!(!app.playback().ownership().is_speed_owned_by_automation());
     app.persist_shutdown_state(None);
     assert_eq!(app.playback.session().state().speed, 1.0);
     let actual = Settings::load_from(&settings_file).speed;
@@ -1611,7 +1629,8 @@ fn plain_playback_commands_belong_to_the_plugin_even_with_overlapping_rules() {
             app.playback.session().state().speed == 1.25
         });
         let active = app
-            .playback_ownership()
+            .playback()
+            .ownership()
             .active_owner(ControlledStateKey::PlaybackSpeed)
             .unwrap();
         assert_eq!(active.plugin_id, id);
@@ -1656,8 +1675,11 @@ fn wasm_conflict_commits_winner_and_package_replacement_revokes_old_authority() 
     app.resolve_automation_conflict(key, request, winner.clone())
         .unwrap();
     assert_eq!(app.playback.session().state().speed, 2.);
-    assert_eq!(app.playback_ownership().active_owner(key), Some(&winner));
-    assert_eq!(app.playback_ownership().preferred_owner(key), Some(&winner));
+    assert_eq!(app.playback().ownership().active_owner(key), Some(&winner));
+    assert_eq!(
+        app.playback().ownership().preferred_owner(key),
+        Some(&winner)
+    );
     let zip = command_guest_zip(
         id,
         "0.0.2",
@@ -1668,8 +1690,8 @@ fn wasm_conflict_commits_winner_and_package_replacement_revokes_old_authority() 
         br#"{"ok":[]}"#,
     );
     install_automation_guest(&mut app, &dir, id, "0.0.2", zip);
-    assert_eq!(app.playback_ownership().active_owner(key), None);
-    assert_eq!(app.playback_ownership().preferred_owner(key), None);
+    assert_eq!(app.playback().ownership().active_owner(key), None);
+    assert_eq!(app.playback().ownership().preferred_owner(key), None);
     assert_eq!(app.playback.session().state().speed, 1.1);
     app.resolve_automation_conflict(key, request, winner)
         .unwrap();

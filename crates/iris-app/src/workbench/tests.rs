@@ -1,5 +1,5 @@
 //! Headless unit tests for [`super::WorkbenchController`], window frame & appearance
-//! defaults/reset, Fail-Closed `settings.conf` protection, `initial_window_size`,
+//! defaults/reset, Fail-Closed `settings.conf` protection, `initial_window_state`,
 //! and shortcut recording / conflict detection / scheme switching.
 
 use std::path::PathBuf;
@@ -17,9 +17,9 @@ use super::{
     BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE, InitialWindowMode, InitialWindowState,
     ShortcutRecordOutcome, SidebarLayoutMode, SidebarWidthParams, StartupWorkbench,
     WindowStateSnapshot, WorkbenchController, WorkbenchDomainChanges, compute_auto_sidebar_width,
-    compute_bottom_drawer_height, compute_side_drawer_width, initial_window_size,
-    initial_window_state, max_sidebar_width, resolve_responsive_sidebar_width,
-    resolve_sidebar_layout_mode, sidebar_compact_height_at, sidebar_is_narrow_at,
+    compute_bottom_drawer_height, compute_side_drawer_width, initial_window_state,
+    max_sidebar_width, resolve_responsive_sidebar_width, resolve_sidebar_layout_mode,
+    sidebar_compact_height_at, sidebar_is_narrow_at,
 };
 
 struct TempWorkbenchDir {
@@ -106,7 +106,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     let keymap_file = dir.join("keymap.json");
 
     let startup = StartupWorkbench::from_paths(settings_file.clone(), keymap_file);
-    assert_eq!(startup.initial_window_size(), DEFAULT_WINDOW_SIZE);
+    assert_eq!(startup.initial_window_state().size, DEFAULT_WINDOW_SIZE);
     assert!(!startup.settings().directory_open);
     assert!(startup.settings().directory_width_auto);
     assert_eq!(
@@ -226,14 +226,14 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(disk_after_reset.ui_font.is_empty());
     assert!(disk_after_reset.mono_font.is_empty());
 
-    // `initial_window_size` depends strictly on `remember_window_size` + `DEFAULT_WINDOW_SIZE`.
+    // `initial_window_state().size` depends strictly on `remember_window_size` + `DEFAULT_WINDOW_SIZE`.
     let remembered = Settings {
         remember_window_size: true,
         window_width: Some(1600.0),
         window_height: Some(900.0),
         ..Settings::default()
     };
-    assert_eq!(initial_window_size(&remembered), (1600.0, 900.0));
+    assert_eq!(initial_window_state(&remembered).size, (1600.0, 900.0));
 
     let clamped = Settings {
         remember_window_size: true,
@@ -241,7 +241,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
         window_height: Some(9999.0),
         ..Settings::default()
     };
-    assert_eq!(initial_window_size(&clamped), (480.0, 4320.0));
+    assert_eq!(initial_window_state(&clamped).size, (480.0, 4320.0));
 
     let not_remembered = Settings {
         remember_window_size: false,
@@ -249,7 +249,10 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
         window_height: Some(900.0),
         ..Settings::default()
     };
-    assert_eq!(initial_window_size(&not_remembered), DEFAULT_WINDOW_SIZE);
+    assert_eq!(
+        initial_window_state(&not_remembered).size,
+        DEFAULT_WINDOW_SIZE
+    );
 }
 
 #[test]

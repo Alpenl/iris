@@ -1456,38 +1456,12 @@ pub(in crate::ui) fn render_viewport(
             })
             .when(show_generic_drop, |d| {
                 let [left, top, width, height] = surface.content_local();
-                let mut tint = t.accent;
-                tint.a = 0.12;
-                d.child(
-                    div()
-                        .id("drop-target-overlay")
-                        .group("drop-target-overlay")
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px(width))
-                        .h(px(height))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .border_2()
-                        .border_color(t.accent)
-                        .bg(tint)
-                        .opacity(if url_drop_hover { 1. } else { 0. })
-                        .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.opacity(1.))
-                        .child(
-                            div()
-                                .px(px(14.))
-                                .py(px(8.))
-                                .rounded(t.radius_lg)
-                                .bg(t.overlay)
-                                .border_1()
-                                .border_color(t.accent)
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(drop_label),
-                        ),
-                )
+                d.child(super::render_drop_target_overlay(
+                    drop_label,
+                    url_drop_hover,
+                    t,
+                    |el| el.left(px(left)).top(px(top)).w(px(width)).h(px(height)),
+                ))
             })
         })
         .when(

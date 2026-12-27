@@ -13,7 +13,7 @@ use zip::write::SimpleFileOptions;
 
 use super::apply::{
     InstallTargetKind, cleanup_stale_updates, download_and_stage_update, extract_zip_pure_rust,
-    find_enclosing_mac_app_bundle, inspect_exe_install_target, preflight_zip_entries,
+    inspect_exe_install_target, is_safe_single_filename, preflight_zip_entries,
 };
 use super::manifest::{
     LatestManifestAsset, LatestManifestDoc, PlatformTarget, parse_trusted_update_url,
@@ -359,10 +359,10 @@ fn zip_extractor_blocks_path_traversal_and_detects_install_target() {
     assert!(!dir.join("escape.txt").exists());
 
     assert_eq!(
-        find_enclosing_mac_app_bundle(std::path::Path::new(
+        iris_base::fs_util::enclosing_macos_app_bundle(std::path::Path::new(
             "/Applications/Iris.app/Contents/MacOS/iris"
         )),
-        Some(PathBuf::from("/Applications/Iris.app"))
+        Some(std::path::Path::new("/Applications/Iris.app"))
     );
     if cfg!(target_os = "macos") {
         let dmg = inspect_exe_install_target(std::path::Path::new(
@@ -819,7 +819,7 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
         github_api_latest_url: String::new(),
         updates_root: None,
         install_target: InstallTargetKind::Unsupported {
-            reason: "test".into(),
+            reason: crate::FallbackReason::Custom("test".into()),
         },
         platform_target: None,
         allow_loopback_http: true,
@@ -2135,6 +2135,9 @@ fn preflight_rejects_case_colliding_entries_and_case_insensitive_symlink_chains(
 #[test]
 fn zip_path_validation_rejects_trailing_dot_space_and_colon_uninstaller_bypass() {
     for bad in [
+        ".",
+        "./.",
+        "./",
         "unins000.exe.",
         "unins000.exe ",
         "unins000.exe::$DATA",
@@ -2207,7 +2210,7 @@ fn non_would_block_spawn_failure_emits_tagged_error_while_would_block_is_silent(
         github_api_latest_url: String::new(),
         updates_root: None,
         install_target: InstallTargetKind::Unsupported {
-            reason: "test".into(),
+            reason: crate::FallbackReason::Custom("test".into()),
         },
         platform_target: None,
         allow_loopback_http: false,
@@ -2403,4 +2406,218 @@ fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
         }
     ));
     handle.shutdown();
+}
+
+#[test]
+fn safe_single_filename_mac_bundle_symlink_containment_and_probe_seq_avoid_collisions() {
+    assert!(is_safe_single_filename(
+        "Iris-1.2.3-windows-x86_64-setup.exe"
+    ));
+    assert!(is_safe_single_filename("Iris-1.2.3-macos-arm64.zip"));
+    for unsafe_name in [
+        "",
+        ".",
+        "..",
+        "a..b",
+        "D:setup.exe",
+        "setup.exe:Zone.Identifier",
+        "setup.exe ",
+        "setup.exe.",
+        "sub/setup.exe",
+        "sub\\setup.exe",
+        "setup\0.exe",
+        "setup\x7f.exe",
+        "setup\u{202e}exe.txt",
+    ] {
+        assert!(
+            !is_safe_single_filename(unsafe_name),
+            "expected unsafe filename to be rejected: {unsafe_name:?}"
+        );
+    }
+
+    let dir = TestDir::new("mac-bundle-symlink-escape");
+
+    // 1. Direct relative symlink `Iris.app/Contents/link -> ../..` reaches `extract_dir`
+    //    (outside `Iris.app`!) and MUST be rejected so moving `Iris.app` to `/Applications`
+    //    cannot plant a symlink pointing to `/Applications`.
+    let direct_escape = dir.join("direct-bundle-escape.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&direct_escape).unwrap());
+        w.add_symlink(
+            "Iris.app/Contents/link",
+            "../..",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&direct_escape, true).is_err());
+    assert!(extract_zip_pure_rust(&direct_escape, &dir.join("out-direct")).is_err());
+
+    // 2. Two-hop symlink chain `Iris.app/Contents/L1 -> ..` + `Iris.app/Contents/L2 -> L1/..`
+    //    escapes `Iris.app` on the second hop and MUST also be rejected.
+    let chain_escape = dir.join("chain-bundle-escape.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&chain_escape).unwrap());
+        w.add_symlink("Iris.app/Contents/L1", "..", SimpleFileOptions::default())
+            .unwrap();
+        w.add_symlink(
+            "Iris.app/Contents/L2",
+            "L1/..",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&chain_escape, true).is_err());
+    assert!(extract_zip_pure_rust(&chain_escape, &dir.join("out-chain")).is_err());
+
+    // 3. Top-level `Iris.app` itself as a symlink must be rejected.
+    let root_link = dir.join("root-bundle-link.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&root_link).unwrap());
+        w.add_symlink("Iris.app", ".", SimpleFileOptions::default())
+            .unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&root_link, true).is_err());
+
+    // 4. `probe_dir_writable` uses an AtomicU64 sequence and retries past stale probe files.
+    let probe_dir = dir.join("writable-probe");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    let pid = std::process::id();
+    let base_seq = super::current_probe_seq();
+    for seq in base_seq..base_seq + 4 {
+        std::fs::write(
+            probe_dir.join(format!(".iris-upd-probe-{pid}-{seq}")),
+            b"stale",
+        )
+        .unwrap();
+    }
+    let mut workers = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let dir_clone = probe_dir.clone();
+        workers.push(
+            iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::PluginUpdater, move || {
+                assert!(super::probe_dir_writable(&dir_clone));
+            })
+            .unwrap(),
+        );
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn streaming_delta_patch_reconstructs_multi_chunk_payload_and_cleans_up_on_stream_mismatch() {
+    use super::delta::{DeltaReconstructExpectation, reconstruct_from_delta_zip};
+    use super::{
+        DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, compute_canonical_tree_sha256,
+    };
+
+    let dir = TestDir::new("streaming-delta-patch");
+    let base_dir = dir.join("base/Iris");
+    std::fs::create_dir_all(&base_dir).unwrap();
+
+    // 320 KiB base binary (> 128 KiB streaming chunk window) so multi-chunk streaming is exercised.
+    let old_bytes: Vec<u8> = (0..320 * 1024).map(|i| (i % 251) as u8).collect();
+    std::fs::write(base_dir.join("iris.exe"), &old_bytes).unwrap();
+    let base_sha = hex_sha256(&old_bytes);
+
+    let extra_head = b"MZ-STREAMED-HEAD";
+    let mut diff_bytes = vec![0u8; old_bytes.len()];
+    for b in &mut diff_bytes[..1024] {
+        *b = 3;
+    }
+    let mut expected_new = Vec::with_capacity(extra_head.len() + old_bytes.len());
+    expected_new.extend_from_slice(extra_head);
+    for (&o, &d) in old_bytes.iter().zip(&diff_bytes) {
+        expected_new.push(o.wrapping_add(d));
+    }
+    let target_sha = hex_sha256(&expected_new);
+
+    let mut ctrl = Vec::with_capacity(16);
+    ctrl.extend_from_slice(&(extra_head.len() as u32).to_le_bytes());
+    ctrl.extend_from_slice(&(old_bytes.len() as u32).to_le_bytes());
+    ctrl.extend_from_slice(&0i64.to_le_bytes());
+
+    let doc = DeltaManifestDoc {
+        schema: DELTA_MANIFEST_SCHEMA,
+        from_version: "0.0.1".into(),
+        to_version: "0.0.2".into(),
+        platform: "windows-x86_64".into(),
+        root_dir: "Iris".into(),
+        entries: vec![DeltaEntry::Patch {
+            path: "iris.exe".into(),
+            base_sha256: base_sha,
+            target_sha256: target_sha,
+            target_size: expected_new.len() as u64,
+            mode: None,
+            patch_id: "p0".into(),
+        }],
+        deleted: Vec::new(),
+    };
+    let tree_sha = compute_canonical_tree_sha256(&doc).unwrap();
+
+    let build_zip = |name: &str, diff_slice: &[u8]| -> PathBuf {
+        let path = dir.join(name);
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        w.start_file("delta-manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        w.start_file("patches/p0.ctrl", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(&ctrl).unwrap();
+        w.start_file("patches/p0.diff", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(diff_slice).unwrap();
+        w.start_file("patches/p0.extra", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(extra_head).unwrap();
+        w.finish().unwrap();
+        path
+    };
+
+    let ok_zip = build_zip("ok.delta.zip", &diff_bytes);
+    let out_ok = dir.join("out-ok");
+    reconstruct_from_delta_zip(
+        &ok_zip,
+        &base_dir,
+        &out_ok,
+        &DeltaReconstructExpectation {
+            from_version: "0.0.1",
+            to_version: "0.0.2",
+            platform: "windows-x86_64",
+            root_dir: "Iris",
+            target_tree_sha256: &tree_sha,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(out_ok.join("Iris/iris.exe")).unwrap(),
+        expected_new
+    );
+
+    // Trailing unconsumed byte in `patches/p0.diff` must fail closed and remove the partial output.
+    let mut trailing_diff = diff_bytes;
+    trailing_diff.push(0xAA);
+    let bad_zip = build_zip("trailing.delta.zip", &trailing_diff);
+    let out_bad = dir.join("out-bad");
+    assert!(
+        reconstruct_from_delta_zip(
+            &bad_zip,
+            &base_dir,
+            &out_bad,
+            &DeltaReconstructExpectation {
+                from_version: "0.0.1",
+                to_version: "0.0.2",
+                platform: "windows-x86_64",
+                root_dir: "Iris",
+                target_tree_sha256: &tree_sha,
+            },
+        )
+        .is_err()
+    );
+    assert!(!out_bad.join("Iris/iris.exe").exists());
 }

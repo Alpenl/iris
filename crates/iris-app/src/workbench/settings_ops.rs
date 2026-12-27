@@ -7,8 +7,8 @@ use iris_core::settings::{
     DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
     MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH,
     MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OpenWindowSize, OsdAnchor,
-    PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SpeedStep, SubLang, UiSize,
-    VideoWheel, WheelAction, WindowFrame,
+    PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SidebarRowDensity,
+    SlideshowInterval, SpeedStep, SubLang, UiSize, VideoWheel, WheelAction, WindowFrame,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -273,7 +273,73 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.mono_font.clear();
 }
 
+macro_rules! workbench_field_setters {
+    ($(
+        $(#[$meta:meta])*
+        $vis:vis set $fn_name:ident($val:ident : $ty:ty) => $field:ident = $expr:expr, $changes:ident;
+    )*) => {
+        $(
+            $(#[$meta])*
+            $vis fn $fn_name(&mut self, $val: $ty) -> WorkbenchDomainChanges {
+                self.commit_field(|s| &mut s.$field, $expr, WorkbenchDomainChanges::$changes())
+            }
+        )*
+    };
+}
+
+macro_rules! workbench_bool_toggles {
+    ($($vis:vis toggle $fn_name:ident => $field:ident, $changes:ident;)*) => {
+        $(
+            $vis fn $fn_name(&mut self) -> WorkbenchDomainChanges {
+                self.toggle_field(|s| &mut s.$field, WorkbenchDomainChanges::$changes()).1
+            }
+        )*
+    };
+}
+
 impl WorkbenchController {
+    pub(crate) fn commit_field<T: PartialEq>(
+        &mut self,
+        project: impl FnOnce(&mut Settings) -> &mut T,
+        next: T,
+        changes: WorkbenchDomainChanges,
+    ) -> WorkbenchDomainChanges {
+        let slot = project(&mut self.settings);
+        if *slot == next {
+            return WorkbenchDomainChanges::empty();
+        }
+        *slot = next;
+        self.save_settings();
+        changes
+    }
+
+    fn commit_field_opt<T: PartialEq>(
+        &mut self,
+        project: impl FnOnce(&mut Settings) -> &mut T,
+        next: T,
+        changes: WorkbenchDomainChanges,
+    ) -> Option<WorkbenchDomainChanges> {
+        let slot = project(&mut self.settings);
+        if *slot == next {
+            return None;
+        }
+        *slot = next;
+        self.save_settings();
+        Some(changes)
+    }
+
+    fn toggle_field(
+        &mut self,
+        project: impl FnOnce(&mut Settings) -> &mut bool,
+        changes: WorkbenchDomainChanges,
+    ) -> (bool, WorkbenchDomainChanges) {
+        let slot = project(&mut self.settings);
+        *slot = !*slot;
+        let next = *slot;
+        self.save_settings();
+        (next, changes)
+    }
+
     pub(crate) fn set_theme_id(&mut self, theme_id: &str) -> WorkbenchDomainChanges {
         let clean = theme_id.trim();
         let next = if clean.is_empty() { "graphite" } else { clean };
@@ -282,69 +348,58 @@ impl WorkbenchController {
         WorkbenchDomainChanges::theme()
     }
 
-    /// Updates persisted `settings.window_frame`.
-    pub fn set_window_frame(&mut self, frame: WindowFrame) -> WorkbenchDomainChanges {
-        if self.settings.window_frame == frame {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.window_frame = frame;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
+    workbench_field_setters! {
+        pub set set_window_frame(frame: WindowFrame) => window_frame = frame, layout;
+        pub set set_dock_style(style: DockStyle) => dock_style = style, layout;
+        pub set set_timeline_visibility(visibility: iris_core::settings::TimelineVisibility) => timeline_visibility = visibility, layout;
+        pub set set_timeline_curve(enabled: bool) => timeline_curve = enabled, layout;
+        pub set set_fullscreen_clock(clock: iris_core::settings::FullscreenClock) => fullscreen_clock = clock, layout;
+        pub set set_dock_precision_controls(enabled: bool) => dock_precision_controls = enabled, layout;
+        pub set set_fit_window_to_video(pref: FitWindowToVideoPreference) => fit_window_to_video = pref, layout;
+        pub set set_open_window_size(size: OpenWindowSize) => open_window_size = size, changed;
+        pub set set_music_fit_window(enabled: bool) => music_fit_window = enabled, layout;
+        pub set set_ui_size(size: UiSize) => ui_size = size, theme;
+        pub set set_sidebar_row_density(density: SidebarRowDensity) => sidebar_row_density = density, layout;
+        pub set set_windowed_edge_hover_sidebar(enabled: bool) => windowed_edge_hover_sidebar = enabled, layout;
+        pub set set_remember_window_size(remember: bool) => remember_window_size = remember, changed;
+        pub set set_privacy_mode(enabled: bool) => privacy_mode = enabled, changed;
+        pub set set_osd_anchor(anchor: OsdAnchor) => osd_anchor = anchor, layout;
+        pub(crate) set set_on_eof(val: OnEof) => on_eof = val, changed;
+        pub set set_seek_step(secs: f64) => seek_step = secs.clamp(1.0, 60.0), changed;
+        pub set set_speed_step(step: SpeedStep) => speed_step = step, changed;
+        pub(crate) set set_hwdec(val: Hwdec) => hwdec = val, changed;
+        pub set set_hold_speed_boost_rate(rate: HoldSpeedBoostRate) => hold_speed_boost_rate = rate, changed;
+        pub set set_screenshot_copy_clipboard(enabled: bool) => screenshot_copy_clipboard = enabled, changed;
+        pub(crate) set set_sub_lang(val: SubLang) => sub_lang = val, changed;
+        pub set set_video_wheel(val: VideoWheel) => video_wheel = val, changed;
+        pub set set_ctrl_wheel(val: WheelAction) => ctrl_wheel = val, changed;
+        pub set set_shift_wheel(val: WheelAction) => shift_wheel = val, changed;
+        pub set set_middle_click(val: MouseAction) => middle_click = val, changed;
+        pub set set_video_double_click(val: MouseAction) => video_double_click = val, changed;
+        pub set set_side_buttons(val: SideButtonsMode) => side_buttons = val, changed;
+        pub set set_ui_font(font: &str) => ui_font = sanitize_font_name(font), theme;
+        pub set set_mono_font(font: &str) => mono_font = sanitize_font_name(font), theme;
+        pub(crate) set set_audio_device(dev_name: String) => audio_device = dev_name, changed;
+        pub set set_fullscreen_hide_ms(ms: u64) => fullscreen_hide_ms = ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS), changed;
+        pub set set_photo_default(val: PhotoDefault) => photo_default = val, changed;
+        pub set set_photo_double_click_actual(val: bool) => photo_double_click_actual = val, changed;
+        pub set set_photo_keep_view(keep_view: bool) => photo_keep_view = keep_view, changed;
+        pub set set_slideshow_interval(interval: SlideshowInterval) => slideshow_interval = interval, changed;
+        pub set set_slideshow_shuffle(shuffle: bool) => slideshow_shuffle = shuffle, changed;
+        pub set set_screenshot_format(format: ScreenshotFormat) => screenshot_format = format, changed;
+        pub set set_telemetry_enabled(enabled: bool) => telemetry_enabled = enabled, changed;
+        pub set set_telemetry_errors(enabled: bool) => telemetry_errors = enabled, changed;
     }
 
-    /// Updates persisted `settings.dock_style`.
-    pub fn set_dock_style(&mut self, style: DockStyle) -> WorkbenchDomainChanges {
-        if self.settings.dock_style == style {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.dock_style = style;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
-    }
-
-    /// Updates persisted `settings.timeline_visibility`.
-    pub fn set_timeline_visibility(
-        &mut self,
-        visibility: iris_core::settings::TimelineVisibility,
-    ) -> WorkbenchDomainChanges {
-        if self.settings.timeline_visibility == visibility {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.timeline_visibility = visibility;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
-    }
-
-    pub fn set_fullscreen_clock(
-        &mut self,
-        clock: iris_core::settings::FullscreenClock,
-    ) -> WorkbenchDomainChanges {
-        if self.settings.fullscreen_clock == clock {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.fullscreen_clock = clock;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
-    }
-
-    /// Updates persisted `settings.timeline_curve`.
-    pub fn set_timeline_curve(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        if self.settings.timeline_curve == enabled {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.timeline_curve = enabled;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
-    }
-
-    /// Updates persisted `settings.dock_precision_controls`.
-    pub fn set_dock_precision_controls(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        if self.settings.dock_precision_controls == enabled {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.dock_precision_controls = enabled;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
+    workbench_bool_toggles! {
+        pub toggle toggle_single_window => single_window, changed;
+        pub toggle toggle_single_click_pause => single_click_pause, changed;
+        pub toggle toggle_resume_playback => resume_playback, changed;
+        pub toggle toggle_simultaneous_playback => simultaneous_playback, changed;
+        pub toggle toggle_hold_right_speed_boost => hold_right_speed_boost, changed;
+        pub toggle toggle_plugin_developer_mode => plugin_developer_mode, changed;
+        pub toggle toggle_screenshot_subs => screenshot_subs, changed;
+        pub toggle toggle_plugin_gestures => plugin_gestures, changed;
     }
 
     /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
@@ -362,54 +417,10 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
-    /// Updates persisted `settings.fit_window_to_video` cleanly.
-    pub fn set_fit_window_to_video(
-        &mut self,
-        pref: FitWindowToVideoPreference,
-    ) -> WorkbenchDomainChanges {
-        if self.settings.fit_window_to_video == pref {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.fit_window_to_video = pref;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
-    }
-
-    /// Updates persisted `settings.open_window_size` cleanly.
-    pub fn set_open_window_size(&mut self, size: OpenWindowSize) -> WorkbenchDomainChanges {
-        if self.settings.open_window_size == size {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.open_window_size = size;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    /// Updates persisted `settings.music_fit_window` cleanly.
-    pub fn set_music_fit_window(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        if self.settings.music_fit_window == enabled {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.music_fit_window = enabled;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
-    }
-
-    /// Resets all appearance fields (`theme_id`, `window_frame`, `dock_style`,
-    /// `timeline_curve`, `dock_precision_controls`, `fit_window_to_video`, `osd_anchor`, `always_on_top`,
-    /// `ui_size`, `ui_font`, `mono_font`)
-    /// back to Graphite defaults, resets `active_preset` to `"default"`, and persists `settings.conf`.
+    /// Resets all appearance fields back to Graphite defaults, resets `active_preset` to `"default"`,
+    /// and persists `settings.conf`.
     pub fn reset_appearance(&mut self) -> WorkbenchDomainChanges {
         self.finish_appearance_reset(None)
-    }
-
-    pub fn set_ui_size(&mut self, size: UiSize) -> WorkbenchDomainChanges {
-        if self.settings.ui_size == size {
-            return WorkbenchDomainChanges::default();
-        }
-        self.settings.ui_size = size;
-        self.save_settings();
-        WorkbenchDomainChanges::theme()
     }
 
     pub fn step_ui_size(&mut self, delta: i32) -> WorkbenchDomainChanges {
@@ -421,42 +432,17 @@ impl WorkbenchController {
     }
 
     pub fn set_directory_side(&mut self, side: Side) -> Option<WorkbenchDomainChanges> {
-        if self.settings.directory_side == side {
-            return None;
-        }
-        self.settings.directory_side = side;
-        self.save_settings();
-        Some(WorkbenchDomainChanges::layout())
-    }
-
-    /// Updates persisted `settings.sidebar_row_density` (2x Comfortable vs 1x Compact).
-    pub fn set_sidebar_row_density(
-        &mut self,
-        density: SidebarRowDensity,
-    ) -> WorkbenchDomainChanges {
-        if self.settings.sidebar_row_density == density {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.sidebar_row_density = density;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
+        self.commit_field_opt(
+            |s| &mut s.directory_side,
+            side,
+            WorkbenchDomainChanges::layout(),
+        )
     }
 
     /// Toggles sidebar list density between 2x `Comfortable` and 1x `Compact` and persists.
     pub fn toggle_sidebar_row_density(&mut self) -> (SidebarRowDensity, WorkbenchDomainChanges) {
         let next = self.settings.sidebar_row_density.toggle();
-        let changes = self.set_sidebar_row_density(next);
-        (next, changes)
-    }
-
-    /// Updates persisted `settings.windowed_edge_hover_sidebar`.
-    pub fn set_windowed_edge_hover_sidebar(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        if self.settings.windowed_edge_hover_sidebar == enabled {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.windowed_edge_hover_sidebar = enabled;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
+        (next, self.set_sidebar_row_density(next))
     }
 
     /// Sets a manual custom `directory_width`, disabling automatic responsive width, and persists.
@@ -477,10 +463,6 @@ impl WorkbenchController {
         WorkbenchDomainChanges::layout()
     }
 
-    pub fn step_directory_width(&mut self, delta: f32) -> WorkbenchDomainChanges {
-        self.step_directory_width_from(self.settings.directory_width, delta)
-    }
-
     /// Steps `directory_width` by `delta` starting from `base_width` (e.g. live responsive width),
     /// disables automatic width, and persists.
     pub fn step_directory_width_from(
@@ -498,14 +480,16 @@ impl WorkbenchController {
         } else {
             base.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
         };
-        self.settings.directory_width = next;
-        self.settings.directory_width_auto = false;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
+        self.set_directory_width(next)
     }
 
     /// Resets `directory_width` to default and re-enables automatic responsive sidebar width.
     pub fn reset_directory_width(&mut self) -> WorkbenchDomainChanges {
+        if self.settings.directory_width_auto
+            && (self.settings.directory_width - DEFAULT_DIRECTORY_WIDTH).abs() <= 0.01
+        {
+            return WorkbenchDomainChanges::empty();
+        }
         self.settings.directory_width = DEFAULT_DIRECTORY_WIDTH;
         self.settings.directory_width_auto = true;
         self.save_settings();
@@ -514,61 +498,35 @@ impl WorkbenchController {
 
     /// Re-enables automatic responsive sidebar width and persists `settings.conf`.
     pub fn reset_directory_width_auto(&mut self) -> WorkbenchDomainChanges {
-        if self.settings.directory_width_auto {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.directory_width_auto = true;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
+        self.commit_field(
+            |s| &mut s.directory_width_auto,
+            true,
+            WorkbenchDomainChanges::layout(),
+        )
     }
 
     pub fn set_docked_directory_open(&mut self, open: bool) -> Option<WorkbenchDomainChanges> {
-        if self.settings.directory_open == open {
-            return None;
-        }
-        self.settings.directory_open = open;
-        self.save_settings();
-        Some(WorkbenchDomainChanges::layout())
-    }
-
-    pub fn set_remember_window_size(&mut self, remember: bool) -> WorkbenchDomainChanges {
-        if self.settings.remember_window_size == remember {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.remember_window_size = remember;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn toggle_remember_window_size(&mut self) -> WorkbenchDomainChanges {
-        self.set_remember_window_size(!self.settings.remember_window_size)
-    }
-
-    pub fn set_privacy_mode(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        if self.settings.privacy_mode == enabled {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.privacy_mode = enabled;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
+        self.commit_field_opt(
+            |s| &mut s.directory_open,
+            open,
+            WorkbenchDomainChanges::layout(),
+        )
     }
 
     pub fn toggle_privacy_mode(&mut self) -> (bool, WorkbenchDomainChanges) {
         let next = !self.settings.privacy_mode;
-        let changes = self.set_privacy_mode(next);
-        (next, changes)
+        (next, self.set_privacy_mode(next))
     }
 
     pub(crate) fn set_auto_update_mode(
         &mut self,
         mode: AutoUpdateMode,
     ) -> Option<WorkbenchDomainChanges> {
-        if self.settings.auto_update == mode {
-            return None;
-        }
-        self.settings.auto_update = mode;
-        self.save_settings();
-        Some(WorkbenchDomainChanges::changed())
+        self.commit_field_opt(
+            |s| &mut s.auto_update,
+            mode,
+            WorkbenchDomainChanges::changed(),
+        )
     }
 
     pub fn toggle_always_on_top(&mut self) -> (bool, WorkbenchDomainChanges) {
@@ -585,29 +543,27 @@ impl WorkbenchController {
         } else {
             AlwaysOnTopMode::Never
         };
-        if self.settings.always_on_top_mode == mode {
-            return None;
-        }
-        self.settings.always_on_top_mode = mode;
-        self.save_settings();
-        Some(WorkbenchDomainChanges {
-            changed: true,
-            always_on_top_changed: Some(pinned),
-            ..WorkbenchDomainChanges::empty()
-        })
+        self.commit_field_opt(
+            |s| &mut s.always_on_top_mode,
+            mode,
+            WorkbenchDomainChanges {
+                changed: true,
+                always_on_top_changed: Some(pinned),
+                ..WorkbenchDomainChanges::empty()
+            },
+        )
     }
 
     pub fn set_always_on_top_mode(&mut self, mode: AlwaysOnTopMode) -> WorkbenchDomainChanges {
-        if self.settings.always_on_top_mode == mode {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.always_on_top_mode = mode;
-        self.save_settings();
-        WorkbenchDomainChanges {
-            changed: true,
-            always_on_top_changed: Some(mode.should_pin(false)),
-            ..WorkbenchDomainChanges::empty()
-        }
+        self.commit_field(
+            |s| &mut s.always_on_top_mode,
+            mode,
+            WorkbenchDomainChanges {
+                changed: true,
+                always_on_top_changed: Some(mode.should_pin(false)),
+                ..WorkbenchDomainChanges::empty()
+            },
+        )
     }
 
     pub fn always_on_top_for_playback(&self, actively_playing: bool) -> bool {
@@ -616,212 +572,32 @@ impl WorkbenchController {
             .should_pin(actively_playing)
     }
 
-    pub fn set_osd_anchor(&mut self, anchor: OsdAnchor) -> WorkbenchDomainChanges {
-        self.settings.osd_anchor = anchor;
-        self.save_settings();
-        WorkbenchDomainChanges::layout()
-    }
-
-    pub(crate) fn set_on_eof(&mut self, val: OnEof) -> WorkbenchDomainChanges {
-        self.settings.on_eof = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_seek_step(&mut self, secs: f64) -> WorkbenchDomainChanges {
-        self.settings.seek_step = secs.clamp(1.0, 60.0);
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_speed_step(&mut self, step: SpeedStep) -> WorkbenchDomainChanges {
-        if self.settings.speed_step == step {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.speed_step = step;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn toggle_single_window(&mut self) -> WorkbenchDomainChanges {
-        self.settings.single_window = !self.settings.single_window;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn toggle_single_click_pause(&mut self) -> WorkbenchDomainChanges {
-        self.settings.single_click_pause = !self.settings.single_click_pause;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub(crate) fn set_hwdec(&mut self, val: Hwdec) -> WorkbenchDomainChanges {
-        self.settings.hwdec = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn toggle_resume_playback(&mut self) -> WorkbenchDomainChanges {
-        self.settings.resume_playback = !self.settings.resume_playback;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn toggle_simultaneous_playback(&mut self) -> WorkbenchDomainChanges {
-        self.settings.simultaneous_playback = !self.settings.simultaneous_playback;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn toggle_hold_right_speed_boost(&mut self) -> WorkbenchDomainChanges {
-        self.settings.hold_right_speed_boost = !self.settings.hold_right_speed_boost;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_hold_speed_boost_rate(
-        &mut self,
-        rate: HoldSpeedBoostRate,
-    ) -> WorkbenchDomainChanges {
-        if self.settings.hold_speed_boost_rate == rate {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.hold_speed_boost_rate = rate;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn toggle_plugin_developer_mode(&mut self) -> WorkbenchDomainChanges {
-        self.settings.plugin_developer_mode = !self.settings.plugin_developer_mode;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn toggle_screenshot_subs(&mut self) -> WorkbenchDomainChanges {
-        self.settings.screenshot_subs = !self.settings.screenshot_subs;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_screenshot_copy_clipboard(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        if self.settings.screenshot_copy_clipboard == enabled {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings.screenshot_copy_clipboard = enabled;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
     pub fn toggle_screenshot_copy_clipboard(&mut self) -> WorkbenchDomainChanges {
-        let next = !self.settings.screenshot_copy_clipboard;
-        self.set_screenshot_copy_clipboard(next)
-    }
-
-    pub(crate) fn set_sub_lang(&mut self, val: SubLang) -> WorkbenchDomainChanges {
-        self.settings.sub_lang = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
+        self.set_screenshot_copy_clipboard(!self.settings.screenshot_copy_clipboard)
     }
 
     pub(crate) fn step_sub_scale(&mut self, delta: f64) -> (f64, WorkbenchDomainChanges) {
         let scale = (((self.settings.sub_scale + delta) * 100.).round() / 100.)
             .clamp(MIN_SUB_SCALE, MAX_SUB_SCALE);
-        self.settings.sub_scale = scale;
-        self.save_settings();
-        (scale, WorkbenchDomainChanges::changed())
+        let changes = self.commit_field(
+            |s| &mut s.sub_scale,
+            scale,
+            WorkbenchDomainChanges::changed(),
+        );
+        (scale, changes)
     }
 
     pub(crate) fn reset_sub_scale(&mut self) -> (f64, WorkbenchDomainChanges) {
-        self.settings.sub_scale = DEFAULT_SUB_SCALE;
-        self.save_settings();
-        (DEFAULT_SUB_SCALE, WorkbenchDomainChanges::changed())
-    }
-
-    pub fn toggle_plugin_gestures(&mut self) -> WorkbenchDomainChanges {
-        self.settings.plugin_gestures = !self.settings.plugin_gestures;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_video_wheel(&mut self, val: VideoWheel) -> WorkbenchDomainChanges {
-        self.settings.video_wheel = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_ctrl_wheel(&mut self, val: WheelAction) -> WorkbenchDomainChanges {
-        self.settings.ctrl_wheel = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_shift_wheel(&mut self, val: WheelAction) -> WorkbenchDomainChanges {
-        self.settings.shift_wheel = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_middle_click(&mut self, val: MouseAction) -> WorkbenchDomainChanges {
-        self.settings.middle_click = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_video_double_click(&mut self, val: MouseAction) -> WorkbenchDomainChanges {
-        self.settings.video_double_click = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_side_buttons(&mut self, val: SideButtonsMode) -> WorkbenchDomainChanges {
-        self.settings.side_buttons = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_ui_font(&mut self, font: &str) -> WorkbenchDomainChanges {
-        self.settings.ui_font = sanitize_font_name(font);
-        self.save_settings();
-        WorkbenchDomainChanges::theme()
-    }
-
-    pub fn set_mono_font(&mut self, font: &str) -> WorkbenchDomainChanges {
-        self.settings.mono_font = sanitize_font_name(font);
-        self.save_settings();
-        WorkbenchDomainChanges::theme()
-    }
-
-    pub(crate) fn set_audio_device(&mut self, dev_name: String) -> WorkbenchDomainChanges {
-        self.settings.audio_device = dev_name;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_fullscreen_hide_ms(&mut self, ms: u64) -> WorkbenchDomainChanges {
-        self.settings.fullscreen_hide_ms = ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS);
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_photo_default(&mut self, val: PhotoDefault) -> WorkbenchDomainChanges {
-        self.settings.photo_default = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
-    }
-
-    pub fn set_photo_double_click_actual(&mut self, val: bool) -> WorkbenchDomainChanges {
-        self.settings.photo_double_click_actual = val;
-        self.save_settings();
-        WorkbenchDomainChanges::changed()
+        let changes = self.commit_field(
+            |s| &mut s.sub_scale,
+            DEFAULT_SUB_SCALE,
+            WorkbenchDomainChanges::changed(),
+        );
+        (DEFAULT_SUB_SCALE, changes)
     }
 
     pub fn toggle_photo_filmstrip(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.settings.photo_filmstrip = !self.settings.photo_filmstrip;
-        self.save_settings();
-        (
-            self.settings.photo_filmstrip,
-            WorkbenchDomainChanges::layout(),
-        )
+        self.toggle_field(|s| &mut s.photo_filmstrip, WorkbenchDomainChanges::layout())
     }
 
     pub(crate) fn set_sort_preference(
@@ -829,6 +605,9 @@ impl WorkbenchController {
         sort_by: SortBy,
         sort_order: SortOrder,
     ) -> WorkbenchDomainChanges {
+        if (self.settings.sort_by, self.settings.sort_order) == (sort_by, sort_order) {
+            return WorkbenchDomainChanges::empty();
+        }
         self.settings.sort_by = sort_by;
         self.settings.sort_order = sort_order;
         self.save_settings();

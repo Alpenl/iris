@@ -212,6 +212,14 @@ impl WorkbenchDevtoolsProbes {
 }
 
 type RegionStamp = (Id, Id, u64, u64);
+type EpisodeNumbersCache = Option<(u64, u64, usize, Option<Rc<[u32]>>)>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ui) struct VolumeArcDrag {
+    pub(in crate::ui) target_id: String,
+    pub(in crate::ui) arc: iris_api::ArcSpec,
+    pub(in crate::ui) locked_edge: Option<iris_api::ArcEdge>,
+}
 
 #[derive(Default)]
 struct CollectionScroll {
@@ -242,6 +250,8 @@ pub(in crate::ui) struct WorkbenchUiState {
     pub(in crate::ui) startup_settled_notified: bool,
     pub(in crate::ui) entry_menu: Option<EntryMenu>,
     pub(in crate::ui) last_pre_enter_normal_size: Option<(u32, u32)>,
+    pub(in crate::ui) volume_arc: Option<VolumeArcDrag>,
+    pub(super) episode_numbers: RefCell<EpisodeNumbersCache>,
     collections: RefCell<BTreeMap<(SharedString, Option<u64>), CollectionScroll>>,
     pub(super) last_region_sync: Option<RegionStamp>,
     region_retry: Option<(RegionStamp, u8, Instant)>,
@@ -323,6 +333,12 @@ impl WorkbenchUiState {
         next
     }
 
+    pub(super) fn is_dragging_volume_arc(&self, target_id: &str) -> bool {
+        self.volume_arc
+            .as_ref()
+            .is_some_and(|v| v.target_id == target_id)
+    }
+
     pub(in crate::ui) fn reset_on_exit(&mut self) {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
@@ -333,6 +349,8 @@ impl WorkbenchUiState {
         self.tools.close_picker();
         self.entry_menu = None;
         self.last_pre_enter_normal_size = None;
+        self.volume_arc = None;
+        *self.episode_numbers.borrow_mut() = None;
         self.last_region_sync = None;
         self.region_retry = None;
         self.decor_effective_secs.set(0.0);
@@ -423,7 +441,7 @@ impl PageTarget {
         ) {
             return None;
         }
-        let bundle = shell.app.workbench_bundle(&key.plugin)?;
+        let bundle = shell.plugins().window().workbench_bundle(&key.plugin)?;
         match bundle
             .component_scopes
             .get(&key.contribution)?
@@ -545,7 +563,7 @@ impl PageTarget {
     fn visit<'a>(&self, shell: &'a WindowShell) -> Option<&'a iris_app::CatalogVisit> {
         let visit = self.bound_visit(
             shell.app.active_custom_workbench()?,
-            shell.app.catalog_visits(),
+            &shell.plugins().catalog_visits,
         )?;
         let (installation, _) = shell.plugins().plugin_identity(&visit.plugin_id)?;
         (visit.provider_installation_id == installation).then_some(visit)
@@ -567,7 +585,7 @@ impl PageTarget {
         item: Option<&ItemBindContext>,
     ) -> Option<&'a iris_app::CatalogVisit> {
         if let Some(id) = item.and_then(|it| it.visit_id)
-            && let Some(v) = shell.app.catalog_visits().visit(id)
+            && let Some(v) = shell.plugins().catalog_visits.visit(id)
             && v.fixed.is_some()
         {
             let wb = shell.app.active_custom_workbench()?;
@@ -603,7 +621,7 @@ impl PageTarget {
         let Some(page) = self.current(shell) else {
             return;
         };
-        let Some(visit) = shell.app.catalog_visits().visit(vid) else {
+        let Some(visit) = shell.plugins().catalog_visits.visit(vid) else {
             return;
         };
         if !shell
@@ -617,7 +635,7 @@ impl PageTarget {
         if page.visit_id != Some(vid) {
             shell.navigate_workbench_to(self, &page.page_id, Some(vid), selection, window, cx);
         }
-        shell.app.catalog_visits_mut().activate_visit(vid);
+        shell.app.plugins_mut().catalog_visits.activate_visit(vid);
         shell.notify_ui(cx);
     }
 
@@ -663,6 +681,60 @@ pub(super) struct WorkbenchRenderCtx {
 }
 
 impl WorkbenchRenderCtx {
+    pub(super) fn from_workbench(
+        shell: &WindowShell,
+        wb: &ActiveCustomWorkbench,
+        base_tokens: ThemeTokens,
+        slot_scope: Option<String>,
+        render_viewport: Option<ViewportRenderer>,
+    ) -> Self {
+        #[cfg(feature = "devtools")]
+        let (devtools_dir, devtools_locale, devtools_theme) = (
+            shell.mock_scenario.direction_override,
+            shell.mock_scenario.locale_override.as_deref(),
+            shell.mock_scenario.theme_override.as_deref(),
+        );
+        #[cfg(not(feature = "devtools"))]
+        let (devtools_dir, devtools_locale, devtools_theme) = (
+            None::<iris_api::LayoutDirection>,
+            None::<&str>,
+            None::<&str>,
+        );
+        let tokens = match devtools_theme {
+            Some(theme_id) => ThemeTokens::resolve_scaled(theme_id, None, shell.settings().ui_size),
+            None => base_tokens,
+        };
+        let active_locale = match devtools_locale {
+            Some(tag) => wb
+                .bundle
+                .resolve_locale_tag(Some(tag), &[])
+                .unwrap_or_else(|| tag.to_owned()),
+            None => wb.active_locale.clone(),
+        };
+        let layout_direction = bidi::resolve_workbench_direction(
+            devtools_dir,
+            wb.spec.direction,
+            shell.app.active_plugin_theme_direction(),
+            &active_locale,
+        );
+        Self {
+            plugin_id: wb.plugin_id.clone(),
+            digest_hex: crate::assets::format_digest_hex(&wb.content_digest),
+            workbench_instance_id: wb.workbench_instance_id,
+            bundle: Arc::clone(&wb.bundle),
+            active_locale,
+            system_locale: crate::platform::system_locale_tag(),
+            tokens,
+            fonts: shell.effective_workbench_fonts(),
+            layout_direction,
+            slot_scope,
+            mount: None,
+            page_path: None,
+            page_id: None,
+            render_viewport,
+        }
+    }
+
     fn page_target(&self) -> PageTarget {
         PageTarget {
             instance: self.workbench_instance_id,
@@ -762,6 +834,83 @@ pub(super) fn resolve_displayed_playback(shell: &WindowShell, now: Instant) -> (
     }
 }
 
+struct PlaybackScalarSample {
+    pos: (f64, f64, f64),
+    dur: Option<f64>,
+    paused: bool,
+    buffering: bool,
+    seekable: bool,
+    vol: f64,
+    muted: bool,
+}
+
+fn format_playback_scalar_binding(
+    loc: iris_core::locale::UiLocale,
+    binding: ViewBinding,
+    format: Option<TextFormat>,
+    s: PlaybackScalarSample,
+) -> Option<String> {
+    Some(match binding {
+        ViewBinding::PlaybackPosition => {
+            let fmt = format.unwrap_or(TextFormat::Time);
+            let val = match fmt {
+                TextFormat::Time | TextFormat::Plain => s.pos.0,
+                TextFormat::Percent => s.pos.1,
+                TextFormat::Speed => s.pos.2,
+            };
+            format_workbench_numeric_binding(fmt, val)
+        }
+        ViewBinding::PlaybackDuration => {
+            format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), s.dur?)
+        }
+        ViewBinding::PlaybackPaused => loc
+            .pick(
+                if s.paused { "已暂停" } else { "播放中" },
+                if s.paused { "Paused" } else { "Playing" },
+            )
+            .to_owned(),
+        ViewBinding::PlaybackBuffering => loc
+            .pick(
+                if s.buffering {
+                    "缓冲中"
+                } else {
+                    "已就绪"
+                },
+                if s.buffering { "Buffering" } else { "Ready" },
+            )
+            .to_owned(),
+        ViewBinding::PlaybackSeekable => loc
+            .pick(
+                if s.seekable {
+                    "可定位"
+                } else {
+                    "不可定位"
+                },
+                if s.seekable {
+                    "Seekable"
+                } else {
+                    "Not seekable"
+                },
+            )
+            .to_owned(),
+        ViewBinding::PlaybackVolume => {
+            // Host volume is already in percentage points and can exceed 100.
+            if format == Some(TextFormat::Plain) {
+                format_workbench_numeric_binding(TextFormat::Plain, s.vol)
+            } else {
+                format!("{:.0}%", s.vol)
+            }
+        }
+        ViewBinding::PlaybackMuted => loc
+            .pick(
+                if s.muted { "已静音" } else { "未静音" },
+                if s.muted { "Muted" } else { "Unmuted" },
+            )
+            .to_owned(),
+        _ => return None,
+    })
+}
+
 /// Resolve only the binding declared by this node. A locale placeholder must
 /// not grant access to other values omitted from the bundle's consent scope.
 fn workbench_binding(
@@ -779,74 +928,28 @@ fn workbench_binding(
     #[cfg(feature = "devtools")]
     if let Some(mock) = shell.mock_scenario.playback.as_ref() {
         let mocked = match binding {
-            ViewBinding::PlaybackPosition => {
-                let format = format.unwrap_or(TextFormat::Time);
-                let val = match format {
-                    TextFormat::Time | TextFormat::Plain => mock.clamped_pos(),
-                    TextFormat::Percent => mock.ratio(),
-                    TextFormat::Speed => mock.speed,
-                };
-                Some(format_workbench_numeric_binding(format, val))
-            }
             ViewBinding::MediaTitle => Some(mock.title.clone()),
             ViewBinding::LyricsCurrentLine => Some(mock.subtitle_line.clone()),
-            ViewBinding::PlaybackDuration => (!mock.is_live && mock.duration > 0.0).then(|| {
-                format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), mock.duration)
-            }),
-            ViewBinding::PlaybackPaused => Some(
-                if mock.paused {
-                    loc.pick("已暂停", "Paused")
-                } else {
-                    loc.pick("播放中", "Playing")
-                }
-                .to_owned(),
+            _ => format_playback_scalar_binding(
+                loc,
+                binding,
+                format,
+                PlaybackScalarSample {
+                    pos: (mock.clamped_pos(), mock.ratio(), mock.speed),
+                    dur: (!mock.is_live && mock.duration > 0.0).then_some(mock.duration),
+                    paused: mock.paused,
+                    buffering: mock.buffering,
+                    seekable: !mock.is_live && mock.duration > 0.0,
+                    vol: mock.volume,
+                    muted: mock.muted,
+                },
             ),
-            ViewBinding::PlaybackBuffering => Some(
-                if mock.buffering {
-                    loc.pick("缓冲中", "Buffering")
-                } else {
-                    loc.pick("已就绪", "Ready")
-                }
-                .to_owned(),
-            ),
-            ViewBinding::PlaybackSeekable => Some(
-                if !mock.is_live && mock.duration > 0.0 {
-                    loc.pick("可定位", "Seekable")
-                } else {
-                    loc.pick("不可定位", "Not seekable")
-                }
-                .to_owned(),
-            ),
-            ViewBinding::PlaybackVolume => Some(if format == Some(TextFormat::Plain) {
-                format_workbench_numeric_binding(TextFormat::Plain, mock.volume)
-            } else {
-                format!("{:.0}%", mock.volume)
-            }),
-            ViewBinding::PlaybackMuted => Some(
-                if mock.muted {
-                    loc.pick("已静音", "Muted")
-                } else {
-                    loc.pick("未静音", "Unmuted")
-                }
-                .to_owned(),
-            ),
-            _ => None,
         };
         if let Some(val) = mocked {
             return Some(val);
         }
     }
     let value = match binding {
-        ViewBinding::PlaybackPosition => {
-            let (secs, ratio) = resolve_displayed_playback(shell, Instant::now());
-            let format = format.unwrap_or(TextFormat::Time);
-            let value = match format {
-                TextFormat::Time | TextFormat::Plain => secs,
-                TextFormat::Percent => ratio,
-                TextFormat::Speed => st.speed,
-            };
-            format_workbench_numeric_binding(format, value)
-        }
         ViewBinding::MediaTitle => view
             .current_title()
             .map(str::to_owned)
@@ -869,8 +972,8 @@ fn workbench_binding(
             let target =
                 pages.entry_target(shell, if binding.is_item_scoped() { item } else { None })?;
             let e = &shell
-                .app
-                .catalog_visits()
+                .plugins()
+                .catalog_visits
                 .visit(target.visit_id)?
                 .find_entry(&target.key)?
                 .entry;
@@ -901,7 +1004,10 @@ fn workbench_binding(
         | ViewBinding::MediaCover
         | ViewBinding::AudioLevels
         | ViewBinding::AudioSpectrum
-        | ViewBinding::TimedText => return None,
+        | ViewBinding::TimedText
+        | ViewBinding::MediaSources
+        | ViewBinding::SourceEntries
+        | ViewBinding::ItemThumbnail => return None,
         ViewBinding::AudioCodec
         | ViewBinding::AudioSampleRate
         | ViewBinding::AudioChannels
@@ -942,51 +1048,35 @@ fn workbench_binding(
             let meta = shell.plugins().active_stream_meta()?;
             meta.variants[meta.reported_variant_index()?].label.clone()
         }
-        ViewBinding::MediaSources | ViewBinding::SourceEntries | ViewBinding::ItemThumbnail => {
-            return None;
-        }
-        _ if !shell.workbench_media_ready() => return None,
-        ViewBinding::PlaybackDuration => {
-            if st.is_live || !st.duration.is_finite() || st.duration <= 0.0 {
+        ViewBinding::PlaybackPosition
+        | ViewBinding::PlaybackDuration
+        | ViewBinding::PlaybackPaused
+        | ViewBinding::PlaybackBuffering
+        | ViewBinding::PlaybackSeekable
+        | ViewBinding::PlaybackVolume
+        | ViewBinding::PlaybackMuted => {
+            if binding != ViewBinding::PlaybackPosition && !shell.workbench_media_ready() {
                 return None;
             }
-            format_workbench_numeric_binding(format.unwrap_or(TextFormat::Time), st.duration)
+            let (secs, ratio) = resolve_displayed_playback(shell, Instant::now());
+            return format_playback_scalar_binding(
+                loc,
+                binding,
+                format,
+                PlaybackScalarSample {
+                    pos: (secs, ratio, st.speed),
+                    dur: (!st.is_live && st.duration.is_finite() && st.duration > 0.0)
+                        .then_some(st.duration),
+                    paused: st.paused,
+                    buffering: st.buffering,
+                    seekable: shell.workbench_seekable(),
+                    vol: shell.displayed_workbench_volume(),
+                    muted: st.muted,
+                },
+            );
         }
-        ViewBinding::PlaybackPaused => if st.paused {
-            loc.pick("已暂停", "Paused")
-        } else {
-            loc.pick("播放中", "Playing")
-        }
-        .to_owned(),
-        ViewBinding::PlaybackBuffering => if st.buffering {
-            loc.pick("缓冲中", "Buffering")
-        } else {
-            loc.pick("已就绪", "Ready")
-        }
-        .to_owned(),
-        ViewBinding::PlaybackSeekable => if shell.workbench_seekable() {
-            loc.pick("可定位", "Seekable")
-        } else {
-            loc.pick("不可定位", "Not seekable")
-        }
-        .to_owned(),
-        ViewBinding::PlaybackVolume => {
-            let volume = shell.displayed_workbench_volume();
-            // Host volume is already in percentage points and can exceed 100.
-            if format == Some(TextFormat::Plain) {
-                format_workbench_numeric_binding(TextFormat::Plain, volume)
-            } else {
-                format!("{volume:.0}%")
-            }
-        }
-        ViewBinding::PlaybackMuted => if st.muted {
-            loc.pick("已静音", "Muted")
-        } else {
-            loc.pick("未静音", "Unmuted")
-        }
-        .to_owned(),
         ViewBinding::PlaybackMode => {
-            if st.is_live {
+            if !shell.workbench_media_ready() || st.is_live {
                 return None;
             }
             on_eof_label(loc, shell.app.effective_playback_mode()).to_owned()
@@ -1154,8 +1244,8 @@ fn button_target(
             action.as_str().to_owned()
         }
         ViewAction::TranslateTrack => {
-            let tracks = shell.app.readable_subtitle_tracks();
-            let translators = shell.app.subtitle_translators();
+            let tracks = shell.playback().readable_subtitle_tracks();
+            let translators = shell.plugins().window().subtitle_translators();
             let track_sig = tracks
                 .iter()
                 .find(|t| t.track.selected)
@@ -1405,7 +1495,7 @@ impl WindowShell {
         let wb = self.app.active_custom_workbench()?;
         (wb.workbench_instance_id == *instance
             && self.workbench_content_panel_visible()
-            && self.plugins().content_owner(pid).as_ref() == Some(owner)
+            && self.plugins().window().content_owner(pid).as_ref() == Some(owner)
             && self.visible_sidebar_panels().iter().any(|(p, _)| *p == pid))
         .then_some(pid.as_str())
     }
@@ -1541,54 +1631,12 @@ pub(in crate::ui) fn render_custom_workbench(
                 });
 
         #[cfg(feature = "devtools")]
-        let (devtools_dir, devtools_locale, devtools_theme, devtools_vp) = (
-            m.mock_scenario.direction_override,
-            m.mock_scenario.locale_override.as_deref(),
-            m.mock_scenario.theme_override.as_deref(),
-            m.mock_scenario.viewport_size_override,
-        );
+        let devtools_vp = m.mock_scenario.viewport_size_override;
         #[cfg(not(feature = "devtools"))]
-        let (devtools_dir, devtools_locale, devtools_theme, devtools_vp) = (
-            None::<iris_api::LayoutDirection>,
-            None::<&str>,
-            None::<&str>,
-            None::<[f32; 2]>,
-        );
+        let devtools_vp = None::<[f32; 2]>;
 
-        let effective_tokens = match devtools_theme {
-            Some(theme_id) => ThemeTokens::resolve_scaled(theme_id, None, m.settings().ui_size),
-            None => base_tokens,
-        };
-        let active_locale = match devtools_locale {
-            Some(tag) => wb
-                .bundle
-                .resolve_locale_tag(Some(tag), &[])
-                .unwrap_or_else(|| tag.to_owned()),
-            None => wb.active_locale.clone(),
-        };
-        let layout_direction = bidi::resolve_workbench_direction(
-            devtools_dir,
-            wb.spec.direction,
-            m.app.active_plugin_theme_direction(),
-            &active_locale,
-        );
-
-        let rctx = WorkbenchRenderCtx {
-            plugin_id: wb.plugin_id.clone(),
-            digest_hex: crate::assets::format_digest_hex(&wb.content_digest),
-            workbench_instance_id: wb.workbench_instance_id,
-            bundle: Arc::clone(&wb.bundle),
-            active_locale,
-            system_locale: crate::platform::system_locale_tag(),
-            tokens: effective_tokens,
-            fonts: m.effective_workbench_fonts(),
-            layout_direction,
-            slot_scope: None,
-            mount: None,
-            page_path: None,
-            page_id: None,
-            render_viewport: Some(render_viewport),
-        };
+        let rctx =
+            WorkbenchRenderCtx::from_workbench(m, wb, base_tokens, None, Some(render_viewport));
         (
             rctx,
             wb.bundle.main_view.clone(),
@@ -1785,10 +1833,12 @@ impl WindowShell {
         reason: DialCancelReason,
         cx: &mut Context<Self>,
     ) -> bool {
+        let had_vol_arc = self.workbench_ui.volume_arc.take().is_some();
         let changed = self
             .app
             .active_custom_workbench_mut()
-            .is_some_and(|wb| wb.cancel_interactions(reason));
+            .is_some_and(|wb| wb.cancel_interactions(reason))
+            || had_vol_arc;
         if changed {
             self.notify_ui(cx);
         }
@@ -1902,6 +1952,80 @@ impl WindowShell {
         }
     }
 
+    pub(super) fn is_dragging_workbench_arc(&self, target: &RangeTarget) -> bool {
+        if !self.accepts_range_input(target) {
+            return false;
+        }
+        let Some(wb) = self.app.active_custom_workbench() else {
+            return false;
+        };
+        let Some(drag) = wb.range.dragging() else {
+            return false;
+        };
+        drag.target_id == target.key
+            && (drag.is_arc()
+                || (drag.is_bar() && self.workbench_ui.is_dragging_volume_arc(&target.key)))
+    }
+
+    pub(super) fn press_workbench_arc(
+        &mut self,
+        target: &RangeTarget,
+        arc: iris_api::ArcSpec,
+        hit_width: f32,
+        point: [f32; 2],
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_range_input(target) {
+            return;
+        }
+        let scale = self.workbench_range_scale(target.action);
+        let st = self.playback_view().state();
+        let (pos, vol) = (st.time_pos, st.volume);
+        let mut volume_arc = self.workbench_ui.volume_arc.take();
+        let started = self
+            .app
+            .active_custom_workbench_mut()
+            .filter(|wb| wb.workbench_instance_id == target.pages.instance)
+            .is_some_and(|wb| {
+                press_arc_with_scale(
+                    &mut wb.range,
+                    &mut volume_arc,
+                    &target.key,
+                    arc,
+                    hit_width,
+                    point,
+                    scale,
+                    pos,
+                    vol,
+                    target.media,
+                )
+            });
+        self.workbench_ui.volume_arc = volume_arc;
+        if started {
+            self.notify_ui(cx);
+        }
+    }
+
+    pub(super) fn move_workbench_arc(
+        &mut self,
+        target: &RangeTarget,
+        point: [f32; 2],
+        cx: &mut Context<Self>,
+    ) {
+        let mut volume_arc = self.workbench_ui.volume_arc.take();
+        let updated = self
+            .app
+            .active_custom_workbench_mut()
+            .filter(|wb| wb.workbench_instance_id == target.pages.instance)
+            .is_some_and(|wb| {
+                move_arc_with_scale(&mut wb.range, &mut volume_arc, &target.key, point)
+            });
+        self.workbench_ui.volume_arc = volume_arc;
+        if updated {
+            self.notify_ui(cx);
+        }
+    }
+
     /// Completes a dial release after re-verifying live workbench instance & media generation.
     pub(super) fn release_workbench_dial(
         &mut self,
@@ -1909,33 +2033,35 @@ impl WindowShell {
         release_point: Option<[f32; 2]>,
         cx: &mut Context<Self>,
     ) {
-        let duration = self.playback_view().state().duration;
         let media_gen = self.plugins().generation().media;
-        let seekable = self.workbench_seekable() && self.accepts_range_input(target);
-        let node_id = target.key.as_str();
+        let scale = self
+            .accepts_range_input(target)
+            .then(|| self.workbench_range_scale(target.action))
+            .flatten();
+        let mut volume_arc = self.workbench_ui.volume_arc.take();
         let outcome = {
             let Some(wb) = self.app.active_custom_workbench_mut() else {
+                self.workbench_ui.volume_arc = volume_arc;
                 return;
             };
-            if wb.workbench_instance_id != target.pages.instance
-                || !wb
-                    .range
-                    .dragging()
-                    .is_some_and(|d| d.is_arc() && d.target_id == node_id)
-            {
+            if wb.workbench_instance_id != target.pages.instance {
+                self.workbench_ui.volume_arc = volume_arc;
                 return;
             }
-            let Some(point) = release_point else {
-                wb.range.cancel(DialCancelReason::LayoutDiscontinuity);
-                self.notify_ui(cx);
-                return;
-            };
-            // Mouse-up need not be preceded by a matching move event.
-            wb.range.move_arc_pointer(point);
-            wb.range
-                .release_arc(media_gen, node_id, seekable, duration, Instant::now())
+            release_arc_with_scale(
+                &mut wb.range,
+                &mut volume_arc,
+                media_gen,
+                &target.key,
+                release_point,
+                scale,
+                Instant::now(),
+            )
         };
-        self.finish_workbench_range(outcome, cx);
+        self.workbench_ui.volume_arc = volume_arc;
+        if let Some(outcome) = outcome {
+            self.finish_workbench_range(outcome, cx);
+        }
     }
 
     fn finish_workbench_range(&mut self, outcome: DialReleaseOutcome, cx: &mut Context<Self>) {
@@ -2068,24 +2194,28 @@ impl WindowShell {
                     return;
                 }
                 let folder_id = it.visit_id.and_then(|id| {
-                    self.app
-                        .catalog_visits()
+                    self.plugins()
+                        .catalog_visits
                         .visit(id)?
                         .fixed
                         .as_ref()?
                         .folder_id
                         .clone()
                 });
-                let visit_id = self.app.catalog_visits_mut().open_visit(NewCatalogVisit {
-                    tab_label: it.item_name.clone(),
-                    provider_installation_id: inst_id,
-                    plugin_id: pid.clone(),
-                    source_id: sid.clone(),
-                    folder_id,
-                    query: None,
-                    filter: BTreeMap::new(),
-                    sort: None,
-                });
+                let visit_id = self
+                    .app
+                    .plugins_mut()
+                    .catalog_visits
+                    .open_visit(NewCatalogVisit {
+                        tab_label: it.item_name.clone(),
+                        provider_installation_id: inst_id,
+                        plugin_id: pid.clone(),
+                        source_id: sid.clone(),
+                        folder_id,
+                        query: None,
+                        filter: BTreeMap::new(),
+                        sort: None,
+                    });
                 self.navigate_workbench_to(
                     pages,
                     target.unwrap_or("catalog"),
@@ -2123,21 +2253,25 @@ impl WindowShell {
                     let sid = visit.source_id.clone();
                     let tab_label = row.entry.name.clone();
                     let inst_id = key.provider_installation_id.clone();
-                    let next_vid = self.app.catalog_visits_mut().open_visit(NewCatalogVisit {
-                        tab_label,
-                        provider_installation_id: inst_id,
-                        plugin_id: pid.clone(),
-                        source_id: sid.clone(),
-                        folder_id: Some(key.entry_id.clone()),
-                        query: None,
-                        filter: BTreeMap::new(),
-                        sort: None,
-                    });
+                    let next_vid =
+                        self.app
+                            .plugins_mut()
+                            .catalog_visits
+                            .open_visit(NewCatalogVisit {
+                                tab_label,
+                                provider_installation_id: inst_id,
+                                plugin_id: pid.clone(),
+                                source_id: sid.clone(),
+                                folder_id: Some(key.entry_id.clone()),
+                                query: None,
+                                filter: BTreeMap::new(),
+                                sort: None,
+                            });
                     let dest_page = target
                         .map(String::from)
                         .or_else(|| pages.current(self).map(|e| e.page_id))
                         .unwrap_or_else(|| "catalog".into());
-                    if let Some(v) = self.app.catalog_visits_mut().visit_mut(next_vid) {
+                    if let Some(v) = self.app.plugins_mut().catalog_visits.visit_mut(next_vid) {
                         v.folder = Some(folder);
                     }
                     self.navigate_workbench_to(
@@ -2150,7 +2284,7 @@ impl WindowShell {
                     );
                     self.browse_workbench_visit(next_vid, None, cx);
                 } else {
-                    self.app.catalog_visits_mut().set_visit_focus(
+                    self.app.plugins_mut().catalog_visits.set_visit_focus(
                         vid,
                         Some(key.clone()),
                         Some(key.clone()),
@@ -2353,7 +2487,7 @@ impl WindowShell {
 
     fn entry_menu_for(&self, visit_id: u64, key: CatalogEntryKey) -> Option<EntryMenu> {
         let wb = self.app.active_custom_workbench()?;
-        let visit = self.app.catalog_visits().visit(visit_id)?;
+        let visit = self.plugins().catalog_visits.visit(visit_id)?;
         let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
         if key.provider_installation_id != installation
             || visit.provider_installation_id != installation
@@ -2533,7 +2667,7 @@ impl WindowShell {
         };
         self.workbench_page_changed(window, cx);
         if let Some(vid) = page.visit_id {
-            let visits = self.app.catalog_visits_mut();
+            let visits = &mut self.app.plugins_mut().catalog_visits;
             visits.activate_visit(vid);
             if let Some(sel) = page.selected_entry {
                 visits.set_visit_focus(vid, Some(sel.clone()), Some(sel.clone()), Some(sel));
@@ -2550,7 +2684,7 @@ impl WindowShell {
     ) {
         let loc = self.ui_locale();
         let mut routes = Vec::new();
-        for (id, name, spec) in self.app.subtitle_translators() {
+        for (id, name, spec) in self.plugins().window().subtitle_translators() {
             let Some((installation_id, digest)) = self.plugins().plugin_identity(id) else {
                 continue;
             };
@@ -2588,7 +2722,7 @@ impl WindowShell {
             );
             return;
         };
-        let tracks = self.app.readable_subtitle_tracks();
+        let tracks = self.playback().readable_subtitle_tracks();
         let Some(selected) = tracks.iter().find(|t| t.track.selected).cloned() else {
             self.show_toast(
                 loc.pick(
@@ -2654,16 +2788,21 @@ impl WindowShell {
                 == prompt.workbench_instance_id
             && self.plugins().plugin_identity(&route.plugin_id)
                 == Some((route.installation_id.as_str(), route.digest))
-            && self.app.subtitle_translators().iter().any(|(id, _, spec)| {
-                *id == route.plugin_id
-                    && spec.mode == route.mode
-                    && match &route.destination {
-                        Some(endpoint) => spec.endpoints.contains(endpoint),
-                        None => spec.mode == SubtitleTransferMode::LocalOnly,
-                    }
-            })
             && self
-                .app
+                .plugins()
+                .window()
+                .subtitle_translators()
+                .iter()
+                .any(|(id, _, spec)| {
+                    *id == route.plugin_id
+                        && spec.mode == route.mode
+                        && match &route.destination {
+                            Some(endpoint) => spec.endpoints.contains(endpoint),
+                            None => spec.mode == SubtitleTransferMode::LocalOnly,
+                        }
+                })
+            && self
+                .playback()
                 .readable_subtitle_tracks()
                 .iter()
                 .any(|t| t.track == prompt.track && t.content_revision == prompt.track_revision)
@@ -2762,6 +2901,7 @@ impl WindowShell {
         };
         match self
             .app
+            .plugins_mut()
             .request_subtitle_translation(params, Instant::now())
         {
             Ok(Some(_grant)) => {
@@ -2870,6 +3010,127 @@ fn read_subtitle_document(source: &str, limit: usize) -> Option<(SubtitleFormat,
         return None;
     };
     Some((format, text))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn press_arc_with_scale(
+    range: &mut iris_app::WorkbenchRangeState,
+    volume_arc: &mut Option<VolumeArcDrag>,
+    target_id: &str,
+    arc: iris_api::ArcSpec,
+    hit_width: f32,
+    point: [f32; 2],
+    scale: Option<iris_app::RangeScale>,
+    current_secs: f64,
+    current_volume: f64,
+    media_generation: Id,
+) -> bool {
+    match scale {
+        Some(iris_app::RangeScale::Seek(duration)) => {
+            *volume_arc = None;
+            range.press_arc(
+                target_id,
+                arc,
+                hit_width,
+                point,
+                current_secs,
+                duration,
+                true,
+                media_generation,
+            )
+        }
+        Some(iris_app::RangeScale::Volume(maximum)) => {
+            if !arc.hit_test(point, hit_width) {
+                return false;
+            }
+            let initial_ratio =
+                super::volume::volume_to_bar_ratio(current_volume.clamp(0.0, maximum), maximum);
+            let sample = arc.sample_drag(point, initial_ratio, None);
+            let started = range.press_bar(
+                target_id,
+                sample.ratio,
+                Some(iris_app::RangeScale::Volume(maximum)),
+                media_generation,
+            );
+            if started {
+                *volume_arc = Some(VolumeArcDrag {
+                    target_id: target_id.to_owned(),
+                    arc,
+                    locked_edge: sample.locked_edge,
+                });
+            }
+            started
+        }
+        None => false,
+    }
+}
+
+fn move_arc_with_scale(
+    range: &mut iris_app::WorkbenchRangeState,
+    volume_arc: &mut Option<VolumeArcDrag>,
+    target_id: &str,
+    point: [f32; 2],
+) -> bool {
+    if range
+        .dragging()
+        .is_some_and(|d| d.is_arc() && d.target_id == target_id)
+    {
+        range.move_arc_pointer(point).is_some()
+    } else if let Some(vol_arc) = volume_arc.as_mut().filter(|v| v.target_id == target_id)
+        && let Some(prev) = range
+            .dragging()
+            .filter(|d| d.is_bar() && d.target_id == target_id)
+            .map(|d| d.preview_ratio)
+    {
+        let sample = vol_arc.arc.sample_drag(point, prev, vol_arc.locked_edge);
+        vol_arc.locked_edge = sample.locked_edge;
+        range.update_bar_ratio(target_id, sample.ratio).is_some()
+    } else {
+        false
+    }
+}
+
+fn release_arc_with_scale(
+    range: &mut iris_app::WorkbenchRangeState,
+    volume_arc: &mut Option<VolumeArcDrag>,
+    media_gen: Id,
+    target_id: &str,
+    release_point: Option<[f32; 2]>,
+    scale: Option<iris_app::RangeScale>,
+    now: Instant,
+) -> Option<DialReleaseOutcome> {
+    if range
+        .dragging()
+        .is_some_and(|d| d.is_arc() && d.target_id == target_id)
+    {
+        let Some(point) = release_point else {
+            range.cancel(DialCancelReason::LayoutDiscontinuity);
+            return Some(DialReleaseOutcome::Cancelled);
+        };
+        range.move_arc_pointer(point);
+        let (seekable, duration) = match scale {
+            Some(iris_app::RangeScale::Seek(d)) => (true, d),
+            _ => (false, 0.0),
+        };
+        Some(range.release_arc(media_gen, target_id, seekable, duration, now))
+    } else if volume_arc
+        .as_ref()
+        .is_some_and(|v| v.target_id == target_id)
+        && range
+            .dragging()
+            .is_some_and(|d| d.is_bar() && d.target_id == target_id)
+    {
+        let vol_arc = volume_arc.take().unwrap();
+        let Some(point) = release_point else {
+            range.cancel(DialCancelReason::LayoutDiscontinuity);
+            return Some(DialReleaseOutcome::Cancelled);
+        };
+        let prev = range.dragging().map_or(0.0, |d| d.preview_ratio);
+        let sample = vol_arc.arc.sample_drag(point, prev, vol_arc.locked_edge);
+        Some(range.release_bar(media_gen, target_id, Some(sample.ratio), scale, now))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -3437,5 +3698,90 @@ mod tests {
         assert_eq!(state.decor_effective_secs.get(), 0.0);
         assert!(state.decor_last_instant.get().is_none());
         assert!(state.collections.borrow().is_empty());
+        assert!(state.volume_arc.is_none());
+    }
+
+    #[test]
+    fn rotary_volume_arc_updates_volume_ratio_and_commits_on_unseekable_live_streams() {
+        let arc = iris_api::ArcSpec {
+            center: [120.0, 120.0],
+            radius: 96.0,
+            start_deg: 135.0,
+            sweep_deg: 270.0,
+            width: 8.0,
+        };
+        let pt_at_ratio = |ratio: f64| -> [f32; 2] {
+            let rad = arc.ratio_to_deg(ratio).to_radians();
+            [
+                arc.center[0] + arc.radius * rad.cos(),
+                arc.center[1] + arc.radius * rad.sin(),
+            ]
+        };
+
+        let mut range = iris_app::WorkbenchRangeState::default();
+        let mut volume_arc = None;
+        let media = Id(77);
+        let now = Instant::now();
+        let vol_scale = Some(iris_app::RangeScale::Volume(100.0));
+
+        // Unseekable live stream (`duration = 0.0`, `seekable = false`) rejects a Seek arc
+        // (`scale = None`), but accepts a rotary Volume arc (`RangeScale::Volume(100.0)`).
+        assert!(!press_arc_with_scale(
+            &mut range,
+            &mut volume_arc,
+            "seek-arc",
+            arc,
+            24.0,
+            pt_at_ratio(0.5),
+            None,
+            0.0,
+            40.0,
+            media,
+        ));
+        assert!(press_arc_with_scale(
+            &mut range,
+            &mut volume_arc,
+            "vol-knob",
+            arc,
+            24.0,
+            pt_at_ratio(0.25),
+            vol_scale,
+            0.0,
+            40.0,
+            media,
+        ));
+        assert!(volume_arc.is_some());
+        assert!((range.volume_preview_ratio(media, 100.0).unwrap() - 0.25).abs() < 1e-4);
+        assert_eq!(range.effective_seek_override(media, now), None);
+
+        // Dragging smoothly updates `volume_preview_ratio` and locks at the endpoint gap.
+        assert!(move_arc_with_scale(
+            &mut range,
+            &mut volume_arc,
+            "vol-knob",
+            pt_at_ratio(0.8),
+        ));
+        let preview = range.volume_preview_ratio(media, 100.0).unwrap();
+        assert!((preview - 0.8).abs() < 1e-4);
+        let displayed_vol = crate::ui::volume::volume_from_bar_ratio(preview, 100.0);
+        let roundtrip_ratio = crate::ui::volume::volume_to_bar_ratio(displayed_vol, 100.0);
+        assert!((roundtrip_ratio - 0.8).abs() < 1e-4);
+
+        // Releasing commits `DialReleaseOutcome::SetVolumeRatio` with ZERO timeline seeks.
+        let outcome = release_arc_with_scale(
+            &mut range,
+            &mut volume_arc,
+            media,
+            "vol-knob",
+            Some(pt_at_ratio(0.65)),
+            vol_scale,
+            now,
+        );
+        match outcome {
+            Some(DialReleaseOutcome::SetVolumeRatio(r)) => assert!((r - 0.65).abs() < 1e-4),
+            other => panic!("expected SetVolumeRatio(0.65), got {other:?}"),
+        }
+        assert!(volume_arc.is_none());
+        assert!(range.pending_confirm().is_none());
     }
 }

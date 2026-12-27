@@ -222,15 +222,18 @@ impl PaintedTextLayout {
     }
 }
 
+type ShapedMultilineCache = Rc<std::cell::RefCell<Option<(Pixels, Vec<WrappedLine>)>>>;
+
 #[derive(Clone)]
 pub(super) struct Content {
     text: SharedString,
     runs: Vec<TextRun>,
     font_size: Pixels,
+    shaped: ShapedMultilineCache,
 }
 
 impl Content {
-    fn shape(&self, window: &Window, width: Pixels) -> Vec<WrappedLine> {
+    fn shape_raw(&self, window: &Window, width: Pixels) -> Vec<WrappedLine> {
         window
             .text_system()
             .shape_text(
@@ -242,6 +245,34 @@ impl Content {
             )
             .map(|lines| lines.into_vec())
             .unwrap_or_default()
+    }
+
+    fn measure_rows(&self, window: &Window, width: Pixels) -> usize {
+        let mut slot = self.shaped.borrow_mut();
+        if let Some((cached_w, lines)) = slot.as_ref()
+            && *cached_w == width
+        {
+            return lines
+                .iter()
+                .map(|line| line.wrap_boundaries().len() + 1)
+                .sum();
+        }
+        let lines = self.shape_raw(window, width);
+        let count = lines
+            .iter()
+            .map(|line| line.wrap_boundaries().len() + 1)
+            .sum();
+        *slot = Some((width, lines));
+        count
+    }
+
+    fn take_or_shape(&self, window: &Window, width: Pixels) -> Vec<WrappedLine> {
+        if let Some((cached_w, lines)) = self.shaped.borrow_mut().take()
+            && cached_w == width
+        {
+            return lines;
+        }
+        self.shape_raw(window, width)
     }
 }
 
@@ -315,6 +346,7 @@ impl Element for Multiline {
             ),
             text,
             font_size: self.theme.text_md,
+            shaped: Rc::new(std::cell::RefCell::new(None)),
         };
         let measure = content.clone();
         let (min, max) = (
@@ -328,11 +360,7 @@ impl Element for Multiline {
                     AvailableSpace::Definite(w) => w,
                     _ => px(240.),
                 });
-                let count: usize = measure
-                    .shape(window, width)
-                    .iter()
-                    .map(|line| line.wrap_boundaries().len() + 1)
-                    .sum();
+                let count = measure.measure_rows(window, width);
                 size(width, line_height * count.clamp(min, max))
             });
         (layout_id, content)
@@ -347,7 +375,7 @@ impl Element for Multiline {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
-        content.shape(window, bounds.size.width)
+        content.take_or_shape(window, bounds.size.width)
     }
 
     fn paint(

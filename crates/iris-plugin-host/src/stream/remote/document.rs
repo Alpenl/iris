@@ -15,9 +15,23 @@ pub(crate) struct Fetched {
     pub bytes: Vec<u8>,
     _memory: Reservation,
 }
+impl Fetched {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        let Self { bytes, _memory, .. } = self;
+        drop(_memory);
+        bytes
+    }
+}
 pub(crate) struct FetchedBytes {
     pub bytes: Vec<u8>,
     _memory: Reservation,
+}
+impl FetchedBytes {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        let Self { bytes, _memory } = self;
+        drop(_memory);
+        bytes
+    }
 }
 pub(crate) struct Thumbnail {
     data: FetchedBytes,
@@ -87,7 +101,7 @@ impl RemoteFactory {
         if limit == 0 || limit > 16 << 20 {
             return Err(ErrorCode::QuotaExceeded);
         }
-        let memory = self.ledger.reserve(
+        let mut memory = self.ledger.reserve(
             self.owner(),
             &[(Resource::HostBytes, (limit * 2 + 65536) as u64)],
         )?;
@@ -124,6 +138,8 @@ impl RemoteFactory {
             }
             bytes.extend_from_slice(&chunk[..n]);
         }
+        bytes.shrink_to_fit();
+        memory.replace(&[(Resource::HostBytes, (bytes.len() + 256) as u64)])?;
         Ok((final_url, bytes, memory))
     }
     /// Fetches a bounded standalone resource (subtitles, thumbnails) following

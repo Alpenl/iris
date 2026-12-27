@@ -15,9 +15,9 @@ mod queue_visits;
 mod sync;
 mod taken;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use iris_base::net::http_client::HttpCancel;
 use iris_core::archive::ArchiveDirectory;
@@ -32,7 +32,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::store::{QueueStore, Store};
 
 use crate::plugins::{ActiveSource, PluginController};
-use crate::state_util::{ShufflePlan, SingleFlightSlot};
+use crate::state_util::{EpisodeGridLayout, ShufflePlan, SingleFlightSlot};
 
 pub use navigation::{
     BookmarkAction, DirectStreamTarget, OpenBatchPlan, OpenMediaBatchAction, StepAction,
@@ -114,11 +114,46 @@ struct PlaySource {
     offset: usize,
     positions: HashMap<MediaUri, usize>,
     shuffle: ShufflePlan,
+    episode_grid: OnceLock<Option<EpisodeGridLayout>>,
 }
 
 impl PlaySource {
     fn slice(&self) -> &[CatalogItem] {
         self.items.get(self.offset..).unwrap_or(&[])
+    }
+}
+
+/// Cached shuffle permutation and $O(1)$ inverse `index -> slot` table for `PlayQueue`.
+#[derive(Debug)]
+pub(crate) struct QueueShuffleIndex {
+    revision: u64,
+    order: Vec<usize>,
+    slot_for_index: Vec<u32>,
+}
+
+impl QueueShuffleIndex {
+    fn build(revision: u64, order: Vec<usize>) -> Self {
+        let mut slot_for_index = vec![u32::MAX; order.len()];
+        for (slot, &ix) in order.iter().enumerate() {
+            if let Some(cell) = slot_for_index.get_mut(ix) {
+                *cell = slot as u32;
+            }
+        }
+        Self {
+            revision,
+            order,
+            slot_for_index,
+        }
+    }
+
+    pub(crate) fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    #[inline]
+    pub(crate) fn slot_of(&self, index: usize) -> Option<usize> {
+        let slot = *self.slot_for_index.get(index)?;
+        (slot != u32::MAX).then_some(slot as usize)
     }
 }
 
@@ -133,7 +168,9 @@ enum FilteredItems {
 
 /// Derived row, count, filmstrip, and lookup caches rebuilt from the active source and filters.
 struct CatalogRowCache {
-    rows: Vec<DirRow>,
+    up_row: Option<DirRow>,
+    load_more_row: Option<DirRow>,
+    rows: OnceLock<Vec<DirRow>>,
     filtered: FilteredItems,
     playable_indices: Vec<usize>,
     uri_slots: OnceLock<HashMap<MediaUri, CatalogItemSlot>>,
@@ -153,7 +190,9 @@ struct CatalogRowCache {
 impl CatalogRowCache {
     fn new(favorite_count: usize) -> Self {
         Self {
-            rows: Vec::new(),
+            up_row: None,
+            load_more_row: None,
+            rows: OnceLock::new(),
             filtered: FilteredItems::Owned(Vec::new()),
             playable_indices: Vec::new(),
             uri_slots: OnceLock::new(),
@@ -179,6 +218,24 @@ impl CatalogRowCache {
             FilteredItems::Source => self.sorted_source_items.as_slice(),
             FilteredItems::Owned(items) => items,
         }
+    }
+
+    fn rows(&self) -> &[DirRow] {
+        self.rows.get_or_init(|| {
+            let items = self.items();
+            let cap = items.len()
+                + usize::from(self.up_row.is_some())
+                + usize::from(self.load_more_row.is_some());
+            let mut out = Vec::with_capacity(cap);
+            if let Some(up) = &self.up_row {
+                out.push(up.clone());
+            }
+            out.extend(items.iter().cloned().map(DirRow::Item));
+            if let Some(more) = &self.load_more_row {
+                out.push(more.clone());
+            }
+            out
+        })
     }
 
     fn invalidate_uri_slots(&mut self) {
@@ -288,9 +345,11 @@ pub struct CatalogController {
     queue_played: Vec<PlayedQueueItem>,
     queue_metadata: HashMap<MediaUri, crate::plugins::QueuedSourceEntry>,
     favorite_uris: Vec<MediaUri>,
+    favorite_uri_set: HashSet<MediaUri>,
     favorite_items: Vec<CatalogItem>,
     jobs: CatalogJobs,
     queue: PlayQueue,
+    queue_shuffle_cache: Mutex<Option<Arc<QueueShuffleIndex>>>,
     queue_before_privacy: Option<PlayQueue>,
     current_media_private: bool,
     queue_store: QueueStore,
@@ -322,6 +381,7 @@ impl CatalogController {
     ) -> Self {
         let favorites = store.favorites();
         let favorite_count = favorites.len();
+        let favorite_uri_set: HashSet<MediaUri> = favorites.iter().cloned().collect();
         let queue_store = store
             .backing_dir()
             .map(|dir| QueueStore::load_from(&dir.join("queue.json")))
@@ -348,9 +408,11 @@ impl CatalogController {
             queue_played: Vec::new(),
             queue_metadata: HashMap::new(),
             favorite_uris: favorites,
+            favorite_uri_set,
             favorite_items: Vec::new(),
             jobs: CatalogJobs::default(),
             queue,
+            queue_shuffle_cache: Mutex::new(None),
             queue_before_privacy: None,
             current_media_private: false,
             queue_store,
@@ -447,7 +509,7 @@ impl CatalogController {
     }
 
     pub fn rows(&self) -> &[DirRow] {
-        &self.cache.rows
+        self.cache.rows()
     }
 
     pub fn items(&self) -> &[CatalogItem] {
@@ -482,16 +544,43 @@ impl CatalogController {
         self.jobs.local_refresh.generation()
     }
 
-    pub fn favorite_scan_generation(&self) -> u64 {
-        self.jobs.favorite_scan.generation()
-    }
-
     pub fn is_favorite_scan_in_flight(&self) -> bool {
         self.jobs.favorite_scan.is_active()
     }
 
     pub fn queue(&self) -> &PlayQueue {
         &self.queue
+    }
+
+    pub(crate) fn queue_shuffle_index(&self) -> Option<Arc<QueueShuffleIndex>> {
+        if self.queue.order() != QueueOrder::Shuffle {
+            return None;
+        }
+        let rev = self.queue.revision();
+        let len = self.queue.len();
+        let mut guard = self
+            .queue_shuffle_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && cached.revision == rev
+            && cached.order.len() == len
+        {
+            return Some(Arc::clone(cached));
+        }
+        let built = Arc::new(QueueShuffleIndex::build(
+            rev,
+            self.queue.shuffle_order()?.into_owned(),
+        ));
+        *guard = Some(Arc::clone(&built));
+        Some(built)
+    }
+
+    pub(crate) fn play_source_episode_grid(&self) -> Option<&EpisodeGridLayout> {
+        let src = self.play_source.as_ref()?;
+        src.episode_grid
+            .get_or_init(|| EpisodeGridLayout::new(src.slice().iter().map(|it| it.name.as_str())))
+            .as_ref()
     }
 
     pub fn locations(&self) -> &LocationStore {
@@ -525,12 +614,6 @@ impl CatalogController {
 
     pub fn remote_work_slot(&self) -> &Arc<futures::lock::Mutex<()>> {
         &self.jobs.remote_work_slot
-    }
-
-    /// Splits mutable borrows of [`Store`] and [`ActiveSource`] for [`crate::PluginContext`],
-    /// caller-paired with [`Self::reconcile_plugin_store_edits`] afterwards.
-    pub fn plugin_context_parts_mut(&mut self) -> (&mut Store, &mut ActiveSource) {
-        (&mut self.store, &mut self.active_source)
     }
 
     /// Executes `op` against [`PluginController`] with borrowed `store` and `active_source`,

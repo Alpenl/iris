@@ -308,7 +308,7 @@ pub fn inspect_current_install_target() -> InstallTargetKind {
 
 pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
     if cfg!(target_os = "macos") {
-        let Some(bundle) = find_enclosing_mac_app_bundle(exe) else {
+        let Some(bundle) = iris_base::fs_util::enclosing_macos_app_bundle(exe) else {
             return InstallTargetKind::Unsupported {
                 reason: FallbackReason::NotMacAppBundle,
             };
@@ -334,7 +334,9 @@ pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
                 reason: FallbackReason::InstallDirNotWritable,
             };
         }
-        return InstallTargetKind::MacAppBundle { app_bundle: bundle };
+        return InstallTargetKind::MacAppBundle {
+            app_bundle: bundle.to_path_buf(),
+        };
     }
 
     if cfg!(target_os = "windows") {
@@ -363,23 +365,6 @@ pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
     InstallTargetKind::Unsupported {
         reason: FallbackReason::UnsupportedPlatform,
     }
-}
-
-pub(super) fn find_enclosing_mac_app_bundle(exe: &Path) -> Option<PathBuf> {
-    let macos_dir = exe.parent()?;
-    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
-        return None;
-    }
-    let contents_dir = macos_dir.parent()?;
-    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
-        return None;
-    }
-    let bundle = contents_dir.parent()?;
-    bundle
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|ext| ext.eq_ignore_ascii_case("app"))?;
-    Some(bundle.to_path_buf())
 }
 
 /// Removes stale `<updates_root>/v*` directories whose version is `<= current_version`
@@ -1005,6 +990,7 @@ fn preflight_zip_archive(
     let mut dir_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut file_paths: HashSet<String> = HashSet::new();
     let mut symlink_map: HashMap<String, (PathBuf, PathBuf)> = HashMap::new();
+    let mut bundle_symlink_map: HashMap<String, (PathBuf, PathBuf)> = HashMap::new();
     let mut all_paths: Vec<PathBuf> = Vec::with_capacity(zip.len());
     let mut symlinks_ordered: Vec<(PathBuf, PathBuf)> = Vec::new();
 
@@ -1030,17 +1016,20 @@ fn preflight_zip_archive(
             .into());
         }
         let is_dir = raw_name.ends_with('/') || entry.is_dir();
-        if rel.as_os_str().is_empty() {
-            if is_dir {
-                continue;
-            }
-            return Err(StageError::InvalidArchive(format!(
-                "empty non-directory ZIP entry path: {raw_name}"
-            ))
+        if rel == Path::new("Iris.app") && (!is_dir || entry.is_symlink()) {
+            return Err(StageError::InvalidArchive(
+                "top-level Iris.app entry must be a directory".into(),
+            )
             .into());
         }
         let folded_key = fold_rel_path_key(&rel);
         if entry.is_symlink() {
+            if require_mac_app_root && !rel.starts_with("Iris.app") {
+                return Err(StageError::InvalidArchive(format!(
+                    "ZIP symlink outside Iris.app bundle: {raw_name}"
+                ))
+                .into());
+            }
             if symlink_map.contains_key(&folded_key)
                 || file_paths.contains(&folded_key)
                 || dir_paths.contains_key(&folded_key)
@@ -1060,7 +1049,20 @@ fn preflight_zip_archive(
                         rel.display()
                     ))
                 })?;
-            let target_rel = validate_relative_symlink_target(&rel, &link_target)?;
+            // Symlinks inside `Iris.app/...` must stay strictly within `Iris.app` (not merely
+            // within `extract_dir` above `Iris.app`) because `Iris.app` is moved out of staging.
+            let scope_rel = rel
+                .strip_prefix("Iris.app")
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty());
+            let target_rel =
+                validate_relative_symlink_target(scope_rel.unwrap_or(&rel), &link_target)?;
+            if let Some(inner) = scope_rel {
+                bundle_symlink_map.insert(
+                    fold_rel_path_key(inner),
+                    (inner.to_path_buf(), target_rel.clone()),
+                );
+            }
             all_paths.push(rel.clone());
             symlink_map.insert(folded_key, (rel.clone(), target_rel.clone()));
             symlinks_ordered.push((rel, target_rel));
@@ -1099,6 +1101,9 @@ fn preflight_zip_archive(
 
     check_no_file_or_symlink_ancestors(&all_paths, &symlink_map, &file_paths)?;
     validate_symlink_chains(&symlink_map)?;
+    if !bundle_symlink_map.is_empty() {
+        validate_symlink_chains(&bundle_symlink_map)?;
+    }
     Ok(symlinks_ordered)
 }
 
@@ -1164,7 +1169,10 @@ fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
 /// left the app running for some time after a download finished.
 fn verify_cached_macos_bundle(stage_dir: &Path, payload: &Path) -> Result<()> {
     let rel = Path::new("extracted/Iris.app");
-    if stage_dir.is_symlink() || payload != stage_dir.join(rel) {
+    if fs::symlink_metadata(stage_dir)
+        .is_ok_and(|meta| iris_base::fs_util::is_symlink_or_reparse(&meta))
+        || payload != stage_dir.join(rel)
+    {
         return Err(StageError::InvalidArchive("unexpected staged app location".into()).into());
     }
     ensure_no_symlink_ancestors(stage_dir, rel)?;
@@ -1207,7 +1215,9 @@ fn verify_cached_windows_payload(
     let expected_sha = normalize_sha256_hex(expected_payload_sha256).ok_or_else(|| {
         StageError::InvalidArchive("staged Windows update missing valid SHA-256 digest".into())
     })?;
-    if stage_dir.is_symlink() {
+    if fs::symlink_metadata(stage_dir)
+        .is_ok_and(|meta| iris_base::fs_util::is_symlink_or_reparse(&meta))
+    {
         return Err(StageError::InvalidArchive(
             "staged update directory must not be a symlink".into(),
         )
@@ -1232,7 +1242,7 @@ fn verify_cached_windows_payload(
             let meta = fs::symlink_metadata(payload).map_err(|_| {
                 StageError::InvalidArchive("missing staged Windows installer".into())
             })?;
-            if !meta.file_type().is_file() {
+            if !meta.file_type().is_file() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
                 return Err(StageError::InvalidArchive(
                     "staged Windows installer is not a regular file".into(),
                 )
@@ -1256,7 +1266,7 @@ fn verify_cached_windows_payload(
             let meta = fs::symlink_metadata(payload).map_err(|_| {
                 StageError::InvalidArchive("missing staged Windows payload directory".into())
             })?;
-            if !meta.file_type().is_dir() {
+            if !meta.file_type().is_dir() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
                 return Err(StageError::InvalidArchive(
                     "staged Windows payload path is not a directory".into(),
                 )
@@ -1267,7 +1277,9 @@ fn verify_cached_windows_payload(
             let exe_meta = fs::symlink_metadata(&exe).map_err(|_| {
                 StageError::InvalidArchive("staged Windows payload missing iris.exe".into())
             })?;
-            if !exe_meta.file_type().is_file() {
+            if !exe_meta.file_type().is_file()
+                || iris_base::fs_util::is_symlink_or_reparse(&exe_meta)
+            {
                 return Err(StageError::InvalidArchive(
                     "staged Windows iris.exe is not a regular file".into(),
                 )
@@ -1345,7 +1357,7 @@ fn stage_windows_portable_zip(
     extract_dir: &Path,
     cancel: &CancelToken,
 ) -> Result<String> {
-    extract_zip_pure_rust_cancel(archive_path, extract_dir, cancel)?;
+    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, false, cancel)?;
     let nested_exe = extract_dir.join("Iris").join("iris.exe");
     if fs::symlink_metadata(&nested_exe).is_ok_and(|meta| meta.file_type().is_file()) {
         verify_pe_executable_magic(&nested_exe)?;
@@ -1376,14 +1388,6 @@ fn extract_zip_pure_rust_with_root(
     )
 }
 
-fn extract_zip_pure_rust_cancel(
-    archive_path: &Path,
-    extract_dir: &Path,
-    cancel: &CancelToken,
-) -> Result<()> {
-    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, false, cancel)
-}
-
 fn extract_zip_pure_rust_with_root_cancel(
     archive_path: &Path,
     extract_dir: &Path,
@@ -1409,7 +1413,7 @@ fn extract_zip_pure_rust_with_root_cancel(
         let raw_name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| StageError::InvalidArchive("ZIP entry name is not valid UTF-8".into()))?;
         let rel = validate_relative_zip_path(raw_name)?;
-        if rel.as_os_str().is_empty() || rel.starts_with("__MACOSX") || entry.is_symlink() {
+        if rel.starts_with("__MACOSX") || entry.is_symlink() {
             continue;
         }
         ensure_no_symlink_ancestors(extract_dir, &rel)?;
@@ -1456,7 +1460,7 @@ fn extract_zip_pure_rust_with_root_cancel(
         if cancel.is_cancelled() {
             return Err(StageError::Cancelled.into());
         }
-        if rel.as_os_str().is_empty() || rel.starts_with("__MACOSX") {
+        if rel.starts_with("__MACOSX") {
             continue;
         }
         ensure_no_symlink_ancestors(extract_dir, &rel)?;
@@ -1509,9 +1513,6 @@ fn load_valid_ready_marker(
         return None;
     }
     let rel = validate_relative_zip_path(&marker.payload_rel).ok()?;
-    if rel.as_os_str().is_empty() {
-        return None;
-    }
     if marker.kind == TargetAssetKind::WindowsDirDelta {
         verify_delta_delete_list_file(stage_dir, &marker.deleted_rel_paths).ok()?;
     } else if !marker.deleted_rel_paths.is_empty() {
@@ -1523,19 +1524,14 @@ fn load_valid_ready_marker(
             // The marker records the original download. Recheck the files we would actually install.
             verify_cached_macos_bundle(stage_dir, &existing_payload).ok()?;
         }
-        TargetAssetKind::WindowsSetupExe | TargetAssetKind::WindowsDirDelta => {
-            if marker.payload_sha256 != expected_sha {
+        TargetAssetKind::WindowsSetupExe
+        | TargetAssetKind::WindowsDirDelta
+        | TargetAssetKind::WindowsPortableZip => {
+            if expected_kind != TargetAssetKind::WindowsPortableZip
+                && marker.payload_sha256 != expected_sha
+            {
                 return None;
             }
-            verify_cached_windows_payload(
-                expected_kind,
-                stage_dir,
-                &existing_payload,
-                &marker.payload_sha256,
-            )
-            .ok()?;
-        }
-        TargetAssetKind::WindowsPortableZip => {
             verify_cached_windows_payload(
                 expected_kind,
                 stage_dir,
@@ -1548,13 +1544,13 @@ fn load_valid_ready_marker(
     Some((existing_payload, marker))
 }
 
-fn is_safe_single_filename(name: &str) -> bool {
+pub(super) fn is_safe_single_filename(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 160
-        && !name.contains('/')
-        && !name.contains('\\')
         && !name.contains("..")
-        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !name.contains(['/', '\\', ':'])
+        && !name.ends_with([' ', '.'])
+        && !iris_base::text::has_control_or_bidi(name)
 }
 
 /// Spawns a detached OS process that waits for the current Iris process to exit,
@@ -1860,9 +1856,10 @@ mod tests {
     fn extraction_stops_when_cancelled_after_download() {
         let cancel = CancelToken::new();
         cancel.cancel();
-        let err = super::extract_zip_pure_rust_cancel(
+        let err = super::extract_zip_pure_rust_with_root_cancel(
             Path::new("missing-update.zip"),
             Path::new("missing-update-extract"),
+            false,
             &cancel,
         )
         .expect_err("cancelled extraction must stop before opening the archive");

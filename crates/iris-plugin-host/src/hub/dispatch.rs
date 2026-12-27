@@ -196,32 +196,20 @@ impl Worker {
                 if !self.windows.contains_key(&window) {
                     return;
                 }
-                let Some(state) = self.plugins.get_mut(&plugin) else {
-                    self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
-                    return;
+                let check = match self.plugins.get_mut(&plugin) {
+                    Some(state) if state.enabled && !state.is_uninstalling() => {
+                        state.check_fault_and_clear_retryable(true).map(|()| {
+                            state.windows.want.insert(window);
+                            if hold_ui {
+                                state.windows.ui.insert(window);
+                            }
+                        })
+                    }
+                    _ => Err(ErrorCode::StaleHandle),
                 };
-                if !state.enabled || state.is_uninstalling() {
-                    self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
-                    return;
-                }
-                if state.fault.is_suspended() {
-                    self.error(window, Some(plugin), None, ErrorCode::Denied, None);
-                    return;
-                }
-                if state.fault.is_runtime_auto_paused() {
-                    self.error(window, Some(plugin), None, ErrorCode::BadState, None);
-                    return;
-                }
-                if state.record.is_ok() {
-                    state.fault.clear_if_retryable();
-                }
-                if let Some(err) = state.fault.failure_code() {
+                if let Err(err) = check {
                     self.error(window, Some(plugin), None, err, None);
                     return;
-                }
-                state.windows.want.insert(window);
-                if hold_ui {
-                    state.windows.ui.insert(window);
                 }
                 self.leave_standby_and_replay(&plugin);
                 self.dirty = true;
@@ -348,13 +336,7 @@ impl Worker {
                     keep_data,
                     record: Some(record.clone()),
                 });
-                self.shared
-                    .assets
-                    .invalidate_installation(&record.installation_id);
-                self.shared
-                    .subtitle_transfers
-                    .revoke_installation(&record.installation_id);
-                self.fail_plugin_requests(&plugin, &record.installation_id, ErrorCode::Cancelled);
+                self.revoke_installation_resources(&plugin, &record.installation_id, true);
                 self.dirty = true;
             }
             Command::Reload { disabled } => {
@@ -379,8 +361,7 @@ impl Worker {
                     }
                 }
                 for (id, inst_id) in stopped_targets {
-                    self.shared.subtitle_transfers.revoke_installation(&inst_id);
-                    self.fail_plugin_requests(&id, &inst_id, ErrorCode::Cancelled);
+                    self.revoke_installation_resources(&id, &inst_id, false);
                 }
                 self.scan_state.request_rescan();
                 self.dirty = true;
@@ -509,8 +490,7 @@ impl Worker {
             self.shared.assets.allow_version(&inst_id, digest);
         }
         if let Some((plugin_id, inst_id)) = disabled_target {
-            self.shared.subtitle_transfers.revoke_installation(&inst_id);
-            self.fail_plugin_requests(&plugin_id, &inst_id, ErrorCode::Cancelled);
+            self.revoke_installation_resources(&plugin_id, &inst_id, false);
         }
         true
     }
@@ -615,25 +595,14 @@ impl Worker {
         let Some(entry) = self.plugins.get_mut(plugin) else {
             return Err((ErrorCode::StaleHandle, request));
         };
-        if entry.is_uninstalling() {
-            return Err((ErrorCode::StaleHandle, request));
-        }
-        if media_trigger
-            .as_ref()
-            .is_some_and(|grant| !entry.record.as_ref().is_ok_and(|i| grant.matches(i)))
+        if entry.is_uninstalling()
+            || media_trigger
+                .as_ref()
+                .is_some_and(|grant| !entry.record.as_ref().is_ok_and(|i| grant.matches(i)))
         {
             return Err((ErrorCode::StaleHandle, request));
         }
-        if entry.fault.is_suspended() {
-            return Err((ErrorCode::Denied, request));
-        }
-        if entry.fault.is_runtime_auto_paused() {
-            return Err((ErrorCode::BadState, request));
-        }
-        if wake_if_dormant && entry.record.is_ok() {
-            entry.fault.clear_if_retryable();
-        }
-        if let Some(error) = entry.fault.failure_code() {
+        if let Err(error) = entry.check_fault_and_clear_retryable(wake_if_dormant) {
             return Err((error, request));
         }
         if !entry.enabled {
@@ -1073,7 +1042,7 @@ impl Worker {
                         result
                     }
                     _ => {
-                        if exact_gen || is_slot_command(command) {
+                        if exact_gen || crate::scope::is_slot_command(command) {
                             indices.push(index);
                         }
                         Ok(())
@@ -1451,6 +1420,7 @@ impl Worker {
                     status: None,
                     response_body: None,
                     error_code: Some(ErrorCode::Internal),
+                    _memory: None,
                 });
                 let mut gate = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
                 gate.completed.push_back(super::jobs::Completed {
@@ -1472,6 +1442,9 @@ impl Worker {
             self.send_transfer_error(window, plugin, request_id, transfer_id, code);
             return Ok(());
         }
+        self.shared
+            .subtitle_transfers
+            .clear_dispatched_source_text(request_id, transfer_id);
         self.jobs += 1;
         if let Some(state) = self.plugins.get_mut(plugin) {
             state.windows.in_flight_transfers = state.windows.in_flight_transfers.saturating_add(1);
@@ -1501,28 +1474,4 @@ impl Worker {
             );
         }
     }
-}
-
-pub(super) fn is_slot_command(command: &HostCommand) -> bool {
-    matches!(
-        command,
-        HostCommand::OpenDockPanel { .. }
-            | HostCommand::SetDockPanel { .. }
-            | HostCommand::CloseDockPanel { .. }
-            | HostCommand::WriteTextArea { .. }
-            | HostCommand::ResolveTextAreaSubmit { .. }
-            | HostCommand::CollectionBatch { .. }
-            | HostCommand::CollectionChanged { .. }
-            | HostCommand::CollectionError { .. }
-            | HostCommand::ContentResult { .. }
-            | HostCommand::SetSidebar { .. }
-            | HostCommand::SetStatuses { .. }
-            | HostCommand::SetToolbar { .. }
-            | HostCommand::SetOverlay { .. }
-            | HostCommand::OpenModal { .. }
-            | HostCommand::CloseModal { .. }
-            | HostCommand::SetTheme { .. }
-            | HostCommand::SetPreset { .. }
-            | HostCommand::SetWorkbenchRegion { .. }
-    )
 }

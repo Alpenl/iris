@@ -81,8 +81,7 @@ impl Refresh for Live {
         let session = self.session.upgrade().ok_or(ErrorCode::Cancelled)?;
         let result = (|| {
             let document = convert(&self.factory, &self.source, cancel)?;
-            let prepared =
-                session.prepare_manifest(session.revision(), document.format, &document.bytes)?;
+            let prepared = session.prepare_converted_manifest(session.revision(), &document)?;
             session.commit(prepared)?;
             Ok::<_, ErrorCode>(document)
         })();

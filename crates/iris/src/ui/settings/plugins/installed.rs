@@ -87,7 +87,7 @@ pub(super) fn render_safe_mode_plugins(
                 ),
         );
 
-    let inv = m.app.safe_mode_inventory();
+    let inv = m.plugins().safe_mode_inventory();
     let disabled_plugins = &m.settings().disabled_plugins;
 
     let corrupt_banner = inv.corrupt_error.as_deref().map(|err| {
@@ -260,7 +260,11 @@ fn render_safe_mode_plugin_row(
             t,
         )
         .on_click(model_listener(model, move |this, _, _, cx| {
-            match this.app.safe_mode_disable_plugin(&pid_disable) {
+            match this
+                .app
+                .workbench_mut()
+                .safe_mode_disable_plugin(&pid_disable)
+            {
                 Ok(()) => {
                     super::super::super::window_manager::WindowManager::defer_workbench_sync(
                         this, cx,

@@ -16,6 +16,7 @@ use url::Url;
 pub(crate) struct Converted {
     pub format: ManifestFormat,
     pub bytes: Vec<u8>,
+    pub init_keys: manifest::InitKeyMap,
     pub live: bool,
     pub refresh_after: std::time::Duration,
     _memory: crate::ledger::Reservation,
@@ -54,7 +55,7 @@ pub(crate) fn convert_fetched(
     if !text.starts_with("#EXTM3U") {
         return Err(ErrorCode::Unsupported);
     }
-    let document = hls::parse(&fetched, &mut build)?;
+    let (document, init_keys) = hls::parse(&fetched, &mut build)?;
     let live = document.live;
     let target = document
         .tracks
@@ -66,13 +67,16 @@ pub(crate) fn convert_fetched(
     let bytes = iris_core::bounded_json::encode(&document, manifest::INPUT_LIMIT)
         .map_err(crate::json_error)?;
     let interval = (target / 2).clamp(250, 5000);
-    let memory = factory.ledger().reserve(
-        factory.owner(),
-        &[(Resource::HostBytes, bytes.len() as u64)],
-    )?;
+    let retained_bytes = bytes
+        .len()
+        .saturating_add(init_keys.len().saturating_mul(160)) as u64;
+    let memory = factory
+        .ledger()
+        .reserve(factory.owner(), &[(Resource::HostBytes, retained_bytes)])?;
     Ok(Converted {
         format,
         bytes,
+        init_keys,
         live,
         refresh_after: std::time::Duration::from_millis(interval),
         _memory: memory,
@@ -154,12 +158,7 @@ impl Build<'_> {
 }
 fn stable_id(prefix: &str, value: &str) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, value.as_bytes());
-    let mut id = format!("{prefix}_");
-    for b in &hash.as_ref()[..16] {
-        use std::fmt::Write;
-        let _ = write!(id, "{b:02x}");
-    }
-    id
+    format!("{prefix}_{}", crate::hex_encode(&hash.as_ref()[..16]))
 }
 
 #[cfg(test)]

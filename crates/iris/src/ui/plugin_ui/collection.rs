@@ -77,18 +77,32 @@ impl Default for Scroll {
 /// nearest predecessor. Offsets make sense only within the original item.
 fn restored_offset(old: &[Identity], new: &[Identity], top: ListOffset) -> ListOffset {
     let start = top.item_ix.min(old.len());
-    (start..old.len())
-        .chain((0..start).rev())
+    let order = (start..old.len()).chain((0..start).rev());
+    let to_offset = |i: usize, item_ix: usize| ListOffset {
+        item_ix,
+        offset_in_item: if i == start {
+            top.offset_in_item
+        } else {
+            px(0.)
+        },
+    };
+    if old.len().saturating_mul(new.len()) > 256 {
+        let mut lookup = std::collections::HashMap::with_capacity(new.len());
+        for (ix, (key, _)) in new.iter().enumerate() {
+            lookup.entry(key.as_str()).or_insert(ix);
+        }
+        for i in order {
+            if let Some(&item_ix) = lookup.get(old[i].0.as_str()) {
+                return to_offset(i, item_ix);
+            }
+        }
+        return ListOffset::default();
+    }
+    order
+        .into_iter()
         .find_map(|i| {
             let item_ix = new.iter().position(|(key, _)| key == &old[i].0)?;
-            Some(ListOffset {
-                item_ix,
-                offset_in_item: if i == start {
-                    top.offset_in_item
-                } else {
-                    px(0.)
-                },
-            })
+            Some(to_offset(i, item_ix))
         })
         .unwrap_or_default()
 }
@@ -632,5 +646,65 @@ mod tests {
             }
         );
         assert_eq!(restored_offset(&old, &[], top), ListOffset::default());
+    }
+
+    #[test]
+    fn restored_offset_linear_lookup_matches_quadratic_and_handles_10k_rows_fast() {
+        let old: Vec<Identity> = (0..10_000)
+            .map(|i| (format!("row-{i}"), WireU64(1)))
+            .collect();
+        // Delete rows 0..8_500 and shuffle/shift survivors so the fallback anchor searches
+        // across 3,500 removed successors before finding `row-8500`, then test predecessor fallback.
+        let new_succ: Vec<Identity> = (8_500..10_000)
+            .rev()
+            .map(|i| (format!("row-{i}"), WireU64(2)))
+            .collect();
+        let top = ListOffset {
+            item_ix: 5_000,
+            offset_in_item: px(17.),
+        };
+
+        let t0 = Instant::now();
+        let got_succ = restored_offset(&old, &new_succ, top);
+        assert_eq!(
+            got_succ,
+            ListOffset {
+                item_ix: 1_499,
+                offset_in_item: px(0.),
+            }
+        );
+
+        let new_pred: Vec<Identity> = (0..1_200)
+            .map(|i| (format!("row-{i}"), WireU64(2)))
+            .collect();
+        let got_pred = restored_offset(&old, &new_pred, top);
+        assert_eq!(
+            got_pred,
+            ListOffset {
+                item_ix: 1_199,
+                offset_in_item: px(0.),
+            }
+        );
+
+        let got_exact = restored_offset(
+            &old,
+            &new_pred,
+            ListOffset {
+                item_ix: 777,
+                offset_in_item: px(19.),
+            },
+        );
+        assert_eq!(
+            got_exact,
+            ListOffset {
+                item_ix: 777,
+                offset_in_item: px(19.),
+            }
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(250),
+            "10,000-row restored_offset took {:?}",
+            t0.elapsed()
+        );
     }
 }

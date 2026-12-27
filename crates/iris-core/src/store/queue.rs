@@ -15,7 +15,7 @@ use crate::bounded_json::{self, BoundedJsonError};
 use crate::catalog::{PlayQueue, QueueItem, QueueOrder};
 use crate::fs_util;
 use crate::library::Kind;
-use crate::media_uri::MediaUri;
+use crate::media_uri::{MediaUri, has_malformed_percent_escape, starts_with_known_scheme};
 use crate::photo::FileVersion;
 use crate::playlist::{is_forbidden_export_char, sanitize_single_line_title};
 use crate::write_guard::WriteGuard;
@@ -79,45 +79,11 @@ struct PersistedQueue {
     items: Vec<PersistedQueueItem>,
 }
 
-struct BorrowedQueueUri<'a>(&'a MediaUri);
-
-impl Serialize for BorrowedQueueUri<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.with_uri_str(|s| serializer.serialize_str(s))
-    }
-}
-
-struct BorrowedQueueItem<'a>(&'a QueueItem);
-
-impl Serialize for BorrowedQueueItem<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("PersistedQueueItem", 3)?;
-        state.serialize_field("uri", &BorrowedQueueUri(&self.0.uri))?;
-        state.serialize_field("title", &self.0.title)?;
-        state.serialize_field("kind", &self.0.kind)?;
-        state.end()
-    }
-}
-
-struct BorrowedQueueItems<'a>(&'a [QueueItem]);
-
-impl Serialize for BorrowedQueueItems<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for item in self.0 {
-            seq.serialize_element(&BorrowedQueueItem(item))?;
-        }
-        seq.end()
-    }
-}
-
 #[derive(Serialize)]
 struct BorrowedPersistedQueue<'a> {
     version: u32,
     order: QueueOrder,
-    items: BorrowedQueueItems<'a>,
+    items: &'a [QueueItem],
 }
 
 type SavedMetadata = HashMap<MediaUri, (String, Kind)>;
@@ -227,6 +193,16 @@ impl QueueStore {
     /// Returns `Ok(true)` if `queue.json` was written, `Ok(false)` if unchanged or in-memory,
     /// and `Err(QueueStoreError::WriteBlocked)` if writes are blocked due to prior load failure.
     pub fn sync_from_queue(&mut self, queue: &PlayQueue) -> Result<bool, QueueStoreError> {
+        if queue.order() == self.order
+            && queue.len() == self.items.len()
+            && self
+                .items
+                .iter()
+                .zip(queue.items())
+                .all(|(saved, live)| saved == live && is_clean_persisted_title(&saved.title))
+        {
+            return Ok(false);
+        }
         self.sync_items(filter_persistable_items(queue.items())?, queue.order())
     }
 
@@ -391,7 +367,9 @@ fn validate_persisted_queue(
         if raw.uri.is_empty()
             || raw.uri.len() > MAX_URI_BYTES
             || raw.title.len() > MAX_TITLE_BYTES
-            || raw.uri.chars().any(is_forbidden_export_char)
+            // The serializer preserves literal '%' in plain relative filenames.
+            || (has_malformed_percent_escape(&raw.uri) && starts_with_known_scheme(&raw.uri))
+            || has_forbidden_encoded_uri_char(&raw.uri)
             || raw.title.chars().any(is_forbidden_export_char)
         {
             return Err(QueueStoreError::InvalidSchema);
@@ -513,18 +491,12 @@ fn write_persisted_queue(
     let payload = BorrowedPersistedQueue {
         version: QUEUE_SCHEMA_VERSION,
         order,
-        items: BorrowedQueueItems(items),
+        items,
     };
-    let estimated_cap = items
-        .len()
-        .saturating_mul(140)
-        .saturating_add(64)
-        .min(MAX_QUEUE_BYTES);
-    let bytes = bounded_json::encode_with_capacity(&payload, MAX_QUEUE_BYTES, estimated_cap)
-        .map_err(|e| match e {
-            BoundedJsonError::QuotaExceeded => QueueStoreError::QuotaExceeded,
-            BoundedJsonError::Invalid => QueueStoreError::InvalidSchema,
-        })?;
+    let bytes = bounded_json::encode(&payload, MAX_QUEUE_BYTES).map_err(|e| match e {
+        BoundedJsonError::QuotaExceeded => QueueStoreError::QuotaExceeded,
+        BoundedJsonError::Invalid => QueueStoreError::InvalidSchema,
+    })?;
     crate::profile_restore::guard_store_write(path).map_err(|_| QueueStoreError::WriteBlocked)?;
     fs_util::atomic_write(path, &bytes).map_err(|_| QueueStoreError::Io)?;
     Ok(FileVersion::read_any(path))
@@ -538,6 +510,35 @@ fn complete_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Que
     Ok(persisted)
 }
 
+#[inline]
+fn has_forbidden_encoded_uri_char(s: &str) -> bool {
+    if s.is_ascii() {
+        s.bytes().any(|b| b < 0x20 || b == 0x7F)
+    } else {
+        s.chars().any(is_forbidden_export_char)
+    }
+}
+
+#[inline]
+fn is_clean_persisted_title(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_TITLE_BYTES
+        || bytes[0] == b' '
+        || bytes[bytes.len() - 1] == b' '
+    {
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if !(0x20..0x7F).contains(&b) || (b == b' ' && prev_space) {
+            return false;
+        }
+        prev_space = b == b' ';
+    }
+    true
+}
+
 fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
     let mut out = Vec::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
     let mut seen = HashSet::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
@@ -546,7 +547,7 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
             continue;
         }
         let Some(encoded_len) = item.uri.with_uri_str(|encoded_uri| {
-            if encoded_uri.is_empty() || encoded_uri.chars().any(is_forbidden_export_char) {
+            if encoded_uri.is_empty() || has_forbidden_encoded_uri_char(encoded_uri) {
                 None
             } else {
                 Some(encoded_uri.len())
@@ -597,6 +598,32 @@ mod tests {
     use crate::media_uri::MediaUri;
     use crate::test_util::TestDir;
     use std::path::PathBuf;
+
+    #[test]
+    fn relative_filenames_with_literal_percent_roundtrip_without_blocking_the_queue() {
+        let dir = TestDir::new("queue-literal-percent");
+        let path = dir.join("queue.json");
+        let mut store = QueueStore::load_from(&path);
+        let mut queue = PlayQueue::new();
+        for name in [
+            "intro.mp4",
+            "clips/100%.mp4",
+            "./100% sample.mp4",
+            "bad%ZZ.mp4",
+            "literal%20.mp4",
+        ] {
+            queue.push(QueueItem::new(
+                MediaUri::Local(name.into()),
+                name,
+                Kind::Video,
+            ));
+        }
+        assert_eq!(store.sync_from_queue(&queue), Ok(true));
+        crate::store::validate_queue_json_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let reopened = QueueStore::load_from(&path);
+        assert!(!reopened.is_write_blocked());
+        assert_eq!(reopened.items(), queue.items());
+    }
 
     #[test]
     fn roundtrips_mixed_items_order_and_excludes_session_only_tokenized_urls() {
@@ -1048,6 +1075,18 @@ mod tests {
             (
                 "plugin-bidi-uri",
                 br#"{"version":1,"order":"sequential","items":[{"uri":"iris-plugin://plugin/source/%E2%80%AEentry","title":"Bidi","kind":"video"}]}"#.to_vec(),
+            ),
+            (
+                "malformed-file-escape",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"FiLe:///clips/bad%ZZ.mp4","title":"BadEscape","kind":"video"}]}"#.to_vec(),
+            ),
+            (
+                "malformed-percent-escape",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"iris-plugin://plugin/source/bad%ZZentry","title":"BadEscape","kind":"video"}]}"#.to_vec(),
+            ),
+            (
+                "truncated-percent-escape",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"iris-local:clip%2","title":"TruncEscape","kind":"video"}]}"#.to_vec(),
             ),
             ("oversize", vec![b' '; MAX_QUEUE_BYTES + 1]),
         ];

@@ -405,6 +405,37 @@ fn run_probe_with_goal<R: Read + Seek>(r: &mut R, fmt: PhotoFormat, goal: ProbeG
     h
 }
 
+fn probe_exif_orientation<R: BufRead + Seek>(
+    r: &mut R,
+    file_len: Option<u64>,
+    fmt: PhotoFormat,
+) -> u16 {
+    let mut h = Header::default();
+    match fmt {
+        PhotoFormat::Jpeg => {
+            let _ = containers::jpeg(r, &mut h, ProbeGoal::OrientationOnly);
+        }
+        PhotoFormat::Gif | PhotoFormat::Bmp => return 1,
+        PhotoFormat::Png => {
+            let _ = containers::png(r, &mut h, ProbeGoal::OrientationOnly);
+        }
+        PhotoFormat::Webp => {
+            let _ = containers::webp(r, &mut h, ProbeGoal::OrientationOnly);
+        }
+        PhotoFormat::Tiff => {
+            let _ = exif::tiff(r, &mut h, exif::Mode::Orientation);
+        }
+        PhotoFormat::Heif => {
+            let _ = match file_len {
+                Some(len) => heif::probe_with_len(r, len, &mut h, ProbeGoal::OrientationOnly),
+                None => heif::probe(r, &mut h, ProbeGoal::OrientationOnly),
+            };
+            return source_transform_to_exif(h.mirror, h.rotate_cw);
+        }
+    }
+    h.exif_orientation.unwrap_or(1)
+}
+
 /// Reads orientation (`1..=8`, matching EXIF orientation semantics) from a JPEG, TIFF,
 /// WebP, PNG, or HEIF (`irot`/`imir`) file header using magic-byte sniffing first and
 /// extension fallback. Returns `1` on unknown/absent.
@@ -419,30 +450,7 @@ pub fn exif_orientation(path: &Path) -> u16 {
     let Some(fmt) = detect_photo_format(prefix, hint) else {
         return 1;
     };
-    let mut h = Header::default();
-    match fmt {
-        PhotoFormat::Jpeg => {
-            let _ = containers::jpeg(&mut r, &mut h, ProbeGoal::OrientationOnly);
-        }
-        PhotoFormat::Gif | PhotoFormat::Bmp => return 1,
-        PhotoFormat::Png => {
-            let _ = containers::png(&mut r, &mut h, ProbeGoal::OrientationOnly);
-        }
-        PhotoFormat::Webp => {
-            let _ = containers::webp(&mut r, &mut h, ProbeGoal::OrientationOnly);
-        }
-        PhotoFormat::Tiff => {
-            let _ = exif::tiff(&mut r, &mut h, exif::Mode::Orientation);
-        }
-        PhotoFormat::Heif => {
-            let _ = match file_len {
-                Some(len) => heif::probe_with_len(&mut r, len, &mut h, ProbeGoal::OrientationOnly),
-                None => heif::probe(&mut r, &mut h, ProbeGoal::OrientationOnly),
-            };
-            return source_transform_to_exif(h.mirror, h.rotate_cw);
-        }
-    }
-    h.exif_orientation.unwrap_or(1)
+    probe_exif_orientation(&mut r, file_len, fmt)
 }
 
 /// Probes a local photo's header using magic-byte sniffing first and extension fallback.
@@ -456,6 +464,55 @@ pub(crate) fn probe_for_open(path: &Path) -> anyhow::Result<Photo> {
     probe_local(path, true)
 }
 
+fn probe_reader<R: BufRead + Seek>(
+    r: &mut R,
+    prefix: &[u8],
+    file_len: Option<u64>,
+    has_whole_input: bool,
+    hint: Option<&str>,
+    opening: bool,
+) -> anyhow::Result<Photo> {
+    let signature = detect_photo_format(prefix, None);
+    // Only reject an empty file or plain words when we have the whole
+    // input. Leave unknown binaries and textual formats (PNM, SVG, XPM)
+    // to the backend, regardless of the filename.
+    if opening
+        && signature.is_none()
+        && has_whole_input
+        && prefix
+            .iter()
+            .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
+    {
+        anyhow::bail!("empty or invalid image data");
+    }
+    let Some(fmt) = signature.or_else(|| detect_photo_format(&[], hint)) else {
+        return Ok(Photo::default());
+    };
+    let still_avif = opening && heif::still_avif_brand(prefix);
+    let h = if fmt == PhotoFormat::Heif
+        && let Some(len) = file_len
+    {
+        let mut h = Header::default();
+        let _ = heif::probe_with_len(r, len, &mut h, ProbeGoal::Full);
+        h
+    } else {
+        run_probe(r, fmt)
+    };
+    if opening
+        && h.jpeg_scan
+        && let Some(len) = file_len
+        && missing_jpeg_end(r, len)
+    {
+        anyhow::bail!("incomplete JPEG scan");
+    }
+    let primary_av1 = still_avif && h.primary_av1 && matches!(h.size, Some((1.., 1..)));
+    let mut photo = finish_header(h, fmt);
+    if primary_av1 {
+        photo.heif = Some(HeifKind::AvifStill);
+    }
+    Ok(photo)
+}
+
 fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
     let file = File::open(path)?;
     let meta = file.metadata().ok();
@@ -465,61 +522,19 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
         .filter(|_| opening && !crate::library::is_slow_network_path(path))
         .and_then(|meta| FileVersion::from_file(&file, meta));
     let mut r = BufReader::new(file);
-    let prefix = r.fill_buf()?;
-    let signature = detect_photo_format(prefix, None);
-    // Only reject an empty file or plain words when we have the whole
-    // input. Leave unknown binaries and textual formats (PNM, SVG, XPM)
-    // to the backend, regardless of the filename.
-    if opening
-        && signature.is_none()
-        && file_len == Some(prefix.len() as u64)
-        && prefix
-            .iter()
-            .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
-    {
-        anyhow::bail!("empty or invalid image data");
-    }
+    let prefix = r.fill_buf()?.to_vec();
+    let has_whole_input = file_len == Some(prefix.len() as u64);
     let hint = path.file_name().and_then(|n| n.to_str());
-    let Some(fmt) = signature.or_else(|| detect_photo_format(&[], hint)) else {
-        return Ok(Photo {
-            version,
-            ..Photo::default()
-        });
-    };
-    let still_avif = opening && heif::still_avif_brand(prefix);
-    let h = if fmt == PhotoFormat::Heif
-        && let Some(len) = file_len
-    {
-        let mut h = Header::default();
-        let _ = heif::probe_with_len(&mut r, len, &mut h, ProbeGoal::Full);
-        h
-    } else {
-        run_probe(&mut r, fmt)
-    };
-    if opening
-        && h.jpeg_scan
-        && let Some(len) = file_len
-        && missing_jpeg_end(&mut r, len)
-    {
-        anyhow::bail!("incomplete JPEG scan");
-    }
-    let primary_av1 = still_avif && h.primary_av1 && matches!(h.size, Some((1.., 1..)));
-    let mut photo = finish_header(h, fmt);
+    let mut photo = probe_reader(&mut r, &prefix, file_len, has_whole_input, hint, opening)?;
     photo.version = version;
-    if primary_av1 {
-        photo.heif = Some(HeifKind::AvifStill);
-    }
     Ok(photo)
 }
 
 /// Look only after the main SOS, never in an embedded thumbnail. Check
 /// small scans in full: an EOI may precede trailing data or a motion video.
 /// Absence from a sample of a larger scan would prove nothing.
-fn missing_jpeg_end(r: &mut BufReader<File>, file_len: u64) -> bool {
+fn missing_jpeg_end<R: Read + Seek>(r: &mut R, file_len: u64) -> bool {
     const LIMIT: usize = 4096;
-    if r.buffer().len() > LIMIT {
-        return false;
-    }
     let Some(remaining) = r
         .stream_position()
         .ok()
@@ -541,33 +556,7 @@ pub fn exif_orientation_bytes(bytes: &[u8], name_or_ext_hint: Option<&str>) -> u
     let Some(fmt) = detect_photo_format(bytes, name_or_ext_hint) else {
         return 1;
     };
-    let mut r = Cursor::new(bytes);
-    let mut h = Header::default();
-    match fmt {
-        PhotoFormat::Jpeg => {
-            let _ = containers::jpeg(&mut r, &mut h, ProbeGoal::OrientationOnly);
-        }
-        PhotoFormat::Gif | PhotoFormat::Bmp => return 1,
-        PhotoFormat::Png => {
-            let _ = containers::png(&mut r, &mut h, ProbeGoal::OrientationOnly);
-        }
-        PhotoFormat::Webp => {
-            let _ = containers::webp(&mut r, &mut h, ProbeGoal::OrientationOnly);
-        }
-        PhotoFormat::Tiff => {
-            let _ = exif::tiff(&mut r, &mut h, exif::Mode::Orientation);
-        }
-        PhotoFormat::Heif => {
-            let _ = heif::probe_with_len(
-                &mut r,
-                bytes.len() as u64,
-                &mut h,
-                ProbeGoal::OrientationOnly,
-            );
-            return source_transform_to_exif(h.mirror, h.rotate_cw);
-        }
-    }
-    h.exif_orientation.unwrap_or(1)
+    probe_exif_orientation(&mut Cursor::new(bytes), Some(bytes.len() as u64), fmt)
 }
 
 /// Probes a photo header from in-memory bytes (e.g. a Range fetch of a remote photo),
@@ -582,39 +571,15 @@ pub fn probe_bytes(bytes: &[u8], name_or_ext_hint: Option<&str>) -> Photo {
 /// Rejects conclusive image damage on bounded in-memory bytes (e.g. archive photo entries)
 /// before committing a native photo open.
 pub fn probe_bytes_for_open(bytes: &[u8], name_or_ext_hint: Option<&str>) -> anyhow::Result<Photo> {
-    let signature = detect_photo_format(bytes, None);
-    if signature.is_none()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
-    {
-        anyhow::bail!("empty or invalid image data");
-    }
-    let Some(fmt) = signature.or_else(|| detect_photo_format(&[], name_or_ext_hint)) else {
-        return Ok(Photo::default());
-    };
-    let still_avif = heif::still_avif_brand(bytes);
     let mut cursor = Cursor::new(bytes);
-    let h = if fmt == PhotoFormat::Heif {
-        let mut h = Header::default();
-        let _ = heif::probe_with_len(&mut cursor, bytes.len() as u64, &mut h, ProbeGoal::Full);
-        h
-    } else {
-        run_probe(&mut cursor, fmt)
-    };
-    if h.jpeg_scan {
-        let pos = cursor.position() as usize;
-        let remaining = bytes.get(pos..).unwrap_or(&[]);
-        if remaining.len() <= 4096 && !remaining.windows(2).any(|m| m == [0xff, 0xd9]) {
-            anyhow::bail!("incomplete JPEG scan");
-        }
-    }
-    let primary_av1 = still_avif && h.primary_av1 && matches!(h.size, Some((1.., 1..)));
-    let mut photo = finish_header(h, fmt);
-    if primary_av1 {
-        photo.heif = Some(HeifKind::AvifStill);
-    }
-    Ok(photo)
+    probe_reader(
+        &mut cursor,
+        bytes,
+        Some(bytes.len() as u64),
+        true,
+        name_or_ext_hint,
+        true,
+    )
 }
 
 #[cfg(test)]

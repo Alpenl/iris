@@ -34,7 +34,7 @@ pub use state::{
     AutomationContext, LocalOpenIntent, NOW_PLAYING_MIN_INTERVAL, PendingSubtitle,
     PendingSubtitles, PlaybackClaimState, PlaybackController, PlaybackOrchestrator, QueueReplay,
     STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing,
-    should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
+    should_prevent_display_sleep, should_recover_after_gpu_reset,
 };
 pub use view::{PlaybackView, ReadableSubtitleTrack};
 

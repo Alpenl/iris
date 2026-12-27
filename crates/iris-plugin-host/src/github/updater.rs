@@ -204,11 +204,21 @@ enum ActiveJob {
     FetchRegistry,
 }
 
+#[derive(Default)]
 struct SharedUpdaterQueue {
     jobs: VecDeque<PendingJob>,
     events: VecDeque<PluginUpdaterEvent>,
     worker_running: bool,
     active_job: Option<ActiveJob>,
+}
+
+impl SharedUpdaterQueue {
+    fn has_install_in_flight(&self, spec: &GithubPluginSpec) -> bool {
+        matches!(&self.active_job, Some(ActiveJob::Install(active)) if active.matches_same_package(spec))
+            || self.jobs.iter().any(|job| {
+                matches!(job, PendingJob::Install(queued, _) if queued.spec().matches_same_package(spec))
+            })
+    }
 }
 
 /// Handle to the background GitHub plugin installer & update checker.
@@ -223,19 +233,9 @@ impl PluginUpdaterHandle {
     /// Creates an inert handle that never spawns threads or performs network I/O
     /// (used by deterministic offline unit tests unless explicitly configured).
     pub fn disabled() -> Self {
-        let cancel = CancelToken::new();
-        cancel.cancel();
-        Self {
-            config: PluginUpdaterConfig::default(),
-            cancel,
-            queue: Arc::new(Mutex::new(SharedUpdaterQueue {
-                jobs: VecDeque::new(),
-                events: VecDeque::new(),
-                worker_running: false,
-                active_job: None,
-            })),
-            waker: None,
-        }
+        let handle = Self::new(PluginUpdaterConfig::default(), None);
+        handle.cancel.cancel();
+        handle
     }
 
     /// Creates a live handle backed by `config` and an optional window wakeup callback.
@@ -243,12 +243,7 @@ impl PluginUpdaterHandle {
         Self {
             config,
             cancel: CancelToken::new(),
-            queue: Arc::new(Mutex::new(SharedUpdaterQueue {
-                jobs: VecDeque::new(),
-                events: VecDeque::new(),
-                worker_running: false,
-                active_job: None,
-            })),
+            queue: Arc::new(Mutex::new(SharedUpdaterQueue::default())),
             waker,
         }
     }
@@ -264,11 +259,10 @@ impl PluginUpdaterHandle {
 
     /// Returns `true` when an install job matching `spec` is currently executing or queued.
     pub fn is_install_in_flight(&self, spec: &GithubPluginSpec) -> bool {
-        let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        matches!(&q.active_job, Some(ActiveJob::Install(active)) if active.matches_same_package(spec))
-            || q.jobs.iter().any(|job| {
-                matches!(job, PendingJob::Install(queued, _) if queued.spec().matches_same_package(spec))
-            })
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .has_install_in_flight(spec)
     }
 
     /// The display mirror contains no review authority.
@@ -313,11 +307,7 @@ impl PluginUpdaterHandle {
             if download.cancel.is_cancelled() {
                 return Err("Download cancelled".into());
             }
-            let already_in_flight = matches!(&q.active_job, Some(ActiveJob::Install(active)) if active.matches_same_package(&spec))
-                || q.jobs.iter().any(|job| {
-                    matches!(job, PendingJob::Install(queued, _) if queued.spec().matches_same_package(&spec))
-                });
-            if already_in_flight {
+            if q.has_install_in_flight(&spec) {
                 return Err("This plugin is already being fetched; please wait...".into());
             }
             if q.jobs.len() >= 8 {

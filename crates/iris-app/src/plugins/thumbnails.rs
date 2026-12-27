@@ -2,9 +2,10 @@
 //! owned alongside [`super::PluginController`], shared between `SourcePage`
 //! entries, visible playback covers and `Widget::ListItem` thumbnails.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::channel::oneshot::Canceled;
@@ -17,7 +18,6 @@ use iris_plugin_host::{
     BackgroundResult, Binding, PluginStatus, RetainedThumbnail, ThumbnailReceiver,
 };
 
-use super::sources::PairKey;
 use super::{CatalogEntryKey, PluginController};
 
 pub const MAX_REMOTE_THUMB_CONCURRENT: usize = 3;
@@ -88,6 +88,7 @@ pub struct StartedThumbnailFetch<T> {
 struct CachedThumbnail<T> {
     binding: Arc<Binding>,
     retained: RetainedThumbnail<T>,
+    last_access: AtomicU64,
 }
 
 fn widget_key_prefix(plugin_id: &str) -> String {
@@ -119,77 +120,13 @@ fn hash_headers(headers: &[(String, String)]) -> u64 {
     hash
 }
 
-fn format_widget_scope(
-    dst: &mut impl std::fmt::Write,
-    plugin_id: &str,
-    installation_id: &str,
-) -> std::fmt::Result {
-    write!(dst, "\0w:{}:{plugin_id}:{installation_id}", plugin_id.len())
-}
-
-fn format_widget_item(
-    dst: &mut impl std::fmt::Write,
-    resource: &RemoteResource,
-) -> std::fmt::Result {
+fn widget_thumb_key(plugin_id: &str, installation_id: &str, resource: &RemoteResource) -> ThumbKey {
     let grant = resource.origin_grant.map_or(0, |id| id.0);
     let hdr_hash = hash_headers(&resource.headers);
-    write!(dst, "{hdr_hash:016x}:{grant}:{}", resource.url)
-}
-
-fn widget_thumb_key(plugin_id: &str, installation_id: &str, resource: &RemoteResource) -> ThumbKey {
-    let mut scope = String::with_capacity(plugin_id.len() + installation_id.len() + 16);
-    let _ = format_widget_scope(&mut scope, plugin_id, installation_id);
-    let mut item = String::with_capacity(resource.url.len() + 32);
-    let _ = format_widget_item(&mut item, resource);
-    (scope, item)
-}
-
-/// Fixed-capacity stack UTF-8 buffer for zero-allocation widget thumbnail lookups.
-struct StackBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBuf<N> {
-    fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
-    }
-}
-
-impl<const N: usize> std::fmt::Write for StackBuf<N> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let bytes = s.as_bytes();
-        if self.len + bytes.len() > N {
-            return Err(std::fmt::Error);
-        }
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-        Ok(())
-    }
-}
-
-fn with_widget_key<R>(
-    plugin_id: &str,
-    installation_id: &str,
-    resource: &RemoteResource,
-    f: impl FnOnce(&str, &str) -> R,
-) -> R {
-    let mut scope = StackBuf::<160>::new();
-    let mut item = StackBuf::<512>::new();
-    if format_widget_scope(&mut scope, plugin_id, installation_id).is_ok()
-        && format_widget_item(&mut item, resource).is_ok()
-    {
-        return f(scope.as_str(), item.as_str());
-    }
-    let (scope, item) = widget_thumb_key(plugin_id, installation_id, resource);
-    f(&scope, &item)
+    (
+        format!("\0w:{}:{plugin_id}:{installation_id}", plugin_id.len()),
+        format!("{hdr_hash:016x}:{grant}:{}", resource.url),
+    )
 }
 
 struct PendingThumbnailFetch {
@@ -214,7 +151,7 @@ struct ThumbnailCooldownEntry {
 /// Generic LRU cache + concurrency/cooldown tracker for decoded remote plugin thumbnails.
 pub struct ThumbnailCache<T> {
     cache: HashMap<ThumbKey, CachedThumbnail<T>>,
-    order: VecDeque<ThumbKey>,
+    access_clock: AtomicU64,
     pending: HashMap<ThumbKey, PendingThumbnailFetch>,
     next_fetch_id: u64,
     cooldown: HashMap<ThumbKey, ThumbnailCooldownEntry>,
@@ -227,7 +164,7 @@ impl<T> Default for ThumbnailCache<T> {
     fn default() -> Self {
         Self {
             cache: HashMap::new(),
-            order: VecDeque::new(),
+            access_clock: AtomicU64::new(0),
             pending: HashMap::new(),
             next_fetch_id: 0,
             cooldown: HashMap::new(),
@@ -261,7 +198,6 @@ impl<T> ThumbnailCache<T> {
         self.source_cancel.cancel();
         self.source_cancel = HttpCancel::default();
         self.cache.retain(|k, _| !is_directory_key(k));
-        self.order.retain(|k| !is_directory_key(k));
         self.pending.retain(|k, _| !is_directory_key(k));
         self.cooldown.retain(|k, _| !is_directory_key(k));
     }
@@ -269,17 +205,7 @@ impl<T> ThumbnailCache<T> {
     /// Drops cached entries whose owning plugin `Binding` is no longer live, releasing
     /// their `Ledger` `HostBytes` leases immediately.
     pub fn prune_dead(&mut self) {
-        let mut removed = false;
-        self.cache.retain(|_, entry| {
-            let live = entry.binding.is_live();
-            if !live {
-                removed = true;
-            }
-            live
-        });
-        if removed {
-            self.order.retain(|k| self.cache.contains_key(k));
-        }
+        self.cache.retain(|_, entry| entry.binding.is_live());
     }
 
     /// Evicts all cached, pending, and cooled-down thumbnail entries (both `SourcePage` and
@@ -300,7 +226,6 @@ impl<T> ThumbnailCache<T> {
         self.cache.retain(|k, entry| {
             entry.binding.installed.plugin_id != plugin_id && !k.0.starts_with(&prefix)
         });
-        self.order.retain(|k| self.cache.contains_key(k));
         self.pending
             .retain(|k, entry| entry.plugin_id != plugin_id && !k.0.starts_with(&prefix));
         self.cooldown.retain(|k, entry| {
@@ -316,24 +241,30 @@ impl<T> ThumbnailCache<T> {
         self.next_fetch_id
     }
 
-    fn has_live_cached(&self, lookup: &dyn PairKey, binding: &Arc<Binding>) -> bool {
+    fn has_live_cached(&self, key: &ThumbKey, binding: &Arc<Binding>) -> bool {
         self.cache
-            .get(lookup)
+            .get(key)
             .is_some_and(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))
     }
 
-    fn can_start_pair(&self, first: &str, second: &str, now: Instant) -> bool {
-        let lookup: &dyn PairKey = &(first, second);
-        self.pending.len() < MAX_REMOTE_THUMB_CONCURRENT
-            && !self.pending.contains_key(lookup)
-            && self
-                .cooldown
-                .get(lookup)
-                .is_none_or(|entry| now >= entry.until)
+    fn cached_for_key(&self, key: &ThumbKey, binding: &Arc<Binding>) -> Option<&T> {
+        let entry = self
+            .cache
+            .get(key)
+            .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))?;
+        entry
+            .last_access
+            .store(self.next_access_stamp(), Ordering::Relaxed);
+        entry.retained.image.as_ref()
     }
 
     pub fn can_start(&self, key: &ThumbKey, now: Instant) -> bool {
-        self.can_start_pair(&key.0, &key.1, now)
+        self.pending.len() < MAX_REMOTE_THUMB_CONCURRENT
+            && !self.pending.contains_key(key)
+            && self
+                .cooldown
+                .get(key)
+                .is_none_or(|entry| now >= entry.until)
     }
 
     pub fn record_cooldown(&mut self, key: ThumbKey, now: Instant) {
@@ -367,7 +298,7 @@ impl<T> ThumbnailCache<T> {
         ctrl: &'a PluginController,
         plugin_id: &str,
     ) -> Option<&'a Arc<Binding>> {
-        if !ctrl.is_ready(plugin_id) {
+        if !ctrl.window.is_ready(plugin_id) {
             return None;
         }
         ctrl.list()
@@ -382,17 +313,27 @@ impl<T> ThumbnailCache<T> {
             })
     }
 
+    fn next_access_stamp(&self) -> u64 {
+        self.access_clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn insert_lru(&mut self, key: ThumbKey, binding: Arc<Binding>, retained: RetainedThumbnail<T>) {
         let already_present = self.cache.contains_key(&key);
         evict_lru_for_insert(
             &mut self.cache,
-            &mut self.order,
-            &key,
             already_present,
             MAX_CACHED_REMOTE_THUMBS,
+            |e| e.last_access.load(Ordering::Relaxed),
         );
-        self.cache
-            .insert(key, CachedThumbnail { binding, retained });
+        let stamp = self.next_access_stamp();
+        self.cache.insert(
+            key,
+            CachedThumbnail {
+                binding,
+                retained,
+                last_access: AtomicU64::new(stamp),
+            },
+        );
     }
 
     #[allow(clippy::type_complexity)]
@@ -621,10 +562,7 @@ impl<T> ThumbnailCache<T> {
     }
 
     pub fn cached_cover(&self, request: &CoverRequest<'_>) -> Option<&T> {
-        self.cache
-            .get(&request.key)
-            .filter(|entry| entry.binding.is_live() && Arc::ptr_eq(&entry.binding, request.binding))
-            .and_then(|entry| entry.retained.image.as_ref())
+        self.cached_for_key(&request.key, request.binding)
     }
 
     /// Keep one demand per resource in caller priority order. A dense grid can
@@ -639,9 +577,7 @@ impl<T> ThumbnailCache<T> {
             .retain(|r| visible.len() < MAX_CACHED_REMOTE_THUMBS && visible.insert(r.key.clone()));
         let keep = |key: &ThumbKey| !is_cover_key(key) || visible.contains(key);
         self.pending.retain(|key, _| keep(key));
-        self.cooldown.retain(|key, _| keep(key));
         self.cache.retain(|key, _| keep(key));
-        self.order.retain(keep);
         requests
     }
 
@@ -655,6 +591,9 @@ impl<T> ThumbnailCache<T> {
     where
         T: Send + 'static,
     {
+        if !self.cooldown.is_empty() {
+            self.cooldown.retain(|_, entry| now < entry.until);
+        }
         let CoverRequest {
             window,
             key,
@@ -715,11 +654,8 @@ impl<T> ThumbnailCache<T> {
         if !binding.is_live() || binding.installed.plugin_id != *plugin_id {
             return None;
         }
-        let lookup: &dyn PairKey = &(source_id.as_str(), entry_id.as_str());
-        self.cache
-            .get(lookup)
-            .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))
-            .and_then(|e| e.retained.image.as_ref())
+        let key = (source_id.clone(), entry_id.clone());
+        self.cached_for_key(&key, binding)
     }
 
     pub fn needs_fetch(&self, ctrl: &PluginController, uri: &MediaUri, now: Instant) -> bool {
@@ -737,8 +673,8 @@ impl<T> ThumbnailCache<T> {
         if !binding.is_live() || binding.installed.plugin_id != *plugin_id {
             return false;
         }
-        let lookup: &dyn PairKey = &(source_id.as_str(), entry_id.as_str());
-        if self.has_live_cached(lookup, binding) || !self.can_start_pair(source_id, entry_id, now) {
+        let key = (source_id.clone(), entry_id.clone());
+        if self.has_live_cached(&key, binding) || !self.can_start(&key, now) {
             return false;
         }
         ctrl.source_entry_for_plugin(plugin_id, source_id, entry_id)
@@ -768,8 +704,8 @@ impl<T> ThumbnailCache<T> {
         if !binding.is_live() || binding.installed.plugin_id != *plugin_id {
             return None;
         }
-        let lookup: &dyn PairKey = &(source_id.as_str(), entry_id.as_str());
-        if self.has_live_cached(lookup, binding) || !self.can_start_pair(source_id, entry_id, now) {
+        let key = (source_id.clone(), entry_id.clone());
+        if self.has_live_cached(&key, binding) || !self.can_start(&key, now) {
             return None;
         }
         let (owner, view) = ctrl.active_browse_view()?;
@@ -782,7 +718,6 @@ impl<T> ThumbnailCache<T> {
         let binding = binding.clone();
         let owner = owner.clone();
         let view = *view;
-        let key = (source_id.clone(), entry_id.clone());
         let spawned = ctrl.window().spawn_thumbnail_fetch(
             plugin_id,
             binding.clone(),
@@ -822,18 +757,8 @@ impl<T> ThumbnailCache<T> {
         resource: &RemoteResource,
     ) -> Option<&T> {
         let binding = Self::live_widget_binding(ctrl, plugin_id)?;
-        with_widget_key(
-            plugin_id,
-            &binding.installed.installation_id,
-            resource,
-            |scope, item| {
-                let lookup: &dyn PairKey = &(scope, item);
-                self.cache
-                    .get(lookup)
-                    .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))
-                    .and_then(|e| e.retained.image.as_ref())
-            },
-        )
+        let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, resource);
+        self.cached_for_key(&key, binding)
     }
 
     /// Side-effect-free check whether a `Widget::ListItem` thumbnail should be fetched.
@@ -847,15 +772,8 @@ impl<T> ThumbnailCache<T> {
         let Some(binding) = Self::live_widget_binding(ctrl, plugin_id) else {
             return false;
         };
-        with_widget_key(
-            plugin_id,
-            &binding.installed.installation_id,
-            resource,
-            |scope, item| {
-                let lookup: &dyn PairKey = &(scope, item);
-                !self.has_live_cached(lookup, binding) && self.can_start_pair(scope, item, now)
-            },
-        )
+        let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, resource);
+        !self.has_live_cached(&key, binding) && self.can_start(&key, now)
     }
 
     /// Starts a bounded background fetch for a `Widget::ListItem` thumbnail under the
@@ -873,20 +791,11 @@ impl<T> ThumbnailCache<T> {
     {
         self.prune_dead();
         let binding = Self::live_widget_binding(ctrl, plugin_id)?;
-        let should_skip = with_widget_key(
-            plugin_id,
-            &binding.installed.installation_id,
-            &resource,
-            |scope, item| {
-                let lookup: &dyn PairKey = &(scope, item);
-                self.has_live_cached(lookup, binding) || !self.can_start_pair(scope, item, now)
-            },
-        );
-        if should_skip {
+        let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, &resource);
+        if self.has_live_cached(&key, binding) || !self.can_start(&key, now) {
             return None;
         }
         let binding = binding.clone();
-        let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, &resource);
         let cancel = self
             .widget_cancels
             .entry(plugin_id.to_owned())
@@ -920,20 +829,22 @@ impl<T> ThumbnailCache<T> {
 
 fn evict_lru_for_insert<V>(
     cache: &mut HashMap<ThumbKey, V>,
-    order: &mut VecDeque<ThumbKey>,
-    key: &ThumbKey,
     already_present: bool,
     max_entries: usize,
+    access_of: impl Fn(&V) -> u64,
 ) {
     if !already_present {
-        while cache.len() >= max_entries
-            && let Some(oldest) = order.pop_front()
-        {
+        while cache.len() >= max_entries {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| access_of(entry))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
             cache.remove(&oldest);
         }
     }
-    order.retain(|k| k != key);
-    order.push_back(key.clone());
 }
 
 #[cfg(test)]
@@ -1066,45 +977,41 @@ mod tests {
 
     #[test]
     fn evict_lru_updating_existing_key_at_capacity_preserves_other_entries() {
-        let mut cache: HashMap<ThumbKey, u32> = HashMap::new();
-        let mut order: VecDeque<ThumbKey> = VecDeque::new();
+        let mut cache: HashMap<ThumbKey, (u32, u64)> = HashMap::new();
+        let mut stamp = 0u64;
         for i in 0..MAX_CACHED_REMOTE_THUMBS {
             let k = ("src".to_owned(), format!("e{i}"));
             let exists = cache.contains_key(&k);
-            evict_lru_for_insert(&mut cache, &mut order, &k, exists, MAX_CACHED_REMOTE_THUMBS);
-            cache.insert(k, i as u32);
+            evict_lru_for_insert(&mut cache, exists, MAX_CACHED_REMOTE_THUMBS, |v| v.1);
+            stamp += 1;
+            cache.insert(k, (i as u32, stamp));
         }
         assert_eq!(cache.len(), MAX_CACHED_REMOTE_THUMBS);
 
         // Updating an already-present key at full capacity must NOT evict `("src", "e0")`.
         let update_key = ("src".to_owned(), "e5".to_owned());
         let exists = cache.contains_key(&update_key);
-        evict_lru_for_insert(
-            &mut cache,
-            &mut order,
-            &update_key,
-            exists,
-            MAX_CACHED_REMOTE_THUMBS,
-        );
-        cache.insert(update_key.clone(), 999);
+        evict_lru_for_insert(&mut cache, exists, MAX_CACHED_REMOTE_THUMBS, |v| v.1);
+        stamp += 1;
+        cache.insert(update_key.clone(), (999, stamp));
         assert_eq!(cache.len(), MAX_CACHED_REMOTE_THUMBS);
         assert!(cache.contains_key(&("src".to_owned(), "e0".to_owned())));
-        assert_eq!(cache[&update_key], 999);
-        assert_eq!(order.back(), Some(&update_key));
+        assert_eq!(cache[&update_key].0, 999);
 
-        // Inserting a brand-new key at capacity evicts the oldest key (`e0`).
+        // Touching `e0` bumps its access stamp so inserting a brand-new key evicts `e1` instead.
+        stamp += 1;
+        cache
+            .get_mut(&("src".to_owned(), "e0".to_owned()))
+            .unwrap()
+            .1 = stamp;
         let fresh_key = ("src".to_owned(), "brand-new".to_owned());
         let exists = cache.contains_key(&fresh_key);
-        evict_lru_for_insert(
-            &mut cache,
-            &mut order,
-            &fresh_key,
-            exists,
-            MAX_CACHED_REMOTE_THUMBS,
-        );
-        cache.insert(fresh_key, 1000);
+        evict_lru_for_insert(&mut cache, exists, MAX_CACHED_REMOTE_THUMBS, |v| v.1);
+        stamp += 1;
+        cache.insert(fresh_key, (1000, stamp));
         assert_eq!(cache.len(), MAX_CACHED_REMOTE_THUMBS);
-        assert!(!cache.contains_key(&("src".to_owned(), "e0".to_owned())));
+        assert!(cache.contains_key(&("src".to_owned(), "e0".to_owned())));
+        assert!(!cache.contains_key(&("src".to_owned(), "e1".to_owned())));
     }
 
     #[test]
@@ -1155,5 +1062,23 @@ mod tests {
         assert!(cache.pending.is_empty());
         let id3 = cache.alloc_fetch_id();
         assert_eq!(id3, 3);
+    }
+
+    #[test]
+    fn select_visible_covers_preserves_unexpired_cooldown_across_offscreen_scroll() {
+        let mut cache: ThumbnailCache<u32> = ThumbnailCache::default();
+        let now = Instant::now();
+        let key = ("visit-cover".to_owned(), "row-1".to_owned());
+        cache.record_cooldown_for_plugin(key.clone(), Some("demo.src".into()), now);
+        assert!(cache.cooldown.contains_key(&key));
+
+        // Scrolling offscreen (`visible = []`) must NOT wipe unexpired quota cooldowns,
+        // preventing immediate 429/quota retry storms when scrolling 1px back onscreen.
+        let selected = cache.select_visible_covers(Vec::new());
+        assert!(selected.is_empty());
+        assert!(
+            cache.cooldown.contains_key(&key),
+            "unexpired cooldown must survive offscreen scroll"
+        );
     }
 }

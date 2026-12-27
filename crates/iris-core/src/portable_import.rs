@@ -423,12 +423,6 @@ pub fn record_portable_import_decision_in(
         .map_err(|err| PortableImportError::Io(err.kind().to_string()))
 }
 
-/// Records that the user declined startup config inheritance in the active portable directory.
-pub fn record_portable_import_declined() -> Result<(), PortableImportError> {
-    let target = fs_util::portable_data_dir().ok_or(PortableImportError::NotPortableMode)?;
-    record_portable_import_decision_in(&target, PortableImportDecision::Declined)
-}
-
 struct TargetBackup {
     file: PortableProfileFile,
     path: PathBuf,

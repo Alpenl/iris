@@ -114,6 +114,92 @@ impl PlaylistSelection {
         self.queue.extend(self.anchor);
     }
 
+    fn validated_target(&self, view: &PlaylistView<'_>) -> Option<PlaylistFocusTarget> {
+        let key = self.focus.as_ref().filter(|old| view.matches_row(old))?;
+        match key.row() {
+            PlaylistVirtualRow::Queue { queue_index } => {
+                Some(PlaylistFocusTarget::Queue(queue_index))
+            }
+            PlaylistVirtualRow::Source { source_index } => {
+                Some(PlaylistFocusTarget::Source(source_index))
+            }
+            _ => None,
+        }
+    }
+
+    fn remap_after_single_queue_remove(
+        &mut self,
+        prior_focus: Option<PlaylistFocusTarget>,
+        new_view: &PlaylistView<'_>,
+        removed_index: usize,
+        removed_slot: usize,
+    ) -> Option<PlaylistFocusTarget> {
+        let Some(prior_focus) = prior_focus else {
+            self.reset(None);
+            return None;
+        };
+        let remap_ix = |ix: usize| -> Option<usize> {
+            match ix.cmp(&removed_index) {
+                std::cmp::Ordering::Less => Some(ix),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(ix - 1),
+            }
+        };
+        match prior_focus {
+            PlaylistFocusTarget::Source(source_index) => {
+                let next = PlaylistFocusTarget::Source(source_index);
+                self.reset(next.key(new_view));
+                self.focus.is_some().then_some(next)
+            }
+            PlaylistFocusTarget::Queue(focused_ix) => {
+                self.queue = self
+                    .queue
+                    .iter()
+                    .copied()
+                    .filter_map(remap_ix)
+                    .filter(|&ix| new_view.queue_item_by_index(ix).is_some())
+                    .collect();
+                if let Some(next_ix) = remap_ix(focused_ix) {
+                    let next = PlaylistFocusTarget::Queue(next_ix);
+                    let Some(next_key) = next.key(new_view) else {
+                        self.reset(None);
+                        return None;
+                    };
+                    self.focus = Some(next_key);
+                    self.queue.insert(next_ix);
+                    self.anchor = self
+                        .anchor
+                        .and_then(remap_ix)
+                        .filter(|ix| self.queue.contains(ix))
+                        .or(Some(next_ix));
+                    Some(next)
+                } else if !self.queue.is_empty() {
+                    let next_ix = (removed_slot..new_view.queue_len())
+                        .chain((0..removed_slot.min(new_view.queue_len())).rev())
+                        .filter_map(|slot| new_view.queue_index(slot))
+                        .find(|ix| self.queue.contains(ix))
+                        .or_else(|| self.queue.iter().next_back().copied())?;
+                    let next = PlaylistFocusTarget::Queue(next_ix);
+                    let Some(next_key) = next.key(new_view) else {
+                        self.reset(None);
+                        return None;
+                    };
+                    self.focus = Some(next_key);
+                    self.anchor = self
+                        .anchor
+                        .and_then(remap_ix)
+                        .filter(|ix| self.queue.contains(ix))
+                        .or(Some(next_ix));
+                    Some(next)
+                } else {
+                    let next = next_focus_after_queue_remove(new_view, removed_slot);
+                    self.reset(next.and_then(|t| t.key(new_view)));
+                    next
+                }
+            }
+        }
+    }
+
     fn click(&mut self, view: &PlaylistView<'_>, key: PlaylistRowKey, toggle: bool, range: bool) {
         let PlaylistVirtualRow::Queue { queue_index } = key.row() else {
             self.reset(Some(key));
@@ -479,7 +565,9 @@ impl WindowShell {
             modifiers.control || modifiers.platform,
             modifiers.shift,
         );
-        self.app.set_sidebar_mode(SidebarMode::Playlist);
+        self.app
+            .catalog_mut()
+            .set_sidebar_mode(SidebarMode::Playlist);
         self.catalog_ui.playlist_segment_menu = None;
         self.catalog_ui.playlist_jump = None;
         self.catalog_ui.sidebar_kb_active = true;
@@ -497,7 +585,7 @@ impl WindowShell {
         window: Option<&mut gpui::Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (slot_before, was_focused, preserved_uri) = {
+        let (slot_before, queue_index, prior_focus, multi_delete) = {
             let view = self.app.playlist_view();
             let PlaylistVirtualRow::Queue { queue_index } = key.row() else {
                 return false;
@@ -512,18 +600,8 @@ impl WindowShell {
             if advance_focus && !was_focused {
                 return false;
             }
-            let preserved_uri = (!advance_focus && !was_focused)
-                .then(|| {
-                    self.focused_playlist_target(&view)
-                        .and_then(|target| match target {
-                            PlaylistFocusTarget::Queue(ix) => {
-                                view.queue_item_by_index(ix).map(|item| item.uri.clone())
-                            }
-                            PlaylistFocusTarget::Source(_) => None,
-                        })
-                })
-                .flatten();
-            let slot = if advance_focus && self.catalog_ui.playlist_selection.queue.len() > 1 {
+            let prior_focus = self.catalog_ui.playlist_selection.validated_target(&view);
+            if advance_focus && self.catalog_ui.playlist_selection.queue.len() > 1 {
                 let selected = &self.catalog_ui.playlist_selection.queue;
                 let first = (0..view.queue_len())
                     .find(|&s| view.queue_index(s).is_some_and(|ix| selected.contains(&ix)));
@@ -531,29 +609,28 @@ impl WindowShell {
                 if !self.app.remove_queue_indices(selected) {
                     return false;
                 }
-                first
+                (first, queue_index, prior_focus, true)
             } else {
                 if !self.activate_playlist_row(key, PlaylistEdit::Remove, cx) {
                     return false;
                 }
-                slot
-            };
-            (slot, was_focused, preserved_uri)
+                (slot, queue_index, prior_focus, false)
+            }
         };
         let next_target = {
             let view = self.app.playlist_view();
-            if advance_focus || was_focused {
-                next_focus_after_queue_remove(&view, slot_before)
+            if multi_delete {
+                let next = next_focus_after_queue_remove(&view, slot_before);
+                self.catalog_ui
+                    .playlist_selection
+                    .reset(next.and_then(|target| target.key(&view)));
+                next
             } else {
-                preserved_uri
-                    .as_ref()
-                    .and_then(|uri| self.catalog().queue().position_of(uri))
-                    .map(PlaylistFocusTarget::Queue)
+                self.catalog_ui
+                    .playlist_selection
+                    .remap_after_single_queue_remove(prior_focus, &view, queue_index, slot_before)
             }
         };
-        self.catalog_ui
-            .playlist_selection
-            .reset(next_target.and_then(|target| target.key(&self.app.playlist_view())));
         if let Some(target) = next_target {
             self.scroll_playlist_to_target(target, gpui::ScrollStrategy::Nearest);
             self.request_playlist_preview_for_focus(cx);
@@ -684,7 +761,7 @@ pub(super) fn render_playlist_page(
         },
         None => mode.to_owned(),
     };
-    let commands = m.plugins().commands();
+    let commands = m.plugins().window().commands();
     let actions = view
         .action_plugin()
         .map(|pid| plugin_action_buttons(&commands, pid))
@@ -1237,7 +1314,9 @@ fn render_queue_row(
             if !show_menu || !this.app.playlist_view().matches_row(&menu_key) {
                 return;
             }
-            this.app.set_sidebar_mode(SidebarMode::Playlist);
+            this.app
+                .catalog_mut()
+                .set_sidebar_mode(SidebarMode::Playlist);
             this.catalog_ui
                 .playlist_selection
                 .reset(Some(menu_key.clone()));
@@ -2682,5 +2761,81 @@ mod tests {
             stable_element_id("pl-src", &first),
             stable_element_id("pl-src", &first)
         );
+    }
+
+    #[test]
+    fn single_row_queue_removal_preserves_multiselect_and_duplicate_uri_occurrence() {
+        // 1. Active multi-selection {0, 2, 4}: removing index 1 remaps selection to {0, 1, 3}
+        //    with refreshed revision key and intact anchor/focus.
+        let (mut rig, _) =
+            TestPlaylistRig::new("multi-remap", &[], None, &["a", "b", "c", "d", "e"]);
+        let mut selection = PlaylistSelection::default();
+        let prior = {
+            let view = rig.view(None);
+            let key = |slot| view.queue_key_at_slot(slot).unwrap();
+            selection.click(&view, key(0), false, false);
+            selection.click(&view, key(2), true, false);
+            selection.click(&view, key(4), true, false);
+            assert_eq!(selection.queue, BTreeSet::from([0, 2, 4]));
+            assert_eq!(selection.anchor, Some(4));
+            selection.validated_target(&view)
+        };
+        assert_eq!(rig.catalog.remove_queue_at(1).unwrap().title, "b");
+        {
+            let new_view = rig.view(None);
+            let next = selection.remap_after_single_queue_remove(prior, &new_view, 1, 1);
+            assert_eq!(next, Some(PlaylistFocusTarget::Queue(3)));
+            assert_eq!(selection.queue, BTreeSet::from([0, 1, 3]));
+            assert_eq!(selection.anchor, Some(3));
+            assert!(new_view.matches_row(selection.focus().unwrap()));
+        }
+
+        // 2. Shuffled queue + non-queue Source focus preservation:
+        //    - Multi-selection under `QueueOrder::Shuffle` remaps backing indices `{0, 2, 3}` -> `{0, 1, 2}`.
+        //    - Focus on `Source(1)` survives removing a `Queue` row with refreshed `PlaylistRevision`.
+        let (mut shuf_rig, _) = TestPlaylistRig::new(
+            "shuf-remap",
+            &["src-0", "src-1"],
+            Some(0),
+            &["q0", "q1", "q2", "q3"],
+        );
+        shuf_rig
+            .catalog
+            .set_queue_order(iris_core::catalog::QueueOrder::Shuffle);
+        let mut shuf_sel = PlaylistSelection::default();
+        let (shuf_prior, removed_slot) = {
+            let view = shuf_rig.view(None);
+            let slot_of_1 = view.queue_slot(1).unwrap();
+            for q_ix in [0usize, 2, 3] {
+                let key = view
+                    .queue_key_at_slot(view.queue_slot(q_ix).unwrap())
+                    .unwrap();
+                shuf_sel.click(&view, key, true, false);
+            }
+            assert_eq!(shuf_sel.queue, BTreeSet::from([0, 2, 3]));
+            (shuf_sel.validated_target(&view), slot_of_1)
+        };
+        assert_eq!(shuf_rig.catalog.remove_queue_at(1).unwrap().title, "q1");
+        {
+            let new_view = shuf_rig.view(None);
+            let _ =
+                shuf_sel.remap_after_single_queue_remove(shuf_prior, &new_view, 1, removed_slot);
+            assert_eq!(shuf_sel.queue, BTreeSet::from([0, 1, 2]));
+            assert!(new_view.matches_row(shuf_sel.focus().unwrap()));
+        }
+
+        let mut src_sel = PlaylistSelection::default();
+        let src_prior = {
+            let view = shuf_rig.view(None);
+            src_sel.reset(PlaylistFocusTarget::Source(1).key(&view));
+            src_sel.validated_target(&view)
+        };
+        assert_eq!(shuf_rig.catalog.remove_queue_at(0).unwrap().title, "q0");
+        {
+            let new_view = shuf_rig.view(None);
+            let next = src_sel.remap_after_single_queue_remove(src_prior, &new_view, 0, 0);
+            assert_eq!(next, Some(PlaylistFocusTarget::Source(1)));
+            assert!(new_view.matches_row(src_sel.focus().unwrap()));
+        }
     }
 }

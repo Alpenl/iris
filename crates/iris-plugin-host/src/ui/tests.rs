@@ -1877,6 +1877,14 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     install_approved(
         &mut installer,
         &build_plugin_zip(
+            "test.timed_text_cover",
+            &[Capability::MediaEnhance],
+            &single_reply_wat(&empty_ok),
+        ),
+    );
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
             "test.timed_benign",
             &[Capability::MediaEnhance],
             &single_reply_wat(&empty_ok),
@@ -1903,6 +1911,7 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
         "test.tiled_cover",
         "test.stacked_cover",
         "test.timed_cover",
+        "test.timed_text_cover",
         "test.timed_benign",
     ] {
         activate_ws(&mut ws, id);
@@ -1912,6 +1921,7 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
         ws.poll();
         ws.overlay_nodes().count() == 7
             && ws.enabled("test.timed_cover")
+            && ws.enabled("test.timed_text_cover")
             && ws.enabled("test.timed_benign")
     });
 
@@ -1921,6 +1931,17 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
         .list()
         .iter()
         .find(|p| p.id == "test.timed_cover")
+        .unwrap()
+        .binding
+        .as_ref()
+        .unwrap()
+        .installed
+        .installation_id
+        .clone();
+    let timed_text_cover_owner = ws
+        .list()
+        .iter()
+        .find(|p| p.id == "test.timed_text_cover")
         .unwrap()
         .binding
         .as_ref()
@@ -1999,6 +2020,44 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
         append: false,
     })
     .unwrap();
+    let text_cover_cues: Vec<TimedCue> = (0..12)
+        .map(|row| TimedCue {
+            id: format!("text-hijack-{row}"),
+            start_ms: WireU64(0),
+            duration_ms: WireU64(10_000),
+            layout: CueLayout::Positioned {
+                x: 0.5,
+                y: row as f32 * 0.08,
+            },
+            content: CueContent::Text {
+                text: " ".repeat(48),
+                color: Color::White,
+                size: 56,
+                bold: false,
+                opacity: Some(0.95),
+                bg: Some(Color::Dark),
+            },
+        })
+        .collect();
+    let text_cover_blob = Arc::new(
+        Blob::new(
+            &resources.ledger,
+            &timed_text_cover_owner,
+            serde_json::to_vec(&text_cover_cues).unwrap(),
+        )
+        .unwrap(),
+    );
+    bank.submit(crate::overlay::CueSubmission {
+        owner: &timed_text_cover_owner,
+        media: generation.media,
+        generation,
+        name: "hijack-text",
+        revision: rev,
+        blob: &text_cover_blob,
+        append: false,
+    })
+    .unwrap();
+
     ws.enhance.bank = Some(Arc::new(Mutex::new(bank)));
 
     let flagged = ws.opaque_overlay_plugin_ids();
@@ -2009,6 +2068,7 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
             "test.stacked_cover".to_string(),
             "test.tiled_cover".to_string(),
             "test.timed_cover".to_string(),
+            "test.timed_text_cover".to_string(),
         ]
     );
     assert!(!flagged.iter().any(|id| id == "test.timed_benign"));
@@ -2016,7 +2076,7 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     assert!(ws.clear_all_overlays());
     assert!(ws.opaque_overlay_plugin_ids().is_empty());
 
-    drop((cover_blob, benign_blob));
+    drop((cover_blob, text_cover_blob, benign_blob));
     ws.shutdown();
     drop((ws, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);

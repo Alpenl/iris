@@ -392,10 +392,12 @@ pub(super) fn receive(
         state.refresh = true;
     } else if !stale {
         if !surfaces.is_empty() {
-            let memory = shared.ledger.reserve(
-                &shared.owner,
-                &[(Resource::HostBytes, (MESSAGE_LIMIT * 32) as u64)],
-            )?;
+            let update_bytes = (crate::json_len(&surfaces, MESSAGE_LIMIT).unwrap_or(MESSAGE_LIMIT)
+                * 8
+                + 1024) as u64;
+            let memory = shared
+                .ledger
+                .reserve(&shared.owner, &[(Resource::HostBytes, update_bytes)])?;
             let update = Arc::new(Update {
                 queue_revision: None,
                 commands: surfaces,

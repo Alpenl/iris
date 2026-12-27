@@ -5,17 +5,42 @@ use super::*;
 use gpui::WrappedLine;
 use std::{path::PathBuf, sync::Arc};
 
-struct RichLayout {
+#[derive(Clone, PartialEq)]
+struct RichLayoutKey {
+    instance_id: u64,
+    revision: u64,
+    marked: Option<Range<usize>>,
+    marked_text: Option<String>,
     resize: Option<(usize, u8)>,
     cropping: Option<usize>,
-    projection: Rc<super::super::text_buffer::markdown::Projection>,
     width: Pixels,
     scale: f32,
     font: Font,
     size: Pixels,
+    lh: Pixels,
     colors: [Rgba; 3],
+}
+
+struct RichLayout {
+    key: RichLayoutKey,
+    projection: Option<Rc<super::super::text_buffer::markdown::Projection>>,
     rows: Rc<Vec<Paragraph>>,
     height: Pixels,
+}
+
+impl RichLayout {
+    fn matches(
+        &self,
+        key: &RichLayoutKey,
+        view: &Option<Rc<super::super::text_buffer::markdown::Projection>>,
+    ) -> bool {
+        &self.key == key
+            && match (&self.projection, view) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 pub(in crate::ui) struct NoteFrame;
 impl gpui::Asset for NoteFrame {
@@ -171,7 +196,7 @@ pub(super) fn render(
     let view = snap.projection.clone();
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let stats = scroll.clone();
-    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let instance_id = area.instance_id;
     let revision = area.revision;
     let cache_id = snap
         .form_key_for_layout
@@ -179,6 +204,7 @@ pub(super) fn render(
         .map(|k| SharedString::from(format!("rich-layout-{k}")));
     let dir = area.attachments.clone();
     let marked = snap.marked_display.clone();
+    let marked_text = snap.marked_text.clone();
     let caret = snap.caret_display;
     let sel = snap.sel_display.clone();
     let focused = snap.focused;
@@ -197,9 +223,11 @@ pub(super) fn render(
     let cropping = crop.map(|(offset, _)| offset);
     let searching = area.searching;
     let key = snap.form_key_for_layout.clone();
+    let layout_key = key.clone();
     let active = snap.active_layout.clone();
     let handle = snap.focus_handle.clone();
     let entity = model.clone();
+    let layout_model = model.clone();
     canvas(
         move |bounds, w, cx| {
             let width = (bounds.size.width - px(5.)).max(px(1.));
@@ -209,25 +237,39 @@ pub(super) fn render(
             #[cfg(any(debug_assertions, feature = "devtools"))]
             stats.paints.update(|v| v.saturating_add(1));
             let cache = cache_id
-                .filter(|_| view.is_some() && !empty && marked.is_none())
+                .filter(|_| !empty)
                 .map(|id| w.use_keyed_state(id, cx, |_, _| RefCell::new(None::<RichLayout>)));
-            if let (Some(cache), Some(view)) = (&cache, &view)
+            let cache_key = RichLayoutKey {
+                instance_id,
+                revision,
+                marked,
+                marked_text,
+                resize,
+                cropping,
+                width,
+                scale,
+                font,
+                size: font_size,
+                lh,
+                colors,
+            };
+            if let Some(cache) = &cache
                 && let Some(layout) = cache.read(cx).borrow().as_ref()
-                && Rc::ptr_eq(&layout.projection, view)
-                && layout.resize == resize
-                && layout.cropping == cropping
-                && layout.width == width
-                && layout.font == font
-                && layout.scale == scale
-                && layout.size == font_size
-                && layout.colors == colors
+                && layout.matches(&cache_key, &view)
             {
                 return (layout.rows.clone(), layout.height);
             }
             #[cfg(any(debug_assertions, feature = "devtools"))]
             stats.layouts.update(|v| v.saturating_add(1));
-            let shown = if !empty && let Some(v) = &view {
+            let shown = if empty {
+                shown
+            } else if let Some(v) = &view {
                 SharedString::from(v.shown.clone())
+            } else if shown.is_empty()
+                && let Some(k) = layout_key.as_deref()
+                && let Some(st) = layout_model.read(cx).text_inputs.form_fields.get(k)
+            {
+                SharedString::from(st.display_text())
             } else {
                 shown
             };
@@ -238,10 +280,10 @@ pub(super) fn render(
                 .map(|(r, s)| (r.start, s.heading))
                 .collect::<std::collections::BTreeMap<_, _>>();
             let frames = view.as_ref().map_or(&[][..], |v| v.frames.as_slice());
-            let runs = if styles.is_empty() || marked.is_some() || empty {
+            let runs = if styles.is_empty() || cache_key.marked.is_some() || empty {
                 build_text_runs(
                     shown.len(),
-                    marked,
+                    cache_key.marked.clone(),
                     w.text_style().font(),
                     if empty { t.text_dim } else { t.text },
                     t.accent,
@@ -373,16 +415,10 @@ pub(super) fn render(
                 })
                 .collect::<Vec<_>>();
             let rows = Rc::new(lines);
-            if let (Some(cache), Some(projection)) = (cache, view) {
+            if let Some(cache) = cache {
                 *cache.read(cx).borrow_mut() = Some(RichLayout {
-                    projection,
-                    resize,
-                    cropping,
-                    width,
-                    scale,
-                    font,
-                    size: font_size,
-                    colors,
+                    key: cache_key,
+                    projection: view,
                     rows: rows.clone(),
                     height: top,
                 });
@@ -679,5 +715,45 @@ mod tests {
         let narrower = px(120.0);
         let centered = caption_left(origin, full, origin + px(100.), narrower, narrower);
         assert!(centered >= origin && centered <= origin + (full - narrower));
+    }
+
+    #[test]
+    fn rich_layout_cache_invalidates_on_line_height_or_buffer_instance_change() {
+        let base_key = RichLayoutKey {
+            instance_id: 7,
+            revision: 0,
+            marked: None,
+            marked_text: None,
+            resize: None,
+            cropping: None,
+            width: px(320.),
+            scale: 2.0,
+            font: gpui::font("system-ui"),
+            size: px(14.),
+            lh: px(21.),
+            colors: [gpui::rgb(0xffffff); 3],
+        };
+        let cached = RichLayout {
+            key: base_key.clone(),
+            projection: None,
+            rows: Rc::new(Vec::new()),
+            height: px(42.),
+        };
+        assert!(cached.matches(&base_key, &None));
+
+        // Toggling `area.markdown` while in `source_mode` (`view == None`) changes `lh` (1.5x -> 1.7x).
+        let markdown_lh_key = RichLayoutKey {
+            lh: px(24.),
+            ..base_key.clone()
+        };
+        assert!(!cached.matches(&markdown_lh_key, &None));
+
+        // Replacing a plain-text / source_mode `TextInputState` under the same `form_key` keeps
+        // `revision == 0` and `view == None`, so `instance_id` must invalidate stale rows.
+        let replaced_instance_key = RichLayoutKey {
+            instance_id: 8,
+            ..base_key
+        };
+        assert!(!cached.matches(&replaced_instance_key, &None));
     }
 }

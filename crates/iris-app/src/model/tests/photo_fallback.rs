@@ -41,7 +41,7 @@ fn check_photo_fallback(private: bool) {
     if private {
         app.set_privacy_mode(false);
     } else {
-        app.clear_recent().unwrap();
+        app.catalog_mut().clear_recent().unwrap();
     }
     assert!(!app.settings().privacy_mode);
     assert!(app.catalog.store().recent().is_empty());

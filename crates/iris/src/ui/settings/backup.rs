@@ -17,10 +17,11 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::{checkbox, chip_button};
-use super::super::kit::{Button, ButtonSize, ButtonVariant, hstack, surface_card, vstack};
+use super::super::kit::{ButtonSize, hstack, surface_card, vstack};
 use super::super::state::settings_keys;
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
+use super::confirm_button;
 use crate::platform::prompt_for_save_path;
 use crate::theme::ThemeTokens;
 
@@ -224,19 +225,12 @@ impl RenderOnce for BackupSection {
             ))
         };
 
-        let import_file_btn = Button::text(
+        let import_file_btn = confirm_button(
             "backup-import-file",
-            if confirm_import_file {
-                s_str::confirm_again(loc)
-            } else {
-                s_bk::import_file_btn(loc)
-            },
-            if confirm_import_file {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Secondary
-            },
+            s_bk::import_file_btn(loc),
+            confirm_import_file,
             ButtonSize::Sm,
+            loc,
             t,
         )
         .on_click(model_listener(&model, |this, _, window, cx| {
@@ -246,19 +240,12 @@ impl RenderOnce for BackupSection {
             this.prompt_import_backup_file(window, cx);
         }));
 
-        let import_clipboard_btn = Button::text(
+        let import_clipboard_btn = confirm_button(
             "backup-import-clipboard",
-            if confirm_import_clipboard {
-                s_str::confirm_again(loc)
-            } else {
-                s_bk::import_clipboard_btn(loc)
-            },
-            if confirm_import_clipboard {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Secondary
-            },
+            s_bk::import_clipboard_btn(loc),
+            confirm_import_clipboard,
             ButtonSize::Sm,
+            loc,
             t,
         )
         .on_click(model_listener(&model, |this, _, window, cx| {

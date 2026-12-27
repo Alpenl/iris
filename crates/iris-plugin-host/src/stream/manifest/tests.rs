@@ -49,6 +49,37 @@ fn hls_generates_sealed_init_range_sequence_and_live_master_audio() {
     assert!(master.contains("RESOLUTION=3840x2160"));
 }
 #[test]
+fn virtual_hls_new_map_uses_segment_key_but_reused_map_survives_key_rotation() {
+    let mut value = hls_value();
+    let resources = value["resources"].as_array_mut().unwrap();
+    let mut key = binding("streamkey", "key", "key");
+    key["size"] = json!("16");
+    resources.extend([key, binding("second", "init", "mp4")]);
+    let segments = value["tracks"][0]["segments"].as_array_mut().unwrap();
+    segments[0]["key"] = json!({"resource_id":"streamkey","iv":"00000000000000000000000000000001"});
+    let mut rotated = segments[0].clone();
+    rotated["key"]["iv"] = json!("00000000000000000000000000000002");
+    let mut replaced = rotated.clone();
+    replaced["init"]["resource_id"] = json!("second");
+    replaced["key"]["iv"] = json!("00000000000000000000000000000003");
+    segments.extend([rotated, replaced]);
+
+    let manifest = compile_value(ManifestFormat::VirtualHls, &value).unwrap();
+    let text = std::str::from_utf8(&manifest.documents[0].bytes).unwrap();
+    let tags = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("#EXT-X-")?
+                .split_once(':')
+                .map(|(tag, _)| tag)
+        })
+        .filter(|tag| matches!(*tag, "KEY" | "MAP"))
+        .collect::<Vec<_>>();
+    assert_eq!(tags, ["KEY", "MAP", "KEY", "KEY", "MAP"], "{text}");
+    assert!(!text.contains("METHOD=NONE"));
+}
+
+#[test]
 fn hls_rejects_type_confusion_overflow_injection_and_unbounded_resources() {
     for mutation in 0..8 {
         let mut value = hls_value();

@@ -1,7 +1,10 @@
 use crate::actor::Update;
 use crate::hub::Binding;
+use crate::overlay::{
+    REF_VIEWPORT_H, REF_VIEWPORT_W, align_box_x, clamp01, estimate_text_px_width,
+};
 use iris_api::{
-    Color, DecorNode, OverlayNode, PluginModal, PresetSpec, SidebarPanel, StatusBadge,
+    Color, DecorNode, OverlayNode, PluginModal, PresetSpec, SidebarPanel, StatusBadge, TextAlign,
     ToolbarButton, UiThemeSpec,
     v2::{Capability, HostCommand},
 };
@@ -281,19 +284,6 @@ impl Slots {
             generation: update.generation,
         };
         match &update.commands[index] {
-            HostCommand::OpenDockPanel { .. }
-            | HostCommand::SetDockPanel { .. }
-            | HostCommand::CloseDockPanel { .. }
-            | HostCommand::WriteTextArea { .. }
-            | HostCommand::ResolveTextAreaSubmit { .. }
-            | HostCommand::CollectionBatch { .. }
-            | HostCommand::CollectionChanged { .. }
-            | HostCommand::CollectionError { .. }
-            | HostCommand::ContentResult { .. }
-            | HostCommand::ComponentResult { .. }
-            | HostCommand::ComponentState { .. } => {
-                return false;
-            }
             HostCommand::SetSidebar { panel } => {
                 if self.adopt_sidebar(panel.as_deref(), update.generation) {
                     dirty.sidebar = true;
@@ -406,90 +396,9 @@ impl Slots {
                     }
                 }
             }
-            // Not a UI slot: `effects::classify_command` routes it, or the runtime / hub
-            // consumed it upstream. Listed explicitly so a new command must pick a route.
-            HostCommand::TogglePlayback
-            | HostCommand::SetPaused { .. }
-            | HostCommand::StopPlayback
-            | HostCommand::SeekRelative { .. }
-            | HostCommand::SeekAbsolute { .. }
-            | HostCommand::SeekPercent { .. }
-            | HostCommand::FrameStep
-            | HostCommand::FrameBackStep
-            | HostCommand::NextChapter
-            | HostCommand::PrevChapter
-            | HostCommand::SelectChapter { .. }
-            | HostCommand::SubSeekPrev
-            | HostCommand::SubSeekNext
-            | HostCommand::ApplyAutoRule { .. }
-            | HostCommand::SetSpeed { .. }
-            | HostCommand::SetVolume { .. }
-            | HostCommand::ToggleMute
-            | HostCommand::OpenNext
-            | HostCommand::OpenPrevious
-            | HostCommand::ToggleFavorite
-            | HostCommand::SetAbLoop { .. }
-            | HostCommand::ClearAbLoop
-            | HostCommand::SelectSubtitleTrack { .. }
-            | HostCommand::SelectSecondarySubtitleTrack { .. }
-            | HostCommand::SelectAudioTrack { .. }
-            | HostCommand::ToggleSubtitles
-            | HostCommand::ToggleSecondarySubtitles
-            | HostCommand::SetSubtitleDelay { .. }
-            | HostCommand::SetSubtitlePosition { .. }
-            | HostCommand::SetAudioDelay { .. }
-            | HostCommand::SetAudioEqPreset { .. }
-            | HostCommand::SetAudioChannels { .. }
-            | HostCommand::SetLoop { .. }
-            | HostCommand::CycleAspect
-            | HostCommand::SetAspect { .. }
-            | HostCommand::RotateMedia { .. }
-            | HostCommand::ToggleHFlip
-            | HostCommand::ToggleVFlip
-            | HostCommand::SetVideoEq { .. }
-            | HostCommand::ResetVideoEq
-            | HostCommand::SetDeinterlace { .. }
-            | HostCommand::TakeScreenshot
-            | HostCommand::ToggleFullscreen
-            | HostCommand::SetAlwaysOnTop { .. }
-            | HostCommand::QueueRemove { .. }
-            | HostCommand::QueueClear
-            | HostCommand::QueuePlayIndex { .. }
-            | HostCommand::SetQueueOrder { .. }
-            | HostCommand::OpenSourceEntry { .. }
-            | HostCommand::OpenSourceFolder { .. }
-            | HostCommand::QueueAdd { .. }
-            | HostCommand::SwitchVariant { .. }
-            | HostCommand::ShowToast { .. }
-            | HostCommand::ShowOsd { .. }
-            | HostCommand::FocusSidebar { .. }
-            | HostCommand::SetSources { .. }
-            | HostCommand::RefreshSource { .. }
-            | HostCommand::ProvideSourcePage { .. }
-            | HostCommand::ResolveStream { .. }
-            | HostCommand::SourceError { .. }
-            | HostCommand::UpdateStreamContext { .. }
-            | HostCommand::UpdateManifest { .. }
-            | HostCommand::AttachSubtitle { .. }
-            | HostCommand::AttachAudioTrack { .. }
-            | HostCommand::SetMonitorLut { .. }
-            | HostCommand::SetTimelineMeta { .. }
-            | HostCommand::SetTimedText { .. }
-            | HostCommand::SetTimedOverlay { .. }
-            | HostCommand::AppendTimedCues { .. }
-            | HostCommand::ClearTimedOverlay { .. }
-            | HostCommand::EditAnnotation { .. }
-            | HostCommand::ReadAnnotation { .. }
-            | HostCommand::RequestOrigin { .. }
-            | HostCommand::CheckDependency { .. }
-            | HostCommand::DeliverText { .. }
-            | HostCommand::ResolveDelivery { .. }
-            | HostCommand::CopyToClipboard { .. }
-            | HostCommand::ActivatePreset { .. }
-            | HostCommand::PublishSourceSummaries { .. }
-            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
-            | HostCommand::SubmitTranslatedSubtitle { .. }
-            | HostCommand::Log { .. } => return false,
+            // Not a UI slot: `effects::classify_command` and `validation::command`
+            // exhaustively route every non-slot `HostCommand` variant.
+            _ => return false,
         }
         true
     }
@@ -512,45 +421,34 @@ fn effective_fill_alpha(color: &Color, opacity: f32) -> f32 {
     (color_alpha * opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0)
 }
 
-fn clamp01(v: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
-fn clamped_polygon_area(points: &[(f32, f32)]) -> f32 {
-    if points.len() < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0_f64;
-    for i in 0..points.len() {
-        let (x1, y1) = points[i];
-        let (x2, y2) = points[(i + 1) % points.len()];
-        let x1 = f64::from(clamp01(x1));
-        let y1 = f64::from(clamp01(y1));
-        let x2 = f64::from(clamp01(x2));
-        let y2 = f64::from(clamp01(y2));
-        sum += x1 * y2 - x2 * y1;
-    }
-    (sum.abs() * 0.5) as f32
+fn grid_bounds(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let n = OPAQUE_COVER_GRID_N as f32;
+    let r_start = ((y0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let r_end = ((y1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let c_start = ((x0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    let c_end = ((x1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
+    (r_start..r_end, c_start..c_end)
 }
 
 fn point_in_polygon(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
-    let n = pts.len();
-    if n < 3 {
+    if pts.len() < 3 {
         return false;
     }
     let mut winding = 0i32;
-    for i in 0..n {
+    for i in 0..pts.len() {
         let (x1, y1) = pts[i];
-        let (x2, y2) = pts[(i + 1) % n];
+        let (x2, y2) = pts[(i + 1) % pts.len()];
+        let cross = (x2 - x1) * (py - y1) - (px - x1) * (y2 - y1);
         if y1 <= py {
-            if y2 > py && ((x2 - x1) * (py - y1) - (px - x1) * (y2 - y1)) > 0.0 {
+            if y2 > py && cross > 0.0 {
                 winding += 1;
             }
-        } else if y2 <= py && ((x2 - x1) * (py - y1) - (px - x1) * (y2 - y1)) < 0.0 {
+        } else if y2 <= py && cross < 0.0 {
             winding -= 1;
         }
     }
@@ -570,17 +468,14 @@ fn composite_rect(
     }
     let keep = 1.0 - alpha;
     let n = OPAQUE_COVER_GRID_N as f32;
-    let r_start = ((y0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let r_end = ((y1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let c_start = ((x0 * n - 0.5).floor().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    let c_end = ((x1 * n).ceil().max(0.0) as usize).min(OPAQUE_COVER_GRID_N);
-    for row in r_start..r_end {
+    let (rows, cols) = grid_bounds(x0, y0, x1, y1);
+    for row in rows {
         let cy = (row as f32 + 0.5) / n;
         if cy < y0 || cy > y1 {
             continue;
         }
         let base = row * OPAQUE_COVER_GRID_N;
-        for col in c_start..c_end {
+        for col in cols.clone() {
             let cx = (col as f32 + 0.5) / n;
             if cx >= x0 && cx <= x1 {
                 transmittance[base + col] *= keep;
@@ -589,55 +484,226 @@ fn composite_rect(
     }
 }
 
-/// Detects a single opaque viewport-covering overlay primitive (`area > 0.65 && opacity > 0.75`).
-pub(crate) fn is_opaque_cover_node(node: &OverlayNode) -> bool {
-    match node {
-        OverlayNode::Box {
-            x,
-            y,
-            w,
-            h,
-            fill: Some(fill),
-            opacity,
-            ..
-        } => {
-            let x0 = clamp01(*x);
-            let y0 = clamp01(*y);
-            let x1 = clamp01(x0 + clamp01(*w));
-            let y1 = clamp01(y0 + clamp01(*h));
-            let area = (x1 - x0) * (y1 - y0);
-            area > OPAQUE_COVER_AREA_THRESHOLD
-                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
+fn text_chip_bounds(
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    align: TextAlign,
+    padding: Option<f32>,
+    max_width: Option<f32>,
+) -> (f32, f32, f32, f32) {
+    let (x, y) = (clamp01(x), clamp01(y));
+    let sz = if size.is_finite() {
+        size.clamp(8.0, 160.0)
+    } else {
+        12.0
+    };
+    let (pad_x, pad_y) = padding.filter(|p| p.is_finite()).map_or((6.0, 2.0), |p| {
+        let p = p.clamp(0.0, 64.0);
+        (p, p)
+    });
+    let mw = max_width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w.clamp(0.01, 4096.0));
+    let mut avail_w = match align {
+        TextAlign::Left => (1.0 - x) * REF_VIEWPORT_W,
+        TextAlign::Right => x * REF_VIEWPORT_W,
+        TextAlign::Center => {
+            let mut half_span = x.min(1.0 - x).max(0.02);
+            if let Some(w) = mw.filter(|w| *w <= 1.0) {
+                half_span = half_span.min(w * 0.5).max(0.005);
+            }
+            (half_span * 2.0).clamp(0.01, 1.0) * REF_VIEWPORT_W
         }
-        OverlayNode::Circle {
-            x,
-            y,
-            r,
-            fill: Some(fill),
-            opacity,
-            ..
-        } => {
-            let cx = clamp01(*x);
-            let cy = clamp01(*y);
-            let rn = clamp01(*r);
-            cx - rn >= 0.0
-                && cx + rn <= 1.0
-                && cy - rn >= 0.0
-                && cy + rn <= 1.0
-                && (std::f32::consts::PI * rn * rn) > OPAQUE_COVER_AREA_THRESHOLD
-                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
+    };
+    if let Some(w) = mw {
+        avail_w = avail_w.min(if w <= 1.0 { w * REF_VIEWPORT_W } else { w });
+    }
+    let wrap_w = (avail_w - 2.0 * pad_x).max(sz);
+    let mut widest = 0.0_f32;
+    let mut total_lines = 0usize;
+    for raw_line in text.split('\n') {
+        let line_px = estimate_text_px_width(raw_line.trim_end_matches('\r'), sz);
+        widest = widest.max(line_px.min(wrap_w));
+        total_lines += if line_px <= wrap_w {
+            1
+        } else {
+            (line_px / wrap_w).ceil() as usize
+        };
+    }
+    let chip_w = (widest + 2.0 * pad_x).min(avail_w.max(2.0 * pad_x));
+    let chip_h = (total_lines.max(1) as f32) * (sz * 1.35) + 2.0 * pad_y;
+    let (x0, x1) = align_box_x(x, chip_w / REF_VIEWPORT_W, align);
+    (x0, y, x1, clamp01(y + chip_h / REF_VIEWPORT_H))
+}
+
+fn button_bounds(
+    x: f32,
+    y: f32,
+    label: &str,
+    icon: Option<&str>,
+    accent: bool,
+    align: TextAlign,
+) -> (f32, f32, f32, f32) {
+    let (x, y) = (clamp01(x), clamp01(y));
+    let label_px = estimate_text_px_width(label, 11.0);
+    let gap = if label.is_empty() { 0.0 } else { 6.0 };
+    let lead_px = if icon.is_some() {
+        12.0 + gap
+    } else if accent {
+        5.0 + gap
+    } else {
+        0.0
+    };
+    let (x0, x1) = align_box_x(x, (20.0 + lead_px + label_px) / REF_VIEWPORT_W, align);
+    (x0, y, x1, clamp01(y + 24.0 / REF_VIEWPORT_H))
+}
+
+fn point_to_segment_dist_sq(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 1e-6 {
+        ((px - x1) * dx + (py - y1) * dy) / len_sq
+    } else {
+        0.0
+    }
+    .clamp(0.0, 1.0);
+    let ex = px - (x1 + t * dx);
+    let ey = py - (y1 + t * dy);
+    ex * ex + ey * ey
+}
+
+type StrokeSegmentPx = ((f32, f32), (f32, f32));
+
+fn composite_stroke_segments(
+    transmittance: &mut [f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N],
+    segments_px: &[StrokeSegmentPx],
+    stroke_width: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.0 || segments_px.is_empty() {
+        return;
+    }
+    let lw = if stroke_width.is_finite() {
+        stroke_width.clamp(0.5, 16.0)
+    } else {
+        1.0
+    };
+    let half_w = lw * 0.5;
+    let half_w_sq = half_w * half_w;
+    let (mut min_x, mut max_x) = (REF_VIEWPORT_W, 0.0_f32);
+    let (mut min_y, mut max_y) = (REF_VIEWPORT_H, 0.0_f32);
+    let mut has_nondegenerate = false;
+    for &((x1, y1), (x2, y2)) in segments_px {
+        if (x2 - x1).abs() < 0.05 && (y2 - y1).abs() < 0.05 {
+            continue;
         }
-        OverlayNode::Polyline {
-            points,
-            fill: Some(fill),
-            opacity,
-            ..
-        } => {
-            points.len() >= 3
-                && clamped_polygon_area(points) > OPAQUE_COVER_AREA_THRESHOLD
-                && effective_fill_alpha(fill, *opacity) > OPAQUE_COVER_OPACITY_THRESHOLD
+        has_nondegenerate = true;
+        min_x = min_x.min(x1.min(x2));
+        max_x = max_x.max(x1.max(x2));
+        min_y = min_y.min(y1.min(y2));
+        max_y = max_y.max(y1.max(y2));
+    }
+    if !has_nondegenerate {
+        return;
+    }
+    let n = OPAQUE_COVER_GRID_N as f32;
+    let (rows, cols) = grid_bounds(
+        ((min_x - half_w) / REF_VIEWPORT_W).clamp(0.0, 1.0),
+        ((min_y - half_w) / REF_VIEWPORT_H).clamp(0.0, 1.0),
+        ((max_x + half_w) / REF_VIEWPORT_W).clamp(0.0, 1.0),
+        ((max_y + half_w) / REF_VIEWPORT_H).clamp(0.0, 1.0),
+    );
+    let keep = 1.0 - alpha;
+    for row in rows {
+        let cy_px = ((row as f32 + 0.5) / n) * REF_VIEWPORT_H;
+        let base = row * OPAQUE_COVER_GRID_N;
+        for col in cols.clone() {
+            let cx_px = ((col as f32 + 0.5) / n) * REF_VIEWPORT_W;
+            let hit = segments_px.iter().any(|&((x1, y1), (x2, y2))| {
+                ((x2 - x1).abs() >= 0.05 || (y2 - y1).abs() >= 0.05)
+                    && point_to_segment_dist_sq(cx_px, cy_px, x1, y1, x2, y2) <= half_w_sq
+            });
+            if hit {
+                transmittance[base + col] *= keep;
+            }
         }
-        _ => false,
+    }
+}
+
+fn composite_box_border(
+    transmittance: &mut [f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    border_width: f32,
+    alpha: f32,
+) {
+    let bw_px = if border_width.is_finite() {
+        border_width.clamp(0.0, 16.0)
+    } else {
+        1.0
+    };
+    let (w, h) = (x1 - x0, y1 - y0);
+    if alpha <= 0.0 || bw_px <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let (bw, bh) = (bw_px / REF_VIEWPORT_W, bw_px / REF_VIEWPORT_H);
+    if bw * 2.0 >= w || bh * 2.0 >= h {
+        composite_rect(transmittance, x0, y0, x1, y1, alpha);
+    } else {
+        composite_rect(transmittance, x0, y0, x1, y0 + bh, alpha);
+        composite_rect(transmittance, x0, y1 - bh, x1, y1, alpha);
+        let (iy0, iy1) = ((y0 + bh).next_up(), (y1 - bh).next_down());
+        composite_rect(transmittance, x0, iy0, x0 + bw, iy1, alpha);
+        composite_rect(transmittance, x1 - bw, iy0, x1, iy1, alpha);
+    }
+}
+
+fn composite_circle_border(
+    transmittance: &mut [f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N],
+    x: f32,
+    y: f32,
+    r: f32,
+    border_width: f32,
+    alpha: f32,
+) {
+    let rn = clamp01(r);
+    let bw = if border_width.is_finite() {
+        border_width.clamp(0.0, 16.0)
+    } else {
+        1.0
+    };
+    if alpha <= 0.0 || rn <= 0.0 || bw <= 0.0 {
+        return;
+    }
+    let min_dim = REF_VIEWPORT_W.min(REF_VIEWPORT_H);
+    let rad_px = rn * min_dim;
+    let half_w = bw * 0.5;
+    let cx0_px = clamp01(x) * REF_VIEWPORT_W;
+    let cy0_px = clamp01(y) * REF_VIEWPORT_H;
+    let outer_sq = (rad_px + half_w) * (rad_px + half_w);
+    let inner = (rad_px - half_w).max(0.0);
+    let inner_sq = inner * inner;
+    let keep = 1.0 - alpha;
+    let n = OPAQUE_COVER_GRID_N as f32;
+    for row in 0..OPAQUE_COVER_GRID_N {
+        let dy = ((row as f32 + 0.5) / n) * REF_VIEWPORT_H - cy0_px;
+        let dy2 = dy * dy;
+        if dy2 > outer_sq {
+            continue;
+        }
+        let base = row * OPAQUE_COVER_GRID_N;
+        for col in 0..OPAQUE_COVER_GRID_N {
+            let dx = ((col as f32 + 0.5) / n) * REF_VIEWPORT_W - cx0_px;
+            let d2 = dx * dx + dy2;
+            if d2 >= inner_sq && d2 <= outer_sq {
+                transmittance[base + col] *= keep;
+            }
+        }
     }
 }
 
@@ -763,28 +829,22 @@ fn composite_bars(
 }
 
 fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clone) -> bool {
-    let mut has_filled = false;
-    for node in nodes.clone() {
-        if is_opaque_cover_node(node) {
-            return true;
-        }
-        has_filled |= match node {
-            OverlayNode::Box { fill: Some(_), .. }
-            | OverlayNode::Circle { fill: Some(_), .. }
-            | OverlayNode::Bars { .. } => true,
-            OverlayNode::Polyline {
-                fill: Some(_),
-                points,
-                ..
-            } => points.len() >= 3,
-            _ => false,
-        };
-    }
-    if !has_filled {
+    let has_candidate = nodes.clone().any(|node| match node {
+        OverlayNode::Box { fill, border, .. } => fill.is_some() || border.is_some(),
+        OverlayNode::Circle { fill, border, .. } => fill.is_some() || border.is_some(),
+        OverlayNode::Bars { .. }
+        | OverlayNode::Line { .. }
+        | OverlayNode::Text { bg: Some(_), .. }
+        | OverlayNode::Button { .. } => true,
+        OverlayNode::Polyline { points, .. } => points.len() >= 2,
+        _ => false,
+    });
+    if !has_candidate {
         return false;
     }
 
     let mut transmittance = [1.0_f32; OPAQUE_COVER_GRID_N * OPAQUE_COVER_GRID_N];
+    let mut poly_segments: Vec<((f32, f32), (f32, f32))> = Vec::new();
     for node in nodes {
         match node {
             OverlayNode::Box {
@@ -792,7 +852,9 @@ fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clon
                 y,
                 w,
                 h,
-                fill: Some(fill),
+                fill,
+                border,
+                border_width,
                 opacity,
                 ..
             } => {
@@ -800,40 +862,170 @@ fn has_opaque_cover_iter<'a>(nodes: impl Iterator<Item = &'a OverlayNode> + Clon
                 let y0 = clamp01(*y);
                 let x1 = clamp01(x0 + clamp01(*w));
                 let y1 = clamp01(y0 + clamp01(*h));
+                if let Some(fill_col) = fill {
+                    composite_rect(
+                        &mut transmittance,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        effective_fill_alpha(fill_col, *opacity),
+                    );
+                }
+                if let Some(border_col) = border {
+                    composite_box_border(
+                        &mut transmittance,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        *border_width,
+                        effective_fill_alpha(border_col, *opacity),
+                    );
+                }
+            }
+            OverlayNode::Circle {
+                x,
+                y,
+                r,
+                fill,
+                border,
+                border_width,
+                opacity,
+                ..
+            } => {
+                if let Some(fill_col) = fill {
+                    composite_circle(
+                        &mut transmittance,
+                        *x,
+                        *y,
+                        *r,
+                        effective_fill_alpha(fill_col, *opacity),
+                    );
+                }
+                if let Some(border_col) = border {
+                    composite_circle_border(
+                        &mut transmittance,
+                        *x,
+                        *y,
+                        *r,
+                        *border_width,
+                        effective_fill_alpha(border_col, *opacity),
+                    );
+                }
+            }
+            OverlayNode::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                color,
+                width,
+                opacity,
+            } => {
+                let p1 = (clamp01(*x1) * REF_VIEWPORT_W, clamp01(*y1) * REF_VIEWPORT_H);
+                let p2 = (clamp01(*x2) * REF_VIEWPORT_W, clamp01(*y2) * REF_VIEWPORT_H);
+                composite_stroke_segments(
+                    &mut transmittance,
+                    &[(p1, p2)],
+                    *width,
+                    effective_fill_alpha(color, *opacity),
+                );
+            }
+            OverlayNode::Polyline {
+                points,
+                color,
+                fill,
+                width,
+                closed,
+                opacity,
+            } => {
+                if let Some(fill_col) = fill
+                    && points.len() >= 3
+                {
+                    composite_polyline(
+                        &mut transmittance,
+                        points,
+                        effective_fill_alpha(fill_col, *opacity),
+                    );
+                }
+                if fill.is_none() && points.len() >= 2 {
+                    poly_segments.clear();
+                    let limit = points.len().min(256);
+                    for i in 0..(limit - 1) {
+                        let p1 = (
+                            clamp01(points[i].0) * REF_VIEWPORT_W,
+                            clamp01(points[i].1) * REF_VIEWPORT_H,
+                        );
+                        let p2 = (
+                            clamp01(points[i + 1].0) * REF_VIEWPORT_W,
+                            clamp01(points[i + 1].1) * REF_VIEWPORT_H,
+                        );
+                        poly_segments.push((p1, p2));
+                    }
+                    if *closed && limit >= 3 {
+                        let p1 = (
+                            clamp01(points[limit - 1].0) * REF_VIEWPORT_W,
+                            clamp01(points[limit - 1].1) * REF_VIEWPORT_H,
+                        );
+                        let p2 = (
+                            clamp01(points[0].0) * REF_VIEWPORT_W,
+                            clamp01(points[0].1) * REF_VIEWPORT_H,
+                        );
+                        poly_segments.push((p1, p2));
+                    }
+                    composite_stroke_segments(
+                        &mut transmittance,
+                        &poly_segments,
+                        *width,
+                        effective_fill_alpha(color, *opacity),
+                    );
+                }
+            }
+            OverlayNode::Text {
+                x,
+                y,
+                text,
+                size,
+                bg: Some(bg),
+                align,
+                opacity,
+                padding,
+                max_width,
+                ..
+            } => {
+                let (x0, y0, x1, y1) =
+                    text_chip_bounds(*x, *y, text, *size, *align, *padding, *max_width);
                 composite_rect(
                     &mut transmittance,
                     x0,
                     y0,
                     x1,
                     y1,
-                    effective_fill_alpha(fill, *opacity),
+                    effective_fill_alpha(bg, *opacity),
                 );
             }
-            OverlayNode::Circle {
+            OverlayNode::Button {
                 x,
                 y,
-                r,
-                fill: Some(fill),
+                label,
+                icon,
+                accent,
+                bg,
                 opacity,
+                align,
                 ..
-            } => composite_circle(
-                &mut transmittance,
-                *x,
-                *y,
-                *r,
-                effective_fill_alpha(fill, *opacity),
-            ),
-            OverlayNode::Polyline {
-                points,
-                fill: Some(fill),
-                opacity,
-                ..
-            } if points.len() >= 3 => {
-                composite_polyline(
-                    &mut transmittance,
-                    points,
-                    effective_fill_alpha(fill, *opacity),
-                );
+            } => {
+                let op = opacity
+                    .filter(|o| o.is_finite())
+                    .map_or(1.0, |o| o.clamp(0.0, 1.0));
+                let alpha = match bg {
+                    Some(bg_col) => effective_fill_alpha(bg_col, op),
+                    None => 0.88 * op,
+                };
+                let (x0, y0, x1, y1) =
+                    button_bounds(*x, *y, label, icon.as_deref(), *accent, *align);
+                composite_rect(&mut transmittance, x0, y0, x1, y1, alpha);
             }
             OverlayNode::Bars {
                 x,
@@ -950,5 +1142,262 @@ mod tests {
         assert!(!has_opaque_cover_nodes(&[filled_box(
             0.05, 0.05, 0.25, 0.2, 0.95
         )]));
+    }
+
+    #[test]
+    fn detects_opaque_text_bg_buttons_and_thick_stroke_curtains_while_keeping_iris_guides_safe() {
+        use iris_api::TextAlign;
+
+        // 1. Single huge multi-line Text { bg: Some(_) } covering viewport -> true.
+        let big_text_curtain = OverlayNode::Text {
+            x: 0.0,
+            y: 0.0,
+            text: ("████████████████████\n").repeat(8),
+            size: 80.0,
+            color: Color::White,
+            bg: Some(Color::Dark),
+            mono: false,
+            align: TextAlign::Left,
+            opacity: 0.95,
+            bold: true,
+            border: None,
+            bg_radius: None,
+            padding: Some(24.0),
+            max_width: None,
+        };
+        assert!(has_opaque_cover_nodes(&[big_text_curtain]));
+
+        // Same Text without `bg` (`bg: None`) is not a solid background chip.
+        let no_bg_text = OverlayNode::Text {
+            x: 0.0,
+            y: 0.0,
+            text: "Normal HUD caption\nSecond line".into(),
+            size: 28.0,
+            color: Color::White,
+            bg: None,
+            mono: false,
+            align: TextAlign::Left,
+            opacity: 1.0,
+            bold: false,
+            border: None,
+            bg_radius: None,
+            padding: None,
+            max_width: None,
+        };
+        assert!(!has_opaque_cover_nodes(&[no_bg_text]));
+
+        // 2. Tiled Button { bg: Some(_) } grid covering > 65% of viewport -> true,
+        //    while normal 3 HUD buttons stay well below threshold -> false.
+        let mut button_curtain = Vec::new();
+        for row in 0..22 {
+            for col in 0..4 {
+                button_curtain.push(OverlayNode::Button {
+                    id: format!("b-{row}-{col}"),
+                    x: col as f32 * 0.25,
+                    y: row as f32 * 0.044,
+                    label: "██████████████████████".into(),
+                    icon: None,
+                    accent: false,
+                    action_id: "noop".into(),
+                    color: Some(Color::White),
+                    bg: Some(Color::Dark),
+                    border: None,
+                    opacity: Some(0.95),
+                    radius: None,
+                    tooltip: None,
+                    align: TextAlign::Left,
+                });
+            }
+        }
+        assert!(has_opaque_cover_nodes(&button_curtain));
+        assert!(!has_opaque_cover_nodes(&button_curtain[..3]));
+
+        // 3. Thick high-opacity stroke-only curtains:
+        //    3a. Tiled thick horizontal `Line`s (`width: 16.0, opacity: 0.95`).
+        let line_curtain: Vec<OverlayNode> = (0..36)
+            .map(|i| {
+                let y = i as f32 / 35.0;
+                OverlayNode::Line {
+                    x1: 0.0,
+                    y1: y,
+                    x2: 1.0,
+                    y2: y,
+                    color: Color::Dark,
+                    width: 16.0,
+                    opacity: 0.95,
+                }
+            })
+            .collect();
+        assert!(has_opaque_cover_nodes(&line_curtain));
+
+        //    3b. Serpentine stroke-only `Polyline` (`fill: None, width: 16.0, opacity: 0.95`).
+        let mut zig_pts = Vec::new();
+        for row in 0..36 {
+            let y = row as f32 / 35.0;
+            if row % 2 == 0 {
+                zig_pts.push((0.0, y));
+                zig_pts.push((1.0, y));
+            } else {
+                zig_pts.push((1.0, y));
+                zig_pts.push((0.0, y));
+            }
+        }
+        let serpentine_poly = OverlayNode::Polyline {
+            points: zig_pts,
+            color: Color::Dark,
+            fill: None,
+            width: 16.0,
+            closed: false,
+            opacity: 0.95,
+        };
+        assert!(has_opaque_cover_nodes(&[serpentine_poly]));
+
+        //    3c. Narrow stroke-only `Box` strips (`fill: None, border: Some(Dark), border_width: 16.0`).
+        let border_box_curtain: Vec<OverlayNode> = (0..34)
+            .map(|i| OverlayNode::Box {
+                x: i as f32 * 0.03,
+                y: 0.0,
+                w: 0.032,
+                h: 1.0,
+                fill: None,
+                border: Some(Color::Dark),
+                border_width: 16.0,
+                radius: 0.0,
+                opacity: 0.95,
+            })
+            .collect();
+        assert!(has_opaque_cover_nodes(&border_box_curtain));
+
+        // 4. All 5 `iris.guides` modes (RuleOfThirds, GoldenRatio, Crosshair, Cinema239, ActionSafe)
+        //    MUST remain strictly benign (`false`).
+        let rule_of_thirds = [OverlayNode::Grid {
+            cols: 3,
+            rows: 3,
+            color: Color::White,
+            opacity: 0.45,
+        }];
+        assert!(!has_opaque_cover_nodes(&rule_of_thirds));
+
+        let golden_ratio = [
+            OverlayNode::Line {
+                x1: 0.382,
+                y1: 0.0,
+                x2: 0.382,
+                y2: 1.0,
+                color: Color::Accent,
+                width: 1.0,
+                opacity: 0.55,
+            },
+            OverlayNode::Line {
+                x1: 0.618,
+                y1: 0.0,
+                x2: 0.618,
+                y2: 1.0,
+                color: Color::Accent,
+                width: 1.0,
+                opacity: 0.55,
+            },
+            OverlayNode::Line {
+                x1: 0.0,
+                y1: 0.382,
+                x2: 1.0,
+                y2: 0.382,
+                color: Color::Accent,
+                width: 1.0,
+                opacity: 0.55,
+            },
+            OverlayNode::Line {
+                x1: 0.0,
+                y1: 0.618,
+                x2: 1.0,
+                y2: 0.618,
+                color: Color::Accent,
+                width: 1.0,
+                opacity: 0.55,
+            },
+        ];
+        assert!(!has_opaque_cover_nodes(&golden_ratio));
+
+        let crosshair = [OverlayNode::Crosshair {
+            x: 0.5,
+            y: 0.5,
+            size: 0.08,
+            color: Color::Accent,
+            opacity: 0.85,
+        }];
+        assert!(!has_opaque_cover_nodes(&crosshair));
+
+        let cinema_239 = [
+            OverlayNode::Box {
+                x: 0.0,
+                y: 0.128,
+                w: 1.0,
+                h: 0.744,
+                fill: None,
+                border: Some(Color::Accent),
+                border_width: 1.0,
+                radius: 0.0,
+                opacity: 0.75,
+            },
+            OverlayNode::Text {
+                x: 0.015,
+                y: 0.14,
+                text: "2.39:1 SCOPE".into(),
+                size: 11.0,
+                color: Color::Accent,
+                bg: Some(Color::Dark),
+                mono: true,
+                align: TextAlign::Left,
+                opacity: 0.9,
+                bold: false,
+                border: None,
+                bg_radius: None,
+                padding: None,
+                max_width: None,
+            },
+        ];
+        assert!(!has_opaque_cover_nodes(&cinema_239));
+
+        let action_safe = [
+            OverlayNode::Box {
+                x: 0.05,
+                y: 0.05,
+                w: 0.90,
+                h: 0.90,
+                fill: None,
+                border: Some(Color::White),
+                border_width: 1.0,
+                radius: 0.0,
+                opacity: 0.5,
+            },
+            OverlayNode::Box {
+                x: 0.10,
+                y: 0.10,
+                w: 0.80,
+                h: 0.80,
+                fill: None,
+                border: Some(Color::Dim),
+                border_width: 1.0,
+                radius: 0.0,
+                opacity: 0.45,
+            },
+            OverlayNode::Text {
+                x: 0.06,
+                y: 0.06,
+                text: "SAFE 90% / 80%".into(),
+                size: 11.0,
+                color: Color::White,
+                bg: Some(Color::Dark),
+                mono: true,
+                align: TextAlign::Left,
+                opacity: 0.9,
+                bold: false,
+                border: None,
+                bg_radius: None,
+                padding: None,
+                max_width: None,
+            },
+        ];
+        assert!(!has_opaque_cover_nodes(&action_safe));
     }
 }

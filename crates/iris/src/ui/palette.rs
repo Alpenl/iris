@@ -47,13 +47,11 @@ fn format_zh_prefix_label(prefix: &str, label: &str, suffix: &str) -> String {
 enum PaletteTarget {
     Action(String),
     Host(&'static str),
-    ResetAppearance,
     Theme(String),
     UiSize(iris_core::settings::UiSize),
     SidebarMode(SidebarMode),
     ActivatePreset(String),
     SavePreset,
-    OpenUrl,
     BrowsePluginSource {
         plugin_id: String,
         source_id: String,
@@ -218,67 +216,71 @@ impl WindowShell {
                 .filter_map(keymap::find_action)
                 .filter_map(action_entry),
         );
+        let item = |title: &str, badge: &str, kw: &str, target: PaletteTarget| {
+            PaletteEntry::new(title, badge, target).kw(kw)
+        };
+        let ws = loc.pick("工作区", "Workspace");
         primary.extend([
-            PaletteEntry::new(
+            item(
                 chrome::open_stream_label(loc),
                 loc.pick("网络", "Network"),
-                PaletteTarget::OpenUrl,
+                &format!("open_url {}", action_search_keywords("open_url")),
+                PaletteTarget::Action("open_url".into()),
             )
             .sub(loc.pick(
                 "原生直连播放 HTTP / HTTPS 视频、HLS 或远程照片",
                 "Play HTTP/HTTPS video, HLS streams, or remote photos directly",
             ))
-            .keys(self.live_key("open_url"))
-            .kw(format!("open_url {}", action_search_keywords("open_url"))),
-            PaletteEntry::new(
+            .keys(self.live_key("open_url")),
+            item(
                 loc.pick("打开文件目录面板", "Open Files Panel"),
-                loc.pick("工作区", "Workspace"),
+                ws,
+                "files directory browse 文件目录 浏览",
                 PaletteTarget::SidebarMode(SidebarMode::Browse),
-            )
-            .kw("files directory browse 文件目录 浏览"),
-            PaletteEntry::new(
+            ),
+            item(
                 loc.pick("打开播放列表面板", "Open Playlist Panel"),
-                loc.pick("工作区", "Workspace"),
+                ws,
+                "playlist queue 播放列表 队列",
                 PaletteTarget::SidebarMode(SidebarMode::Playlist),
-            )
-            .kw("playlist queue 播放列表 队列"),
-            PaletteEntry::new(
+            ),
+            item(
                 loc.pick("打开笔记", "Open Notes"),
-                loc.pick("工作区", "Workspace"),
+                ws,
+                "notes markdown 随手记 视频学习",
                 PaletteTarget::OpenNotes(false),
-            )
-            .kw("notes markdown 随手记 视频学习"),
-            PaletteEntry::new(
+            ),
+            item(
                 loc.pick("打开当前媒体笔记", "Open Current Media Notes"),
-                loc.pick("工作区", "Workspace"),
+                ws,
+                "notes markdown 时间笔记 视频学习",
                 PaletteTarget::OpenNotes(true),
-            )
-            .kw("notes markdown 时间笔记 视频学习"),
-            sidebar_mode_entry(loc, self.app.sidebar_mode()),
-            PaletteEntry::new(
+            ),
+            sidebar_mode_entry(loc, self.catalog().sidebar_mode()),
+            item(
                 loc.pick(
                     "书签：固定当前目录到常驻书签",
                     "Bookmark: Pin Current Folder",
                 ),
                 loc.pick("书签", "Bookmark"),
+                "pin bookmark sq shuqian",
                 PaletteTarget::PinLocation,
-            )
-            .kw("pin bookmark sq shuqian"),
-            PaletteEntry::new(
+            ),
+            item(
                 p_str::palette_save_preset_title(loc),
                 p_str::preset_shortcut_badge(loc),
+                "preset save workspace mode ys yushe baocun",
                 PaletteTarget::SavePreset,
             )
-            .sub(p_str::palette_save_preset_sub(loc))
-            .kw("preset save workspace mode ys yushe baocun"),
+            .sub(p_str::palette_save_preset_sub(loc)),
         ]);
 
         primary.extend(
             keymap::actions()
                 .iter()
-                .filter(|action| {
+                .filter(|a| {
                     !matches!(
-                        action.id,
+                        a.id,
                         "open_file"
                             | "open_folder"
                             | "open_url"
@@ -289,10 +291,12 @@ impl WindowShell {
                 .filter_map(action_entry),
         );
 
+        let queue_badge = loc.pick("队列", "Queue");
+        let marker_badge = loc.pick("标记", "Marker");
         for (id, badge, sub) in [
             (
                 "import_playlist",
-                loc.pick("队列", "Queue"),
+                queue_badge,
                 loc.pick(
                     "安全解析本地 .m3u / .m3u8 文件并加入播放队列",
                     "Safely parse local .m3u/.m3u8 files into the play queue",
@@ -300,7 +304,7 @@ impl WindowShell {
             ),
             (
                 "export_playlist",
-                loc.pick("队列", "Queue"),
+                queue_badge,
                 loc.pick(
                     "将当前播放队列导出为通用 .m3u8 播放列表",
                     "Export the current play queue as a standard .m3u8 playlist",
@@ -308,7 +312,7 @@ impl WindowShell {
             ),
             (
                 "copy_markers_markdown",
-                loc.pick("标记", "Marker"),
+                marker_badge,
                 loc.pick(
                     "将当前媒体的时间标记与章节格式化为 Markdown 并复制",
                     "Copy current media time markers and chapters as Markdown",
@@ -316,7 +320,7 @@ impl WindowShell {
             ),
             (
                 "copy_markers_ffmetadata",
-                loc.pick("标记", "Marker"),
+                marker_badge,
                 loc.pick(
                     "将当前媒体的时间标记与章节导出为 FFmpeg FFmetadata 并复制",
                     "Copy current media time markers and chapters as FFmetadata",
@@ -324,86 +328,84 @@ impl WindowShell {
             ),
         ] {
             primary.push(
-                PaletteEntry::new(
+                item(
                     action_title(loc, id),
                     badge,
+                    &format!("{id} {}", action_search_keywords(id)),
                     PaletteTarget::Action(id.into()),
                 )
-                .sub(sub)
-                .kw(format!("{id} {}", action_search_keywords(id))),
+                .sub(sub),
             );
         }
 
+        let plugin_badge = loc.pick("插件", "Plugin");
         primary.extend([
-            PaletteEntry::new(
+            item(
                 loc.pick("管理快捷键方案与按键录制…", "Manage Shortcuts & Keymap…"),
                 loc.pick("设置", "Settings"),
+                "shortcuts keymap kjj kuaijiejian",
                 Host("shortcuts"),
-            )
-            .kw("shortcuts keymap kjj kuaijiejian"),
-            PaletteEntry::new(
+            ),
+            item(
                 loc.pick("管理插件…", "Manage Plugins…"),
-                loc.pick("插件", "Plugin"),
+                plugin_badge,
+                "plugins manage cj chajian",
                 Host("plugins"),
-            )
-            .kw("plugins manage cj chajian"),
+            ),
         ]);
 
         #[cfg(feature = "devtools")]
-        let devtools_entries = [PaletteEntry::new(
-            loc.pick(
-                "开发工具：模拟场景与工作台诊断面板",
-                "Devtools: Mock Scenario & Workbench Inspector",
-            ),
+        let devtools_entries = [item(
+            loc.pick("开发工具：模拟场景与工作台诊断面板", "Devtools: Mock Scenario & Workbench Inspector"),
             loc.pick("开发工具", "Devtools"),
+            "devtools mock scenario rtl inspector debug 模拟 场景 诊断",
             Host("toggle_devtools_mock_panel"),
         )
         .sub(loc.pick(
             "注入确定性播放/RTL/语言/视口/主题预览状态并检查隔离字体与布局诊断",
             "Inject deterministic playback/RTL/locale/viewport/theme mock states and inspect workbench diagnostics",
-        ))
-        .kw("devtools mock scenario rtl inspector debug 模拟 场景 诊断")];
+        ))];
         #[cfg(not(feature = "devtools"))]
         let devtools_entries: [PaletteEntry; 0] = [];
 
         let maintenance: Vec<PaletteEntry> = [
-            PaletteEntry::new(
+            item(
                 loc.pick("检查客户端更新", "Check for App Updates"),
                 loc.pick("更新", "Update"),
+                "update release version gx gengxin",
                 Host("check_updates"),
             )
-            .sub(update_sub)
-            .kw("update release version gx gengxin"),
-            PaletteEntry::new(
+            .sub(update_sub),
+            item(
                 loc.pick("从 GitHub 安装插件…", "Install Plugin from GitHub…"),
-                loc.pick("插件", "Plugin"),
+                plugin_badge,
+                "install github plugin az chajian",
                 Host("install_github_plugin"),
             )
             .sub(loc.pick(
                 "输入 npm 风格简写（owner/repo、#tag）或 GitHub 链接安装社区插件",
                 "Install a community plugin by owner/repo, #tag, or GitHub URL",
-            ))
-            .kw("install github plugin az chajian"),
-            PaletteEntry::new(
+            )),
+            item(
                 loc.pick("检查 GitHub 插件更新", "Check GitHub Plugin Updates"),
-                loc.pick("插件", "Plugin"),
+                plugin_badge,
+                "plugin update github gx chajian",
                 Host("check_plugin_updates"),
             )
             .sub(loc.pick(
                 "巡检全部从 GitHub 安装且未锁版本的插件是否有新版本",
                 "Check all unpinned GitHub-installed plugins for updates",
-            ))
-            .kw("plugin update github gx chajian"),
-            PaletteEntry::new(
-                reset_title,
+            )),
+            item(
+                &reset_title,
                 loc.pick("安全", "Safety"),
-                PaletteTarget::ResetAppearance,
+                "reset appearance theme restore huifu waiguan",
+                PaletteTarget::Action("reset_appearance".into()),
             )
             .sub(loc.pick(
                 "一键停用异常外观插件、恢复标题栏与默认石墨配色",
                 "Disable theme plugins and restore the titlebar and default Graphite theme",
-            ))
-            .kw("reset appearance theme restore huifu waiguan"),
+            )),
         ]
         .into_iter()
         .chain(devtools_entries)
@@ -580,7 +582,7 @@ impl WindowShell {
                 );
             }
         }
-        for (pid, pname, cmd) in self.plugins().commands() {
+        for (pid, pname, cmd) in self.plugins().window().commands() {
             let bound = self.live_key(&format!("plugin:{pid}:{}", cmd.id));
             let hint_note = if bound.is_none() {
                 cmd.shortcut_hint.as_deref().and_then(|s| {
@@ -613,7 +615,7 @@ impl WindowShell {
             secondary_dynamic.push(entry);
         }
 
-        for (pid, spec) in self.plugins().source_providers() {
+        for (pid, spec) in self.plugins().window().source_providers() {
             let title = match loc {
                 UiLocale::ZhHans => format_zh_prefix_label("媒体库：添加", &spec.label, "…"),
                 UiLocale::En => format!("Library: Add {}…", spec.label),
@@ -687,7 +689,7 @@ impl WindowShell {
             );
         }
 
-        for opt in self.app.selectable_plugin_themes() {
+        for opt in self.plugins().selectable_plugin_themes() {
             let cur = if self.settings().theme_id.eq_ignore_ascii_case(&opt.theme_id) {
                 active_tag
             } else {
@@ -844,7 +846,6 @@ impl WindowShell {
                 }
                 _ => {}
             },
-            PaletteTarget::ResetAppearance => self.reset_appearance(window, cx),
             PaletteTarget::UiSize(size) => {
                 let changes = self.app.workbench_mut().set_ui_size(size);
                 self.apply_workbench_changes(changes, Some(window), cx);
@@ -857,9 +858,6 @@ impl WindowShell {
             }
             PaletteTarget::SavePreset => {
                 self.open_save_preset_dialog(window, cx);
-            }
-            PaletteTarget::OpenUrl => {
-                self.open_builtin_dialog(BuiltinDialog::OpenUrl, window, cx);
             }
             PaletteTarget::BrowsePluginSource {
                 plugin_id,

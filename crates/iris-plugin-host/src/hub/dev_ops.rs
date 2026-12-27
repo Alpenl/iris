@@ -9,7 +9,6 @@ use iris_base::rt::CancelToken;
 
 use super::{
     Client, Command, Notice,
-    client::ClientState,
     jobs::{DecisionResult, Work, guarded_detailed},
     worker::{PendingUpgrade, UpgradeTarget, Worker},
 };
@@ -17,37 +16,27 @@ use crate::{diagnostics::DiagnosticSource, installation::DevReloadDecision};
 
 impl Client {
     pub(crate) fn dev_review_path(&self, path: PathBuf) -> Result<Id, ErrorCode> {
-        let (_, inbox) = self.live()?;
-        if path.as_os_str().len() > 32_768 {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        let id = Id(super::super::instance::next_id()?);
-        self.queue(Command::DevReview {
-            window: inbox.id,
+        self.queue_path_review(path, |window, id, path| Command::DevReview {
+            window,
             id,
             path,
-        })?;
-        Ok(id)
+        })
     }
 
     pub(crate) fn dev_reload(&self, plugin: &str, path: Option<PathBuf>) -> Result<(), ErrorCode> {
-        let (_, inbox) = self.live()?;
-        super::super::validation::identifier(plugin)?;
         if path.as_ref().is_some_and(|p| p.as_os_str().len() > 32_768) {
             return Err(ErrorCode::QuotaExceeded);
         }
-        self.queue(Command::DevReload {
-            window: inbox.id,
-            plugin: plugin.into(),
+        self.queue_plugin_window(plugin, |window, plugin| Command::DevReload {
+            window,
+            plugin,
             path,
         })
     }
 
     pub(crate) fn dev_source_path(&self, plugin: &str) -> Option<PathBuf> {
-        let ClientState::Connected { hub, .. } = &self.state else {
-            return None;
-        };
-        hub.0
+        self.connected_hub()?
+            .0
             .0
             .gate
             .lock()
@@ -193,11 +182,7 @@ impl Worker {
                     &installed.plugin_id,
                     &format!("Dev directory hot-reload completed (v{version})"),
                 );
-                if let Some(win) = self.active_window(window)
-                    && let Err(err) = win.inbox.push(Notice::Installed(installed))
-                {
-                    log::warn!("failed to deliver dev-reload Installed notice: {err:?}");
-                }
+                self.push_window_notice(window, Notice::Installed(installed));
             }
             Ok((
                 DevReloadDecision::Escalated {

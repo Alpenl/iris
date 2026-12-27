@@ -45,6 +45,21 @@ impl Block {
         self.text.push_str(text);
         self.styles.push((start..self.text.len(), style));
     }
+
+    fn trim_trailing_newline(&mut self) {
+        while self.text.ends_with('\n') {
+            self.text.pop();
+            let new_len = self.text.len();
+            self.styles.retain_mut(|(r, _)| {
+                r.end = r.end.min(new_len);
+                r.start < r.end
+            });
+            self.links.retain_mut(|(r, _, _)| {
+                r.end = r.end.min(new_len);
+                r.start < r.end
+            });
+        }
+    }
 }
 
 use crate::ui::kit::text_buffer::markdown::{time_link, valid_digest};
@@ -60,11 +75,16 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
     let mut head = false;
     let mut images = 0;
     let mut in_image = false;
-    let flush = |out: &mut Vec<Block>, b: &mut Block| {
-        if !b.text.is_empty() || b.image.is_some() {
-            out.push(std::mem::take(b))
-        }
-    };
+    let flush =
+        |out: &mut Vec<Block>, b: &mut Block, link: &mut Option<(usize, u64, Option<String>)>| {
+            *link = None;
+            b.trim_trailing_newline();
+            if !b.text.is_empty() || b.image.is_some() {
+                out.push(std::mem::take(b))
+            } else {
+                *b = Block::default();
+            }
+        };
     for (index, event) in Parser::new_ext(
         text,
         Options::ENABLE_TASKLISTS
@@ -85,20 +105,20 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
                 stack.push(style);
                 match tag {
                     Tag::Heading { level, .. } => {
-                        flush(&mut blocks, &mut current);
+                        flush(&mut blocks, &mut current, &mut link);
                         current.heading = level as u8;
                         style.strong = true;
                     }
                     Tag::BlockQuote(_) => {
-                        flush(&mut blocks, &mut current);
+                        flush(&mut blocks, &mut current, &mut link);
                         quote += 1;
                     }
                     Tag::List(start) => {
-                        flush(&mut blocks, &mut current);
+                        flush(&mut blocks, &mut current, &mut link);
                         lists.push(start);
                     }
                     Tag::Item => {
-                        flush(&mut blocks, &mut current);
+                        flush(&mut blocks, &mut current, &mut link);
                         let mut prefix = "   ".repeat(lists.len().saturating_sub(1));
                         if let Some(Some(n)) = lists.last_mut() {
                             prefix += &format!("{}. ", *n);
@@ -110,14 +130,14 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
                     }
                     Tag::Strikethrough => style.strike = true,
                     Tag::TableHead | Tag::TableRow => {
-                        flush(&mut blocks, &mut current);
+                        flush(&mut blocks, &mut current, &mut link);
                         head = matches!(tag, Tag::TableHead);
                         table = Some(vec![]);
                     }
                     Tag::Strong => style.strong = true,
                     Tag::Emphasis => style.italic = true,
                     Tag::CodeBlock(_) => {
-                        flush(&mut blocks, &mut current);
+                        flush(&mut blocks, &mut current, &mut link);
                         style.code = true;
                         current.code = true;
                     }
@@ -134,12 +154,7 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
                     Tag::Image {
                         dest_url, title, ..
                     } => {
-                        if current.text.ends_with('\n') {
-                            current.text.pop();
-                            current.styles.pop();
-                        }
-                        flush(&mut blocks, &mut current);
-                        link = None;
+                        flush(&mut blocks, &mut current, &mut link);
                         in_image = true;
                         if images < 16
                             && let Some(id) = dest_url
@@ -162,14 +177,14 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
                 current.quote |= quote > 0;
                 match end {
                     TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::Item => {
-                        flush(&mut blocks, &mut current)
+                        flush(&mut blocks, &mut current, &mut link)
                     }
                     TagEnd::List(_) => {
-                        flush(&mut blocks, &mut current);
+                        flush(&mut blocks, &mut current, &mut link);
                         lists.pop();
                     }
                     TagEnd::BlockQuote(_) => {
-                        flush(&mut blocks, &mut current);
+                        flush(&mut blocks, &mut current, &mut link);
                         quote = quote.saturating_sub(1);
                     }
                     TagEnd::Link => {
@@ -180,11 +195,14 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
                         }
                     }
                     TagEnd::TableCell => {
+                        link = None;
+                        current.trim_trailing_newline();
                         if let Some(cells) = &mut table {
                             cells.push(std::mem::take(&mut current));
                         }
                     }
                     TagEnd::TableHead | TagEnd::TableRow => {
+                        link = None;
                         blocks.push(Block {
                             cells: table.take().unwrap_or_default(),
                             heading: if head { 4 } else { 0 },
@@ -194,7 +212,7 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
                     TagEnd::Image => {
                         in_image = false;
                         if table.is_none() {
-                            flush(&mut blocks, &mut current);
+                            flush(&mut blocks, &mut current, &mut link);
                         }
                     }
                     _ => {}
@@ -220,14 +238,14 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
             }
             Event::TaskListMarker(done) => current.push(if done { "☑ " } else { "☐ " }, style),
             Event::Rule => {
-                flush(&mut blocks, &mut current);
+                flush(&mut blocks, &mut current, &mut link);
                 current.push("────────", style);
-                flush(&mut blocks, &mut current);
+                flush(&mut blocks, &mut current, &mut link);
             }
             _ => {}
         }
     }
-    flush(&mut blocks, &mut current);
+    flush(&mut blocks, &mut current, &mut link);
     blocks
 }
 
@@ -474,5 +492,59 @@ mod tests {
         assert!(time_link("#t=5&media=foo").is_none());
         assert!(parse("[跳转](#t=1)", false, None)[0].links.is_empty());
         assert!(!valid_digest(&"../".repeat(24)));
+    }
+
+    #[test]
+    fn inline_link_and_multibyte_span_trailing_newline_before_image_or_flush_stay_in_bounds() {
+        let assert_valid_blocks = |blocks: &[Block]| {
+            for b in blocks {
+                for (r, _) in &b.styles {
+                    assert!(r.start < r.end && r.end <= b.text.len(), "bad style {r:?}");
+                    assert!(b.text.is_char_boundary(r.start) && b.text.is_char_boundary(r.end));
+                }
+                for (r, _, _) in &b.links {
+                    assert!(r.start < r.end && r.end <= b.text.len(), "bad link {r:?}");
+                    assert!(b.text.is_char_boundary(r.start) && b.text.is_char_boundary(r.end));
+                }
+            }
+        };
+
+        // 1. Inline timestamp link ending in `\n` right before inline `![pic](x)`.
+        let src_link_nl = "[00:01\n](#t=1000)![pic](x)\n\n[00:02](#t=2000)\n![pic2](x)\n> 摘录";
+        let blocks = parse(src_link_nl, true, None);
+        assert_valid_blocks(&blocks);
+        assert_eq!(&blocks[0].text[blocks[0].links[0].0.clone()], "00:01");
+        assert!(excerpts(src_link_nl).is_empty());
+
+        // 2. Empty-after-trim link `[\n](#t=1000)` before image prunes empty link cleanly.
+        let only_nl_link = "[\n](#t=1000)![pic](x)";
+        let blocks_only_nl = parse(only_nl_link, true, None);
+        assert_valid_blocks(&blocks_only_nl);
+        assert!(blocks_only_nl.iter().all(|b| b.links.is_empty()));
+        assert!(excerpts(only_nl_link).is_empty());
+
+        // 3. Multi-byte style span ending in `\n` shrinks by 1 byte instead of popping the whole span.
+        let mut blk = Block::default();
+        blk.push(
+            "粗体文字\n",
+            Style {
+                strong: true,
+                ..Default::default()
+            },
+        );
+        blk.links.push((0..blk.text.len(), 500, None));
+        blk.trim_trailing_newline();
+        assert_eq!(blk.text, "粗体文字");
+        assert_eq!(blk.styles.len(), 1);
+        assert_eq!(blk.styles[0].0, 0.."粗体文字".len());
+        assert!(blk.styles[0].1.strong);
+        assert_eq!(blk.links[0].0, 0.."粗体文字".len());
+
+        // 4. Link wrapping an inline image / interrupted across block flush resets `link = None`.
+        let wrapped_img = "[前缀 ![pic](x) 后缀文字](#t=3000)";
+        let wrapped_blocks = parse(wrapped_img, true, None);
+        assert_valid_blocks(&wrapped_blocks);
+        assert!(wrapped_blocks.iter().all(|b| b.links.is_empty()));
+        assert!(excerpts(wrapped_img).is_empty());
     }
 }

@@ -194,8 +194,8 @@ impl WindowShell {
         if playing
             && state.text_visible()
             && let Some(next) = self
-                .app
                 .plugins()
+                .window()
                 .timed_text_frame(now)
                 .and_then(|f| f.next)
         {
@@ -254,7 +254,7 @@ pub(super) fn render(
     let reader = state.views.entry(surface.clone()).or_default();
     if matches!(node, ViewNode::TimedText { .. }) {
         reader.text = true;
-        let Some(frame) = shell.plugins().timed_text_frame(Instant::now()) else {
+        let Some(frame) = shell.plugins().window().timed_text_frame(Instant::now()) else {
             return div()
                 .flex_1()
                 .text_color(theme.text_muted)
@@ -433,6 +433,7 @@ pub(super) fn render(
                 let shell = model.read(cx);
                 let Some(frame) = shell
                     .plugins()
+                    .window()
                     .timed_text_frame(Instant::now())
                     .filter(|f| f.key == key && !shell.settings().privacy_mode)
                 else {
@@ -503,6 +504,7 @@ pub(super) fn render(
                                     }
                                     if let Some(seconds) = shell
                                         .plugins()
+                                        .window()
                                         .timed_text_frame(Instant::now())
                                         .filter(|f| f.key == key && f.offset_ms == offset)
                                         .and_then(|f| f.seek_target(index))
@@ -679,7 +681,7 @@ pub(super) fn render(
     if !authorized || !enabled {
         return view.child("—").into_any_element();
     }
-    let Some(frame) = shell.app.audio_analysis_frame() else {
+    let Some(frame) = shell.playback_view().audio_analysis_frame() else {
         return view
             .child(loc.pick("暂无分析数据", "No measurements"))
             .into_any_element();
@@ -738,7 +740,7 @@ impl WindowShell {
             return "{}".to_owned();
         }
         let views = self.workbench_ui.media.borrow();
-        let text = self.plugins().timed_text_frame(Instant::now());
+        let text = self.plugins().window().timed_text_frame(Instant::now());
         let uri = self.playback_view().current_media_uri();
         let source = self
             .plugins()
@@ -748,7 +750,7 @@ impl WindowShell {
         let queue = self.app.playlist_view().current_queue_index();
         let active = index(text.as_ref().and_then(|f| f.anchor()));
         let rows = text.as_ref().map_or(0, |f| f.rows.len());
-        let frame = self.app.audio_analysis_frame();
+        let frame = self.playback_view().audio_analysis_frame();
         let translation = text.as_ref().is_some_and(|f| {
             f.translated
                 && views

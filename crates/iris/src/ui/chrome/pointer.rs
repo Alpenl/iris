@@ -181,8 +181,8 @@ pub(in crate::ui) fn render_top_pill(
     let placement = crate::ui::info::feedback_placement(m, fullscreen, window, top_margin, t);
     let insets = placement.insets;
     let anchor = placement.anchor;
-    let moved_to_bottom = anchor == OsdAnchor::BottomCenter
-        && m.app.effective_osd_anchor() != OsdAnchor::BottomCenter;
+    let moved_to_bottom =
+        anchor == OsdAnchor::BottomCenter && m.settings().osd_anchor != OsdAnchor::BottomCenter;
 
     if let Some((msg, is_toast, is_error)) = banner {
         let bottom_margin = if anchor == OsdAnchor::BottomCenter {
@@ -516,17 +516,13 @@ impl WindowShell {
     }
 
     fn schedule_edge_hover_dwell(&mut self, seq: u64, cx: &mut Context<Self>) {
-        let window_handle = self.window_handle;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(WINDOWED_EDGE_HOVER_DWELL)
-                .await;
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.complete_edge_hover_dwell(seq, window, cx);
-                });
-            });
-        });
+        let task = self.spawn_timer_on_player_window(
+            WINDOWED_EDGE_HOVER_DWELL,
+            cx,
+            move |this, window, cx| {
+                this.complete_edge_hover_dwell(seq, window, cx);
+            },
+        );
         self.chrome.edge_hover_dwell_task = Some(task);
     }
 

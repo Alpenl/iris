@@ -1695,3 +1695,37 @@ fn eof_persists_full_watched_ratio_across_reloads_including_short_clips_without_
         assert_eq!(reopened.resume(completed), 0.0);
     }
 }
+
+#[test]
+fn non_shareable_uri_rows_still_validate_trailing_columns_and_fail_closed_when_corrupt() {
+    let dir = TestDir::new("store-private-row-fail-closed");
+    let private_uri = hex_str("https://a.test/1?ticket=private");
+    let valid_uri = hex_str("iris-plugin://provider/source/item");
+
+    // 1. `records.tsv`: private URI with oversized or control-char extra tail MUST fail closed
+    //    instead of returning `NeedsRewrite` and clobbering the file.
+    let bad_records = format!(
+        "{valid_uri}\t1\t10\t100\n{private_uri}\t1\t20\t100\t{}\n",
+        "x".repeat(5000)
+    );
+    let records_path = dir.join("records.tsv");
+    std::fs::write(&records_path, &bad_records).unwrap();
+
+    // 2. `recent.tsv`: private URI with malformed hex title or bad extra tail MUST fail closed.
+    let bad_recent = format!("{valid_uri}\n{private_uri}\tNOT_VALID_HEX!\n");
+    let recent_path = dir.join("recent.tsv");
+    std::fs::write(&recent_path, &bad_recent).unwrap();
+
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.is_records_write_blocked());
+    assert!(store.is_recent_write_blocked());
+    assert_eq!(std::fs::read_to_string(&records_path).unwrap(), bad_records);
+    assert_eq!(std::fs::read_to_string(&recent_path).unwrap(), bad_recent);
+
+    let candidate = MediaUri::parse("iris-plugin://provider/source/new");
+    assert!(store.toggle_favorite(&candidate));
+    store.push_recent(&candidate);
+    store.save();
+    assert_eq!(std::fs::read_to_string(&records_path).unwrap(), bad_records);
+    assert_eq!(std::fs::read_to_string(&recent_path).unwrap(), bad_recent);
+}

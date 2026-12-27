@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use iris_api::DecorNode;
 use iris_api::v2::{Capability, ErrorCode, Id, enhance::Chapter as ApiChapter};
 use iris_plugin_host::{BeginSubtitleTranslationParams, SubtitleTransferGrant};
 
@@ -130,14 +129,6 @@ impl PluginController {
         )
     }
 
-    /// Returns the currently active decorative nodes for `(plugin_id, region_id)`.
-    pub fn workbench_region_nodes(&self, plugin_id: &str, region_id: &str) -> &[DecorNode] {
-        if self.safe_mode {
-            return &[];
-        }
-        self.window.workbench_region_nodes(plugin_id, region_id)
-    }
-
     /// Advances the seek generation on `WindowSession` without advancing media generation
     /// (preserving active full-track subtitle translation grants across ordinary seeks).
     /// Returns whether the new position superseded a pending variant change.
@@ -185,7 +176,7 @@ impl PluginController {
     pub fn cancel_resolve_load(&mut self) -> bool {
         self.stream.retry = None;
         let cancelled_intent =
-            self.cancel_pending_resolve_intents(None, None) | self.cancel_playback_group();
+            self.cancel_pending_resolve_intents(None, None) | self.cancel_pre_open_playback_group();
         let Some(pending) = self.browse.cancel_resolve() else {
             return cancelled_intent;
         };
@@ -258,6 +249,7 @@ impl PluginController {
             })
             .collect();
         let live_summaries: Vec<(String, String)> = self
+            .window
             .source_summaries()
             .into_iter()
             .flat_map(|(pid, _, entries)| {
@@ -417,20 +409,12 @@ impl PluginController {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
         }
         if let Some(report) = report {
-            out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+            out.merge(self.apply_poll_report(&mut ctx, report, now));
         }
         out
     }
 
     pub fn reconcile_enhancements<P: SessionPort>(
-        &mut self,
-        mut ctx: PluginContext<'_, P>,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        self.reconcile_enhancements_ref(&mut ctx, now)
-    }
-
-    pub(super) fn reconcile_enhancements_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
@@ -457,12 +441,12 @@ impl PluginController {
             out.domain.lut_changed = true;
         }
         for report in reports {
-            out.merge(self.apply_poll_report_ref(ctx, report, now));
+            out.merge(self.apply_poll_report(ctx, report, now));
         }
         if revoked_any {
             out.domain.playback_changed = true;
             out.domain.overlay_changed = true;
-            out.merge(self.step_timed_overlay_frame_ref(ctx, now));
+            out.merge(self.step_timed_overlay_frame(ctx, now));
         }
         out
     }
@@ -475,20 +459,12 @@ impl PluginController {
         let media_loaded = ctx.player.is_loaded();
         let mut out = PluginBatchOutcome::default();
         for report in self.window.update_overlay_window(media_loaded, now) {
-            out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+            out.merge(self.apply_poll_report(&mut ctx, report, now));
         }
         out
     }
 
     pub fn step_timed_overlay_frame<P: SessionPort>(
-        &mut self,
-        mut ctx: PluginContext<'_, P>,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        self.step_timed_overlay_frame_ref(&mut ctx, now)
-    }
-
-    pub(super) fn step_timed_overlay_frame_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
@@ -497,27 +473,27 @@ impl PluginController {
         let (reports, mut out) =
             step_overlay_frame_inner(&mut self.window, media_loaded, &mut self.overlay_frame, now);
         for report in reports {
-            out.merge(self.apply_poll_report_ref(ctx, report, now));
+            out.merge(self.apply_poll_report(ctx, report, now));
         }
         out
     }
 
     pub fn reconcile_lifetimes<P: SessionPort>(
         &mut self,
-        mut ctx: PluginContext<'_, P>,
+        ctx: &mut PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let mut out = self.reconcile_lifetimes_ref(&mut ctx, now);
-        out.merge(self.drain_pending_intents_ref(&mut ctx, now));
+        let mut out = self.reconcile_lifetimes_inner(ctx, now);
+        out.merge(self.drain_pending_intents_ref(ctx, now));
         out
     }
 
-    pub(super) fn reconcile_lifetimes_ref<P: SessionPort>(
+    pub(super) fn reconcile_lifetimes_inner<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let mut out = self.reconcile_enhancements_ref(ctx, now);
+        let mut out = self.reconcile_enhancements(ctx, now);
         if self.stream.retry.is_some() && !self.can_retry_stream() {
             self.stream.retry = None;
             out.domain.playback_changed = true;

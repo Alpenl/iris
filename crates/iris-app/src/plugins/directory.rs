@@ -6,11 +6,11 @@ use std::collections::BTreeSet;
 use iris_api::UiThemeSpec;
 use iris_api::v2::{Capability, Manifest};
 use iris_core::locale::UiLocale;
+use iris_core::text::CaseInsensitiveNeedle;
 use iris_plugin_host::{PluginInfo, PluginRegistry, RegistryEntry, RegistryKind};
 
 use super::PluginController;
 use super::ports::PluginBatchOutcome;
-use crate::text_match::CaseInsensitiveNeedle;
 
 /// Selectable plugin theme entry exposed to Settings -> Appearance and Command Palette.
 ///

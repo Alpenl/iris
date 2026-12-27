@@ -473,13 +473,15 @@ fn rasterize_inline_svg(
 
 impl WindowShell {
     fn plugin_has_widget_surface(&self, owner: &str) -> bool {
-        self.plugins().is_ready(owner)
+        self.plugins().window().is_ready(owner)
             && (self
                 .plugins()
+                .window()
                 .active_modal()
                 .is_some_and(|(pid, _)| pid == owner)
                 || self
                     .plugins()
+                    .window()
                     .sidebar_panels()
                     .iter()
                     .any(|(pid, _)| *pid == owner))
@@ -538,13 +540,14 @@ impl WindowShell {
         let active_owners: Vec<String> = {
             let mut owners: Vec<String> = self
                 .plugins()
+                .window()
                 .sidebar_panels()
                 .into_iter()
-                .filter(|(pid, _)| self.plugins().is_ready(pid))
+                .filter(|(pid, _)| self.plugins().window().is_ready(pid))
                 .map(|(pid, _)| pid.to_owned())
                 .collect();
-            if let Some((pid, _)) = self.plugins().active_modal()
-                && self.plugins().is_ready(pid)
+            if let Some((pid, _)) = self.plugins().window().active_modal()
+                && self.plugins().window().is_ready(pid)
                 && !owners.iter().any(|existing| existing == pid)
             {
                 owners.push(pid.to_owned());

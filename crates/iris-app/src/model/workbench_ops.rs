@@ -18,8 +18,8 @@ use iris_core::portable_import::{
     PortableImportCandidate, PortableImportError, PortableImportReport, PortableProfileFile,
 };
 use iris_core::settings::{
-    AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OpenWindowSize, OsdAnchor,
-    Settings, SubLang, TimelineVisibility, WindowFrame,
+    AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, Settings, SubLang,
+    TimelineVisibility, WindowFrame,
 };
 use iris_plugin_host::PluginStatus;
 
@@ -27,12 +27,12 @@ use super::AppModel;
 use crate::playback::{PlaybackActionOutcome, SessionPort};
 use crate::plugins::{
     ActiveCustomWorkbench, AuxiliaryAction, DialCancelReason, PluginBatchOutcome,
-    PluginThemeOption, PluginThemeStatus, WorkbenchButtonState, WorkbenchConsentPrompt,
-    WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPages,
-    WorkbenchRangeState, build_workbench_consent_prompt,
+    PluginThemeStatus, WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchEnterOutcome,
+    WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPages, WorkbenchRangeState,
+    build_workbench_consent_prompt,
 };
 use crate::telemetry::TelemetryPolicy;
-use crate::workbench::{BackupImportOutcome, PersistMode, WorkbenchDomainChanges};
+use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
 
 /// Outcome returned after copying standard profile files into `portable_data/`
 /// and reloading all affected in-memory controllers.
@@ -150,16 +150,7 @@ impl<S> AppModel<S> {
         if self.is_safe_mode() {
             return None;
         }
-        self.plugins.active_theme()
-    }
-
-    /// Returns the currently active plugin theme paired with its owning installation
-    /// identity and reload generation (always `None` in Safe Mode).
-    pub fn active_plugin_theme_with_identity(&self) -> Option<iris_plugin_host::ActivePluginTheme> {
-        if self.is_safe_mode() {
-            return None;
-        }
-        self.plugins.active_theme_with_identity()
+        self.plugins.window().active_theme()
     }
 
     /// Returns the explicit structural layout direction declared by the active plugin
@@ -252,7 +243,7 @@ impl<S> AppModel<S> {
             .map(|b| b.manifest.as_ref())
             .or(info.manifest.as_deref())?;
         manifest.workbench.as_ref()?;
-        let bundle = self.plugins.workbench_bundle(plugin_id)?;
+        let bundle = self.plugins.window().workbench_bundle(plugin_id)?;
         build_workbench_consent_prompt(info, manifest, &bundle, self.active_locale)
     }
 
@@ -348,14 +339,18 @@ impl<S: SessionPort> AppModel<S> {
                 )
                 .to_owned()
         })?;
-        let bundle = self.plugins.workbench_bundle(plugin_id).ok_or_else(|| {
-            self.active_locale
-                .pick(
-                    "插件工作台视图校验未通过或资源缺失",
-                    "Plugin workbench bundle is unavailable or invalid",
-                )
-                .to_owned()
-        })?;
+        let bundle = self
+            .plugins
+            .window()
+            .workbench_bundle(plugin_id)
+            .ok_or_else(|| {
+                self.active_locale
+                    .pick(
+                        "插件工作台视图校验未通过或资源缺失",
+                        "Plugin workbench bundle is unavailable or invalid",
+                    )
+                    .to_owned()
+            })?;
         let installed = info
             .binding
             .as_ref()
@@ -404,7 +399,12 @@ impl<S: SessionPort> AppModel<S> {
         let mut closed_auxiliary = Vec::new();
         let preserved_normal_size = if let Some(prev) = self.custom_workbench.take() {
             self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
-            self.plugins.close_catalog_visits();
+            if self
+                .plugins
+                .close_catalog_visits(self.playback.session_mut())
+            {
+                self.finish_cancelled_opening_group();
+            }
             closed_auxiliary = prev.open_auxiliary_targets();
             self.plugins
                 .close_workbench_instance(prev.workbench_instance_id);
@@ -467,7 +467,12 @@ impl<S: SessionPort> AppModel<S> {
         self.pending_workbench_exit = None;
         let mut wb = self.custom_workbench.take()?;
         self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
-        self.plugins.close_catalog_visits();
+        if self
+            .plugins
+            .close_catalog_visits(self.playback.session_mut())
+        {
+            self.finish_cancelled_opening_group();
+        }
         wb.cancel_interactions(DialCancelReason::TargetReplaced);
         let closed_auxiliary = wb.open_auxiliary_targets();
         wb.auxiliary_open.clear();
@@ -607,71 +612,6 @@ impl<S> AppModel<S> {
         // Intentionally preserves `pre_enter_normal_size` and `settings.window_width/height`.
     }
 
-    /// Updates persisted `settings.fit_window_to_video` cleanly.
-    pub fn set_fit_window_to_video(
-        &mut self,
-        pref: FitWindowToVideoPreference,
-    ) -> WorkbenchDomainChanges {
-        self.workbench.set_fit_window_to_video(pref)
-    }
-
-    /// Updates persisted `settings.open_window_size` cleanly.
-    pub fn set_open_window_size(&mut self, size: OpenWindowSize) -> WorkbenchDomainChanges {
-        self.workbench.set_open_window_size(size)
-    }
-
-    /// Returns `true` when the active workspace preset explicitly owns window dimensions.
-    pub fn preset_owns_window_size(&self) -> bool {
-        self.workbench.preset_owns_window_size()
-    }
-
-    /// Updates persisted `settings.music_fit_window` cleanly.
-    pub fn set_music_fit_window(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        self.workbench.set_music_fit_window(enabled)
-    }
-
-    /// Returns the active OSD anchor directly from user settings (single source of truth).
-    pub fn effective_osd_anchor(&self) -> OsdAnchor {
-        self.workbench.settings.osd_anchor
-    }
-
-    /// Updates persisted `settings.window_frame`.
-    pub fn set_window_frame(&mut self, frame: WindowFrame) -> WorkbenchDomainChanges {
-        self.workbench.set_window_frame(frame)
-    }
-
-    /// Updates persisted `settings.dock_style`.
-    pub fn set_dock_style(&mut self, style: DockStyle) -> WorkbenchDomainChanges {
-        self.workbench.set_dock_style(style)
-    }
-
-    /// Updates persisted `settings.timeline_visibility`.
-    pub fn set_timeline_visibility(
-        &mut self,
-        visibility: iris_core::settings::TimelineVisibility,
-    ) -> WorkbenchDomainChanges {
-        self.workbench.set_timeline_visibility(visibility)
-    }
-
-    /// Updates persisted `settings.timeline_curve`.
-    pub fn set_timeline_curve(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        self.workbench.set_timeline_curve(enabled)
-    }
-
-    /// Updates persisted `settings.dock_precision_controls`.
-    pub fn set_dock_precision_controls(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        self.workbench.set_dock_precision_controls(enabled)
-    }
-
-    /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
-    pub fn set_window_layout(
-        &mut self,
-        frame: WindowFrame,
-        style: DockStyle,
-    ) -> WorkbenchDomainChanges {
-        self.workbench.set_window_layout(frame, style)
-    }
-
     /// Validates and selects `theme_id` (built-in or `"plugin:<id>"`).
     ///
     /// Propagates `Err(ThemeSelectError { code: ErrorCode::Denied, .. })` when a plugin lacks
@@ -742,7 +682,7 @@ impl<S> AppModel<S> {
     }
 
     /// Synchronizes the active plugin theme with `settings.theme_id` and returns
-    /// `(theme_id, active_plugin_theme_with_identity, ui_size)` so presentation shells
+    /// `(theme_id, active_plugin_theme, ui_size)` so presentation shells
     /// can scope bundled custom font assets strictly per `(plugin_id, digest, generation)`.
     pub fn select_active_theme_with_identity(
         &mut self,
@@ -765,14 +705,9 @@ impl<S> AppModel<S> {
         let _ = self.reconcile_selected_theme(false);
         (
             self.workbench.settings.theme_id.clone(),
-            self.plugins.active_theme_with_identity(),
+            self.plugins.window().active_theme_with_identity(),
             self.workbench.settings.ui_size,
         )
-    }
-
-    /// Lists enabled plugins that BOTH declare a theme AND hold an active `Capability::UiTheme` grant.
-    pub fn selectable_plugin_themes(&self) -> Vec<PluginThemeOption> {
-        self.plugins.selectable_plugin_themes()
     }
 
     /// Returns the explicit theme grant/activation status of `plugin_id`.
@@ -827,37 +762,15 @@ impl<S> AppModel<S> {
             .is_none_or(|owner| owner == plugin_id)
     }
 
-    /// The sidebar page on screen. An exclusive plugin preset keeps both pages; it only
-    /// locks the root of `Browse` to its plugin.
-    pub fn sidebar_mode(&self) -> SidebarMode {
-        self.catalog.sidebar_mode()
-    }
-
-    pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
-        self.catalog.set_sidebar_mode(mode);
-    }
-
-    pub fn cycle_sidebar_mode(&mut self) -> SidebarMode {
-        self.catalog.cycle_sidebar_mode()
-    }
-
-    /// True when media is currently loaded or loading in this window.
-    pub fn has_active_media(&self) -> bool
-    where
-        S: SessionPort,
-    {
-        self.playback.pending_path().is_some()
-            || self.playback.session().current().is_some()
-            || self.playback.session().current_media_uri().is_some()
-    }
-
     /// Applies the default sidebar page rule when opening the sidebar without an explicit
     /// user or preset page choice: `Playlist` when media is loaded/loading, else `Browse`.
     pub fn apply_default_sidebar_mode_on_open(&mut self) -> SidebarMode
     where
         S: SessionPort,
     {
-        let has_media = self.has_active_media();
+        let has_media = self.playback.pending_path().is_some()
+            || self.playback.session().current().is_some()
+            || self.playback.session().current_media_uri().is_some();
         self.catalog.apply_default_sidebar_mode_on_open(has_media)
     }
 
@@ -897,16 +810,6 @@ impl<S> AppModel<S> {
         } else {
             TelemetryPolicy::Activity
         }
-    }
-
-    pub fn set_telemetry_enabled(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        self.workbench
-            .commit_settings_edit(PersistMode::Immediate, |s| s.telemetry_enabled = enabled)
-    }
-
-    pub fn set_telemetry_errors(&mut self, enabled: bool) -> WorkbenchDomainChanges {
-        self.workbench
-            .commit_settings_edit(PersistMode::Immediate, |s| s.telemetry_errors = enabled)
     }
 
     pub fn set_auto_update_mode(
@@ -987,11 +890,6 @@ impl<S: SessionPort> AppModel<S> {
         let changes = self.workbench.set_sub_lang(val);
         self.playback.session_mut().set_sub_lang(val);
         changes
-    }
-
-    /// Whether the host shows the subtitle text itself, so mpv must not draw it.
-    pub fn withhold_subtitles(&mut self, withheld: bool) {
-        self.playback.session_mut().withhold_subtitles(withheld);
     }
 
     pub fn step_sub_scale(&mut self, delta: f64) -> WorkbenchDomainChanges {
@@ -1093,7 +991,7 @@ impl<S: SessionPort> AppModel<S> {
             plugin_outcome.merge(self.browse_local_source());
         }
         if let Some(mode) = reverted_tr.sidebar_mode {
-            self.set_sidebar_mode(mode);
+            self.catalog.set_sidebar_mode(mode);
         }
         self.reconcile_automation_owners();
         self.reconcile_plugin_outcome(&mut plugin_outcome);
@@ -1129,11 +1027,6 @@ impl<S: SessionPort> AppModel<S> {
             now,
         );
         Ok((outcome, plugin_outcome))
-    }
-
-    /// Retire a sibling's replaced edits without reacquiring the importer’s lock.
-    pub fn retire_imported_edits(&mut self, files: &[PortableProfileFile]) {
-        self.catalog.retire_imported_edits(files);
     }
 
     /// Copies the confirmed files and reloads all affected controllers in memory.
@@ -1202,32 +1095,6 @@ impl<S: SessionPort> AppModel<S> {
             now,
         );
 
-        // On an idle startup window, also apply remembered startup playback baselines
-        // (audio output device, volume, mute, speed, subtitle visibility, photo canvas).
-        if settings_changed
-            && !self.playback.session().is_loaded()
-            && !self.has_media_load_pending()
-        {
-            let active = self.workbench.settings.clone();
-            let session = self.playback.session_mut();
-            session.set_initial_photo_background(active.photo_background);
-            if active.audio_device != "auto" && !active.audio_device.is_empty() {
-                let _ = session.execute(Command::SetAudioDevice(active.audio_device.clone()));
-            }
-            if let Some(vol) = active.volume {
-                let _ = session.execute(Command::SetVolume(vol));
-            }
-            if active.muted {
-                let _ = session.execute(Command::SetMute(true));
-            }
-            if let Some(speed) = active.speed {
-                let _ = session.execute(Command::SetSpeed(speed));
-            }
-            if !active.sub_visible {
-                let _ = session.execute(Command::SetSubVisibility(false));
-            }
-        }
-
         Ok((
             PortableImportOutcome {
                 report,
@@ -1241,6 +1108,54 @@ impl<S: SessionPort> AppModel<S> {
             },
             plugin_outcome,
         ))
+    }
+
+    /// Applies imported `Settings` playback/photo baselines uniformly onto live and idle
+    /// [`SessionPort`] instances (`apply_settings`, `photo_background`, `audio_device`,
+    /// `volume`, `muted`, `sub_visible`, and `speed`), recording user speed ownership so
+    /// stale `speed_before_automation` from a prior rule never clobbers the imported baseline.
+    fn apply_imported_session_baseline(&mut self) {
+        let idle = !self.playback.session().is_loaded() && !self.has_media_load_pending();
+        let active = self.workbench.settings.clone();
+        let session_settings = self.session_settings();
+        {
+            let session = self.playback.session_mut();
+            session.apply_settings(&session_settings);
+            session.set_initial_photo_background(active.photo_background);
+            let _ = session.set_photo_background(active.photo_background);
+            let audio_dev = if active.audio_device.is_empty() {
+                "auto".to_owned()
+            } else {
+                active.audio_device.clone()
+            };
+            let _ = session.execute(Command::SetAudioDevice(audio_dev));
+            if let Some(vol) = active.volume {
+                let _ = session.execute(Command::SetVolume(vol));
+            } else if idle {
+                let _ = session.execute(Command::SetVolume(100.0));
+            }
+            // Apply `SetMute` AFTER `SetVolume` because `SetVolume(> 0)` clears mute.
+            let _ = session.execute(Command::SetMute(active.muted));
+            let _ = session.execute(Command::SetSubVisibility(active.sub_visible));
+        }
+        if let Some(speed) = active.speed {
+            let _ = self
+                .playback
+                .session_mut()
+                .execute(Command::SetSpeed(speed));
+            self.playback
+                .record_user_ownership(iris_core::ownership::ControlledStateKey::PlaybackSpeed);
+        } else if idle
+            || self
+                .playback
+                .ownership()
+                .active_owner(iris_core::ownership::ControlledStateKey::PlaybackSpeed)
+                .is_none()
+        {
+            let _ = self.playback.session_mut().execute(Command::SetSpeed(1.0));
+            self.playback
+                .record_user_ownership(iris_core::ownership::ControlledStateKey::PlaybackSpeed);
+        }
     }
 
     fn reconcile_reloaded_workbench(
@@ -1268,10 +1183,7 @@ impl<S: SessionPort> AppModel<S> {
                 let _ = self.set_system_locale_tag(tag);
             }
             let active_settings = self.workbench.settings.clone();
-            let session_settings = self.session_settings();
-            self.playback
-                .session_mut()
-                .apply_settings(&session_settings);
+            self.apply_imported_session_baseline();
             if (self.catalog.sort_by(), self.catalog.sort_order())
                 != (active_settings.sort_by, active_settings.sort_order)
             {

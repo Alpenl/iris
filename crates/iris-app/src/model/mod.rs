@@ -18,23 +18,18 @@ use std::time::Instant;
 
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::catalog::SidebarMode;
-use iris_core::keymap::Keymap;
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::{Command, Session, SessionUpdate};
 use iris_core::safe_mode::{LaunchMode, SafeModeReason};
 use iris_core::settings::{OnEof, Settings};
 use iris_core::store::Store;
-use iris_plugin_host::{PluginHost, PluginUpdaterHandle, SafeModeInventory};
+use iris_plugin_host::{PluginHost, PluginUpdaterHandle};
 use iris_updater::{UpdaterEvent, UpdaterState};
 
 use crate::catalog::CatalogController;
-use crate::playback::{
-    PlaybackOrchestrator, PlaybackView, ReadableSubtitleTrack, SessionPort, VideoAttachSlot,
-    WindowShutdownCoordinator,
-};
+use crate::playback::{PlaybackOrchestrator, PlaybackView, SessionPort, WindowShutdownCoordinator};
 use crate::plugins::{
-    ActiveCustomWorkbench, CatalogVisitManager, PluginContext, PluginController,
-    WorkbenchExitOutcome,
+    ActiveCustomWorkbench, PluginContext, PluginController, WorkbenchExitOutcome,
 };
 use crate::updater::{UpdaterController, UpdaterTransition};
 use crate::window_routing::WindowOccupancy;
@@ -183,12 +178,6 @@ impl AppModel<Session> {
         model.apply_startup_session_settings();
         Ok((model, session_rx, plugin_wake_rx))
     }
-
-    /// Consumes the one-shot [`VideoAttachSlot`] so `crates/iris/src/ui/` can attach
-    /// the platform `VideoSurface` exactly once during window startup.
-    pub fn take_video_attach_slot(&mut self) -> Option<VideoAttachSlot<'_>> {
-        self.playback.take_video_attach_slot()
-    }
 }
 
 impl<S: SessionPort> AppModel<S> {
@@ -271,19 +260,6 @@ impl<S> AppModel<S> {
         }
     }
 
-    /// Reads installed plugin metadata on disk without instantiating or running any plugin code.
-    pub fn safe_mode_inventory(&self) -> SafeModeInventory {
-        self.plugins.safe_mode_inventory()
-    }
-
-    /// Disables `plugin_id` in Safe Mode by persisting `disabled_plugins` via Fail-Closed save.
-    ///
-    /// Returns `Err` and does NOT claim the plugin was disabled if `settings.conf` is
-    /// write-blocked or cannot be persisted to disk.
-    pub fn safe_mode_disable_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
-        self.workbench.safe_mode_disable_plugin(plugin_id)
-    }
-
     /// Uninstalls a third-party plugin directly on disk in Safe Mode without executing Wasm.
     pub fn safe_mode_uninstall_plugin(
         &mut self,
@@ -293,16 +269,6 @@ impl<S> AppModel<S> {
         self.plugins
             .safe_mode_uninstall(plugin_id, delete_data)
             .map_err(|code| crate::i18n::error_code_label(self.active_locale, code).to_owned())
-    }
-
-    /// Returns this window's multi-tab/multi-page catalog visit manager (strictly window-local).
-    pub fn catalog_visits(&self) -> &CatalogVisitManager {
-        &self.plugins.catalog_visits
-    }
-
-    /// Mutable access to this window's multi-tab/multi-page catalog visit manager.
-    pub fn catalog_visits_mut(&mut self) -> &mut CatalogVisitManager {
-        &mut self.plugins.catalog_visits
     }
 
     /// Resolves the UI locale for the current settings against an optional OS/environment tag.
@@ -347,15 +313,6 @@ impl<S> AppModel<S> {
         self.refresh_custom_workbench_locale();
     }
 
-    pub fn set_updater_controller(&mut self, mut updater: UpdaterController) {
-        updater.set_locale(self.active_locale);
-        self.updater = updater;
-    }
-
-    pub fn take_updater_receiver(&mut self) -> Option<UnboundedReceiver<UpdaterEvent>> {
-        self.updater.take_receiver()
-    }
-
     pub fn updater_state(&self) -> &UpdaterState {
         self.updater.state()
     }
@@ -363,10 +320,6 @@ impl<S> AppModel<S> {
     pub fn check_for_updates(&mut self, manual: bool, now: Instant) -> bool {
         let mode = self.workbench.settings.auto_update;
         self.updater.check_for_updates(manual, mode, now)
-    }
-
-    pub fn download_available_update(&mut self) -> bool {
-        self.updater.download_available()
     }
 
     pub fn on_updater_event(&mut self, event: UpdaterEvent) -> UpdaterTransition {
@@ -448,25 +401,20 @@ impl<S> AppModel<S> {
             .view_with_privacy(self.workbench.settings.privacy_mode)
     }
 
-    /// Readable text subtitle tracks on the active media paired with their monotonic `content_revision`.
-    pub fn readable_subtitle_tracks(&self) -> Vec<ReadableSubtitleTrack>
-    where
-        S: SessionPort,
-    {
-        self.playback.readable_subtitle_tracks()
-    }
-
-    /// Current monotonic `content_revision` for subtitle track `track_id`.
-    pub fn subtitle_track_revision(&self, track_id: i64) -> u64 {
-        self.playback.subtitle_track_revision(track_id)
-    }
-
     pub fn catalog(&self) -> &CatalogController {
         &self.catalog
     }
 
+    pub fn catalog_mut(&mut self) -> &mut CatalogController {
+        &mut self.catalog
+    }
+
     pub fn plugins(&self) -> &PluginController {
         &self.plugins
+    }
+
+    pub fn plugins_mut(&mut self) -> &mut PluginController {
+        &mut self.plugins
     }
 
     pub fn workbench(&self) -> &WorkbenchController {
@@ -479,10 +427,6 @@ impl<S> AppModel<S> {
 
     pub fn settings(&self) -> &Settings {
         self.workbench.settings()
-    }
-
-    pub fn keymap(&self) -> &Keymap {
-        self.workbench.keymap()
     }
 }
 
@@ -559,12 +503,6 @@ impl<S: SessionPort> AppModel<S> {
             self.has_media_load_pending(),
             session.is_failed(),
         )
-    }
-
-    /// Computes the current Now Playing metadata snapshot for this window without
-    /// mutating throttle timers (used by app-level macOS Now Playing arbitration).
-    pub fn current_now_playing_snapshot(&self) -> Option<crate::playback::NowPlayingSnapshot> {
-        crate::playback::compute_now_playing(self.playback.view())
     }
 
     /// Applies a sibling window's [`WorkbenchSyncSnapshot`] in memory (no disk write),

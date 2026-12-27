@@ -74,7 +74,7 @@ pub(crate) fn hash_media(
         FileHash::FullSha256 => ("full_sha256", sha.finish().as_ref().to_vec()),
         FileHash::SparseSha256V1 => ("sparse_sha256_v1", sha.finish().as_ref().to_vec()),
     };
-    let digest = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let digest = crate::hex_encode(&hash);
     Ok(HashResult {
         algorithm: algorithm.into(),
         digest,

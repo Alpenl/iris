@@ -23,8 +23,9 @@ use super::super::super::views::model_listener;
 use super::super::content::{editor_footer, submitting, target};
 use super::super::overlay::resolve_overlay_color;
 use super::{
-    PillButtonStyle, ValCallback, WidgetCx, dispatch_widget_value, finite_value, icon_pill_button,
-    row_box, sanitize_range, step_clamped, trunc_txt, txt, widget_element_id,
+    PillButtonStyle, PluginButtonPlacement, ValCallback, WidgetCx, dispatch_widget_value,
+    finite_value, icon_pill_button, row_box, sanitize_range, step_clamped, trunc_txt, txt,
+    widget_element_id,
 };
 use iris_api::{ButtonSpec, Color, SelectOption};
 use iris_api::{Widget, content::SubmitKeys};
@@ -113,6 +114,21 @@ impl ActiveSliderDrag {
             None
         }
     }
+
+    fn sample_at(
+        &mut self,
+        pos: Point<Pixels>,
+    ) -> Option<(super::WidgetTarget, String, String, Option<String>, String)> {
+        let snapped = self.next_emitted_value(f32::from(pos.x))?;
+        let clamped = finite_value(snapped, self.min, self.max, self.min);
+        Some((
+            self.target.clone(),
+            self.widget_id.clone(),
+            self.action_id.clone(),
+            self.modal_key.clone(),
+            format_slider_value(clamped, self.step),
+        ))
+    }
 }
 
 fn slider_value_at_x(
@@ -133,6 +149,30 @@ fn slider_value_at_x(
 }
 
 impl WindowShell {
+    fn emit_slider_drag_sample(
+        &mut self,
+        sample: Option<(super::WidgetTarget, String, String, Option<String>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((target, widget_id, action_id, modal_key, next_s)) = sample {
+            dispatch_widget_value(
+                self,
+                (&target, &widget_id, Some(&action_id), modal_key.as_deref()),
+                next_s,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn end_plugin_slider_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.plugin_ui.active_slider_drag = None;
+        self.reconcile_dock_hover(window, cx);
+        self.wake_cursor(cx);
+        self.notify_ui(cx);
+    }
+
     /// Drives an active plugin slider drag from `#root`'s window-level pointer move handler.
     pub(in crate::ui) fn handle_plugin_slider_drag_move(
         &mut self,
@@ -145,37 +185,15 @@ impl WindowShell {
             return false;
         }
         if !pressed_left {
-            self.plugin_ui.active_slider_drag = None;
-            self.reconcile_dock_hover(window, cx);
-            self.wake_cursor(cx);
-            self.notify_ui(cx);
+            self.end_plugin_slider_drag(window, cx);
             return true;
         }
-        let next = self.plugin_ui.active_slider_drag.as_mut().and_then(|drag| {
-            let snapped = drag.next_emitted_value(f32::from(position.x))?;
-            let clamped = finite_value(snapped, drag.min, drag.max, drag.min);
-            Some((
-                drag.target.clone(),
-                drag.widget_id.clone(),
-                drag.action_id.clone(),
-                drag.modal_key.clone(),
-                format_slider_value(clamped, drag.step),
-            ))
-        });
-        if let Some((pid, widget_id, action_id, modal_key, next_s)) = next {
-            dispatch_widget_value(
-                self,
-                (
-                    &pid,
-                    &widget_id,
-                    Some(action_id.as_str()),
-                    modal_key.as_deref(),
-                ),
-                next_s,
-                window,
-                cx,
-            );
-        }
+        let sample = self
+            .plugin_ui
+            .active_slider_drag
+            .as_mut()
+            .and_then(|drag| drag.sample_at(position));
+        self.emit_slider_drag_sample(sample, window, cx);
         true
     }
 
@@ -189,27 +207,8 @@ impl WindowShell {
         let Some(mut drag) = self.plugin_ui.active_slider_drag.take() else {
             return false;
         };
-        if let Some(pos) = position
-            && let Some(snapped) = drag.next_emitted_value(f32::from(pos.x))
-        {
-            let clamped = finite_value(snapped, drag.min, drag.max, drag.min);
-            let next_s = format_slider_value(clamped, drag.step);
-            dispatch_widget_value(
-                self,
-                (
-                    &drag.target,
-                    &drag.widget_id,
-                    Some(drag.action_id.as_str()),
-                    drag.modal_key.as_deref(),
-                ),
-                next_s,
-                window,
-                cx,
-            );
-        }
-        self.reconcile_dock_hover(window, cx);
-        self.wake_cursor(cx);
-        self.notify_ui(cx);
+        self.emit_slider_drag_sample(position.and_then(|p| drag.sample_at(p)), window, cx);
+        self.end_plugin_slider_drag(window, cx);
         true
     }
 
@@ -441,7 +440,11 @@ impl WidgetCx<'_> {
             return div().into_any_element();
         };
         let shell = self.model.read(self.cx);
-        let owner = shell.plugins().content_owner(self.pid).unwrap_or_default();
+        let owner = shell
+            .plugins()
+            .window()
+            .content_owner(self.pid)
+            .unwrap_or_default();
         let key = text_area_key(self.pid, self.modal_id, id, draft_key);
         let state = shell
             .text_inputs
@@ -473,7 +476,8 @@ impl WidgetCx<'_> {
                 return;
             };
             if submit_owner.is_empty()
-                || shell.plugins().content_owner(&pid).as_deref() != Some(submit_owner.as_str())
+                || shell.plugins().window().content_owner(&pid).as_deref()
+                    != Some(submit_owner.as_str())
                 || !shell.is_form_key_visible(&field)
                 || submitting(shell, &pid, id, draft_key, submit_modal.as_deref())
             {
@@ -589,7 +593,7 @@ impl WidgetCx<'_> {
                         move |shell, _, window, cx| {
                             if !shell.is_form_key_visible(&field)
                                 || shell.text_inputs.active_form_key.as_deref() != Some(&field)
-                                || shell.plugins().content_owner(&pid).as_deref()
+                                || shell.plugins().window().content_owner(&pid).as_deref()
                                     != Some(owner.as_str())
                                 || !shell.text_inputs.owns_text_area(&pid, &owner)
                             {
@@ -641,7 +645,7 @@ impl WidgetCx<'_> {
                     self.model,
                     move |shell, _, window, cx| {
                         if !shell.is_form_key_visible(&key)
-                            || shell.plugins().content_owner(&pid).as_ref() != Some(&owner)
+                            || shell.plugins().window().content_owner(&pid).as_ref() != Some(&owner)
                             || !shell.text_inputs.owns_text_area(&pid, &owner)
                             || submitting(shell, &pid, &id, &draft_key, modal.as_deref())
                             || !shell.confirm_destructive(confirm.clone(), cx)
@@ -718,14 +722,14 @@ impl WidgetCx<'_> {
         let target_act = action_id.filter(|a| !a.is_empty()).unwrap_or(id);
         let fk_sub = field_key.clone();
         let submit_cb: FormEnterCallback = Rc::new(move |this, w, cx| {
-            let had_modal = this.plugins().active_modal().is_some();
+            let had_modal = this.plugins().window().active_modal().is_some();
             let val = this
                 .text_inputs
                 .form_fields
                 .get(&fk_sub)
                 .map_or_else(|| seed_sub.clone(), |s| s.text().to_string());
             pid_owned.dispatch(this, &target_act, Some(val), w, cx);
-            if had_modal || this.plugins().active_modal().is_none() {
+            if had_modal || this.plugins().window().active_modal().is_none() {
                 this.text_inputs.clear_form_key_here(w);
                 this.focus.focus(w, cx);
             }
@@ -803,6 +807,7 @@ impl WidgetCx<'_> {
                 if let Some(mid) = modal_id.as_deref()
                     && this
                         .plugins()
+                        .window()
                         .active_modal()
                         .is_none_or(|(pid, modal)| pid != pid_owned.plugin || modal.id != mid)
                 {
@@ -923,35 +928,12 @@ impl WidgetCx<'_> {
             }
         });
         let secondary_el = secondary_action.map(|sec| {
-            let pid_sec = self.target.clone();
-            let sec_act = sec.action_id;
-            let sec_disabled = sec.disabled;
-            let sec_color = sec.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-            let sec_icon = sec
-                .icon
-                .as_deref()
-                .and_then(crate::assets::custom_icon_path);
-            let sec_h = px((f32::from(t.control_h_sm) - 2.).max(20.));
-            let sec_id = widget_element_id("pl-li-sec", &self.scope, Some(&id));
-            icon_pill_button(
-                sec_id,
-                sec.label,
-                PillButtonStyle {
-                    icon_path: sec_icon,
-                    accent: sec.accent,
-                    color: sec_color,
-                    disabled: sec_disabled,
-                    tooltip: sec.tooltip,
+            self.render_plugin_button_item(
+                sec,
+                PluginButtonPlacement::RowSecondary {
+                    item_id: id.clone(),
                 },
-                sec_h,
-                self.rest_bg,
-                t,
-                self.loc,
             )
-            .flex_none()
-            .on_click_in_row(model_listener(self.model, move |this, _, w, cx| {
-                pid_sec.button(this, &sec_act, w, cx);
-            }))
         });
         let (bg, border) = if active {
             (t.selected, t.accent)
@@ -997,16 +979,16 @@ impl WidgetCx<'_> {
                 .unwrap_or(loc.pick("打开链接", "Open Link"))
                 .to_string()
         };
-        let open_url = url.clone();
-        let open_host = host_label;
-        let open_btn = can_open.then(|| {
-            let open_tip = open_lbl.clone();
+        let link_pill = |kind: &str,
+                         text: gpui::SharedString,
+                         icon_path: Option<gpui::SharedString>,
+                         accent| {
             icon_pill_button(
-                widget_element_id("pl-lnk-open", &self.scope, None),
-                open_lbl,
+                widget_element_id(kind, &self.scope, None),
+                text,
                 PillButtonStyle {
-                    icon_path: Some(crate::assets::icon_path(Icon::Link)),
-                    accent: confirming,
+                    icon_path,
+                    accent,
                     color: None,
                     disabled: false,
                     tooltip: None,
@@ -1015,6 +997,17 @@ impl WidgetCx<'_> {
                 t.panel,
                 t,
                 loc,
+            )
+        };
+        let open_url = url.clone();
+        let open_host = host_label;
+        let open_btn = can_open.then(|| {
+            let open_tip = open_lbl.clone();
+            link_pill(
+                "pl-lnk-open",
+                open_lbl.into(),
+                Some(crate::assets::icon_path(Icon::Link)),
+                confirming,
             )
             .tooltip(tip(open_tip, None))
             .on_click(model_listener(self.model, move |this, _, _, cx| {
@@ -1055,49 +1048,28 @@ impl WidgetCx<'_> {
                 loc.pick("在 Iris 内打开", "Open in Iris").to_owned()
             };
             actions.child(
-                icon_pill_button(
-                    widget_element_id("pl-lnk-embedded", &self.scope, None),
-                    title,
-                    PillButtonStyle {
-                        icon_path: None,
-                        accent: true,
-                        color: None,
-                        disabled: false,
-                        tooltip: None,
+                link_pill("pl-lnk-embedded", title.into(), None, true).on_click(model_listener(
+                    self.model,
+                    move |this, _, _, cx| {
+                        if this.confirm_destructive(key.clone(), cx) {
+                            open_web_window(&target);
+                        } else {
+                            let label = this
+                                .ui_locale()
+                                .pick("再次点击以在 Iris 内打开", "Click again to open in Iris");
+                            this.show_toast(format!("{label} https://{domain}"), cx);
+                        }
                     },
-                    t.control_h_md,
-                    t.panel,
-                    t,
-                    loc,
-                )
-                .on_click(model_listener(self.model, move |this, _, _, cx| {
-                    if this.confirm_destructive(key.clone(), cx) {
-                        open_web_window(&target);
-                    } else {
-                        let label = this
-                            .ui_locale()
-                            .pick("再次点击以在 Iris 内打开", "Click again to open in Iris");
-                        this.show_toast(format!("{label} https://{domain}"), cx);
-                    }
-                })),
+                )),
             )
         } else {
             actions
         };
-        let copy_btn = icon_pill_button(
-            widget_element_id("pl-lnk-copy", &self.scope, None),
-            loc.pick("复制链接", "Copy Link"),
-            PillButtonStyle {
-                icon_path: None,
-                accent: false,
-                color: None,
-                disabled: false,
-                tooltip: None,
-            },
-            t.control_h_md,
-            t.panel,
-            t,
-            loc,
+        let copy_btn = link_pill(
+            "pl-lnk-copy",
+            loc.pick("复制链接", "Copy Link").into(),
+            None,
+            false,
         )
         .on_click(model_listener(self.model, move |this, _, _, cx| {
             let loc = this.ui_locale();

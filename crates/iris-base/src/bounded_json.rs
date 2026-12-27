@@ -855,64 +855,436 @@ pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
     limit: usize,
 ) -> Result<T, BoundedJsonError> {
+    let wire: serde_json::Value = decode(bytes, limit)?;
     let value: T = decode(bytes, limit)?;
-    if !bytes.contains(&b'{') && !bytes.contains(&b'[') {
-        value
-            .serialize(exact_check::SinkSerializer)
-            .map_err(|_| BoundedJsonError::Invalid)?;
-        return Ok(value);
-    }
-    let (arena, root) =
-        exact_check::ShapeArena::parse(bytes).map_err(|_| BoundedJsonError::Invalid)?;
-    value
-        .serialize(exact_check::ShapeCheckSerializer {
-            arena: &arena,
-            node: root,
-        })
+    let shape = value
+        .serialize(shape_ser::ShapeSerializer)
         .map_err(|_| BoundedJsonError::Invalid)?;
-    Ok(value)
+    fn known(input: &serde_json::Value, shape: &shape_ser::Shape) -> bool {
+        use shape_ser::Shape;
+        match (input, shape) {
+            (serde_json::Value::Object(a), Shape::Object(b)) => a
+                .iter()
+                .all(|(k, v)| b.get(k).is_some_and(|other| known(v, other))),
+            (serde_json::Value::Array(a), Shape::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| known(x, y))
+            }
+            (serde_json::Value::Array(a), Shape::Skipped) => a.is_empty(),
+            (serde_json::Value::Object(a), Shape::Skipped) => a.values().all(|v| {
+                !matches!(
+                    v,
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                )
+            }),
+            (serde_json::Value::Object(_) | serde_json::Value::Array(_), _) => false,
+            _ => true,
+        }
+    }
+    known(&wire, &shape)
+        .then_some(value)
+        .ok_or(BoundedJsonError::Invalid)
 }
 
-/// Bounds the serialized representation while pre-sizing the output buffer up to `limit`.
-pub fn encode_with_capacity<T: serde::Serialize>(
-    value: &T,
-    limit: usize,
-    initial_capacity: usize,
-) -> Result<Vec<u8>, BoundedJsonError> {
-    struct Writer {
-        bytes: Vec<u8>,
-        limit: usize,
-        exceeded: bool,
+mod shape_ser {
+    use serde::ser::{
+        self, Impossible, Serialize, SerializeMap, SerializeSeq, SerializeStruct,
+        SerializeStructVariant, SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
+        Serializer,
+    };
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    pub(super) enum Shape {
+        Scalar,
+        Skipped,
+        Array(Vec<Shape>),
+        Object(BTreeMap<String, Shape>),
     }
-    impl std::io::Write for Writer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-                self.exceeded = true;
-                return Err(std::io::ErrorKind::OutOfMemory.into());
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
+
+    #[derive(Debug)]
+    pub(super) struct ShapeError;
+    impl fmt::Display for ShapeError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("invalid JSON shape")
         }
-        fn flush(&mut self) -> std::io::Result<()> {
+    }
+    impl std::error::Error for ShapeError {}
+    impl ser::Error for ShapeError {
+        fn custom<T: fmt::Display>(_: T) -> Self {
+            Self
+        }
+    }
+
+    pub(super) struct ShapeSerializer;
+
+    macro_rules! scalar_fns {
+        ($($m:ident($t:ty)),+ $(,)?) => {
+            $(fn $m(self, _: $t) -> Result<Self::Ok, ShapeError> { Ok(Shape::Scalar) })+
+        };
+    }
+
+    impl Serializer for ShapeSerializer {
+        type Ok = Shape;
+        type Error = ShapeError;
+        type SerializeSeq = ShapeSeq;
+        type SerializeTuple = ShapeSeq;
+        type SerializeTupleStruct = ShapeSeq;
+        type SerializeTupleVariant = ShapeTupleVariant;
+        type SerializeMap = ShapeMap;
+        type SerializeStruct = ShapeMap;
+        type SerializeStructVariant = ShapeStructVariant;
+
+        scalar_fns!(
+            serialize_bool(bool),
+            serialize_i8(i8),
+            serialize_i16(i16),
+            serialize_i32(i32),
+            serialize_i64(i64),
+            serialize_i128(i128),
+            serialize_u8(u8),
+            serialize_u16(u16),
+            serialize_u32(u32),
+            serialize_u64(u64),
+            serialize_u128(u128),
+            serialize_f32(f32),
+            serialize_f64(f64),
+            serialize_char(char),
+            serialize_str(&str),
+        );
+
+        fn serialize_bytes(self, v: &[u8]) -> Result<Shape, ShapeError> {
+            Ok(Shape::Array(
+                std::iter::repeat_with(|| Shape::Scalar)
+                    .take(v.len())
+                    .collect(),
+            ))
+        }
+        fn serialize_none(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Scalar)
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<Shape, ShapeError> {
+            v.serialize(self)
+        }
+        fn serialize_unit(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Scalar)
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<Shape, ShapeError> {
+            Ok(Shape::Scalar)
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<Shape, ShapeError> {
+            Ok(Shape::Scalar)
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            v: &T,
+        ) -> Result<Shape, ShapeError> {
+            v.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            variant: &'static str,
+            v: &T,
+        ) -> Result<Shape, ShapeError> {
+            Ok(Shape::Object(BTreeMap::from([(
+                variant.to_owned(),
+                v.serialize(self)?,
+            )])))
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<ShapeSeq, ShapeError> {
+            Ok(ShapeSeq(Vec::with_capacity(len.unwrap_or(0))))
+        }
+        fn serialize_tuple(self, len: usize) -> Result<ShapeSeq, ShapeError> {
+            Ok(ShapeSeq(Vec::with_capacity(len)))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            len: usize,
+        ) -> Result<ShapeSeq, ShapeError> {
+            Ok(ShapeSeq(Vec::with_capacity(len)))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            variant: &'static str,
+            len: usize,
+        ) -> Result<ShapeTupleVariant, ShapeError> {
+            Ok(ShapeTupleVariant {
+                variant,
+                items: Vec::with_capacity(len),
+            })
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<ShapeMap, ShapeError> {
+            Ok(ShapeMap::default())
+        }
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<ShapeMap, ShapeError> {
+            Ok(ShapeMap::default())
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            variant: &'static str,
+            _: usize,
+        ) -> Result<ShapeStructVariant, ShapeError> {
+            Ok(ShapeStructVariant {
+                variant,
+                entries: BTreeMap::new(),
+            })
+        }
+    }
+
+    pub(super) struct ShapeSeq(Vec<Shape>);
+    impl SerializeSeq for ShapeSeq {
+        type Ok = Shape;
+        type Error = ShapeError;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
+            self.0.push(v.serialize(ShapeSerializer)?);
             Ok(())
         }
+        fn end(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Array(self.0))
+        }
     }
-    let mut writer = Writer {
-        bytes: Vec::with_capacity(initial_capacity.min(limit)),
-        limit,
-        exceeded: false,
-    };
-    if serde_json::to_writer(&mut writer, value).is_err() {
-        return Err(if writer.exceeded {
-            BoundedJsonError::QuotaExceeded
-        } else {
-            BoundedJsonError::Invalid
-        });
+    impl SerializeTuple for ShapeSeq {
+        type Ok = Shape;
+        type Error = ShapeError;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
+            SerializeSeq::serialize_element(self, v)
+        }
+        fn end(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Array(self.0))
+        }
     }
-    Ok(writer.bytes)
-}
+    impl SerializeTupleStruct for ShapeSeq {
+        type Ok = Shape;
+        type Error = ShapeError;
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
+            SerializeSeq::serialize_element(self, v)
+        }
+        fn end(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Array(self.0))
+        }
+    }
 
-mod exact_check;
+    pub(super) struct ShapeTupleVariant {
+        variant: &'static str,
+        items: Vec<Shape>,
+    }
+    impl SerializeTupleVariant for ShapeTupleVariant {
+        type Ok = Shape;
+        type Error = ShapeError;
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
+            self.items.push(v.serialize(ShapeSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Object(BTreeMap::from([(
+                self.variant.to_owned(),
+                Shape::Array(self.items),
+            )])))
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct ShapeMap {
+        entries: BTreeMap<String, Shape>,
+        next_key: Option<String>,
+    }
+    impl SerializeMap for ShapeMap {
+        type Ok = Shape;
+        type Error = ShapeError;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), ShapeError> {
+            self.next_key = Some(k.serialize(MapKeyStr)?);
+            Ok(())
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
+            let key = self.next_key.take().ok_or(ShapeError)?;
+            self.entries.insert(key, v.serialize(ShapeSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Object(self.entries))
+        }
+    }
+    impl SerializeStruct for ShapeMap {
+        type Ok = Shape;
+        type Error = ShapeError;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), ShapeError> {
+            self.entries
+                .insert(key.to_owned(), value.serialize(ShapeSerializer)?);
+            Ok(())
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), ShapeError> {
+            self.entries.insert(key.to_owned(), Shape::Skipped);
+            Ok(())
+        }
+        fn end(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Object(self.entries))
+        }
+    }
+
+    pub(super) struct ShapeStructVariant {
+        variant: &'static str,
+        entries: BTreeMap<String, Shape>,
+    }
+    impl SerializeStructVariant for ShapeStructVariant {
+        type Ok = Shape;
+        type Error = ShapeError;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), ShapeError> {
+            self.entries
+                .insert(key.to_owned(), value.serialize(ShapeSerializer)?);
+            Ok(())
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), ShapeError> {
+            self.entries.insert(key.to_owned(), Shape::Skipped);
+            Ok(())
+        }
+        fn end(self) -> Result<Shape, ShapeError> {
+            Ok(Shape::Object(BTreeMap::from([(
+                self.variant.to_owned(),
+                Shape::Object(self.entries),
+            )])))
+        }
+    }
+
+    struct MapKeyStr;
+    macro_rules! key_to_str {
+        ($($m:ident($t:ty)),+ $(,)?) => {
+            $(fn $m(self, v: $t) -> Result<String, ShapeError> { Ok(v.to_string()) })+
+        };
+    }
+    impl Serializer for MapKeyStr {
+        type Ok = String;
+        type Error = ShapeError;
+        type SerializeSeq = Impossible<String, ShapeError>;
+        type SerializeTuple = Impossible<String, ShapeError>;
+        type SerializeTupleStruct = Impossible<String, ShapeError>;
+        type SerializeTupleVariant = Impossible<String, ShapeError>;
+        type SerializeMap = Impossible<String, ShapeError>;
+        type SerializeStruct = Impossible<String, ShapeError>;
+        type SerializeStructVariant = Impossible<String, ShapeError>;
+
+        key_to_str!(
+            serialize_bool(bool),
+            serialize_i8(i8),
+            serialize_i16(i16),
+            serialize_i32(i32),
+            serialize_i64(i64),
+            serialize_i128(i128),
+            serialize_u8(u8),
+            serialize_u16(u16),
+            serialize_u32(u32),
+            serialize_u64(u64),
+            serialize_u128(u128),
+            serialize_char(char),
+            serialize_str(&str),
+        );
+        fn serialize_f32(self, _: f32) -> Result<String, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_f64(self, _: f64) -> Result<String, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<String, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_none(self) -> Result<String, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<String, ShapeError> {
+            v.serialize(self)
+        }
+        fn serialize_unit(self) -> Result<String, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<String, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            variant: &'static str,
+        ) -> Result<String, ShapeError> {
+            Ok(variant.to_owned())
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            v: &T,
+        ) -> Result<String, ShapeError> {
+            v.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<String, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStruct, ShapeError> {
+            Err(ShapeError)
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, ShapeError> {
+            Err(ShapeError)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1085,6 +1457,113 @@ mod tests {
         assert_eq!(
             decode_exact::<ExternalEnum>(br#"{"Tuple":[1,2]}"#, 4096).unwrap(),
             ExternalEnum::Tuple(1, 2)
+        );
+
+        // Single-pass shape recorder preserves duplicate-key rejection inside ignored fields,
+        // nested externally-tagged enums, options, escaped keys, and large out-of-order maps (> 64 keys).
+        assert_eq!(
+            decode_exact::<PermissiveStruct>(br#"{"keep":1,"ignored":{"dup":1,"dup":2}}"#, 4096),
+            Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode_exact::<Option<ExternalEnum>>(br#"{"Newtype":{"Struct":{"x":42}}}"#, 4096)
+                .unwrap(),
+            Some(ExternalEnum::Newtype(Box::new(ExternalEnum::Struct {
+                x: 42
+            })))
+        );
+        assert_eq!(
+            decode_exact::<StrictManifestLike>(br#"{"\u0069\u0064":"escaped"}"#, 4096).unwrap(),
+            StrictManifestLike {
+                id: "escaped".into(),
+                sensitive_keys: Vec::new(),
+            }
+        );
+        let mut reverse_entries = Vec::with_capacity(120);
+        for i in (0..120).rev() {
+            reverse_entries.push(format!("\"key_{i:03}\":{i}"));
+        }
+        let reverse_json = format!("{{{}}}", reverse_entries.join(","));
+        let catalog: BTreeMap<String, i32> = decode_exact(reverse_json.as_bytes(), 65536).unwrap();
+        assert_eq!(catalog.len(), 120);
+        assert_eq!(catalog["key_000"], 0);
+        assert_eq!(catalog["key_119"], 119);
+
+        // `#[serde(default, skip_serializing_if = ...)]` fields accept explicit empty/null/false
+        // wire values on structs and internally-tagged enum struct variants while still rejecting
+        // unknown keys on unit and struct variants.
+        #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PlainStyle {
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            bold: bool,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            italic: bool,
+        }
+        impl PlainStyle {
+            fn is_plain(&self) -> bool {
+                !self.bold && !self.italic
+            }
+        }
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        enum SkipFieldCommand {
+            Ping,
+            OpenEntry {
+                id: String,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                start: Option<u64>,
+                #[serde(default, skip_serializing_if = "Vec::is_empty")]
+                variants: Vec<String>,
+                #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+                gestures: BTreeMap<String, String>,
+                #[serde(default, skip_serializing_if = "PlainStyle::is_plain")]
+                style: PlainStyle,
+            },
+        }
+
+        assert_eq!(
+            decode_exact::<SkipFieldCommand>(
+                br#"{"op":"open_entry","id":"e1","start":null,"variants":[],"gestures":{},"style":{"bold":false}}"#,
+                4096,
+            )
+            .unwrap(),
+            SkipFieldCommand::OpenEntry {
+                id: "e1".into(),
+                start: None,
+                variants: Vec::new(),
+                gestures: BTreeMap::new(),
+                style: PlainStyle::default(),
+            }
+        );
+        assert_eq!(
+            decode_exact::<SkipFieldCommand>(
+                br#"{"op":"open_entry","id":"e1","style":{"bold":true,"italic":false}}"#,
+                4096,
+            )
+            .unwrap(),
+            SkipFieldCommand::OpenEntry {
+                id: "e1".into(),
+                start: None,
+                variants: Vec::new(),
+                gestures: BTreeMap::new(),
+                style: PlainStyle {
+                    bold: true,
+                    italic: false,
+                },
+            }
+        );
+        assert_eq!(
+            decode_exact::<SkipFieldCommand>(br#"{"op":"ping","start":null}"#, 4096),
+            Err(BoundedJsonError::Invalid)
+        );
+        assert_eq!(
+            decode_exact::<SkipFieldCommand>(
+                br#"{"op":"open_entry","id":"e1","unknown":null}"#,
+                4096,
+            ),
+            Err(BoundedJsonError::Invalid)
         );
     }
 }

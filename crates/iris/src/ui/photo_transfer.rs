@@ -948,29 +948,23 @@ impl WindowShell {
             ClipboardData::image(&rgba)
         });
         let epoch = pending.epoch;
-        let window_handle = self.window_handle;
-        cx.spawn(async move |this, cx| {
-            let data = task.await;
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    if epoch != this.app.privacy_epoch() {
-                        let _ = this.photo_transfer.clipboard.complete(&clip_flag);
-                        return;
-                    }
-                    let allow_publish = window.is_window_active() && !this.settings().privacy_mode;
-                    let outcome = finish_screenshot_clipboard(
-                        &mut this.photo_transfer,
-                        &clip_flag,
-                        allow_publish,
-                        data,
-                        |payload| board.publish(window, payload),
-                    );
-                    this.show_toast(
-                        screenshot_saved_toast(this.ui_locale(), file_name.as_deref(), outcome),
-                        cx,
-                    );
-                });
-            });
+        self.spawn_after_on_player_window(cx, task, move |this, data, window, cx| {
+            if epoch != this.app.privacy_epoch() {
+                let _ = this.photo_transfer.clipboard.complete(&clip_flag);
+                return;
+            }
+            let allow_publish = window.is_window_active() && !this.settings().privacy_mode;
+            let outcome = finish_screenshot_clipboard(
+                &mut this.photo_transfer,
+                &clip_flag,
+                allow_publish,
+                data,
+                |payload| board.publish(window, payload),
+            );
+            this.show_toast(
+                screenshot_saved_toast(this.ui_locale(), file_name.as_deref(), outcome),
+                cx,
+            );
         })
         .detach();
     }

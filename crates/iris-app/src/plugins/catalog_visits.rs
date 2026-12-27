@@ -23,7 +23,7 @@
 mod playback_group;
 pub(crate) use playback_group::{PendingPlaybackGroup, PlaybackGroup};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -225,6 +225,7 @@ pub struct CatalogVisit {
     pagination: VisitPaginationState,
     page_generation: u64,
     seen_cursors: BTreeSet<String>,
+    entry_index: HashMap<String, usize>,
 }
 
 impl CatalogVisit {
@@ -413,17 +414,26 @@ impl CatalogVisit {
         self.page_generation
     }
 
-    /// Looks up an entry by strict provenance key `(provider_installation_id, source_id, entry_id)`.
+    /// Looks up an entry by strict provenance key `(provider_installation_id, source_id, entry_id)`
+    /// in $O(1)$ time.
     pub fn find_entry(&self, key: &CatalogEntryKey) -> Option<&CatalogVisitEntry> {
-        self.entries
-            .iter()
-            .chain(self.folder.iter())
-            .find(|item| &item.key == key)
+        if let Some(slot) = self.entry_index(key) {
+            return self.entries.get(slot);
+        }
+        self.folder.as_ref().filter(|item| &item.key == key)
     }
 
-    /// Returns the index of `key` in `self.entries`, if present.
+    /// Returns the $O(1)$ slot index of `key` in `self.entries`, if present.
     pub fn entry_index(&self, key: &CatalogEntryKey) -> Option<usize> {
-        self.entries.iter().position(|item| &item.key == key)
+        if key.provider_installation_id != self.provider_installation_id
+            || key.source_id != self.source_id
+        {
+            return None;
+        }
+        self.entry_index
+            .get(&key.entry_id)
+            .copied()
+            .filter(|&slot| self.entries.get(slot).is_some_and(|item| &item.key == key))
     }
 
     /// Computes virtualized grid slots via [`GridMetrics::compute`] and
@@ -552,6 +562,7 @@ impl CatalogVisitManager {
             pagination: VisitPaginationState::Idle,
             page_generation: 1,
             seen_cursors: BTreeSet::new(),
+            entry_index: HashMap::new(),
         };
         self.visits.insert(visit_id, visit);
         self.tab_order.push(visit_id);
@@ -583,16 +594,18 @@ impl CatalogVisitManager {
             .map(|v| {
                 (
                     v.entries.clone(),
+                    v.entry_index.clone(),
                     v.filters.clone(),
                     v.page_leases.clone(),
                     v.provider_digest,
                 )
             });
         let id = self.open_visit(spec);
-        if let Some((entries, filters, leases, digest)) = snapshot
+        if let Some((entries, entry_index, filters, leases, digest)) = snapshot
             && let Some(v) = self.visit_mut(id)
         {
             v.entries = entries;
+            v.entry_index = entry_index;
             v.filters = filters;
             v.page_leases = leases;
             v.provider_digest = digest;
@@ -682,10 +695,6 @@ impl CatalogVisitManager {
             .collect()
     }
 
-    pub fn visit_count(&self) -> usize {
-        self.visits.len()
-    }
-
     /// Updates selection, scroll anchor, and keyboard focus for `visit_id`.
     pub fn set_visit_focus(
         &mut self,
@@ -748,6 +757,7 @@ impl CatalogVisitManager {
                     visit.bump_page_generation();
                 }
                 visit.entries.clear();
+                visit.entry_index.clear();
                 visit.page_leases.clear();
                 visit.seen_cursors.clear();
                 stale_pages
@@ -785,20 +795,21 @@ impl CatalogVisitManager {
             }
         };
 
-        let existing_keys: BTreeSet<CatalogEntryKey> =
-            visit.entries.iter().map(|e| e.key.clone()).collect();
-        let mut seen_keys = existing_keys;
         let mut added_entries = 0usize;
         for entry in new_entries {
+            if visit.entry_index.contains_key(&entry.id) {
+                continue;
+            }
+            let slot = visit.entries.len();
+            let entry_id = entry.id.clone();
             let key = CatalogEntryKey {
                 provider_installation_id: visit.provider_installation_id.clone(),
                 source_id: visit.source_id.clone(),
-                entry_id: entry.id.clone(),
+                entry_id: entry_id.clone(),
             };
-            if seen_keys.insert(key.clone()) {
-                visit.entries.push(CatalogVisitEntry { key, entry });
-                added_entries += 1;
-            }
+            visit.entry_index.insert(entry_id, slot);
+            visit.entries.push(CatalogVisitEntry { key, entry });
+            added_entries += 1;
         }
 
         let mut stale_requery_paused_for_user = false;
@@ -946,10 +957,6 @@ impl CatalogVisitManager {
         Some(next)
     }
 
-    pub fn current_history(&self) -> Option<&CatalogHistorySnapshot> {
-        self.history.current()
-    }
-
     pub fn can_go_back(&self) -> bool {
         self.history.can_go_back()
     }
@@ -1047,14 +1054,18 @@ impl PluginController {
         self.close_retired_views();
     }
 
-    pub(crate) fn close_catalog_visits(&mut self) {
-        self.cancel_playback_group();
+    pub(crate) fn close_catalog_visits<P: crate::playback::SessionPort>(
+        &mut self,
+        player: &mut P,
+    ) -> bool {
+        let (_, stopped_opening) = self.cancel_playback_group_with_player(player);
         for id in self.catalog_visits.tab_order.clone() {
             self.catalog_visits.close_visit(id);
         }
         self.close_retired_views();
         self.pending_intents
             .retain(|intent| !matches!(intent.kind, PendingIntentKind::CatalogVisit { .. }));
+        stopped_opening
     }
 
     pub(crate) fn browse_visit(
@@ -1283,7 +1294,7 @@ impl PluginController {
             .as_ref()
             .is_some_and(|g| g.matches(pid, request))
         {
-            self.cancel_playback_group();
+            self.cancel_pre_open_playback_group();
             return Some(self.playback_group_error(&error.message));
         }
         let (id, pending) = self.catalog_visits.take_request(pid, request)?;
@@ -1954,5 +1965,100 @@ mod tests {
         assert_eq!(mgr.navigate_back(), Some(catalog_snap));
         assert!(mgr.can_go_forward());
         assert_eq!(mgr.navigate_forward(), Some(detail_snap));
+    }
+
+    #[test]
+    fn catalog_visit_10k_paginated_entries_o1_lookup_and_provenance_isolation() {
+        let spec = NewCatalogVisit {
+            tab_label: "Big Feed".into(),
+            provider_installation_id: "inst-10k".into(),
+            plugin_id: "vendor.big".into(),
+            source_id: "feed".into(),
+            ..Default::default()
+        };
+        let mut mgr = CatalogVisitManager::new();
+        let vid = mgr.open_visit(spec.clone());
+
+        // Paginate 50 pages × 200 entries = 10,000 entries with duplicate overlaps.
+        for page_ix in 0..50usize {
+            let page_gen = mgr.visit(vid).unwrap().page_generation();
+            let req = (page_ix > 0).then(|| format!("c-{page_ix}"));
+            let next = (page_ix + 1 < 50).then(|| format!("c-{}", page_ix + 1));
+            let mut batch: Vec<SourceEntry> = (0..200)
+                .map(|j| {
+                    let id_num = page_ix * 200 + j;
+                    sample_entry(&format!("ep-{id_num}"), &format!("Episode {id_num}"))
+                })
+                .collect();
+            if page_ix > 0 {
+                // Inject a duplicate from the previous page to exercise O(1) `entry_index` dedup.
+                let dup_num = (page_ix - 1) * 200 + 7;
+                batch.push(sample_entry(&format!("ep-{dup_num}"), "Duplicate"));
+            }
+            assert!(matches!(
+                mgr.apply_page(vid, page_gen, req.as_deref(), batch, next),
+                PageApplyOutcome::Applied {
+                    added_entries: 200,
+                    ..
+                }
+            ));
+        }
+
+        let anchor = CatalogEntryKey::new("inst-10k", "feed", "ep-5000");
+        mgr.visit_mut(vid).unwrap().focus_entry_id = Some(anchor.clone());
+
+        let visit = mgr.visit(vid).unwrap();
+        assert_eq!(visit.entries.len(), 10_000);
+        assert!(visit.is_exhausted());
+
+        // 1,000 O(1) `find_entry` / `entry_index` / `compute_grid_window` queries + provenance checks.
+        for k in 0..1_000usize {
+            let slot = (k * 9 + 3) % 10_000;
+            let entry_id = format!("ep-{slot}");
+            let valid_key = CatalogEntryKey::new("inst-10k", "feed", &entry_id);
+            assert_eq!(visit.entry_index(&valid_key), Some(slot));
+            assert_eq!(
+                visit.find_entry(&valid_key).map(|e| e.entry.id.as_str()),
+                Some(entry_id.as_str())
+            );
+            let wrong_inst = CatalogEntryKey::new("inst-other", "feed", &entry_id);
+            let wrong_src = CatalogEntryKey::new("inst-10k", "other", &entry_id);
+            assert_eq!(visit.entry_index(&wrong_inst), None);
+            assert_eq!(visit.entry_index(&wrong_src), None);
+        }
+
+        let win = visit.compute_grid_window(1000.0, 180.0, 12.0, 4, 2, 0, true);
+        assert_eq!(win.focused_index, Some(5_000));
+
+        // Refinement clones `entry_index` intact; fresh initial page resets `entry_index`.
+        let mut refine_spec = spec;
+        refine_spec.query = Some("ep".into());
+        let refined = mgr.open_refinement(vid, refine_spec);
+        assert_eq!(
+            mgr.visit(refined).unwrap().entry_index(&anchor),
+            Some(5_000)
+        );
+
+        let reset_gen = mgr.visit(vid).unwrap().page_generation();
+        assert!(matches!(
+            mgr.apply_page(
+                vid,
+                reset_gen,
+                None,
+                vec![sample_entry("fresh-0", "Fresh")],
+                None,
+            ),
+            PageApplyOutcome::Applied {
+                added_entries: 1,
+                total_entries: 1,
+                ..
+            }
+        ));
+        let after_reset = mgr.visit(vid).unwrap();
+        assert_eq!(after_reset.entry_index(&anchor), None);
+        assert_eq!(
+            after_reset.entry_index(&CatalogEntryKey::new("inst-10k", "feed", "fresh-0")),
+            Some(0)
+        );
     }
 }

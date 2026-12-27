@@ -234,6 +234,25 @@ impl Plugin {
         self.uninstalling.is_some()
     }
 
+    pub(super) fn check_fault_and_clear_retryable(
+        &mut self,
+        clear_retryable: bool,
+    ) -> Result<(), ErrorCode> {
+        if self.fault.is_suspended() {
+            return Err(ErrorCode::Denied);
+        }
+        if self.fault.is_runtime_auto_paused() {
+            return Err(ErrorCode::BadState);
+        }
+        if clear_retryable && self.record.is_ok() {
+            self.fault.clear_if_retryable();
+        }
+        if let Some(err) = self.fault.failure_code() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_declarative(&self) -> bool {
         self.manifest.as_ref().is_some_and(|m| m.entry.is_none())
     }
@@ -407,53 +426,29 @@ fn derive_running_states(
     dependency: RuntimeDependency,
 ) -> (PluginStatus, RuntimeState) {
     let control = &running.control;
-    let control_status = control.status();
-    let awaiting_first_use = control.has_wasm()
+    let has_wasm = control.has_wasm();
+    let awaiting_first_use = has_wasm
         && control.installed().commit_state == UpdateCommitState::PendingFirstUse
         && !running.init_confirmed;
-    let status = match control_status {
-        Status::Initializing => PluginStatus::Loading,
-        Status::Ready if awaiting_first_use => PluginStatus::Loading,
-        Status::Ready => PluginStatus::Ready,
-        Status::Stopping => PluginStatus::Stopping,
-        Status::Stopped => PluginStatus::Dormant,
-        Status::Failed(error) => PluginStatus::Failed(error),
-    };
-    let runtime_state = if !control.has_wasm() {
-        match control_status {
-            Status::Initializing => RuntimeState::Loading,
-            Status::Ready => RuntimeState::DeclarativeApplied,
-            Status::Stopping | Status::Stopped => RuntimeState::Dormant,
-            Status::Failed(code) => RuntimeState::SecurityBlocked { code },
-        }
-    } else {
-        derive_wasm_runtime_state(
-            control_status,
-            awaiting_first_use,
-            &running.standby,
-            dependency,
-        )
-    };
-    (status, runtime_state)
-}
-
-fn derive_wasm_runtime_state(
-    control_status: Status,
-    awaiting_first_use: bool,
-    standby: &StandbyState,
-    dependency: RuntimeDependency,
-) -> RuntimeState {
-    match control_status {
-        Status::Initializing => RuntimeState::Loading,
-        Status::Ready if awaiting_first_use => RuntimeState::Loading,
-        Status::Ready => match standby.since() {
-            Some((_, since_ms)) => RuntimeState::Standby { since_ms },
-            None => RuntimeState::Running {
-                reasons: dependency.reasons(),
+    match control.status() {
+        Status::Initializing => (PluginStatus::Loading, RuntimeState::Loading),
+        Status::Ready if awaiting_first_use => (PluginStatus::Loading, RuntimeState::Loading),
+        Status::Ready if !has_wasm => (PluginStatus::Ready, RuntimeState::DeclarativeApplied),
+        Status::Ready => (
+            PluginStatus::Ready,
+            match running.standby.since() {
+                Some((_, since_ms)) => RuntimeState::Standby { since_ms },
+                None => RuntimeState::Running {
+                    reasons: dependency.reasons(),
+                },
             },
-        },
-        Status::Stopping | Status::Stopped => RuntimeState::Dormant,
-        Status::Failed(code) => RuntimeState::SecurityBlocked { code },
+        ),
+        Status::Stopping => (PluginStatus::Stopping, RuntimeState::Dormant),
+        Status::Stopped => (PluginStatus::Dormant, RuntimeState::Dormant),
+        Status::Failed(code) => (
+            PluginStatus::Failed(code),
+            RuntimeState::SecurityBlocked { code },
+        ),
     }
 }
 

@@ -11,7 +11,6 @@ use gpui::{
 use iris_app::sidebar_pages::BrowseLocation;
 use iris_app::{ActiveSource, SourceHealth};
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 
@@ -133,6 +132,7 @@ pub(super) fn render_plugin_panel_page(
         .map(|s| s.plugin_name.to_owned())
         .or_else(|| {
             m.plugins()
+                .window()
                 .sidebar_panels()
                 .into_iter()
                 .find(|(p, _)| *p == plugin_id)
@@ -457,19 +457,16 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
 
     let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
     let bookmark_rows = bookmarks.into_iter().map(|bm| {
-        let glyph = match &bm.uri {
-            MediaUri::Local(_) | MediaUri::Archive { .. } => Icon::Bookmark,
-            MediaUri::Plugin {
-                plugin_id,
-                source_id,
-                ..
-            } => m.plugin_source_icon(plugin_id, source_id),
-            MediaUri::HttpUrl(_) => Icon::Link,
+        let disp = m.classify_media_uri(&bm.uri, "");
+        let glyph = if disp.remote {
+            disp.glyph
+        } else {
+            Icon::Bookmark
         };
         bookmark_card(model, m, bm, glyph, t)
     });
 
-    let providers = m.plugins().source_providers();
+    let providers = m.plugins().window().source_providers();
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let single_provider = providers.len() == 1;
     let provider_buttons = providers.into_iter().map(|(pid, spec)| {
@@ -604,7 +601,7 @@ impl WindowShell {
             index,
             uri,
             self.settings().privacy_mode,
-        ) || !self.app.remove_recent(uri)
+        ) || !self.app.catalog_mut().remove_recent(uri)
         {
             return false;
         }
@@ -796,56 +793,9 @@ fn render_recent_history_row(
     let label = SharedString::from(item.display_name);
     let progress = item.progress_ratio;
     let is_current = ctx.cur_uri == Some(&uri);
-    let setup = match &uri {
-        MediaUri::Plugin { plugin_id, .. } => m.plugins().source_setup_action(plugin_id),
-        _ => None,
-    };
-    let (glyph, kind, badge, remote) = match &uri {
-        MediaUri::Local(p) => {
-            let k = library::kind_of(p);
-            let g = match k {
-                Some(Kind::Video) => Icon::Video,
-                Some(Kind::Photo) => Icon::Photo,
-                Some(Kind::Audio) => Icon::Music,
-                None => Icon::Folder,
-            };
-            (g, k, None::<SharedString>, false)
-        }
-        MediaUri::Archive { archive, entry } => {
-            let k = library::kind_of(std::path::Path::new(entry));
-            let g = match k {
-                Some(Kind::Video) => Icon::Video,
-                Some(Kind::Photo) => Icon::Photo,
-                Some(Kind::Audio) => Icon::Music,
-                None => Icon::Folder,
-            };
-            let ext = if archive
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
-            {
-                "CBZ"
-            } else {
-                "ZIP"
-            };
-            (g, k, Some(SharedString::from(ext)), false)
-        }
-        MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            ..
-        } => (
-            m.plugin_source_icon(plugin_id, source_id),
-            Some(Kind::Video),
-            Some(
-                setup
-                    .map(SharedString::from)
-                    .unwrap_or_else(|| m.plugin_source_badge(plugin_id, source_id)),
-            ),
-            true,
-        ),
-        MediaUri::HttpUrl(_) => (Icon::Link, Some(Kind::Video), Some("URL".into()), true),
-    };
+    let disp = m.classify_media_uri(&uri, "URL");
+    let (glyph, kind, badge, setup, remote) =
+        (disp.glyph, disp.kind, disp.badge, disp.setup, disp.remote);
     let pct_label = progress
         .filter(|r| r.is_finite() && *r > 0.01)
         .map(|r| format!("{}%", (r.clamp(0., 1.) * 100.).round() as u32));

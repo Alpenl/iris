@@ -79,25 +79,6 @@ impl CatalogController {
     pub fn queue_items_snapshot(&self) -> Vec<QueueItem> {
         self.queue.items().to_vec()
     }
-
-    /// Appends imported playlist items into `PlayQueue`, persists `queue.json`, and
-    /// returns the first item to auto-open when the player is idle.
-    pub fn import_playlist_items(
-        &mut self,
-        items: Vec<QueueItem>,
-        skipped: usize,
-        player_idle: bool,
-    ) -> PlaylistImportOutcome {
-        let (added, auto_open) = self.extend_queue_with_idle_check(items, player_idle);
-        if added > 0 {
-            let _ = self.save_queue();
-        }
-        PlaylistImportOutcome {
-            added,
-            skipped,
-            auto_open,
-        }
-    }
 }
 
 #[cfg(test)]

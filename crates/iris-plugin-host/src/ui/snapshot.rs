@@ -8,7 +8,7 @@ use iris_core::player::{PlaybackSnapshotInput, TrackKind};
 /// Maps a pure [`PlaybackSnapshotInput`] into a protocol-2 [`PlaybackSnapshot`],
 /// enforcing host-side identity-sharing privacy (`private_identity` and
 /// [`iris_core::media_uri::MediaUri::may_share_identity`]).
-pub fn snapshot_from_input(
+pub(super) fn snapshot_from_input(
     input: &PlaybackSnapshotInput,
     favorite: bool,
     media: Id,

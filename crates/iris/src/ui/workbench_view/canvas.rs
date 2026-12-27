@@ -440,22 +440,13 @@ pub(super) fn render_canvas(
                         return;
                     }
                     let _ = weak_move.update(cx, |shell, cx| {
-                        let dragging_this = shell
-                            .app
-                            .active_custom_workbench()
-                            .filter(|_| shell.accepts_range_input(&id_move))
-                            .and_then(|wb| wb.range.dragging())
-                            .is_some_and(|d| d.is_arc() && d.target_id == id_move.key);
-                        if !dragging_this {
+                        if !shell.is_dragging_workbench_arc(&id_move) {
                             return;
                         }
                         if ev.pressed_button == Some(MouseButton::Left) {
-                            if let Some(logical_pt) = tx.to_logical(ev.position)
-                                && let Some(wb) = shell.app.active_custom_workbench_mut()
-                            {
+                            if let Some(logical_pt) = tx.to_logical(ev.position) {
                                 // Preview ONLY — ZERO seeks emitted during move!
-                                let _ = wb.range.move_arc_pointer(logical_pt);
-                                shell.notify_ui(cx);
+                                shell.move_workbench_arc(&id_move, logical_pt, cx);
                             }
                         } else {
                             shell.cancel_workbench_interactions(
@@ -563,7 +554,8 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
             // Strictly decorative: non-focusable, non-interactive!
             let live_nodes = ctx
                 .shell
-                .app
+                .plugins()
+                .window()
                 .workbench_region_nodes(&ctx.rctx.plugin_id, id);
             if !live_nodes.is_empty() {
                 for decor in live_nodes {
@@ -658,8 +650,8 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                         color: track_color,
                         round_cap: true,
                     });
-                    if ctx.playback.display_ratio > 0.001 {
-                        let active_sweep = arc.sweep_deg * (ctx.playback.display_ratio as f32);
+                    if ratio > 0.001 {
+                        let active_sweep = arc.sweep_deg * (ratio as f32);
                         ctx.paint_ops.push(CanvasPaintOp::Arc {
                             center: arc.center,
                             radius: arc.radius,
@@ -671,7 +663,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                         });
                     }
                     if scale.is_some() {
-                        let tip_deg = arc.ratio_to_deg(ctx.playback.display_ratio).to_radians();
+                        let tip_deg = arc.ratio_to_deg(ratio).to_radians();
                         let tip = [
                             arc.center[0] + arc.radius * tip_deg.cos(),
                             arc.center[1] + arc.radius * tip_deg.sin(),
@@ -717,30 +709,8 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                 }
             }
         }
-        ViewNode::Button {
-            id,
-            action,
-            target,
-            label,
-            shape,
-            fill,
-            foreground,
-            icon,
-            ..
-        } => {
-            ctx.overlay_elements.push(render_canvas_button(
-                ctx,
-                &CanvasButtonSpec {
-                    node_id: id,
-                    action: *action,
-                    target: target.as_deref(),
-                    label: label.as_ref(),
-                    shape: shape.as_ref(),
-                    fill: fill.as_ref(),
-                    foreground: foreground.as_ref(),
-                    icon: icon.as_deref(),
-                },
-            ));
+        ViewNode::Button { .. } => {
+            ctx.overlay_elements.push(render_canvas_button(ctx, node));
         }
         ViewNode::Text {
             id,
@@ -969,37 +939,13 @@ fn render_canvas_arc_range_overlay(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
-                if !shell.accepts_range_input(&id_down) {
-                    return;
-                }
                 let Some(tx) = shared_tx.get() else {
                     return;
                 };
                 let Some(logical_pt) = tx.to_logical(ev.position) else {
                     return;
                 };
-                let state = shell.playback_view().state();
-                let (pos, duration) = (state.time_pos, state.duration);
-                let seekable = shell.workbench_seekable();
-                let started = shell
-                    .app
-                    .active_custom_workbench_mut()
-                    .filter(|wb| wb.workbench_instance_id == id_down.pages.instance)
-                    .is_some_and(|wb| {
-                        wb.range.press_arc(
-                            &id_down.key,
-                            arc,
-                            hit_width,
-                            logical_pt,
-                            pos,
-                            duration,
-                            seekable,
-                            id_down.media,
-                        )
-                    });
-                if started {
-                    shell.notify_ui(cx);
-                }
+                shell.press_workbench_arc(&id_down, arc, hit_width, logical_pt, cx);
             }),
         )
         .into_any_element()
@@ -1074,11 +1020,12 @@ fn render_canvas_bar_range_overlay(
                         }
                         let _ = weak_move.update(cx, |shell, cx| {
                             let matches_this =
-                                shell.app.active_custom_workbench().is_some_and(|wb| {
-                                    wb.range.is_dragging_bar()
-                                        && shell.accepts_range_input(&id_cap_move)
-                                        && wb.range.is_dragging_target(&id_cap_move.key)
-                                });
+                                !shell.workbench_ui.is_dragging_volume_arc(&id_cap_move.key)
+                                    && shell.app.active_custom_workbench().is_some_and(|wb| {
+                                        wb.range.is_dragging_bar()
+                                            && shell.accepts_range_input(&id_cap_move)
+                                            && wb.range.is_dragging_target(&id_cap_move.key)
+                                    });
                             if !matches_this {
                                 return;
                             }
@@ -1111,10 +1058,11 @@ fn render_canvas_bar_range_overlay(
                         }
                         let _ = weak_up.update(cx, |shell, cx| {
                             let matches_this =
-                                shell.app.active_custom_workbench().is_some_and(|wb| {
-                                    wb.range.is_dragging_bar()
-                                        && wb.range.is_dragging_target(&id_cap_up.key)
-                                });
+                                !shell.workbench_ui.is_dragging_volume_arc(&id_cap_up.key)
+                                    && shell.app.active_custom_workbench().is_some_and(|wb| {
+                                        wb.range.is_dragging_bar()
+                                            && wb.range.is_dragging_target(&id_cap_up.key)
+                                    });
                             if matches_this {
                                 commit_bar_drag_release(
                                     shell,
@@ -1157,6 +1105,7 @@ fn render_canvas_bar_range_overlay(
                         .range
                         .press_bar(&id_down.key, ratio, scale, id_down.media)
                 {
+                    shell.workbench_ui.volume_arc = None;
                     shell.notify_ui(cx);
                 }
             }),
@@ -1225,74 +1174,77 @@ fn commit_bar_drag_release(
     shell.finish_workbench_range(outcome, cx);
 }
 
-struct CanvasButtonSpec<'a> {
-    node_id: &'a str,
-    action: ViewAction,
-    target: Option<&'a str>,
-    label: Option<&'a TextSpec>,
-    shape: Option<&'a ButtonShape>,
-    fill: Option<&'a Color>,
-    foreground: Option<&'a Color>,
-    icon: Option<&'a str>,
-}
-
 /// Renders a positioned `ViewNode::Button` (`Circle` or `Rect`) inside a `Canvas` with
 /// `WorkbenchButtonState` press/release meaning verification and GPUI 0.3.0 AccessKit.
-fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, spec: &CanvasButtonSpec<'_>) -> AnyElement {
+fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, node: &ViewNode) -> AnyElement {
+    let ViewNode::Button {
+        id: node_id,
+        action,
+        target,
+        label,
+        shape,
+        fill,
+        foreground,
+        icon,
+        ..
+    } = node
+    else {
+        return div().into_any_element();
+    };
     let model = ctx.model;
     let shell = ctx.shell;
     let rctx = ctx.rctx;
     let shared_tx = ctx.shared_transform.clone();
     let t = rctx.tokens;
     let [lw, lh] = ctx.canvas_size;
-    let action = spec.action;
+    let action = *action;
 
-    let label_text = spec
-        .label
+    let label_text = label
+        .as_ref()
         .map(|label_spec| resolve_localized_text(shell, rctx, label_spec, None, None))
         .unwrap_or_default();
     let aria_label = if !label_text.trim().is_empty() {
         label_text.clone()
     } else {
-        spec.node_id.to_owned()
+        node_id.clone()
     };
-    let bg = resolve_view_color(spec.fill, t.accent, t);
-    let fg = resolve_view_color(spec.foreground, t.accent_text, t);
-    let icon_uri = spec
-        .icon
+    let bg = resolve_view_color(fill.as_ref(), t.accent, t);
+    let fg = resolve_view_color(foreground.as_ref(), t.accent_text, t);
+    let icon_uri = icon
+        .as_deref()
         .and_then(|ic| resolve_button_icon_uri(shell, rctx, ic, action));
 
-    let (left_rel, top_rel, w_rel, h_rel, is_circle, corner_radius, circle_geom) = match spec.shape
-    {
-        Some(ButtonShape::Circle { center, radius }) => {
-            let d = *radius * 2.0;
-            (
-                ((center[0] - *radius) / lw).clamp(0.0, 1.0),
-                ((center[1] - *radius) / lh).clamp(0.0, 1.0),
-                (d / lw).clamp(0.01, 1.0),
-                (d / lh).clamp(0.01, 1.0),
-                true,
-                999.0,
-                Some((*center, *radius)),
-            )
-        }
-        Some(ButtonShape::Rect {
-            width,
-            height,
-            radius,
-        }) => (
-            ((lw - *width) * 0.5 / lw).clamp(0.0, 1.0),
-            ((lh - *height) * 0.5 / lh).clamp(0.0, 1.0),
-            (*width / lw).clamp(0.01, 1.0),
-            (*height / lh).clamp(0.01, 1.0),
-            false,
-            radius.unwrap_or(6.0),
-            None,
-        ),
-        None => (0.35, 0.35, 0.3, 0.3, false, 6.0, None),
-    };
+    let (left_rel, top_rel, w_rel, h_rel, is_circle, corner_radius, circle_geom) =
+        match shape.as_ref() {
+            Some(ButtonShape::Circle { center, radius }) => {
+                let d = *radius * 2.0;
+                (
+                    ((center[0] - *radius) / lw).clamp(0.0, 1.0),
+                    ((center[1] - *radius) / lh).clamp(0.0, 1.0),
+                    (d / lw).clamp(0.01, 1.0),
+                    (d / lh).clamp(0.01, 1.0),
+                    true,
+                    999.0,
+                    Some((*center, *radius)),
+                )
+            }
+            Some(ButtonShape::Rect {
+                width,
+                height,
+                radius,
+            }) => (
+                ((lw - *width) * 0.5 / lw).clamp(0.0, 1.0),
+                ((lh - *height) * 0.5 / lh).clamp(0.0, 1.0),
+                (*width / lw).clamp(0.01, 1.0),
+                (*height / lh).clamp(0.01, 1.0),
+                false,
+                radius.unwrap_or(6.0),
+                None,
+            ),
+            None => (0.35, 0.35, 0.3, 0.3, false, 6.0, None),
+        };
 
-    let elem_id = rctx.element_id("btn", spec.node_id);
+    let elem_id = rctx.element_id("btn", node_id);
     let mut btn = div()
         .id(elem_id)
         .absolute()
@@ -1315,9 +1267,9 @@ fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, spec: &CanvasButtonSpec<'_>)
         ctx.cx,
         rctx,
         WorkbenchButtonSpec {
-            node_id: spec.node_id,
+            node_id,
             action,
-            target: spec.target,
+            target: target.as_deref(),
             item: None,
         },
         move |pos| {

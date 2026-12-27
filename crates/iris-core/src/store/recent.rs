@@ -10,6 +10,7 @@ use std::path::Path;
 
 use crate::fs_util;
 use crate::media_uri::MediaUri;
+use crate::playlist::sanitize_single_line_title;
 
 use super::{
     ExtraColumns, MAX_RECORD_KEY, RecentStore, RowStatus, Store, TsvReadOutcome,
@@ -21,35 +22,9 @@ use super::{
 pub(super) const MAX_RECENT: usize = 20;
 pub(super) const MAX_RECENT_TITLE_BYTES: usize = 256;
 
-/// Strips control characters and Unicode bidi overrides, collapses whitespace, and
-/// bounds the UTF-8 byte length so each serialized TSV row fits well inside `MAX_LINE`.
+#[inline]
 pub(super) fn sanitize_recent_title(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len().min(MAX_RECENT_TITLE_BYTES));
-    let mut pending_space = false;
-    for ch in raw.chars() {
-        if crate::text::is_control_or_bidi(ch) {
-            if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        let extra = usize::from(pending_space) + ch.len_utf8();
-        if out.len() + extra > MAX_RECENT_TITLE_BYTES {
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        out.push(ch);
-    }
-    (!out.is_empty()).then_some(out)
+    sanitize_single_line_title(raw, MAX_RECENT_TITLE_BYTES)
 }
 
 fn decode_hex_utf8(hex_text: &str, max_bytes: usize) -> Option<String> {
@@ -81,15 +56,12 @@ fn parse_recent_line(
     if uri.has_forbidden_non_local_char() {
         return RowStatus::Corrupt;
     }
-    if !uri.may_share_identity() {
-        return RowStatus::NeedsRewrite;
-    }
-    // Validate the whole public row before deduplication or truncation can
-    // authorize a rewrite. A rejected row must not change the first row.
+    // Validate ALL remaining columns (`opt_title` and `extra`) BEFORE returning `NeedsRewrite`
+    // on `!uri.may_share_identity()` or deduplication/truncation so corrupt rows always fail closed.
     if extra.is_some_and(|tail| !valid_extra_tail(tail)) {
         return RowStatus::Corrupt;
     }
-    let mut needs_rewrite = !canonical_hex_matches(raw_uri, &key);
+    let mut needs_rewrite = false;
     let title = match opt_title.map(str::trim) {
         None => None,
         Some("") if extra.is_some() => None,
@@ -103,6 +75,10 @@ fn parse_recent_line(
             Some(decoded)
         }
     };
+    if !uri.may_share_identity() {
+        return RowStatus::NeedsRewrite;
+    }
+    needs_rewrite |= !canonical_hex_matches(raw_uri, &key);
     if out.len() >= MAX_RECENT || out.contains(&uri) {
         return RowStatus::NeedsRewrite;
     }

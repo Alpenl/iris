@@ -255,7 +255,7 @@ pub(super) fn feedback_placement(
     pill_top: f32,
     t: ThemeTokens,
 ) -> FeedbackPlacement {
-    let preferred = m.app.effective_osd_anchor();
+    let preferred = m.settings().osd_anchor;
     let inspecting = m.overlays.info_open
         && m.playback_view().current_media_uri().is_some()
         && !m.gallery_open()

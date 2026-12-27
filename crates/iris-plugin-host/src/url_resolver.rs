@@ -4,9 +4,10 @@
 mod policy;
 pub(crate) use policy::{
     Origin, TransportKind, canonicalize_optional_subtitle_transfer,
-    canonicalize_subtitle_transfer_spec, has_forbidden_encoded_path_chars,
-    is_non_public_transfer_host, matches_host, normalize_subtitle_transfer_url, normalize_url,
-    parse_consent_origin_url, subtitle_transfer_is_subset, validate_declaration, validate_headers,
+    canonicalize_subtitle_transfer_spec, has_forbidden_encoded_path_chars, http_wire_bytes,
+    is_non_public_transfer_host, is_public_host_str, matches_host, normalize_subtitle_transfer_url,
+    normalize_url, parse_consent_origin_url, subtitle_transfer_is_subset, validate_declaration,
+    validate_headers,
 };
 
 pub(crate) fn valid_pattern(pattern: &str) -> bool {

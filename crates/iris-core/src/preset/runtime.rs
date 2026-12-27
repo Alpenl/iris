@@ -20,8 +20,11 @@ use crate::write_guard::{WriteBlock, WriteGuard};
 
 use super::{
     ALL_BITS, PluginPatch, PresetLayout, PresetTransition, WorkspacePreset, copy_masked_fields,
-    default_directory_width, field_matches, mask, set_plugin_disabled,
+    field_matches, mask, set_plugin_disabled,
 };
+
+const WINDOW_LOCAL_BITS: [u64; 3] = [mask::DIR_OPEN, mask::ON_TOP, mask::WIN_SIZE];
+const WINDOW_LOCAL_MASK: u64 = mask::DIR_OPEN | mask::ON_TOP | mask::WIN_SIZE;
 
 /// Bitset for transient non-`Settings` dimensions owned by an active preset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -270,10 +273,10 @@ impl PresetRuntime {
     }
 
     /// Synchronizes the clean personal baseline and active-preset revert state from a sibling
-    /// window without writing to disk, aligning window-local fields (`directory_open`,
-    /// `always_on_top`, `window_width`/`window_height`) to `local_active_settings` so
-    /// subsequent edits in this window never bake temporary preset overrides into `settings.conf`
-    /// and switching back to `"default"` reverts cleanly.
+    /// window without writing to disk, keeping `previous_layout`, transient non-`Settings`
+    /// dimensions, and unapplied window-local fields (`directory_open`, `always_on_top`,
+    /// `window_width`/`window_height`) strictly local to the receiving window so switching
+    /// back to `"default"` never hijacks this window with a sibling window's geometry or source.
     pub fn sync_external_runtime(&mut self, source: &Self, local_active_settings: &Settings) {
         if self.settings_path == source.settings_path {
             self.write_guard.merge_from(&source.write_guard);
@@ -285,22 +288,52 @@ impl PresetRuntime {
                 self.deferred_save_dirty = source.deferred_save_dirty;
             }
         }
+        let prev_local_speed = self.baseline.speed.or(source.baseline.speed).unwrap_or(1.0);
+        let prev_local_active = self.active.take();
         self.baseline = source.baseline.clone();
         self.plugin_capture_baseline = source.plugin_capture_baseline.clone();
         self.observed_plugins = source.observed_plugins.clone();
-        self.active = source.active.clone();
-        if let Some(active) = &mut self.active {
-            if active.active_mask & mask::DIR_OPEN != 0 {
-                active.applied.directory_open = local_active_settings.directory_open;
+        self.active = source.active.as_ref().map(|src_active| {
+            let mut initial_mask = src_active.initial_mask & !WINDOW_LOCAL_MASK;
+            let mut active_mask = src_active.active_mask & !WINDOW_LOCAL_MASK;
+            let mut applied = src_active.applied.clone();
+            copy_masked_fields(WINDOW_LOCAL_MASK, &mut applied, local_active_settings);
+            let (previous_layout, transient) = match prev_local_active {
+                Some(local_prev) => {
+                    for bit in WINDOW_LOCAL_BITS {
+                        if (local_prev.active_mask & bit) != 0
+                            && field_matches(bit, local_active_settings, &local_prev.applied)
+                        {
+                            active_mask |= bit;
+                            initial_mask |= local_prev.initial_mask & bit;
+                            copy_masked_fields(bit, &mut applied, &local_prev.applied);
+                        }
+                    }
+                    (local_prev.previous_layout, local_prev.transient)
+                }
+                None => (
+                    PresetLayout {
+                        sidebar_mode: SidebarMode::default(),
+                        window_size: local_active_settings
+                            .window_width
+                            .zip(local_active_settings.window_height),
+                        speed: prev_local_speed,
+                        aspect: AspectMode::default(),
+                        active_source: None,
+                    },
+                    TransientFields::default(),
+                ),
+            };
+            ActivePresetRevert {
+                initial_mask,
+                active_mask,
+                applied,
+                previous_layout,
+                transient,
+                initial_plugins: src_active.initial_plugins.clone(),
+                plugin_overrides: src_active.plugin_overrides.clone(),
             }
-            if active.active_mask & mask::ON_TOP != 0 {
-                active.applied.always_on_top_mode = local_active_settings.always_on_top_mode;
-            }
-            if active.active_mask & mask::WIN_SIZE != 0 {
-                active.applied.window_width = local_active_settings.window_width;
-                active.applied.window_height = local_active_settings.window_height;
-            }
-        }
+        });
     }
 
     /// Applies shutdown-only fields (optional window geometry/mode) directly onto
@@ -363,10 +396,6 @@ impl PresetRuntime {
         !self.write_guard.is_blocked() && !self.save_pending
     }
 
-    pub fn has_active_preset(&self) -> bool {
-        self.active.is_some()
-    }
-
     /// Returns `true` while the active preset still owns `theme_id` (not yet overridden by user).
     pub fn owns_theme(&self, active_settings: &Settings) -> bool {
         self.active.as_ref().is_some_and(|active| {
@@ -380,13 +409,6 @@ impl PresetRuntime {
         self.active
             .as_ref()
             .is_some_and(|active| (active.active_mask & mask::WIN_SIZE) != 0)
-    }
-
-    /// Returns `true` while the active preset still owns playback `speed`.
-    pub fn owns_speed(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| (active.active_mask & mask::SPEED) != 0)
     }
 
     /// Replaces the personal baseline once all selected backup sections were saved.
@@ -541,10 +563,36 @@ impl PresetRuntime {
         active_settings: &mut Settings,
         current_layout: PresetLayout,
     ) -> PresetTransition {
-        let prev_layout_for_next = self
-            .active
-            .as_ref()
-            .map_or(current_layout, |active| active.previous_layout.clone());
+        let prev_layout_for_next = match &self.active {
+            Some(active) => PresetLayout {
+                sidebar_mode: if active.transient.has(TransientFields::SIDEBAR_MODE) {
+                    active.previous_layout.sidebar_mode
+                } else {
+                    current_layout.sidebar_mode
+                },
+                window_size: if active.active_mask & mask::WIN_SIZE != 0 {
+                    active.previous_layout.window_size
+                } else {
+                    current_layout.window_size
+                },
+                speed: if active.active_mask & mask::SPEED != 0 {
+                    active.previous_layout.speed
+                } else {
+                    current_layout.speed
+                },
+                aspect: if active.transient.has(TransientFields::ASPECT) {
+                    active.previous_layout.aspect
+                } else {
+                    current_layout.aspect
+                },
+                active_source: if active.transient.has(TransientFields::OPEN_SOURCE) {
+                    active.previous_layout.active_source.clone()
+                } else {
+                    current_layout.active_source
+                },
+            },
+            None => current_layout,
+        };
 
         // 1. Revert active fields owned by the outgoing preset.
         let mut transition = self.revert_active_preset(active_settings, true);
@@ -839,11 +887,7 @@ impl PresetRuntime {
             self.deferred_save_dirty = false;
             return;
         };
-        let mut to_save = self.baseline.clone();
-        if !to_save.directory_width.is_finite() {
-            to_save.directory_width = default_directory_width();
-        }
-        match to_save.save_to(path) {
+        match self.baseline.save_to(path) {
             Ok(()) => {
                 self.save_pending = false;
                 self.deferred_save_dirty = false;

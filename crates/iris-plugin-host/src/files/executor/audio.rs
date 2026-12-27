@@ -94,8 +94,9 @@ impl FileExecutor {
                 .cancel
                 .link(&cancel)
                 .map_err(|_| ErrorCode::Cancelled)?;
+            let safe_path = crate::files::identity::path_without_links(&path)?;
             let decoded = audio_segment(
-                &path,
+                &safe_path,
                 track,
                 start_ms as f64 / 1000.,
                 f64::from(duration_ms) / 1000.,

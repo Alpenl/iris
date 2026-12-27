@@ -242,7 +242,7 @@ impl ProxyState {
                 return Arc::clone(snap);
             }
         }
-        // Singleflight: serialize OS proxy probes so cache expiry never stampedes `scutil`/`reg.exe`.
+        // Singleflight: serialize OS proxy probes so cache expiry never stampedes OS queries.
         let _probe_guard = self
             .probe_lock
             .lock()
@@ -416,6 +416,31 @@ pub(crate) fn matches_no_proxy(host: &str, port: u16, no_proxy: &str) -> bool {
     matches_no_proxy_rules(host, port, no_proxy)
 }
 
+fn wildcard_match_ci(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && pat[p].eq_ignore_ascii_case(&text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            p += 1;
+            star_t = t;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
 fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
     if no_proxy.trim().is_empty() {
         return false;
@@ -430,7 +455,7 @@ fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
         None
     };
     let host_has_dot = clean_host.as_bytes().contains(&b'.');
-    for raw_rule in no_proxy.split([',', ';']) {
+    for raw_rule in no_proxy.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
         let rule = raw_rule.trim();
         if rule.is_empty() {
             continue;
@@ -439,7 +464,7 @@ fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
             return true;
         }
         if rule.eq_ignore_ascii_case("<local>") {
-            if !host_has_dot {
+            if !host_has_dot && host_ip.is_none() {
                 return true;
             }
             continue;
@@ -461,14 +486,24 @@ fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
         {
             continue;
         }
-        let pat = rule_host
-            .trim_start_matches("*.")
-            .trim_start_matches('.')
-            .trim_end_matches('.');
-        if pat.is_empty() {
+        if let Some(suffix) = rule_host.strip_prefix("*.")
+            && !suffix.contains('*')
+        {
+            let pat = suffix.trim_start_matches('.').trim_end_matches('.');
+            if !pat.is_empty() && matches_domain_suffix_ci(clean_host, pat) {
+                return true;
+            }
             continue;
         }
-        if matches_domain_suffix_ci(clean_host, pat) {
+        if rule_host.contains('*') {
+            let pat = rule_host.trim_end_matches('.');
+            if !pat.is_empty() && wildcard_match_ci(pat.as_bytes(), clean_host.as_bytes()) {
+                return true;
+            }
+            continue;
+        }
+        let pat = rule_host.trim_start_matches('.').trim_end_matches('.');
+        if !pat.is_empty() && matches_domain_suffix_ci(clean_host, pat) {
             return true;
         }
     }

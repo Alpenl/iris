@@ -1,24 +1,20 @@
 //! Bounded `WindowSession::poll` draining, action/effect execution, and notice
 //! routing for [`super::PluginController`].
 
-use std::borrow::Cow;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use iris_api::v2::{
     AutoRuleStateKey, Capability, ErrorCode, Generation, HostEvent, Id,
-    QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab,
     enhance::{HeatRange, SkipRange},
     source::{MediaDetails, PlaybackSnapshot, PlaybackStart, PlaylistEntry, SourceDescriptor},
 };
-use iris_api::{MediaKind, SourceEntryKind, StreamVariant};
-use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
+use iris_api::{SourceEntryKind, StreamVariant};
+use iris_core::catalog::QueueItem;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
-use iris_core::player::{Command, ScopedStart, TrackKind};
-use iris_core::store::Store;
+use iris_core::player::{Command, ScopedStart};
 use iris_plugin_host::{
     AcceptedPage, ActionKind, Binding, Event as PluginEvent, Installed, Notice, Playback,
     PollReport, RequestTarget, RequestTicket, ResolvedTimelineMeta, SourceError, WindowAction,
@@ -28,21 +24,14 @@ use super::enhance::{EnhancementStep, apply_ready_effect_step, execute_enhanceme
 use super::ports::{
     PluginBatchOutcome, PluginContext, PluginPlaybackMutation, PluginSideEffect, SessionPort,
 };
+use super::presets::{map_queue_order_to_api, map_sidebar_mode_to_api};
 use super::sources::{
     ActiveSource, ActiveStreamMeta, PendingResolveRequest, prefer_fresh_stream_variants,
     should_fallback_error_toast,
 };
-use super::{
-    PluginController, WorkspaceEventDigest, WorkspaceSnapshotMeta, aspect_wire_name,
-    queue_order_wire_name, sidebar_wire_name,
-};
+use super::{PluginController, WorkspaceEventDigest};
 
 impl PluginController {
-    /// Monotonic `HubWorker` catalog snapshot revision last observed by the window session.
-    pub fn catalog_revision(&self) -> u64 {
-        self.window.catalog_revision()
-    }
-
     /// Drains bounded `WindowSession` events, reconciles lifetimes, applies actions/effects/notices
     /// in deterministic order, and dispatches ready deferred commands.
     pub fn poll<P: SessionPort>(
@@ -52,11 +41,11 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let report = self.window.poll();
         self.bind_current_file(ctx.player, ctx.settings);
-        let mut out = self.reconcile_lifetimes_ref(&mut ctx, now);
+        let mut out = self.reconcile_lifetimes_inner(&mut ctx, now);
         if self.owns_github_updater {
             out.merge(self.drain_github_updater_events_ref(&mut ctx, None));
         }
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        out.merge(self.apply_poll_report(&mut ctx, report, now));
         out.merge(self.drain_pending_intents_ref(&mut ctx, now));
         self.reconcile_delivery();
         if !ctx.player.state().seek_status.is_step()
@@ -91,7 +80,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         self.bind_current_file(ctx.player, ctx.settings);
         let report = self.window.broadcast(&event);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     pub fn announce_media_if_loaded<P: SessionPort>(
@@ -103,14 +92,12 @@ impl PluginController {
             return PluginBatchOutcome::default();
         }
         self.bind_current_file(ctx.player, ctx.settings);
-        let cur_uri = ctx.player.current_media_uri();
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         let Some(report) = self.window.announce_media_opened(snap.clone()) else {
             return PluginBatchOutcome::default();
         };
-        self.last_state_media_uri = cur_uri;
         self.last_state_snapshot = Some(snap);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     /// Emits `HostEvent::Tick` at most at 5Hz (`200ms`) when state-listening plugins are active.
@@ -132,7 +119,7 @@ impl PluginController {
         };
         self.bind_current_file(ctx.player, ctx.settings);
         let report = self.window.broadcast(&ev);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     /// Broadcasts `HostEvent::StateChanged` whenever any non-position field of the full
@@ -143,29 +130,19 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        if let Some(prev) = self.last_state_snapshot.as_ref()
-            && snapshot_matches_live_state(
-                prev,
-                self.last_state_media_uri.as_ref(),
-                ctx.player,
-                ctx.store,
-                self.window.generation().media,
-                &self.workspace_meta,
-            )
-        {
-            return PluginBatchOutcome::default();
-        }
-        let cur_uri = ctx.player.current_media_uri();
+        let (any_read_state, any_read_chapters) = self.any_enabled_snapshot_caps();
         let snap = self.playback_snapshot(ctx.player, ctx.store);
         if self
             .last_state_snapshot
             .as_ref()
             .is_some_and(|prev| !state_changed_meaningfully(prev, &snap))
         {
-            self.last_state_media_uri = cur_uri;
             return PluginBatchOutcome::default();
         }
-        self.last_state_media_uri = cur_uri;
+        if !any_read_state && !any_read_chapters {
+            self.last_state_snapshot = Some(snap);
+            return PluginBatchOutcome::default();
+        }
         self.last_state_snapshot = Some(snap.clone());
         let ev = HostEvent::StateChanged {
             generation: self.window.generation(),
@@ -173,7 +150,7 @@ impl PluginController {
         };
         self.bind_current_file(ctx.player, ctx.settings);
         let report = self.window.broadcast(&ev);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     pub fn broadcast_media_closed<P: SessionPort>(
@@ -186,7 +163,7 @@ impl PluginController {
             generation: self.window.generation(),
         };
         let report = self.window.broadcast(&ev);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     pub fn broadcast_media_ended<P: SessionPort>(
@@ -198,7 +175,7 @@ impl PluginController {
             generation: self.window.generation(),
         };
         let report = self.window.broadcast(&ev);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     pub fn broadcast_seeked<P: SessionPort>(
@@ -207,18 +184,24 @@ impl PluginController {
         position: f64,
         now: Instant,
     ) -> PluginBatchOutcome {
+        let (any_read_state, any_read_chapters) = self.any_enabled_snapshot_caps();
+        if !any_read_state && !any_read_chapters {
+            return PluginBatchOutcome::default();
+        }
         let mut out = PluginBatchOutcome::default();
         if ctx.player.is_loaded() {
-            let mut snap = self.playback_snapshot(ctx.player, ctx.store);
+            let mut snap = self.build_playback_snapshot(ctx.player, ctx.store, any_read_chapters);
             snap.position = position;
             let _ = self.window.update_snapshot(snap);
         }
-        let ev = HostEvent::Seeked {
-            generation: self.window.generation(),
-            position,
-        };
-        let report = self.window.broadcast(&ev);
-        out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
+        if any_read_state {
+            let ev = HostEvent::Seeked {
+                generation: self.window.generation(),
+                position,
+            };
+            let report = self.window.broadcast(&ev);
+            out.merge(self.apply_poll_report(&mut ctx, report, now));
+        }
         out
     }
 
@@ -250,7 +233,7 @@ impl PluginController {
             sidebar_mode: map_sidebar_mode_to_api(digest.sidebar_mode),
         };
         let report = self.window.broadcast(&ev);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     pub fn broadcast_queue_changed<P: SessionPort>(
@@ -269,19 +252,10 @@ impl PluginController {
             order: map_queue_order_to_api(digest.order),
         };
         let report = self.window.broadcast(&ev);
-        self.apply_poll_report_ref(&mut ctx, report, now)
+        self.apply_poll_report(&mut ctx, report, now)
     }
 
     pub fn apply_poll_report<P: SessionPort>(
-        &mut self,
-        mut ctx: PluginContext<'_, P>,
-        report: PollReport,
-        now: Instant,
-    ) -> PluginBatchOutcome {
-        self.apply_poll_report_ref(&mut ctx, report, now)
-    }
-
-    pub(super) fn apply_poll_report_ref<P: SessionPort>(
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         report: PollReport,
@@ -301,7 +275,7 @@ impl PluginController {
             status_changed,
             ..Default::default()
         };
-        if let Some(error) = self.reconcile_playback_group(now) {
+        if let Some(error) = self.reconcile_playback_group(ctx.player, now) {
             out.merge(error);
         }
         if status_changed {
@@ -367,7 +341,7 @@ impl PluginController {
             self.locale,
         );
         for rep in nested {
-            out.merge(self.apply_poll_report_ref(ctx, rep, now));
+            out.merge(self.apply_poll_report(ctx, rep, now));
         }
         out
     }
@@ -454,6 +428,7 @@ impl PluginController {
                     }
                     _ => (cmd, None),
                 };
+                let forward_frame = matches!(command, Command::FrameStep);
                 let effect = match ctx.player.execute(command) {
                     Ok(effect) => effect,
                     Err(err) => {
@@ -465,6 +440,9 @@ impl PluginController {
                         return out;
                     }
                 };
+                if let Some(control) = ctx.ownership.as_mut() {
+                    control.on_transport_executed(forward_frame, effect);
+                }
                 if let Some(paused) = pause {
                     out.claimed_playback = claim.record_pause_intent(ctx.player, paused);
                     if let Some(control) = ctx.ownership.as_mut() {
@@ -657,7 +635,7 @@ impl PluginController {
                     EnhancementStep::NestedReports(reports, step_out) => {
                         out.merge(step_out);
                         for rep in reports {
-                            out.merge(self.apply_poll_report_ref(ctx, rep, now));
+                            out.merge(self.apply_poll_report(ctx, rep, now));
                         }
                     }
                 }
@@ -1056,7 +1034,7 @@ impl PluginController {
                 self.stream.opening = Some(Box::new(admitted_meta));
                 out.effects.push(PluginSideEffect::MediaOpenSucceeded);
                 let status_report = self.window.notify_stream_status(pid, Some(ticket.id));
-                out.merge(self.apply_poll_report_ref(ctx, status_report, now));
+                out.merge(self.apply_poll_report(ctx, status_report, now));
             }
             Ok(Err(error)) => {
                 log::warn!("open_scoped failed for {pid}: {error:#}");
@@ -1108,7 +1086,7 @@ impl PluginController {
     /// a fresh item starts a new history entry and resets the one-shot stop policy.
     pub(crate) fn confirm_new_stream_item<P: SessionPort>(
         &mut self,
-        player: &P,
+        player: &mut P,
         report: &mut crate::playback::PlaybackEventReport,
     ) -> Option<super::ConfirmedStreamItem> {
         use super::{ConfirmedStreamItem, PlaybackOrigin};
@@ -1123,7 +1101,7 @@ impl PluginController {
         if matches!(&opening.request.intent.origin, PlaybackOrigin::Group(group)
             if !self.group_provider_live(&group.plugin_id, &group.selected, group.provider_digest))
         {
-            self.cancel_playback_group();
+            let _ = self.cancel_playback_group_with_player(player);
             return None;
         }
         if !opening.is_current(current) {
@@ -1527,7 +1505,7 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let name = self.display_name(&plugin_id);
-        let mut out = self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now);
+        let mut out = self.cleanup_playback(ctx, Some(&plugin_id), None, now);
         self.cancel_pending_intents(Some(&plugin_id));
         self.clear_plugin_github_state(&plugin_id);
         out.merge(self.reconcile_active_source(ctx.active_source));
@@ -1612,7 +1590,7 @@ pub(super) struct PlaybackNoticePayload {
 }
 
 pub(super) struct AdmittedStreamMeta {
-    binding: Arc<Binding>,
+    pub(super) binding: Arc<Binding>,
     generation: Generation,
     uri: MediaUri,
     stream_variants: Vec<StreamVariant>,
@@ -1715,7 +1693,7 @@ fn approved_stream_start(
 
 /// Exhaustive diff of all meaningful [`PlaybackSnapshot`] fields (skipping only high-frequency
 /// `position` and `cache_duration`). Adding a field to `PlaybackSnapshot` fails compilation here
-/// so both [`state_changed_meaningfully`] and [`snapshot_matches_live_state`] stay in sync.
+/// so [`state_changed_meaningfully`] stays exhaustive.
 macro_rules! diff_meaningful_snapshot {
     ($prev:expr, $next:expr; $($field:ident),+ $(,)?) => {{
         let PlaybackSnapshot {
@@ -1725,138 +1703,6 @@ macro_rules! diff_meaningful_snapshot {
         } = $prev;
         $(*$field != $next.$field)||+
     }};
-}
-
-/// Compares `prev` against live playback + workspace state by reference without building a
-/// [`PlaybackSnapshot`], skipping only `position` and `cache_duration` (matching
-/// [`state_changed_meaningfully`]).
-fn snapshot_matches_live_state<P: SessionPort>(
-    prev: &PlaybackSnapshot,
-    last_media_uri: Option<&MediaUri>,
-    player: &P,
-    store: &Store,
-    media_id: Id,
-    meta: &WorkspaceSnapshotMeta,
-) -> bool {
-    let st = player.state();
-    let expected_kind = player.kind().map(|k| match k {
-        Kind::Video => MediaKind::Video,
-        Kind::Photo => MediaKind::Photo,
-        Kind::Audio => MediaKind::Audio,
-    });
-    let expected_media = expected_kind.map(|_| media_id);
-
-    // Cheap scalar checks first so mismatches bail before touching strings, tracks, or `Store`.
-    if prev.media != expected_media
-        || prev.kind != expected_kind
-        || prev.duration != st.duration
-        || prev.paused != st.paused
-        || prev.volume != st.volume
-        || prev.muted != st.muted
-        || prev.speed != st.speed
-        || prev.chapter != u32::try_from(st.current_chapter).ok()
-        || prev.is_live != st.is_live
-        || prev.buffering != st.buffering
-        || prev.video_width != u32::try_from(st.video_size.0).ok().filter(|&v| v > 0)
-        || prev.video_height != u32::try_from(st.video_size.1).ok().filter(|&v| v > 0)
-        || prev.subs_visible != st.subs_visible
-        || prev.sub_delay != st.sub_delay
-        || prev.fullscreen != meta.fullscreen
-        || prev.ab_start != st.ab_start
-        || prev.ab_end != st.ab_end
-        || prev.loop_file != st.loop_file
-        || prev.rotation != st.rotation as i32
-        || prev.hflip != st.hflip
-        || prev.vflip != st.vflip
-        || prev.audio_delay != st.audio_delay
-        || prev.sub_pos != st.sub_pos
-        || prev.secondary_subs_visible != st.secondary_subs_visible
-        || prev.secondary_sub_track != st.secondary_sub.parse::<i64>().ok()
-        || prev.ended != st.ended
-        || prev.max_volume != st.max_volume
-        || prev.video_fps != meta.video_fps
-        || prev.always_on_top != meta.always_on_top
-        || prev.sidebar_open != meta.sidebar_open
-        || prev.queue_len != meta.queue_len
-        || prev.queue_index != meta.queue_index
-        || prev.tracks.len() != st.tracks.len()
-        || prev.chapters.len() != st.chapters.len()
-    {
-        return false;
-    }
-
-    if prev.hwdec.as_deref() != (!st.hwdec.trim().is_empty()).then_some(st.hwdec.as_str())
-        || prev.aspect.as_deref() != Some(aspect_wire_name(st.aspect))
-        || prev.video_codec != meta.video_codec
-        || prev.audio_codec != meta.audio_codec
-        || prev.sidebar_mode.as_deref() != Some(sidebar_wire_name(meta.sidebar_mode))
-        || prev.locale.as_deref() != (!meta.locale.is_empty()).then_some(meta.locale.as_str())
-        || prev.theme_mode.as_deref()
-            != (!meta.theme_mode.is_empty()).then_some(meta.theme_mode.as_str())
-        || prev.queue_order.as_deref() != Some(queue_order_wire_name(meta.queue_order))
-        || prev.on_eof.as_deref() != Some(meta.on_eof.wire_name())
-    {
-        return false;
-    }
-
-    let cur_uri = player.current_media_uri();
-    let cur_fav = cur_uri.as_ref().is_some_and(|u| store.is_favorite(u));
-    if prev.favorite != cur_fav {
-        return false;
-    }
-
-    let identity = cur_uri
-        .as_ref()
-        .filter(|u| player.may_share_current_identity() && u.may_share_identity());
-    match (prev.uri.as_ref(), identity) {
-        (None, None) => {}
-        (Some(_), Some(cur)) if last_media_uri == Some(cur) => {}
-        _ => return false,
-    }
-
-    let expected_title: Option<Cow<'_, str>> = if identity.is_some() {
-        player
-            .current()
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy())
-            .or_else(|| player.current_title().map(Cow::Borrowed))
-    } else {
-        None
-    };
-    if prev.title.as_deref() != expected_title.as_deref() {
-        return false;
-    }
-
-    let hide_external_titles = identity.is_none();
-    for (pt, st_t) in prev.tracks.iter().zip(st.tracks.iter()) {
-        let kind_str = match st_t.kind {
-            TrackKind::Audio => "audio",
-            TrackKind::Sub => "sub",
-        };
-        let title_str = if hide_external_titles && st_t.external {
-            ""
-        } else {
-            st_t.title.as_str()
-        };
-        if pt.id != st_t.id
-            || pt.kind != kind_str
-            || pt.title != title_str
-            || pt.lang != st_t.lang
-            || pt.codec != st_t.codec
-            || pt.selected != st_t.selected
-            || pt.external != st_t.external
-        {
-            return false;
-        }
-    }
-
-    for (pc, sc) in prev.chapters.iter().zip(st.chapters.iter()) {
-        if pc.start_ms.0 != (sc.time.max(0.) * 1000.) as u64 || pc.title != sc.title {
-            return false;
-        }
-    }
-
-    true
 }
 
 pub(super) fn state_changed_meaningfully(prev: &PlaybackSnapshot, next: &PlaybackSnapshot) -> bool {
@@ -1917,21 +1763,6 @@ pub(crate) fn queue_item_from_entry(plugin_id: &str, entry: &PlaylistEntry) -> Q
         entry.title.clone(),
         kind,
     )
-}
-
-fn map_sidebar_mode_to_api(mode: SidebarMode) -> ApiSidebarTab {
-    match mode {
-        SidebarMode::Browse => ApiSidebarTab::Browse,
-        SidebarMode::Playlist => ApiSidebarTab::Playlist,
-    }
-}
-
-fn map_queue_order_to_api(order: QueueOrder) -> ApiQueueOrder {
-    match order {
-        QueueOrder::Sequential => ApiQueueOrder::Sequential,
-        QueueOrder::RepeatAll => ApiQueueOrder::RepeatAll,
-        QueueOrder::Shuffle => ApiQueueOrder::Shuffle,
-    }
 }
 
 /// An untagged command never claims an arbitrary rule, even if the manifest

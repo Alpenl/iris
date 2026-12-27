@@ -16,18 +16,19 @@ use std::sync::Arc;
 
 use gpui::{
     AccessibleAction, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, prelude::FluentBuilder, px,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
+    div, prelude::FluentBuilder, px,
 };
-use iris_api::{FlowDirection, TextSpec, ViewNode};
+use iris_api::ViewNode;
 use iris_app::WorkbenchPages;
 
+#[cfg(test)]
 pub(super) use self::flow::effective_flow_direction;
 use self::flow::{
-    FlowButtonSpec, FlowSpec, PagesSpec, TextNodeSpec, render_flow, render_flow_button,
-    render_pages, render_text_node,
+    FlowButtonSpec, apply_flow_container_style, render_flow, render_flow_button, render_pages,
+    render_resolved_text,
 };
-use self::grid::{GridSpec, ListSpec, render_grid, render_list};
+use self::grid::{render_grid, render_list};
 pub(in crate::ui) use self::modals::{
     TrustedModal, TrustedModalKind, TrustedModalStack, render_trusted_workbench_modals,
 };
@@ -35,9 +36,7 @@ use super::super::kit::hstack;
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use super::canvas::CanvasSpec;
-use super::{
-    ItemBindContext, WorkbenchRenderCtx, canvas, resolve_localized_text, resolve_view_color,
-};
+use super::{ItemBindContext, WorkbenchRenderCtx, canvas, resolve_view_color};
 use crate::theme::ThemeTokens;
 
 /// Shared layout geometry & binding context threaded through declarative workbench rendering.
@@ -199,46 +198,12 @@ pub(super) fn render_view_node(
             },
             cx,
         ),
-        ViewNode::Flow {
-            id,
-            direction,
-            layout_direction,
-            align,
-            compact_below,
-            gap,
-            padding,
-            padding_start,
-            padding_end,
-            background,
-            children,
-        } => render_flow(
-            ctx,
-            &FlowSpec {
-                id: id.as_deref(),
-                direction: *direction,
-                layout_direction: *layout_direction,
-                align: *align,
-                compact_below: *compact_below,
-                gap: gap.unwrap_or(0.0),
-                padding: padding.unwrap_or(0.0),
-                padding_start: *padding_start,
-                padding_end: *padding_end,
-                background: background.as_ref(),
-                children,
-            },
-            window,
-            cx,
-        ),
+        ViewNode::Flow { .. } => render_flow(ctx, node, window, cx),
         ViewNode::Pages {
             id,
             start,
             children,
         } => {
-            let spec = PagesSpec {
-                id: id.as_deref(),
-                start,
-                children,
-            };
             let mut scoped = ctx.rctx.clone();
             scoped.page_path = Some(ctx.path.to_owned());
             scoped.page_id = None;
@@ -247,7 +212,9 @@ pub(super) fn render_view_node(
                     rctx: &scoped,
                     ..*ctx
                 },
-                &spec,
+                id.as_deref(),
+                start,
+                children,
                 window,
                 cx,
             )
@@ -281,50 +248,8 @@ pub(super) fn render_view_node(
         | ViewNode::SourceFilters { .. }
         | ViewNode::SiblingPicker { .. }
         | ViewNode::NumberGrid { .. } => catalog::render(ctx, node, window, cx),
-        ViewNode::List {
-            id,
-            source,
-            title,
-            bind,
-            item: item_tpl,
-        } => render_list(
-            ctx,
-            &ListSpec {
-                id,
-                source: source.as_ref(),
-                title: title.as_deref(),
-                bind: *bind,
-                item_tpl,
-            },
-            window,
-            cx,
-        ),
-        ViewNode::Grid {
-            id,
-            source,
-            title,
-            max_rows,
-            bind,
-            min_column_width,
-            gap,
-            prefetch_rows,
-            item: item_tpl,
-        } => render_grid(
-            ctx,
-            &GridSpec {
-                id,
-                source: source.as_ref(),
-                title: title.as_deref(),
-                max_rows: *max_rows,
-                bind: *bind,
-                min_column_width: *min_column_width,
-                gap: *gap,
-                prefetch_rows: prefetch_rows.unwrap_or(1),
-                item_tpl,
-            },
-            window,
-            cx,
-        ),
+        ViewNode::List { .. } => render_list(ctx, node, window, cx),
+        ViewNode::Grid { .. } => render_grid(ctx, node, window, cx),
         ViewNode::Range {
             id,
             shape,
@@ -396,27 +321,13 @@ pub(super) fn render_view_node(
             },
             cx,
         ),
-        ViewNode::Text {
-            id,
-            bind,
-            value,
-            message_key,
-            format,
-            foreground,
-            font_size,
-            ..
-        } => render_text_node(
-            ctx,
-            &TextNodeSpec {
-                id: id.as_deref(),
-                bind: *bind,
-                value: value.as_deref(),
-                message_key: message_key.as_deref(),
-                format: *format,
-                foreground: foreground.as_ref(),
-                font_size: *font_size,
-            },
-            cx,
+        ViewNode::Text { id, .. } => render_resolved_text(
+            ctx.model.read(cx),
+            ctx.rctx,
+            ctx.rctx.element_id("text", id.as_deref().unwrap_or("t")),
+            node,
+            ctx.item,
+            false,
         ),
         ViewNode::Viewport { id } => {
             // Embeds the window's single Viewport WITHOUT creating a new Session.
@@ -503,120 +414,52 @@ pub(super) fn render_auxiliary_view_node(
         ViewNode::MediaCover { size, .. } => media_cover(shell, *size, t),
         ViewNode::Flow {
             id,
-            direction,
-            layout_direction,
-            align,
-            compact_below,
-            gap,
-            padding,
-            padding_start,
-            padding_end,
             background,
             children,
+            ..
         } => {
-            let dir =
-                super::bidi::resolve_container_direction(rctx.layout_direction, *layout_direction);
-            let eff_dir = effective_flow_direction(*direction, *compact_below, allocated_w);
-            let pad = padding.unwrap_or(0.0).max(0.0);
-            let (pad_left, pad_right) =
-                super::bidi::resolve_horizontal_padding(dir, pad, *padding_start, *padding_end);
-            let inner_w = (allocated_w - pad_left - pad_right).max(1.0);
+            let elem_id = SharedString::from(format!(
+                "wb-aux-flow-{}-{}",
+                rctx.workbench_instance_id.0,
+                id.as_deref().unwrap_or("root")
+            ));
+            let (container, style) = apply_flow_container_style(
+                elem_id,
+                rctx.layout_direction,
+                allocated_w,
+                node,
+                false,
+                false,
+            );
             let bg = background
                 .as_ref()
                 .map(|c| resolve_view_color(Some(c), t.window_bg, t));
-            let mut container = div()
-                .id(SharedString::from(format!(
-                    "wb-aux-flow-{}-{}",
-                    rctx.workbench_instance_id.0,
-                    id.as_deref().unwrap_or("root")
-                )))
+            let container = container
                 .flex_1()
-                .min_w(px(0.))
-                .min_h(px(0.))
                 .size_full()
-                .flex()
-                .gap(px(gap.unwrap_or(0.0).max(0.0)))
-                .pt(px(pad))
-                .pb(px(pad))
-                .pl(px(pad_left))
-                .pr(px(pad_right))
                 .when_some(bg, |d, color| d.bg(color));
-            container = match eff_dir {
-                FlowDirection::Row => {
-                    let mut c = container.flex_row().items_center();
-                    match super::bidi::resolve_row_justify(dir, *align) {
-                        Some(super::bidi::PhysicalJustify::Left) => c = c.justify_start(),
-                        Some(super::bidi::PhysicalJustify::Center) => c = c.justify_center(),
-                        Some(super::bidi::PhysicalJustify::Right) => c = c.justify_end(),
-                        None => {}
-                    }
-                    c
-                }
-                FlowDirection::Column => {
-                    let mut c = container.flex_col();
-                    match super::bidi::resolve_column_cross_align(dir, *align) {
-                        Some(super::bidi::PhysicalCrossAlign::Left) => c = c.items_start(),
-                        Some(super::bidi::PhysicalCrossAlign::Center) => c = c.items_center(),
-                        Some(super::bidi::PhysicalCrossAlign::Right) => c = c.items_end(),
-                        None => {}
-                    }
-                    c
-                }
-            };
             let mut child_rctx = rctx.clone();
-            child_rctx.layout_direction = dir;
-            let mut rendered: Vec<AnyElement> = children
+            child_rctx.layout_direction = style.dir;
+            let rendered = children
                 .iter()
-                .map(|c| render_auxiliary_view_node(model, target, cx, &child_rctx, c, inner_w))
+                .map(|c| {
+                    render_auxiliary_view_node(model, target, cx, &child_rctx, c, style.inner_w)
+                })
                 .collect();
-            if matches!(eff_dir, FlowDirection::Row) {
-                rendered = super::bidi::mirror_horizontal_items(dir, rendered);
-            }
-            container.children(rendered).into_any_element()
+            style.finish_children(container, rendered)
         }
-        ViewNode::Text {
-            id,
-            bind,
-            value,
-            message_key,
-            format,
-            foreground,
-            font_size,
-            ..
-        } => {
-            let spec = TextSpec {
-                bind: *bind,
-                value: value.clone(),
-                message_key: message_key.clone(),
-            };
-            let text = resolve_localized_text(shell, rctx, &spec, None, *format);
-            let fg = resolve_view_color(foreground.as_ref(), t.text, t);
-            let sz = font_size.unwrap_or(14.0);
-            let mut el = div()
-                .id(SharedString::from(format!(
-                    "wb-aux-text-{}-{}",
-                    rctx.workbench_instance_id.0,
-                    id.as_deref().unwrap_or("t")
-                )))
-                .w_full()
-                .min_w(px(0.))
-                .text_size(px(sz))
-                .text_color(fg);
-            if matches!(
-                format,
-                Some(
-                    iris_api::TextFormat::Time
-                        | iris_api::TextFormat::Speed
-                        | iris_api::TextFormat::Percent
-                )
-            ) {
-                el = el.font_family(rctx.fonts.mono.clone());
-            }
-            if rctx.layout_direction.is_rtl() {
-                el = el.text_right();
-            }
-            el.child(text).into_any_element()
-        }
+        ViewNode::Text { id, .. } => render_resolved_text(
+            shell,
+            rctx,
+            SharedString::from(format!(
+                "wb-aux-text-{}-{}",
+                rctx.workbench_instance_id.0,
+                id.as_deref().unwrap_or("t")
+            )),
+            node,
+            None,
+            true,
+        ),
         ViewNode::Line {
             x1,
             y1,
@@ -749,7 +592,7 @@ fn mount_history(
         let weak = model.downgrade();
         cx.on_release(move |_, cx| {
             let _ = weak.update(cx, |shell, cx| {
-                shell.app.unmount_component(generation);
+                shell.app.plugins_mut().unmount_component(generation);
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && cancel_unmounted_range(&mut wb.range, generation)
                 {

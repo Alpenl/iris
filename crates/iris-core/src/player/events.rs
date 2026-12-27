@@ -4,7 +4,10 @@
 use serde_json::json;
 
 use crate::logging;
-use crate::settings::{DEFAULT_MAX_VOLUME, MAX_SPEED, MIN_SPEED};
+use crate::settings::{
+    DEFAULT_MAX_VOLUME, MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_DELAY, MAX_SUB_POS, MIN_SPEED,
+    MIN_SUB_POS,
+};
 
 use super::machine::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp};
 use super::model::{PlayerActionError, ScreenshotCompletion, SeekStatus, SessionEvent};
@@ -580,6 +583,35 @@ impl Session {
         self.machine.state.cache_end = f64_prop("demuxer-cache-time").filter(|v| *v > 0.);
         self.machine.state.ab_start = f64_prop("ab-loop-a").filter(|v| *v >= 0.);
         self.machine.state.ab_end = f64_prop("ab-loop-b").filter(|v| *v >= 0.);
+        match self.mpv.get_property_string("secondary-sid") {
+            Ok(v) if v != "no" => self.machine.state.secondary_sub = v,
+            Ok(_) => self.machine.state.secondary_sub.clear(),
+            Err(_) => {}
+        }
+        if let Some(v) = f64_prop("sub-delay") {
+            self.machine.state.sub_delay = v.clamp(-MAX_SUB_DELAY, MAX_SUB_DELAY);
+        }
+        if let Some(v) = f64_prop("audio-delay") {
+            self.machine.state.audio_delay = v.clamp(-MAX_AUDIO_DELAY, MAX_AUDIO_DELAY);
+        }
+        if let Some(v) = f64_prop("sub-pos") {
+            self.machine.state.sub_pos = (v.round() as i64).clamp(MIN_SUB_POS, MAX_SUB_POS);
+        }
+        if let Some(v) = f64_prop("secondary-sub-pos") {
+            self.machine.state.secondary_sub_pos =
+                (v.round() as i64).clamp(MIN_SUB_POS, MAX_SUB_POS);
+        }
+        if let Ok(v) = self.mpv.get_property_string("loop-file") {
+            self.machine.state.loop_file = v == "inf" || v == "yes";
+        }
+        if !self.machine.subs_withheld() {
+            if let Some(v) = flag_prop("sub-visibility") {
+                self.machine.state.subs_visible = v;
+            }
+            if let Some(v) = flag_prop("secondary-sub-visibility") {
+                self.machine.state.secondary_subs_visible = v;
+            }
+        }
         let text_prop = |name| {
             let text = self.mpv.get_property_string(name).ok()?;
             super::model::bound_sub_text(&text)
@@ -941,6 +973,107 @@ fn request_screenshot_waits_for_mpv_command_reply_before_reporting_completion() 
     assert_eq!(bad_completion.id, bad_receipt);
     assert_eq!(bad_completion.path, bad_path);
     assert!(bad_completion.error.is_some_and(|code| code < 0));
+
+    session.shutdown();
+}
+
+#[test]
+fn overflow_resyncs_dual_subtitle_slots_delays_positions_loop_and_respects_withheld_subs() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+
+    let dir = crate::test_util::TestDir::new("dual-sub-overflow");
+    let path = dir.join("clip.y4m");
+    std::fs::write(
+        &path,
+        format!(
+            "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
+            "FRAME\nxxxxxx".repeat(100)
+        ),
+    )
+    .unwrap();
+    let sub1 = dir.join("en.srt");
+    let sub2 = dir.join("zh.srt");
+    std::fs::write(&sub1, "1\n00:00:00,000 --> 00:00:05,000\nHello\n").unwrap();
+    std::fs::write(&sub2, "1\n00:00:00,000 --> 00:00:05,000\n你好\n").unwrap();
+
+    let mut session = Session::new_headless(false).unwrap();
+    let mut events = session.events().unwrap();
+    session
+        .load(&path, Some(Kind::Video), None, 0., false)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.is_loaded() {
+        if let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(Instant::now() < deadline, "clip load timed out");
+    }
+
+    session
+        .mpv
+        .command(&["sub-add", sub1.to_str().unwrap(), "select"])
+        .unwrap();
+    session
+        .mpv
+        .command(&["sub-add", sub2.to_str().unwrap(), "auto"])
+        .unwrap();
+    // Mutate properties directly in mpv without draining events to simulate dropped notifications.
+    session
+        .mpv
+        .set_property_string("secondary-sid", "2")
+        .unwrap();
+    session
+        .mpv
+        .set_property_string("sub-delay", "1.25")
+        .unwrap();
+    session
+        .mpv
+        .set_property_string("audio-delay", "-0.5")
+        .unwrap();
+    session.mpv.set_property_string("sub-pos", "88").unwrap();
+    session
+        .mpv
+        .set_property_string("secondary-sub-pos", "14")
+        .unwrap();
+    session.mpv.set_property_string("loop-file", "inf").unwrap();
+    session
+        .mpv
+        .set_property_string("sub-visibility", "no")
+        .unwrap();
+    session
+        .mpv
+        .set_property_string("secondary-sub-visibility", "no")
+        .unwrap();
+
+    session.apply(&SessionEvent::QueueOverflow);
+    assert_eq!(session.state().secondary_sub, "2");
+    assert!((session.state().sub_delay - 1.25).abs() < 1e-6);
+    assert!((session.state().audio_delay + 0.5).abs() < 1e-6);
+    assert_eq!(session.state().sub_pos, 88);
+    assert_eq!(session.state().secondary_sub_pos, 14);
+    assert!(session.state().loop_file);
+    assert!(!session.state().subs_visible);
+    assert!(!session.state().secondary_subs_visible);
+
+    // When `subs_withheld` is active, overflow resync must NOT overwrite user visibility choices.
+    session.machine.state.subs_visible = true;
+    session.machine.state.secondary_subs_visible = true;
+    let ops = session.machine.withhold_subtitles(true);
+    let _ = session.run_ops(ops);
+    session
+        .mpv
+        .set_property_string("secondary-sid", "no")
+        .unwrap();
+    session.mpv.set_property_string("loop-file", "no").unwrap();
+    session.apply(&SessionEvent::QueueOverflow);
+    assert!(session.state().secondary_sub.is_empty());
+    assert!(!session.state().loop_file);
+    assert!(session.state().subs_visible);
+    assert!(session.state().secondary_subs_visible);
 
     session.shutdown();
 }

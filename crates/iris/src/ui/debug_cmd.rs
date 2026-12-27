@@ -14,6 +14,7 @@ use iris_core::settings::{DockStyle, WindowFrame};
 
 use super::WindowShell;
 use super::chrome::{PluginButtonProbe, TitlebarState};
+use super::state::PopoverKind;
 use super::workbench_view::{
     SubtitleTransferPromptState, WorkbenchButtonProbe, WorkbenchDevtoolsProbes,
 };
@@ -926,7 +927,7 @@ impl WindowShell {
                     && !self.playback_view().is_failed()
             },
             self.photo_debug_fields(),
-            json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
+            json_bounds(self.popover_anchor(PopoverKind::PhotoZoom)),
             zoom_label,
             json_bounds(self.chrome.probes.filmstrip_bounds.get()),
             self.catalog_ui.slideshow.is_active(),
@@ -961,7 +962,7 @@ impl WindowShell {
         let probes = &self.chrome.probes;
         let toolbar_total = self.visible_toolbar_buttons().len();
         let status_total = self.visible_status_badges().len();
-        let overlay_nodes = self.plugins().overlay_nodes().count();
+        let overlay_nodes = self.plugins().window().overlay_nodes().count();
         let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
         let dock_visible = self.dock_is_visible();
         let layout = self
@@ -989,12 +990,12 @@ impl WindowShell {
             bounds_settings: probes.anchor_settings.get(),
             bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
             bounds_dock: probes.dock_bounds.get(),
-            bounds_more_menu: probes.anchor_more.get(),
-            bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
+            bounds_more_menu: probes.popover_anchor(PopoverKind::More),
+            bounds_plugin_overflow: probes.popover_anchor(PopoverKind::PluginOverflow),
             bounds_info: probes.info_bounds.get(),
             bounds_app_menu: probes.anchor_titlebar_app_menu.get(),
             bounds_frame_toggle: probes.anchor_frame_toggle.get(),
-            bounds_presets: probes.anchor_presets.get(),
+            bounds_presets: probes.popover_anchor(PopoverKind::Presets),
             toolbar_total,
             toolbar_inline: toolbar_inline.is_some(),
             toolbar_visible: toolbar_inline.unwrap_or_default(),
@@ -1111,7 +1112,8 @@ impl WindowShell {
             }
             "set_window_frame" => match parse_window_frame(arg) {
                 Some(frame) => {
-                    self.set_window_frame_pref(frame, Some(window), cx);
+                    let wb = self.app.workbench_mut().set_window_frame(frame);
+                    self.apply_workbench_changes(wb, Some(window), cx);
                     eprintln!("[iris/control] set_window_frame {arg} ok");
                 }
                 None => {
@@ -1120,20 +1122,21 @@ impl WindowShell {
             },
             "set_dock_style" => match parse_dock_style(arg) {
                 Some(style) => {
-                    self.set_dock_style_pref(style, Some(window), cx);
+                    let wb = self.app.workbench_mut().set_dock_style(style);
+                    self.apply_workbench_changes(wb, Some(window), cx);
                     eprintln!("[iris/control] set_dock_style {arg} ok");
                 }
                 None => {
                     eprintln!("[iris/control] set_dock_style {arg} failed: invalid dock style");
                 }
             },
-            "get" => match self.app.debug_mpv_property(arg) {
+            "get" => match self.playback().debug_mpv_property(arg) {
                 Ok(v) => eprintln!("[iris/control] get {arg} = {v}"),
                 Err(e) => eprintln!("[iris/control] get {arg} failed: {e}"),
             },
             "mpv" => {
                 let args: Vec<&str> = arg.split_whitespace().collect();
-                match self.app.debug_mpv_command(&args) {
+                match self.playback().debug_mpv_command(&args) {
                     Ok(()) => eprintln!("[iris/control] mpv {arg} ok"),
                     Err(e) => eprintln!("[iris/control] mpv {arg} failed: {e}"),
                 }
@@ -1176,7 +1179,7 @@ impl WindowShell {
             "refresh-plugin-modal" => {
                 // Replay the modal invalidation delivered by plugin discovery
                 // through the same focus and input reconciliation as a poll.
-                self.app.mark_plugin_modal_focus_pending();
+                self.app.plugins_mut().modal_mut().mark_focus_pending();
                 let mut out = iris_app::PluginBatchOutcome::default();
                 out.dirty_slots.modal = true;
                 out.domain.modal_changed = true;
@@ -1186,12 +1189,17 @@ impl WindowShell {
             }
             "safe-disable-plugin" if disposable_profile() && self.app.is_safe_mode() => {
                 let installed = self
-                    .app
+                    .plugins()
                     .safe_mode_inventory()
                     .plugins
                     .iter()
                     .any(|p| p.plugin_id == arg);
-                let ok = installed && self.app.safe_mode_disable_plugin(arg).is_ok();
+                let ok = installed
+                    && self
+                        .app
+                        .workbench_mut()
+                        .safe_mode_disable_plugin(arg)
+                        .is_ok();
                 eprintln!("[iris/control] safe-disable-plugin {ok}");
             }
             "plugin-photo-trigger" if disposable_profile() => {
@@ -1215,7 +1223,7 @@ impl WindowShell {
                 eprintln!("[iris/control] plugin-photo-trigger {ok}");
             }
             "plugin-lifecycle" => {
-                let counts = self.app.plugin_lifecycle_telemetry();
+                let counts = self.plugins().telemetry();
                 let reason = self.app.launch_mode().safe_mode_reason();
                 eprintln!(
                     "[iris/control] plugin-lifecycle {reason:?} {} {} {} {} {} {} {}",
@@ -1231,7 +1239,16 @@ impl WindowShell {
             "workbench-dial" => {
                 let wb = self.app.active_custom_workbench();
                 let preview = wb
-                    .and_then(|wb| wb.range.dragging().filter(|d| d.is_arc()))
+                    .and_then(|wb| {
+                        wb.range.dragging().filter(|d| {
+                            d.is_arc()
+                                || self
+                                    .workbench_ui
+                                    .volume_arc
+                                    .as_ref()
+                                    .is_some_and(|v| v.target_id == d.target_id)
+                        })
+                    })
                     .map_or(-1.0, |d| d.preview_ratio);
                 let [x, y, r, start, sweep] = wb
                     .and_then(|_| self.workbench_ui.arc_geometry.get())
@@ -1263,7 +1280,7 @@ impl WindowShell {
             "workbench-catalog" => {
                 // Expose only counts and episode numbers. Do not log the query,
                 // filter values, titles, plugin-provided ids or remote locations.
-                let visit = self.app.catalog_visits().active_visit();
+                let visit = self.plugins().catalog_visits.active_visit();
                 let playlist = self.app.playlist_view();
                 let playing = playlist
                     .anchor()
@@ -1282,18 +1299,20 @@ impl WindowShell {
             "workbench-subtitle" => {
                 let wb = self.app.active_custom_workbench();
                 let translators = self
-                    .app
+                    .plugins()
+                    .window()
                     .subtitle_translators()
                     .into_iter()
                     .map(|(pid, _, spec)| (pid, spec))
                     .collect();
                 let component_slots = self
-                    .app
+                    .plugins()
+                    .window()
                     .component_slots(None)
                     .into_iter()
                     .map(|(pid, spec, _)| (pid, spec.id.as_str(), spec.slot_kind.as_str()))
                     .collect();
-                let readable = self.app.readable_subtitle_tracks();
+                let readable = self.playback().readable_subtitle_tracks();
                 let tracks = self
                     .playback_view()
                     .tracks_of(iris_core::player::TrackKind::Sub);
@@ -1537,13 +1556,32 @@ mod tests {
     #[test]
     fn toolbar_probes_keep_exact_width_and_expire_before_the_next_frame() {
         use super::super::chrome::{LayoutProbes, PluginButtonProbe};
+        use super::PopoverKind;
 
         let probes = LayoutProbes::default();
         let bounds = Bounds::new(point(px(20.), px(32.)), size(px(1119.9999), px(28.)));
         assert!(super::json_bounds(Some(bounds)).contains("\"w\":1119.9999"));
         let invalid = Bounds::new(point(px(0.), px(0.)), size(px(f32::NAN), px(1.)));
         assert_eq!(super::json_bounds(Some(invalid)), "null");
-        probes.anchor_plugin_overflow.set(Some(bounds));
+        let all_kinds = [
+            PopoverKind::Subtitles,
+            PopoverKind::Audio,
+            PopoverKind::Speed,
+            PopoverKind::PhotoZoom,
+            PopoverKind::PlaybackMode,
+            PopoverKind::More,
+            PopoverKind::PluginOverflow,
+            PopoverKind::Variants,
+            PopoverKind::Presets,
+        ];
+        for (idx, kind) in all_kinds.into_iter().enumerate() {
+            let b = Bounds::new(point(px(idx as f32), px(0.)), size(px(10.), px(10.)));
+            probes.popover_slot(kind).set(Some(b));
+            assert_eq!(probes.popover_anchor(kind), Some(b));
+        }
+        probes
+            .popover_slot(PopoverKind::PluginOverflow)
+            .set(Some(bounds));
         for group in [
             &probes.toolbar_buttons,
             &probes.toolbar_overflow_buttons,
@@ -1598,7 +1636,9 @@ mod tests {
             assert!(!json.contains('\n'));
         }
         probes.reset_frame_anchors();
-        assert!(probes.anchor_plugin_overflow.get().is_none());
+        for kind in all_kinds {
+            assert!(probes.popover_anchor(kind).is_none());
+        }
         assert!(probes.toolbar_buttons.borrow().is_empty());
         assert!(probes.toolbar_overflow_buttons.borrow().is_empty());
         assert!(probes.status_buttons.borrow().is_empty());

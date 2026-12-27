@@ -10,7 +10,7 @@ use iris_base::rt::CheckedIdCounter;
 use serde::{Deserialize, Serialize};
 
 use crate::bounded_json::{self, BoundedJsonError};
-use crate::media_uri::MediaUri;
+use crate::media_uri::{MediaUri, has_malformed_percent_escape};
 use crate::player::Chapter;
 
 pub(super) const BYTE_LIMIT: usize = 16 << 20;
@@ -438,8 +438,10 @@ pub(super) fn validate(records: &Records) -> Result<(), AnnotationError> {
     for (key, value) in records {
         let parsed = MediaUri::parse(key);
         if key.len() > 8192
+            || has_malformed_percent_escape(key)
             || parsed.is_archive()
             || !parsed.may_share_identity()
+            || parsed.with_uri_str(|canonical| canonical != key)
             || value.rating > 5
             || value.markers.len() > 1000
         {
@@ -844,6 +846,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(&json_path), Err(AnnotationError::InvalidArgument));
+
+        // Non-canonical MediaUri keys and malformed percent-escapes must fail closed.
+        for bad_key in [
+            "FILE:///movies/non_canonical_scheme.mp4",
+            "file://localhost/movies/non_canonical_host.mp4",
+            "https://example.com/trailing_space.mp4 ",
+            "iris-plugin://vendor.plug/src/bad%ZZescape",
+            "iris-local:broken%2",
+        ] {
+            let payload =
+                serde_json::json!({ bad_key: { "rating": 2, "color": null } }).to_string();
+            std::fs::write(&json_path, &payload).unwrap();
+            assert_eq!(
+                read(&json_path),
+                Err(AnnotationError::InvalidArgument),
+                "expected fail-closed rejection for {bad_key}"
+            );
+            assert!(!AnnotationStore::load(dir.path()).loaded);
+            assert_eq!(std::fs::read_to_string(&json_path).unwrap(), payload);
+        }
     }
 
     #[test]

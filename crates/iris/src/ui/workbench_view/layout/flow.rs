@@ -6,8 +6,8 @@ use gpui::{
     Window, div, fill, point, prelude::FluentBuilder, px, svg,
 };
 use iris_api::{
-    ButtonShape, Color, FlowAlign, FlowDirection, ImageBindSpec, LayoutDirection, TextFormat,
-    TextSpec, ViewAction, ViewBinding, ViewNode,
+    ButtonShape, Color, FlowDirection, ImageBindSpec, LayoutDirection, TextFormat, TextSpec,
+    ViewAction, ViewNode,
 };
 
 use super::super::super::kit::{IconSize, ellipsis_text, hstack, icon as kit_icon};
@@ -60,18 +60,117 @@ pub(super) fn background_outside_video(
     ]
 }
 
-pub(super) struct FlowSpec<'a> {
-    pub(super) id: Option<&'a str>,
-    pub(super) direction: FlowDirection,
-    pub(super) layout_direction: Option<LayoutDirection>,
-    pub(super) align: Option<FlowAlign>,
-    pub(super) compact_below: Option<f32>,
+pub(super) struct FlowContainerStyle {
+    pub(super) dir: LayoutDirection,
+    pub(super) eff_dir: FlowDirection,
+    pub(super) pad: f32,
     pub(super) gap: f32,
-    pub(super) padding: f32,
-    pub(super) padding_start: Option<f32>,
-    pub(super) padding_end: Option<f32>,
-    pub(super) background: Option<&'a Color>,
-    pub(super) children: &'a [ViewNode],
+    pub(super) inner_w: f32,
+}
+
+impl FlowContainerStyle {
+    pub(super) fn finish_children(
+        &self,
+        container: gpui::Stateful<gpui::Div>,
+        rendered: Vec<AnyElement>,
+    ) -> AnyElement {
+        let children = if matches!(self.eff_dir, FlowDirection::Row) {
+            bidi::mirror_horizontal_items(self.dir, rendered)
+        } else {
+            rendered
+        };
+        container.children(children).into_any_element()
+    }
+}
+
+pub(super) fn apply_flow_container_style(
+    elem_id: SharedString,
+    parent_dir: LayoutDirection,
+    allocated_w: f32,
+    node: &ViewNode,
+    has_flex_child: bool,
+    allow_wrap: bool,
+) -> (gpui::Stateful<gpui::Div>, FlowContainerStyle) {
+    let ViewNode::Flow {
+        direction,
+        layout_direction,
+        align,
+        compact_below,
+        gap,
+        padding,
+        padding_start,
+        padding_end,
+        children,
+        ..
+    } = node
+    else {
+        return (
+            div().id(elem_id),
+            FlowContainerStyle {
+                dir: parent_dir,
+                eff_dir: FlowDirection::Column,
+                pad: 0.0,
+                gap: 0.0,
+                inner_w: allocated_w.max(1.0),
+            },
+        );
+    };
+    let dir = bidi::resolve_container_direction(parent_dir, *layout_direction);
+    let eff_dir = effective_flow_direction(*direction, *compact_below, allocated_w);
+    let pad = padding.unwrap_or(0.0).max(0.0);
+    let (pad_left, pad_right) =
+        bidi::resolve_horizontal_padding(dir, pad, *padding_start, *padding_end);
+    let g = gap.unwrap_or(0.0).max(0.0);
+    let inner_w = (allocated_w - pad_left - pad_right).max(1.0);
+    let mut container = div()
+        .id(elem_id)
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .flex()
+        .gap(px(g))
+        .pt(px(pad))
+        .pb(px(pad))
+        .pl(px(pad_left))
+        .pr(px(pad_right));
+    container = match eff_dir {
+        FlowDirection::Row if has_flex_child => container.flex_row(),
+        FlowDirection::Row if allow_wrap => container.flex_row().items_center().flex_wrap(),
+        FlowDirection::Row => container.flex_row().items_center(),
+        FlowDirection::Column => container.flex_col(),
+    };
+    if matches!(eff_dir, FlowDirection::Row) {
+        if matches!(children.as_slice(), [ViewNode::Slot { .. }]) {
+            container = if dir.is_rtl() {
+                container.w_full().justify_start()
+            } else {
+                container.w_full().justify_end()
+            };
+        } else {
+            match bidi::resolve_row_justify(dir, *align) {
+                Some(bidi::PhysicalJustify::Left) => container = container.justify_start(),
+                Some(bidi::PhysicalJustify::Center) => container = container.justify_center(),
+                Some(bidi::PhysicalJustify::Right) => container = container.justify_end(),
+                None => {}
+            }
+        }
+    } else {
+        match bidi::resolve_column_cross_align(dir, *align) {
+            Some(bidi::PhysicalCrossAlign::Left) => container = container.items_start(),
+            Some(bidi::PhysicalCrossAlign::Center) => container = container.items_center(),
+            Some(bidi::PhysicalCrossAlign::Right) => container = container.items_end(),
+            None => {}
+        }
+    }
+    (
+        container,
+        FlowContainerStyle {
+            dir,
+            eff_dir,
+            pad,
+            gap: g,
+            inner_w,
+        },
+    )
 }
 
 // A nested flow holding a native viewport or virtual list needs a definite
@@ -93,34 +192,34 @@ fn needs_viewport_space(node: &ViewNode) -> bool {
 
 pub(super) fn render_flow(
     ctx: &LayoutNodeCtx<'_>,
-    spec: &FlowSpec<'_>,
+    node: &ViewNode,
     window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
+    let ViewNode::Flow {
+        id,
+        background,
+        children,
+        ..
+    } = node
+    else {
+        return div().into_any_element();
+    };
     let t = ctx.rctx.tokens;
-    let dir = bidi::resolve_container_direction(ctx.rctx.layout_direction, spec.layout_direction);
-    let eff_dir = effective_flow_direction(spec.direction, spec.compact_below, ctx.allocated_w);
-    let pad = spec.padding.max(0.0);
-    let (pad_left, pad_right) =
-        bidi::resolve_horizontal_padding(dir, pad, spec.padding_start, spec.padding_end);
-    let g = spec.gap.max(0.0);
-    let inner_w = (ctx.allocated_w - pad_left - pad_right).max(1.0);
-    let inner_h = (ctx.allocated_h - pad * 2.0).max(1.0);
-    let bg = spec
-        .background
+    let has_flex_child = children.iter().any(needs_viewport_space);
+    let (mut container, style) = apply_flow_container_style(
+        ctx.rctx.element_id("flow", id.as_deref().unwrap_or("flow")),
+        ctx.rctx.layout_direction,
+        ctx.allocated_w,
+        node,
+        has_flex_child,
+        true,
+    );
+    let inner_h = (ctx.allocated_h - style.pad * 2.0).max(1.0);
+    let bg = background
+        .as_ref()
         .map(|c| resolve_view_color(Some(c), t.window_bg, t));
-    let has_flex_child = spec.children.iter().any(needs_viewport_space);
 
-    let mut container = div()
-        .id(ctx.rctx.element_id("flow", spec.id.unwrap_or("flow")))
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .flex()
-        .gap(px(g))
-        .pt(px(pad))
-        .pb(px(pad))
-        .pl(px(pad_left))
-        .pr(px(pad_right));
     // libmpv composites below GPUI. A Flow's background must leave the
     // native viewport transparent. The viewport probe runs in prepaint,
     // so even a resize uses the current frame's bounds, not the last layout.
@@ -128,7 +227,7 @@ pub(super) fn render_flow(
         let shell = ctx.model.read(cx);
         let has_video = !ctx.rctx.in_slot()
             && shell.app.active_custom_workbench().is_some_and(|wb| {
-                spec.children.iter().enumerate().any(|(index, child)| {
+                children.iter().enumerate().any(|(index, child)| {
                     super::super::active_subtree_contains(
                         child,
                         &iris_app::WorkbenchPages::child_path(ctx.path, index),
@@ -171,55 +270,24 @@ pub(super) fn render_flow(
         container = container.flex_shrink_0();
     }
 
-    container = match eff_dir {
-        FlowDirection::Row if has_flex_child => container.flex_row(),
-        FlowDirection::Row => container.flex_row().items_center().flex_wrap(),
-        FlowDirection::Column => container.flex_col(),
-    };
-
-    if matches!(eff_dir, FlowDirection::Row) {
-        if matches!(spec.children, [ViewNode::Slot { .. }]) {
-            container = if dir.is_rtl() {
-                container.w_full().justify_start()
-            } else {
-                container.w_full().justify_end()
-            };
-        } else {
-            match bidi::resolve_row_justify(dir, spec.align) {
-                Some(bidi::PhysicalJustify::Left) => container = container.justify_start(),
-                Some(bidi::PhysicalJustify::Center) => container = container.justify_center(),
-                Some(bidi::PhysicalJustify::Right) => container = container.justify_end(),
-                None => {}
-            }
-        }
-    } else {
-        match bidi::resolve_column_cross_align(dir, spec.align) {
-            Some(bidi::PhysicalCrossAlign::Left) => container = container.items_start(),
-            Some(bidi::PhysicalCrossAlign::Center) => container = container.items_center(),
-            Some(bidi::PhysicalCrossAlign::Right) => container = container.items_end(),
-            None => {}
-        }
-    }
-
     // A compact column can be taller than its window. Keep its controls
     // reachable without scrolling a native surface or a virtualized list.
     if !has_flex_child {
         container = container.max_h(px(ctx.allocated_h)).overflow_y_scroll();
     }
 
-    let count = spec.children.len().max(1) as f32;
-    let child_w = match eff_dir {
-        FlowDirection::Row => ((inner_w - g * (count - 1.0)) / count).max(80.0),
-        FlowDirection::Column => inner_w,
+    let count = children.len().max(1) as f32;
+    let child_w = match style.eff_dir {
+        FlowDirection::Row => ((style.inner_w - style.gap * (count - 1.0)) / count).max(80.0),
+        FlowDirection::Column => style.inner_w,
     };
-    let child_h = match eff_dir {
+    let child_h = match style.eff_dir {
         FlowDirection::Row => inner_h,
         FlowDirection::Column => {
-            let available = (inner_h - g * (count - 1.0)).max(1.0);
+            let available = (inner_h - style.gap * (count - 1.0)).max(1.0);
             // A control row can turn into a tall column at its breakpoint.
             // Bound its height so it can't squeeze the video down to zero.
-            if spec
-                .children
+            if children
                 .iter()
                 .any(|child| matches!(child, ViewNode::Viewport { .. }))
             {
@@ -231,21 +299,20 @@ pub(super) fn render_flow(
     };
 
     let mut child_rctx = ctx.rctx.clone();
-    child_rctx.layout_direction = dir;
-    let rendered: Vec<AnyElement> = spec
-        .children
+    child_rctx.layout_direction = style.dir;
+    let rendered: Vec<AnyElement> = children
         .iter()
         .enumerate()
         .map(|(index, child)| {
             let cw = match child {
-                ViewNode::Slot { .. } => inner_w,
-                ViewNode::Canvas { size, .. } => size[0].min(inner_w),
+                ViewNode::Slot { .. } => style.inner_w,
+                ViewNode::Canvas { size, .. } => size[0].min(style.inner_w),
                 ViewNode::TimedText { .. }
                 | ViewNode::PlaybackList { .. }
                 | ViewNode::NumberGrid { .. }
                 | ViewNode::Grid { .. }
                 | ViewNode::List { .. }
-                | ViewNode::Viewport { .. } => inner_w,
+                | ViewNode::Viewport { .. } => style.inner_w,
                 _ => child_w,
             };
             let ch = match child {
@@ -265,24 +332,14 @@ pub(super) fn render_flow(
             )
         })
         .collect();
-    let rendered = if matches!(eff_dir, FlowDirection::Row) {
-        bidi::mirror_horizontal_items(dir, rendered)
-    } else {
-        rendered
-    };
-
-    container.children(rendered).into_any_element()
-}
-
-pub(super) struct PagesSpec<'a> {
-    pub(super) id: Option<&'a str>,
-    pub(super) start: &'a str,
-    pub(super) children: &'a [ViewNode],
+    style.finish_children(container, rendered)
 }
 
 pub(super) fn render_pages(
     ctx: &LayoutNodeCtx<'_>,
-    spec: &PagesSpec<'_>,
+    id: Option<&str>,
+    start: &str,
+    children: &[ViewNode],
     window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
@@ -297,14 +354,14 @@ pub(super) fn render_pages(
             .and_then(|wb| {
                 target.read(wb, |pages| {
                     (
-                        pages.current_page_id().unwrap_or(spec.start).to_owned(),
+                        pages.current_page_id().unwrap_or(start).to_owned(),
                         pages.can_go_back(),
                         pages.can_go_forward(),
                     )
                 })
             })
-            .unwrap_or_else(|| (spec.start.to_owned(), false, false));
-        let visits = m.app.catalog_visits();
+            .unwrap_or_else(|| (start.to_owned(), false, false));
+        let visits = &m.plugins().catalog_visits;
         let active_vid = target.visit(m).map(|v| v.visit_id);
         let tabs: Vec<(u64, String, bool)> = visits
             .ordered_visits()
@@ -327,11 +384,12 @@ pub(super) fn render_pages(
     let (back_label, forward_label) = bidi::nav_cue_labels(loc, dir);
     let back = ctx.rctx.page_target();
     let forward = back.clone();
+    let pages_id = id.unwrap_or("pages");
     let mut nav_buttons: Vec<AnyElement> = vec![
         host_button(
             model,
             t,
-            ctx.rctx.element_id("host-back", spec.id.unwrap_or("pages")),
+            ctx.rctx.element_id("host-back", pages_id),
             back_label,
             can_back,
             move |shell, window, cx| shell.navigate_workbench_history(&back, false, window, cx),
@@ -340,8 +398,7 @@ pub(super) fn render_pages(
         host_button(
             model,
             t,
-            ctx.rctx
-                .element_id("host-forward", spec.id.unwrap_or("pages")),
+            ctx.rctx.element_id("host-forward", pages_id),
             forward_label,
             can_fwd,
             move |shell, window, cx| shell.navigate_workbench_history(&forward, true, window, cx),
@@ -453,7 +510,7 @@ pub(super) fn render_pages(
         bar_groups.push(actions);
     }
     let host_bar = div()
-        .id(ctx.rctx.element_id("host-bar", spec.id.unwrap_or("pages")))
+        .id(ctx.rctx.element_id("host-bar", pages_id))
         .w_full()
         .h(px(host_bar_h))
         .flex_none()
@@ -467,12 +524,11 @@ pub(super) fn render_pages(
         .gap(px(8.))
         .children(bidi::mirror_horizontal_items(dir, bar_groups));
 
-    let page_node = spec
-        .children
+    let page_node = children
         .iter()
         .find(|c| c.id() == Some(active_page_id.as_str()))
-        .or_else(|| spec.children.iter().find(|c| c.id() == Some(spec.start)))
-        .or_else(|| spec.children.first());
+        .or_else(|| children.iter().find(|c| c.id() == Some(start)))
+        .or_else(|| children.first());
 
     let page_h = (ctx.allocated_h - host_bar_h).max(1.0);
     let mut page_ctx = ctx.rctx.clone();
@@ -492,7 +548,7 @@ pub(super) fn render_pages(
     };
 
     div()
-        .id(ctx.rctx.element_id("pages", spec.id.unwrap_or("pages")))
+        .id(ctx.rctx.element_id("pages", pages_id))
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
@@ -589,8 +645,8 @@ pub(super) fn render_flow_button(
                 .is_none(),
             ViewAction::EntryActions => shell.entry_menu(&rctx.page_target(), item).is_none(),
             ViewAction::TranslateTrack => {
-                shell.app.subtitle_translators().is_empty()
-                    || shell.app.readable_subtitle_tracks().is_empty()
+                shell.plugins().window().subtitle_translators().is_empty()
+                    || shell.playback().readable_subtitle_tracks().is_empty()
             }
             ViewAction::NavigateBack => !shell
                 .app
@@ -684,8 +740,8 @@ pub(super) fn render_flow_button(
             .as_ref()
             .and_then(|(id, key)| {
                 shell
-                    .app
-                    .catalog_visits()
+                    .plugins()
+                    .catalog_visits
                     .visit(*id)?
                     .find_entry(key)?
                     .entry
@@ -889,43 +945,48 @@ fn attach_flow_button_handlers(
     .hover(|s| s.opacity(0.9))
 }
 
-pub(super) struct TextNodeSpec<'a> {
-    pub(super) id: Option<&'a str>,
-    pub(super) bind: Option<ViewBinding>,
-    pub(super) value: Option<&'a str>,
-    pub(super) message_key: Option<&'a str>,
-    pub(super) format: Option<TextFormat>,
-    pub(super) foreground: Option<&'a Color>,
-    pub(super) font_size: Option<f32>,
-}
-
-pub(super) fn render_text_node(
-    ctx: &LayoutNodeCtx<'_>,
-    spec: &TextNodeSpec<'_>,
-    cx: &App,
+pub(super) fn render_resolved_text(
+    shell: &WindowShell,
+    rctx: &WorkbenchRenderCtx,
+    elem_id: SharedString,
+    node: &ViewNode,
+    item: Option<&ItemBindContext>,
+    full_width: bool,
 ) -> AnyElement {
-    let t = ctx.rctx.tokens;
-    let shell = ctx.model.read(cx);
-    let text_spec = TextSpec {
-        bind: spec.bind,
-        value: spec.value.map(str::to_owned),
-        message_key: spec.message_key.map(str::to_owned),
+    let ViewNode::Text {
+        bind,
+        value,
+        message_key,
+        format,
+        foreground,
+        font_size,
+        ..
+    } = node
+    else {
+        return div().into_any_element();
     };
-    let text = resolve_localized_text(shell, ctx.rctx, &text_spec, ctx.item, spec.format);
-    let fg = resolve_view_color(spec.foreground, t.text, t);
-    let sz = spec.font_size.unwrap_or(14.0);
+    let t = rctx.tokens;
+    let text_spec = TextSpec {
+        bind: *bind,
+        value: value.clone(),
+        message_key: message_key.clone(),
+    };
+    let text = resolve_localized_text(shell, rctx, &text_spec, item, *format);
+    let fg = resolve_view_color(foreground.as_ref(), t.text, t);
+    let sz = font_size.unwrap_or(14.0);
     let mut el = div()
-        .id(ctx.rctx.element_id("text", spec.id.unwrap_or("t")))
+        .id(elem_id)
+        .when(full_width, |d| d.w_full())
         .min_w(px(0.))
         .text_size(px(sz))
         .text_color(fg);
     if matches!(
-        spec.format,
+        format,
         Some(TextFormat::Time | TextFormat::Speed | TextFormat::Percent)
     ) {
-        el = el.font_family(ctx.rctx.fonts.mono.clone());
+        el = el.font_family(rctx.fonts.mono.clone());
     }
-    if ctx.rctx.layout_direction.is_rtl() {
+    if rctx.layout_direction.is_rtl() {
         el = el.text_right();
     }
     el.child(text).into_any_element()

@@ -69,7 +69,7 @@ pub struct WorkbenchDomainChanges {
     /// Target logical window size `(width, height)` requested by a preset switch.
     pub window_resize: Option<(f32, f32)>,
     /// A high-frequency remembered setting updated `baseline` in memory and needs a
-    /// debounced disk flush (`AppModel::flush_deferred_memory_save`).
+    /// debounced disk flush (`WorkbenchController::flush_deferred_save`).
     pub deferred_save: bool,
 }
 
@@ -208,11 +208,6 @@ pub fn initial_window_state(settings: &Settings) -> InitialWindowState {
     InitialWindowState { origin, size, mode }
 }
 
-/// Computes the initial window logical `(width, height)` from restored startup `settings`.
-pub fn initial_window_size(settings: &Settings) -> (f32, f32) {
-    initial_window_state(settings).size
-}
-
 /// Pre-window startup workbench bundle loaded before opening `PluginHost` and the GPUI window.
 pub struct StartupWorkbench {
     pub(crate) workbench: WorkbenchController,
@@ -337,10 +332,6 @@ impl StartupWorkbench {
             st.size = (w.clamp(480., 7680.), h.clamp(300., 4320.));
         }
         st
-    }
-
-    pub fn initial_window_size(&self) -> (f32, f32) {
-        self.initial_window_state().size
     }
 }
 

@@ -190,7 +190,7 @@ impl WindowShell {
             self.overlays.close_stats_overlays();
             self.overlays.close_menus();
             let uris = self.app.filtered_photos();
-            let anchor = self.app.photo_selection_uri();
+            let anchor = self.playback().photo_selection_uri();
             let grid = &mut self.catalog_ui.gallery;
             grid.mode = Mode::Grid;
             grid.replace(uris, anchor.as_ref());

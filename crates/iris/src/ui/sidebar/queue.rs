@@ -505,7 +505,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
-        let items = self.app.queue_items_snapshot();
+        let items = self.catalog().queue_items_snapshot();
         if items.is_empty() {
             self.show_toast(
                 loc.pick(

@@ -324,26 +324,15 @@ impl WindowSession {
     }
     pub fn open_panel(&self, plugin: &str, panel: &str) -> Result<Id, ErrorCode> {
         let p = self
-            .catalog
-            .plugins
-            .iter()
-            .find(|p| {
-                p.id == plugin
-                    && self.is_info_available(p)
-                    && p.has_capability(Capability::UiDockPanel)
-            })
+            .available_info(plugin)
+            .filter(|p| p.has_capability(Capability::UiDockPanel))
             .ok_or(ErrorCode::Denied)?;
         let spec = p
             .manifest
             .as_ref()
             .and_then(|m| m.dock_panels.iter().find(|s| s.id == panel))
             .ok_or(ErrorCode::InvalidArgument)?;
-        let i = p
-            .binding
-            .as_ref()
-            .map(|b| &b.installed)
-            .or(p.installed.as_ref())
-            .ok_or(ErrorCode::StaleHandle)?;
+        let i = p.effective_installed().ok_or(ErrorCode::StaleHandle)?;
         let id = self.panels.borrow_mut().open(
             &self.client,
             Owner {
@@ -512,12 +501,7 @@ impl WindowSession {
         }
         let before = p.mounts.len();
         p.mounts.retain(|_, m| {
-            let Some(info) = self
-                .catalog
-                .plugins
-                .iter()
-                .find(|i| i.id == m.owner.plugin && self.is_info_available(i))
-            else {
+            let Some(info) = self.available_info(&m.owner.plugin) else {
                 return false;
             };
             if let Some(b) = &info.binding {

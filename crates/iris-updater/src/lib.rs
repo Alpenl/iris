@@ -46,27 +46,18 @@ pub use windows_swap::{WINDOWS_SWAP_APPLY_ARG, WINDOWS_SWAP_HELPER_EXE, run_wind
 /// point. Update archives and staged payloads are untrusted filesystem inputs,
 /// so metadata checks alone are insufficient against a replace-after-check race.
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
-    let file = iris_base::fs_util::open_regular_file(path)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path is a reparse point",
-            ));
-        }
-    }
-    Ok(file)
+    iris_base::fs_util::open_regular_file(path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))
 }
 
-/// Creates a new regular file and refuses an existing destination. `create`
-/// would follow a symlink planted between preflight and extraction.
-pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> {
+fn open_write_regular_nofollow(path: &Path, create_new: bool) -> io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true);
+    if create_new {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -79,7 +70,8 @@ pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> 
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path is not a regular file",
@@ -88,43 +80,27 @@ pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> 
     Ok(file)
 }
 
+/// Creates a new regular file and refuses an existing destination. `create`
+/// would follow a symlink planted between preflight and extraction.
+pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    open_write_regular_nofollow(path, true)
+}
+
 /// Opens a regular file for truncating writes without following a final
 /// symlink or reparse point. Used for the helper log, which is intentionally
 /// replaced on each handoff.
 pub(crate) fn create_truncated_regular_file(path: &Path) -> io::Result<std::fs::File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = options.open(path)?;
-        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path is a reparse point",
-            ));
-        }
-        Ok(file)
-    }
-    #[cfg(not(windows))]
-    {
-        let file = options.open(path)?;
-        if !file.metadata()?.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path is not a regular file",
-            ));
-        }
-        Ok(file)
-    }
+    open_write_regular_nofollow(path, false)
+}
+
+/// Returns `true` when `name` refers to a protected Inno Setup uninstaller file that must
+/// never be overwritten or removed during delta updates (`[CORE-24]`).
+pub(crate) fn is_protected_inno_uninstaller_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    trimmed.eq_ignore_ascii_case("unins000.exe")
+        || trimmed.eq_ignore_ascii_case("unins000.dat")
+        || trimmed.eq_ignore_ascii_case("unins001.exe")
+        || trimmed.eq_ignore_ascii_case("unins001.dat")
 }
 
 /// Kind of platform distribution archive selected for update staging.
@@ -216,18 +192,6 @@ pub enum FallbackReason {
     UnsignedRelease,
     NoPlatformAsset,
     Custom(String),
-}
-
-impl From<&str> for FallbackReason {
-    fn from(value: &str) -> Self {
-        Self::Custom(value.to_owned())
-    }
-}
-
-impl From<String> for FallbackReason {
-    fn from(value: String) -> Self {
-        Self::Custom(value)
-    }
 }
 
 impl std::fmt::Display for FallbackReason {
@@ -895,16 +859,29 @@ impl std::fmt::Display for StageError {
 
 impl std::error::Error for StageError {}
 
+static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn current_probe_seq() -> u64 {
+    PROBE_SEQ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn probe_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".iris-upd-probe-{}", std::process::id()));
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(file) => {
-            drop(file);
-            let _ = std::fs::remove_file(&probe);
-            true
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe = dir.join(format!(".iris-upd-probe-{pid}-{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe);
+                return true;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
         }
-        Err(_) => false,
     }
+    false
 }
 
 pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
@@ -941,6 +918,9 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
                 .into());
             }
         }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(StageError::InvalidArchive(format!("empty ZIP entry path: {raw}")).into());
     }
     Ok(clean)
 }

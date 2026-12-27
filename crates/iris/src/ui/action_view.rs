@@ -10,12 +10,11 @@ use iris_core::settings::WindowFrame;
 
 use super::WindowShell;
 use super::actions::{
-    ActivatePreset, CycleAspect, CyclePreset, CycleWindowSize, ExitFullscreen, FitImage,
-    FullscreenDisplay1, FullscreenDisplay2, JumpToTime, NewWindow, NextPhoto, OpenCommandPalette,
-    OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw,
-    RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip,
-    ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch,
-    ToggleStatsHud, ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
+    ActivatePreset, CycleAspect, CyclePreset, FitImage, FullscreenDisplay1, FullscreenDisplay2,
+    JumpToTime, NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
+    RefreshDirectory, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite,
+    ToggleFilmstrip, ToggleFullscreen, ToggleInfo, TogglePrivacyMode, ToggleSearch, ToggleStatsHud,
+    ToggleWindowFrame, TriggerPluginCommand,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{
@@ -179,60 +178,58 @@ impl WindowShell {
             );
             return;
         };
-        let window_handle = self.window_handle;
-        let task = cx.spawn(async move |this, cx| {
-            // Execute `SetWindowPos` outside GPUI's `App`/`Window` borrow so synchronous
-            // `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks can run `Window::bounds_changed`.
-            let moved = apply_move();
-            let _ = window_handle.update(cx, |_, window, app| {
-                let _ = this.update(app, |this, cx| {
-                    this.chrome.display_move_task = None;
-                    if !moved {
-                        let loc = this.ui_locale();
-                        this.show_toast(
-                            loc.pick(
-                                "无法移动到目标显示器",
-                                "Could not move to the requested display",
-                            ),
-                            cx,
-                        );
-                        return;
+        // Execute `SetWindowPos` outside GPUI's `App`/`Window` borrow so synchronous
+        // `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks can run `Window::bounds_changed`.
+        let task = self.spawn_after_on_player_window(
+            cx,
+            async move { apply_move() },
+            move |this, moved, window, cx| {
+                this.chrome.display_move_task = None;
+                if !moved {
+                    let loc = this.ui_locale();
+                    this.show_toast(
+                        loc.pick(
+                            "无法移动到目标显示器",
+                            "Could not move to the requested display",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                match presenter_plan {
+                    super::presenter_control::PresenterThrowPlan::OpenControl {
+                        control_display,
+                        return_display,
+                    } => {
+                        this.chrome.presenter_origin_display = return_display;
+                        this.chrome.presenter_target_display_num = Some(target_num);
+                        // Moving a fullscreen window across displays leaves the pointer on
+                        // the previous monitor; reconcile hover chrome and open/refocus
+                        // the Presenter Control Window on the operator monitor.
+                        this.reconcile_pointer_inside_window(window, cx);
+                        this.sync_window_and_viewport(window, cx);
+                        cx.defer(move |cx| {
+                            WindowManager::open_presenter_control(
+                                wid,
+                                control_display,
+                                target_num,
+                                cx,
+                            );
+                        });
                     }
-                    match presenter_plan {
-                        super::presenter_control::PresenterThrowPlan::OpenControl {
-                            control_display,
-                            return_display,
-                        } => {
-                            this.chrome.presenter_origin_display = return_display;
-                            this.chrome.presenter_target_display_num = Some(target_num);
-                            // Moving a fullscreen window across displays leaves the pointer on
-                            // the previous monitor; reconcile hover chrome and open/refocus
-                            // the Presenter Control Window on the operator monitor.
-                            this.reconcile_pointer_inside_window(window, cx);
-                            this.sync_window_and_viewport(window, cx);
-                            cx.defer(move |cx| {
-                                WindowManager::open_presenter_control(
-                                    wid,
-                                    control_display,
-                                    target_num,
-                                    cx,
-                                );
-                            });
-                        }
-                        super::presenter_control::PresenterThrowPlan::CloseControl => {
-                            this.chrome.presenter_origin_display = None;
-                            this.chrome.presenter_target_display_num = None;
-                            cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
-                            // The console that sent this may be closing; keep the keyboard here.
-                            window.activate_window();
-                            this.reconcile_pointer_inside_window(window, cx);
-                            this.sync_window_and_viewport(window, cx);
-                        }
+                    super::presenter_control::PresenterThrowPlan::CloseControl => {
+                        this.chrome.presenter_origin_display = None;
+                        this.chrome.presenter_target_display_num = None;
+                        cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+                        // The console that sent this may be closing; keep the keyboard here.
+                        window.activate_window();
+                        this.reconcile_pointer_inside_window(window, cx);
+                        this.sync_window_and_viewport(window, cx);
                     }
-                    this.notify_ui(cx);
-                });
-            });
-        });
+                }
+                this.notify_ui(cx);
+            },
+        );
         self.chrome.display_move_task = Some(task);
     }
 
@@ -287,23 +284,20 @@ impl WindowShell {
             return false;
         };
         cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
-        let task = cx.spawn(async move |this, cx| {
-            let moved = apply_move();
-            let _ = window_handle.update(cx, |_, window, app| {
+        let task = self.spawn_after_on_player_window(
+            cx,
+            async move { apply_move() },
+            move |this, moved, window, cx| {
+                this.chrome.display_move_task = None;
                 if moved {
                     window.activate_window();
-                    app.activate(true);
+                    cx.activate(true);
+                    this.record_windowed_display(window, cx);
+                    this.sync_window_and_viewport(window, cx);
+                    this.notify_ui(cx);
                 }
-                let _ = this.update(app, |this, cx| {
-                    this.chrome.display_move_task = None;
-                    if moved {
-                        this.record_windowed_display(window, cx);
-                        this.sync_window_and_viewport(window, cx);
-                        this.notify_ui(cx);
-                    }
-                });
-            });
-        });
+            },
+        );
         self.chrome.display_move_task = Some(task);
         true
     }
@@ -899,24 +893,6 @@ impl WindowShell {
         platform::toggle_fullscreen(window, self.always_on_top_target());
     }
 
-    pub(super) fn cycle_window_size(
-        &mut self,
-        _: &CycleWindowSize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.perform_window_size_cycle(window, cx);
-    }
-
-    pub(super) fn exit_fullscreen(
-        &mut self,
-        _: &ExitFullscreen,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.handle_escape(window, cx);
-    }
-
     /// Single unified `Esc` dismissal pipeline across workspace, modals, menus, and text inputs.
     pub(in crate::ui) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reconcile_app_menu();
@@ -1049,15 +1025,6 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn toggle_image_size(
-        &mut self,
-        _: &ToggleImageSize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_image_size_at(None, window, cx);
-    }
-
     pub(super) fn fit_image(&mut self, _: &FitImage, _: &mut Window, cx: &mut Context<Self>) {
         self.app.playback_mut().take_pending_photo_actual();
         let previous = self.active().image;
@@ -1065,40 +1032,20 @@ impl WindowShell {
         self.apply_image_change(previous, cx);
     }
 
-    pub(super) fn rotate_cw(&mut self, _: &RotateCw, _: &mut Window, cx: &mut Context<Self>) {
-        let label = self.ui_locale().pick("顺时针旋转 90°", "Rotate 90° CW");
-        self.rotate_media(90, label, cx);
-    }
-
-    pub(super) fn rotate_ccw(&mut self, _: &RotateCcw, _: &mut Window, cx: &mut Context<Self>) {
-        let label = self.ui_locale().pick("逆时针旋转 90°", "Rotate 90° CCW");
-        self.rotate_media(-90, label, cx);
-    }
-
-    fn rotate_media(&mut self, degrees: i64, label: &'static str, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn rotate_media(&mut self, clockwise: bool, cx: &mut Context<Self>) {
+        let loc = self.ui_locale();
+        let (degrees, label) = if clockwise {
+            (90, loc.pick("顺时针旋转 90°", "Rotate 90° CW"))
+        } else {
+            (-90, loc.pick("逆时针旋转 90°", "Rotate 90° CCW"))
+        };
         let out = self.app.playback_mut().rotate_media(degrees, label);
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn toggle_hflip(&mut self, _: &ToggleHFlip, _: &mut Window, cx: &mut Context<Self>) {
-        self.flip_display_axis(true, cx);
-    }
-
-    pub(super) fn toggle_vflip(&mut self, _: &ToggleVFlip, _: &mut Window, cx: &mut Context<Self>) {
-        self.flip_display_axis(false, cx);
-    }
-
-    fn flip_display_axis(&mut self, horizontal: bool, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn flip_display_axis(&mut self, horizontal: bool, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().flip_display_axis(horizontal);
         self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn next_photo(&mut self, _: &NextPhoto, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_photo(1, cx);
-    }
-
-    pub(super) fn prev_photo(&mut self, _: &PreviousPhoto, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_photo(-1, cx);
     }
 
     pub(super) fn toggle_filmstrip(
@@ -1126,14 +1073,6 @@ impl WindowShell {
         self.apply_workbench_changes(wb, None, cx);
     }
 
-    pub(super) fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_by_key(0.25, window, cx);
-    }
-
-    pub(super) fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_by_key(-0.25, window, cx);
-    }
-
     pub(super) fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
@@ -1143,19 +1082,25 @@ impl WindowShell {
         cx.defer(move |cx| WindowManager::spawn_new_empty_window(Some(wid), cx));
     }
 
-    pub(super) fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_open_paths(
+        &mut self,
+        files: bool,
+        directories: bool,
+        multiple: bool,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_active_modal() {
             return;
         }
         self.overlays.close_menus();
-        let loc = self.ui_locale();
-        let mixed = cx.can_select_mixed_files_and_dirs();
         let epoch = self.app.privacy_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: mixed,
-            multiple: true,
-            prompt: Some(loc.pick("打开", "Open").into()),
+            files,
+            directories,
+            multiple,
+            prompt: Some(prompt.to_owned().into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1178,43 +1123,20 @@ impl WindowShell {
         .detach();
     }
 
+    pub(super) fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.ui_locale().pick("打开", "Open");
+        let mixed = cx.can_select_mixed_files_and_dirs();
+        self.prompt_open_paths(true, mixed, true, prompt, window, cx);
+    }
+
     pub(super) fn open_folder(
         &mut self,
         _: &OpenFolder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_active_modal() {
-            return;
-        }
-        self.overlays.close_menus();
-        let loc = self.ui_locale();
-        let epoch = self.app.privacy_epoch();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(loc.pick("打开文件夹", "Open Folder").into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |this, _window, cx| {
-                    if this.app.privacy_epoch() != epoch {
-                        return;
-                    }
-                    let wid = this.window_id;
-                    cx.defer(move |cx| {
-                        WindowManager::route_open_paths_from_window(
-                            wid,
-                            OpenOrigin::InAppExplicit,
-                            paths,
-                            cx,
-                        );
-                    });
-                });
-            }
-        })
-        .detach();
+        let prompt = self.ui_locale().pick("打开文件夹", "Open Folder");
+        self.prompt_open_paths(false, true, false, prompt, window, cx);
     }
 
     pub(in crate::ui) fn prompt_screenshot_dir(&mut self, cx: &mut Context<Self>) {

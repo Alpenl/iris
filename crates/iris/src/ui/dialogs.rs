@@ -96,6 +96,32 @@ impl WindowShell {
         if self.overlays.dialog.is_some() || !self.can_open_host_modal() {
             return;
         }
+        if self.is_settings_window(window) {
+            self.open_builtin_dialog_on_window(dialog, true, window, cx);
+            return;
+        }
+        let from_companion = !self.is_player_window(window);
+        if from_companion && self.text_inputs.form_belongs_here(window) {
+            self.text_inputs.clear_active_form();
+        }
+        self.on_player_window(Some(window), cx, move |this, player_win, cx| {
+            if this.overlays.dialog.is_some() || !this.can_open_host_modal() {
+                return;
+            }
+            if from_companion {
+                player_win.activate_window();
+            }
+            this.open_builtin_dialog_on_window(dialog, false, player_win, cx);
+        });
+    }
+
+    fn open_builtin_dialog_on_window(
+        &mut self,
+        dialog: BuiltinDialog,
+        in_settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_inline_plugin_form(Some(window), cx);
         self.begin_overlay_focus(window, cx);
         let initial_field = match &dialog {
@@ -152,7 +178,7 @@ impl WindowShell {
                 Some(dialog_keys::PRESET_NAME)
             }
         };
-        if self.is_settings_window(window) {
+        if in_settings {
             self.overlays
                 .open_dialog_over_settings_with_inputs(dialog, &mut self.text_inputs);
         } else {
@@ -212,7 +238,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let modal_targets = |shell: &WindowShell| -> Vec<(String, Option<usize>)> {
-            let Some((pid, modal)) = shell.plugins().active_modal() else {
+            let Some((pid, modal)) = shell.plugins().window().active_modal() else {
                 return Vec::new();
             };
             shell.text_inputs.modal_input_targets(pid, modal)
@@ -326,7 +352,11 @@ impl WindowShell {
                     }
                     let direct_only = resolver == "direct"
                         || (resolver == "auto"
-                            && self.plugins().url_resolvers(Some(trimmed)).is_empty());
+                            && self
+                                .plugins()
+                                .window()
+                                .url_resolvers(Some(trimmed))
+                                .is_empty());
                     if direct_only
                         && matches!(
                             iris_app::parse_direct_stream_input(loc, trimmed, None),
@@ -501,12 +531,7 @@ impl WindowShell {
                         );
                     }
                     Err(_) => {
-                        let msg = if self.app.workbench().is_presets_write_blocked() {
-                            p_str::write_blocked_error(loc)
-                        } else {
-                            p_str::save_preset_failed_error(loc)
-                        };
-                        self.overlays.dialog_error = Some(msg.into());
+                        self.overlays.dialog_error = Some(self.preset_save_error_message().into());
                         self.notify_ui(cx);
                     }
                 }
@@ -519,7 +544,7 @@ impl WindowShell {
                     .import_portable_profile_from(&candidate, Instant::now(), |files| {
                         // The importer still holds records.lock here.
                         WindowManager::update_import_peers(wid, cx, |app| {
-                            app.retire_imported_edits(files)
+                            app.catalog_mut().retire_imported_edits(files)
                         })
                     }) {
                     Ok((outcome, plugin_out)) => {
@@ -599,7 +624,11 @@ impl WindowShell {
                     self.notify_ui(cx);
                     return;
                 }
-                match self.app.rename_custom_preset(&id, &name, &desc) {
+                match self
+                    .app
+                    .workbench_mut()
+                    .rename_custom_preset(&id, &name, &desc)
+                {
                     Ok(true) => {
                         let saved_name = self.app.find_preset(&id).map(|p| p.name).unwrap_or(name);
                         self.close_builtin_dialog(w, cx);
@@ -611,12 +640,7 @@ impl WindowShell {
                         self.notify_ui(cx);
                     }
                     Err(_) => {
-                        let msg = if self.app.workbench().is_presets_write_blocked() {
-                            p_str::write_blocked_error(loc)
-                        } else {
-                            p_str::save_preset_failed_error(loc)
-                        };
-                        self.overlays.dialog_error = Some(msg.into());
+                        self.overlays.dialog_error = Some(self.preset_save_error_message().into());
                         self.notify_ui(cx);
                     }
                 }
@@ -660,6 +684,38 @@ impl DialogCx<'_> {
         )
     }
 
+    fn quick_fill_chips<L: Into<SharedString>, S: Into<String>>(
+        &self,
+        id_prefix: &'static str,
+        field_key: &'static str,
+        items: impl IntoIterator<Item = (L, S, bool)>,
+    ) -> Div {
+        let t = self.t;
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (label, spec, active))| {
+                        let spec = spec.into();
+                        chip_button((id_prefix, ix), label, active, t).on_click(model_listener(
+                            self.model,
+                            move |this, _, w, cx| {
+                                this.set_form_value(field_key, spec.clone());
+                                this.overlays.dialog_error = None;
+                                this.text_inputs.active_form_key = Some(field_key.into());
+                                this.text_inputs.focus_active_form(w, cx);
+                                this.notify_ui(cx);
+                            },
+                        ))
+                    }),
+            )
+    }
+
     fn jump_to_time(&self, cur_pos: f64, duration: f64, cur_val: &str) -> DialogParts {
         let (loc, t) = (self.loc, self.t);
         let inp = self.input(
@@ -670,27 +726,19 @@ impl DialogCx<'_> {
                 "e.g. 01:30, 1:02:03, 90, 45%, +30, -15",
             ),
         );
-        let quick = [
-            ("-30s", "-30"),
-            ("+30s", "+30"),
-            ("25%", "25%"),
-            ("50%", "50%"),
-            ("75%", "75%"),
-        ];
-        let quick_row = div().w_full().flex().flex_wrap().gap(px(6.)).children(
-            quick.into_iter().enumerate().map(|(ix, (label, spec))| {
-                let active = cur_val.trim() == spec;
-                chip_button(("jump-preset", ix), label, active, t).on_click(model_listener(
-                    self.model,
-                    move |this, _, w, cx| {
-                        this.set_form_value(dialog_keys::JUMP_TIME, spec);
-                        this.overlays.dialog_error = None;
-                        this.text_inputs.active_form_key = Some(dialog_keys::JUMP_TIME.into());
-                        this.text_inputs.focus_active_form(w, cx);
-                        this.notify_ui(cx);
-                    },
-                ))
-            }),
+        let trimmed = cur_val.trim();
+        let quick_row = self.quick_fill_chips(
+            "jump-preset",
+            dialog_keys::JUMP_TIME,
+            [
+                ("-30s", "-30"),
+                ("+30s", "+30"),
+                ("25%", "25%"),
+                ("50%", "50%"),
+                ("75%", "75%"),
+            ]
+            .into_iter()
+            .map(|(label, spec)| (label, spec, trimmed == spec)),
         );
         let dur_text = if duration.is_finite() && duration > 0. {
             format_time(duration)
@@ -856,23 +904,14 @@ impl DialogCx<'_> {
                     ),
                 ],
             };
-        let quick_row = div().w_full().flex().flex_wrap().gap(px(6.)).children(
-            quick_specs
-                .into_iter()
-                .enumerate()
-                .map(|(ix, (label, spec))| {
-                    let active = cur_val.trim().eq_ignore_ascii_case(&spec);
-                    chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t).on_click(
-                        model_listener(self.model, move |this, _, w, cx| {
-                            this.set_form_value(dialog_keys::GITHUB_PLUGIN_SPEC, spec.clone());
-                            this.overlays.dialog_error = None;
-                            this.text_inputs.active_form_key =
-                                Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
-                            this.text_inputs.focus_active_form(w, cx);
-                            this.notify_ui(cx);
-                        }),
-                    )
-                }),
+        let trimmed = cur_val.trim();
+        let quick_row = self.quick_fill_chips(
+            "gh-preset",
+            dialog_keys::GITHUB_PLUGIN_SPEC,
+            quick_specs.into_iter().map(|(label, spec)| {
+                let active = trimmed.eq_ignore_ascii_case(&spec);
+                (format!("{label} ({spec})"), spec, active)
+            }),
         );
         let content = div()
             .w_full()
@@ -1247,7 +1286,12 @@ pub(super) fn render_builtin_dialog(
     let dialog_error = m.overlays.dialog_error.clone();
     let t = ThemeTokens::of(cx);
     let vp = window.viewport_size();
-    let scrim_top = f32::from(m.modal_scrim_top(t));
+    let scrim_top_px = if m.overlays.dialog_in_settings {
+        px(0.)
+    } else {
+        m.modal_scrim_top(t)
+    };
+    let scrim_top = f32::from(scrim_top_px);
     let scale = t.ui_scale.max(1.0);
     let modal_w = (f32::from(vp.width) - 32.).clamp(0., (460. * scale).round());
     let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., (520. * scale).round());
@@ -1352,6 +1396,7 @@ pub(super) fn render_builtin_dialog(
         ModalShellSpec::dialog(
             "builtin-dialog",
             title,
+            scrim_top_px,
             modal_w,
             max_h,
             cancel_label,

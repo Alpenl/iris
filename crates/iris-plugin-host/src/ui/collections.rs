@@ -19,7 +19,7 @@ use iris_api::{
 use iris_base::net::http_client::HttpCancel;
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -112,10 +112,10 @@ impl Range {
                     rows.remove(ix);
                 }
             }
-            let mut seen = BTreeSet::new();
-            if rows.iter().any(|r| !seen.insert(&r.row.key)) {
-                return Err(ErrorCode::InvalidArgument);
-            }
+        }
+        let mut seen = HashSet::with_capacity(rows.len());
+        if rows.iter().any(|r| !seen.insert(r.row.key.as_str())) {
+            return Err(ErrorCode::InvalidArgument);
         }
         let changed =
             !batch.changes.is_empty() || self.before != batch.before || self.after != batch.after;

@@ -187,7 +187,7 @@ impl Control {
         }
         let update = self.actor.as_ref()?.poll()?;
         if update.window.is_none() {
-            let disallowed: Vec<&'static str> = update
+            let disallowed: Vec<String> = update
                 .commands
                 .iter()
                 .filter(|command| !events::global_command(command))

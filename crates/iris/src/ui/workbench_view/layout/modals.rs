@@ -162,44 +162,52 @@ impl TrustedModalStack {
         })
     }
 
+    fn take_matching<T>(
+        &mut self,
+        kind: TrustedModalKind,
+        extract: impl FnOnce(TrustedModal) -> Option<T>,
+    ) -> Option<T> {
+        extract(self.remove_kind(kind)?)
+    }
+
     pub(in crate::ui) fn take_subtitle_transfer(&mut self) -> Option<SubtitleTransferPromptState> {
-        match self.remove_kind(TrustedModalKind::SubtitleTransfer)? {
+        self.take_matching(TrustedModalKind::SubtitleTransfer, |m| match m {
             TrustedModal::SubtitleTransfer(state) => Some(state),
-            _ => unreachable!("matched by TrustedModalKind::SubtitleTransfer"),
-        }
+            _ => None,
+        })
     }
 
     pub(in crate::ui) fn take_workbench_consent(
         &mut self,
     ) -> Option<Box<iris_app::WorkbenchConsentPrompt>> {
-        match self.remove_kind(TrustedModalKind::WorkbenchConsent)? {
+        self.take_matching(TrustedModalKind::WorkbenchConsent, |m| match m {
             TrustedModal::WorkbenchConsent(prompt) => Some(prompt),
-            _ => unreachable!("matched by TrustedModalKind::WorkbenchConsent"),
-        }
+            _ => None,
+        })
     }
 
     pub(in crate::ui) fn take_preset_stream_guard(&mut self) -> Option<(String, Vec<String>)> {
-        match self.remove_kind(TrustedModalKind::PresetStreamGuard)? {
+        self.take_matching(TrustedModalKind::PresetStreamGuard, |m| match m {
             TrustedModal::PresetStreamGuard {
                 preset_id,
                 affected_plugins,
             } => Some((preset_id, affected_plugins)),
-            _ => unreachable!("matched by TrustedModalKind::PresetStreamGuard"),
-        }
+            _ => None,
+        })
     }
 
     pub(in crate::ui) fn take_automation_conflict(
         &mut self,
     ) -> Option<(ControlledStateKey, u64, AutomationOwner)> {
-        match self.remove_kind(TrustedModalKind::AutomationConflict)? {
+        self.take_matching(TrustedModalKind::AutomationConflict, |m| match m {
             TrustedModal::AutomationConflict {
                 key,
                 request,
                 challenger,
                 ..
             } => Some((key, request, challenger)),
-            _ => unreachable!("matched by TrustedModalKind::AutomationConflict"),
-        }
+            _ => None,
+        })
     }
 
     pub(in crate::ui) fn retain_pending_conflicts(
@@ -271,6 +279,7 @@ struct ModalChrome {
     loc: UiLocale,
     tokens: ThemeTokens,
     mono_font: SharedString,
+    scrim_top: gpui::Pixels,
     width: f32,
     max_height: f32,
 }
@@ -284,7 +293,8 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
 ) -> Vec<AnyElement> {
     let m = model.read(cx);
     let vp = window.viewport_size();
-    let scrim_top = f32::from(m.modal_scrim_top(ThemeTokens::of(cx)));
+    let scrim_top_px = m.modal_scrim_top(ThemeTokens::of(cx));
+    let scrim_top = f32::from(scrim_top_px);
     let builtin_fonts = ThemeFonts::builtin();
     let chrome = ModalChrome {
         loc: m.ui_locale(),
@@ -292,6 +302,7 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         // tokens and built-in fonts (never plugin themes or plugin bundled fonts).
         tokens: ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size),
         mono_font: builtin_fonts.mono,
+        scrim_top: scrim_top_px,
         width: (f32::from(vp.width) - 24.).clamp(0., 600.),
         max_height: (f32::from(vp.height) - scrim_top - 24.).clamp(0., 580.),
     };
@@ -405,6 +416,7 @@ fn render_preset_stream_guard_modal(
         ModalShellSpec::dialog(
             "host-preset-stream-guard",
             p_str::stream_guard_title(loc),
+            chrome.scrim_top,
             chrome.width,
             chrome.max_height,
             p_str::stream_guard_cancel_btn(loc),
@@ -522,6 +534,7 @@ fn render_workbench_consent_modal(
         ModalShellSpec::dialog(
             "host-workbench-consent",
             prompt.title.clone(),
+            chrome.scrim_top,
             chrome.width,
             chrome.max_height,
             super::super::super::strings::settings::workspace::workbench_consent_cancel_btn(loc),
@@ -572,6 +585,7 @@ fn render_entry_menu_modal(
         ModalShellSpec::dialog(
             "host-entry-menu",
             loc.pick("选择条目操作", "Choose an entry action"),
+            chrome.scrim_top,
             chrome.width,
             chrome.max_height,
             loc.pick("取消", "Cancel"),
@@ -603,6 +617,33 @@ const TARGET_LANGUAGES: [(&str, &str); 15] = [
     ("id", "Bahasa Indonesia"),
     ("vi", "Tiếng Việt"),
 ];
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn probe_modal_chip<K: Copy + 'static>(
+    chip: crate::ui::kit::Button,
+    slot: Rc<std::cell::RefCell<Vec<super::super::ModalChipProbe<K>>>>,
+    key: K,
+    selected: bool,
+) -> crate::ui::kit::Button {
+    chip.relative().child(
+        gpui::canvas(
+            move |rect, window, _| {
+                let bounds = rect.intersect(&window.content_mask().bounds);
+                if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                    slot.borrow_mut().push(super::super::ModalChipProbe {
+                        key,
+                        selected,
+                        bounds,
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full(),
+    )
+}
 
 fn render_subtitle_transfer_modal(
     model: &Entity<WindowShell>,
@@ -661,27 +702,7 @@ fn render_subtitle_transfer_modal(
         let label = format!("{} ({})", route.name, route.plugin_id);
         let route_chip = chip_button(("translator", i), label, selected, t);
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let route_chip = {
-            let routes_slot = probes.modal_routes.clone();
-            route_chip.relative().child(
-                gpui::canvas(
-                    move |rect, window, _| {
-                        let bounds = rect.intersect(&window.content_mask().bounds);
-                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-                            routes_slot.borrow_mut().push(super::super::ModalChipProbe {
-                                key: i,
-                                selected,
-                                bounds,
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
-        };
+        let route_chip = probe_modal_chip(route_chip, probes.modal_routes.clone(), i, selected);
         body = body.child(
             surface_card(5., t)
                 .min_w(px(0.))
@@ -713,27 +734,12 @@ fn render_subtitle_transfer_modal(
             t,
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let lang_chip = {
-            let langs_slot = probes.modal_languages.clone();
-            lang_chip.relative().child(
-                gpui::canvas(
-                    move |rect, window, _| {
-                        let bounds = rect.intersect(&window.content_mask().bounds);
-                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-                            langs_slot.borrow_mut().push(super::super::ModalChipProbe {
-                                key: code,
-                                selected: lang_selected,
-                                bounds,
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
-        };
+        let lang_chip = probe_modal_chip(
+            lang_chip,
+            probes.modal_languages.clone(),
+            code,
+            lang_selected,
+        );
         languages = languages.child(lang_chip.on_click(model_listener(
             model,
             move |this, _, _, cx| {
@@ -816,6 +822,7 @@ fn render_subtitle_transfer_modal(
     let spec = ModalShellSpec::dialog(
         "host-subtitle-transfer-consent",
         super::super::super::strings::settings::workspace::subtitle_transfer_consent_title(loc),
+        chrome.scrim_top,
         chrome.width,
         chrome.max_height,
         super::super::super::strings::settings::workspace::subtitle_transfer_cancel_btn(loc),
@@ -900,6 +907,7 @@ fn render_automation_conflict_modal(
                 "Iris · 解决播放自动规则冲突",
                 "Iris · Resolve Automation Rule Conflict",
             ),
+            chrome.scrim_top,
             chrome.width,
             chrome.max_height,
             loc.pick("保留当前规则", "Keep Current Owner"),

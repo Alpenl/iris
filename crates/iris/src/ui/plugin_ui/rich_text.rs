@@ -63,6 +63,7 @@ pub(super) fn render(
     let generation = shell.plugins().generation();
     let identity = shell
         .plugins()
+        .window()
         .content_owner(rctx.pid)
         .map(|owner| (owner, generation.context.0, generation.media.0));
     let model = rctx.model.downgrade();
@@ -128,6 +129,7 @@ struct RichText {
 struct Document {
     blocks: Vec<TextBlock>,
     source: String,
+    aria_label: SharedString,
     boundaries: Vec<usize>,
 }
 impl Document {
@@ -154,9 +156,11 @@ impl Document {
             .map(|(i, _)| i)
             .chain(std::iter::once(source.len()))
             .collect();
+        let aria_label = SharedString::from(source.clone());
         Self {
             blocks,
             source,
+            aria_label,
             boundaries,
         }
     }
@@ -507,6 +511,7 @@ struct Layout {
     actions: Vec<Option<(String, TextAction)>>,
     fold: bool,
     height: Pixels,
+    aria_label: SharedString,
 }
 
 impl Layout {
@@ -622,12 +627,19 @@ impl Layout {
         }
         let height = rows.last().map_or(t.text_md, |row| row.y + row.height)
             + if fold { t.control_h_md } else { px(0.) };
+        let end = rows.last().map_or(0, Row::end);
+        let aria_label = if end == reader.document.source.len() {
+            reader.document.aria_label.clone()
+        } else {
+            SharedString::from(reader.document.source[..end].to_owned())
+        };
         Self {
             width,
             rows,
             actions,
             fold,
             height,
+            aria_label,
         }
     }
 
@@ -877,7 +889,7 @@ impl Layout {
             .track_focus(&reader.focus)
             .tab_stop(true)
             .role(gpui::Role::Document)
-            .aria_label(reader.document.source[..end].to_owned())
+            .aria_label(self.aria_label.clone())
             .cursor(gpui::CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 context.press.set(None);
@@ -1498,6 +1510,7 @@ mod tests {
         ));
         let layout = Layout {
             width: px(60.),
+            aria_label: doc.aria_label.clone(),
             actions: vec![link.clone(), link],
             rows: vec![Row {
                 y: px(8.),

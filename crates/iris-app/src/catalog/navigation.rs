@@ -655,9 +655,9 @@ impl CatalogController {
     /// Place the item immediately before an anchor in both the base list and this round.
     /// Used by drops onto a queue row and by Previous restoring a consumed item.
     pub(crate) fn place_queue_before(&mut self, from: usize, before: usize) {
-        if let Some(order) = self.queue.shuffle_order()
-            && let Some(source) = order.iter().position(|&ix| ix == from)
-            && let Some(target) = order.iter().position(|&ix| ix == before)
+        if let Some(shuf) = self.queue_shuffle_index()
+            && let Some(source) = shuf.slot_of(from)
+            && let Some(target) = shuf.slot_of(before)
         {
             self.queue
                 .move_slot(source, target - usize::from(source < target));
@@ -1415,7 +1415,7 @@ impl CatalogController {
         }
     }
 
-    pub(crate) fn select_manual_queue(&mut self) {
+    pub fn select_manual_queue(&mut self) {
         if self
             .queue_return
             .take()

@@ -14,7 +14,6 @@ use gpui::{
 use iris_app::{ActiveSource, BrowseRecentItem, CatalogCounts, DirRow, UiLocale};
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::MediaFilter;
-use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::settings::SidebarRowDensity;
 
@@ -336,26 +335,7 @@ fn render_empty_recent_row(
     let uri = item.uri;
     let stored_title = item.title;
     let label = item.display_name;
-    let glyph = match &uri {
-        MediaUri::Local(p) => match library::kind_of(p) {
-            Some(Kind::Video) => Icon::Video,
-            Some(Kind::Photo) => Icon::Photo,
-            Some(Kind::Audio) => Icon::Music,
-            None => Icon::Folder,
-        },
-        MediaUri::Archive { entry, .. } => match library::kind_of(std::path::Path::new(entry)) {
-            Some(Kind::Video) => Icon::Video,
-            Some(Kind::Photo) => Icon::Photo,
-            Some(Kind::Audio) => Icon::Music,
-            None => Icon::Folder,
-        },
-        MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            ..
-        } => m.plugin_source_icon(plugin_id, source_id),
-        MediaUri::HttpUrl(_) => Icon::Link,
-    };
+    let glyph = m.classify_media_uri(&uri, "").glyph;
     div()
         .id(("dir-empty-rec", index))
         .w_full()
@@ -481,6 +461,25 @@ fn render_files_empty_state(
             },
         ))
     };
+    let filtered_or_empty = |has_any_search: bool, empty_msg: &'static str| {
+        if has_any_search {
+            empty_list_box(
+                s_chrome::media_filter_no_matches_label(loc),
+                false,
+                Some(make_reset_btn(s_chrome::media_filter_reset_label(loc))),
+                t,
+            )
+        } else if filter != MediaFilter::All {
+            empty_list_box(
+                s_chrome::media_filter_empty_label(loc, filter),
+                false,
+                Some(make_reset_btn(s_chrome::media_filter_show_all_label(loc))),
+                t,
+            )
+        } else {
+            empty_list_box(empty_msg, false, None, t)
+        }
+    };
     if favorites_loading {
         return empty_list_box(
             loc.pick("正在加载收藏…", "Loading favorites…"),
@@ -490,21 +489,7 @@ fn render_files_empty_state(
         );
     }
     if filter == MediaFilter::FavoritesOnly {
-        return if has_search {
-            empty_list_box(
-                s_chrome::media_filter_no_matches_label(loc),
-                false,
-                Some(make_reset_btn(s_chrome::media_filter_reset_label(loc))),
-                t,
-            )
-        } else {
-            empty_list_box(
-                s_chrome::media_filter_empty_label(loc, MediaFilter::FavoritesOnly),
-                false,
-                Some(make_reset_btn(s_chrome::media_filter_show_all_label(loc))),
-                t,
-            )
-        };
+        return filtered_or_empty(has_search, "");
     }
     match m.catalog().active_source() {
         ActiveSource::Plugin(ps) if ps.loading => empty_list_box(
@@ -527,25 +512,9 @@ fn render_files_empty_state(
                 t,
             )
         }
-        ActiveSource::Plugin(ps) if has_search || ps.remote_search_query.is_some() => {
-            empty_list_box(
-                s_chrome::media_filter_no_matches_label(loc),
-                false,
-                Some(make_reset_btn(s_chrome::media_filter_reset_label(loc))),
-                t,
-            )
-        }
-        ActiveSource::Plugin(_) if filter != MediaFilter::All => empty_list_box(
-            s_chrome::media_filter_empty_label(loc, filter),
-            false,
-            Some(make_reset_btn(s_chrome::media_filter_show_all_label(loc))),
-            t,
-        ),
-        ActiveSource::Plugin(_) => empty_list_box(
+        ActiveSource::Plugin(ps) => filtered_or_empty(
+            has_search || ps.remote_search_query.is_some(),
             loc.pick("此远程目录为空", "This remote folder is empty"),
-            false,
-            None,
-            t,
         ),
         ActiveSource::Local if m.catalog().local_dir().folder().is_none() => empty_list_box(
             loc.pick("尚未打开本地文件夹", "No folder open"),
@@ -553,47 +522,19 @@ fn render_files_empty_state(
             Some(render_empty_local_cta(model, m, loc, t, cx)),
             t,
         ),
-        ActiveSource::Local if has_search || m.catalog().photo_filter().active() => empty_list_box(
-            s_chrome::media_filter_no_matches_label(loc),
-            false,
-            Some(make_reset_btn(s_chrome::media_filter_reset_label(loc))),
-            t,
-        ),
-        ActiveSource::Local if filter != MediaFilter::All => empty_list_box(
-            s_chrome::media_filter_empty_label(loc, filter),
-            false,
-            Some(make_reset_btn(s_chrome::media_filter_show_all_label(loc))),
-            t,
-        ),
-        ActiveSource::Local => empty_list_box(
+        ActiveSource::Local => filtered_or_empty(
+            has_search || m.catalog().photo_filter().active(),
             loc.pick(
                 "当前文件夹没有可播放的媒体",
                 "No playable media in this folder",
             ),
-            false,
-            None,
-            t,
         ),
-        ActiveSource::Archive if has_search => empty_list_box(
-            s_chrome::media_filter_no_matches_label(loc),
-            false,
-            Some(make_reset_btn(s_chrome::media_filter_reset_label(loc))),
-            t,
-        ),
-        ActiveSource::Archive if filter != MediaFilter::All => empty_list_box(
-            s_chrome::media_filter_empty_label(loc, filter),
-            false,
-            Some(make_reset_btn(s_chrome::media_filter_show_all_label(loc))),
-            t,
-        ),
-        ActiveSource::Archive => empty_list_box(
+        ActiveSource::Archive => filtered_or_empty(
+            has_search,
             loc.pick(
                 "当前压缩包没有可播放的媒体",
                 "No playable media in this archive",
             ),
-            false,
-            None,
-            t,
         ),
     }
 }

@@ -17,17 +17,17 @@ use iris_core::settings::{
 };
 
 use super::super::WindowShell;
-use super::super::kit::form::{
-    StepAvailability, chip_button, segmented, setting_row, stepper_for, toggle,
-};
-use super::super::kit::text_field::{
-    FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field,
-};
+use super::super::kit::form::{chip_button, segmented, setting_row};
+use super::super::kit::text_field::FormEnterCallback;
 use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, icon, vstack};
 use super::super::state::{AppearanceView, settings_keys};
 use super::super::strings::chrome::reset_appearance_label;
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
+use super::{
+    font_section_header, font_text_field, wb_listener as workbench_listener, wb_segmented_row,
+    wb_stepper_row, wb_toggle_row,
+};
 use crate::assets::Icon;
 use crate::theme::{
     BUILTIN_THEMES, BuiltinThemeInfo, SPACE_MD, SPACE_XS, ThemeTokens, builtin_theme_id,
@@ -40,7 +40,6 @@ const SWATCH_ACCENT_DOT: f32 = 5.;
 const THEME_CARD_PAD: f32 = 9.;
 const THEME_ROW_GAP: f32 = 6.;
 const SECTION_HEADING_MIN_W: f32 = 180.;
-const FONT_FIELD_H: f32 = 28.;
 
 const VIEWS: [AppearanceView; 3] = [
     AppearanceView::ThemeFonts,
@@ -56,9 +55,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.appearance_view = view;
-        self.blur_modal_form_focus(window, cx);
-        self.overlays.reset_settings_scroll();
-        self.notify_ui(cx);
+        self.switch_settings_sub_view(window, cx);
     }
 }
 
@@ -137,8 +134,6 @@ fn render_theme_card(
         )
         .into_any_element()
 }
-
-use super::wb_listener as workbench_listener;
 
 fn section_heading(title: &'static str, hint: &'static str, t: ThemeTokens) -> Div {
     vstack(2.)
@@ -299,86 +294,60 @@ fn window_layout_section(
                         .child(s_str::window_layout_section_hint(loc)),
                 ),
         )
-        .child(setting_row(
-            s_str::window_frame_label(loc),
-            "",
-            segmented(
-                "set-window-frame",
-                &s_str::window_frame_options(loc),
-                settings.window_frame,
-                t,
-                model,
-                |this, val, w, cx| this.set_window_frame_pref(val, Some(w), cx),
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-window-frame",
+            (s_str::window_frame_label(loc), ""),
+            &s_str::window_frame_options(loc),
+            settings.window_frame,
             t,
+            |this, val| this.app.workbench_mut().set_window_frame(val),
         ))
-        .child(setting_row(
-            s_str::dock_style_label(loc),
-            "",
-            segmented(
-                "set-dock-style",
-                &s_str::dock_style_options(loc),
-                settings.dock_style,
-                t,
-                model,
-                |this, val, w, cx| this.set_dock_style_pref(val, Some(w), cx),
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-dock-style",
+            (s_str::dock_style_label(loc), ""),
+            &s_str::dock_style_options(loc),
+            settings.dock_style,
             t,
+            |this, val| this.app.workbench_mut().set_dock_style(val),
         ))
-        .child(setting_row(
-            s_str::timeline_visibility_label(loc),
-            s_str::timeline_visibility_hint(loc),
-            segmented(
-                "set-timeline-visibility",
-                &s_str::timeline_visibility_options(loc),
-                settings.timeline_visibility,
-                t,
-                model,
-                |this, val, w, cx| this.set_timeline_visibility_pref(val, Some(w), cx),
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-timeline-visibility",
+            s_str::timeline_visibility_copy(loc),
+            &s_str::timeline_visibility_options(loc),
+            settings.timeline_visibility,
             t,
+            |this, val| this.app.workbench_mut().set_timeline_visibility(val),
         ))
-        .child(setting_row(
-            s_str::timeline_curve_label(loc),
-            s_str::timeline_curve_hint(loc),
-            toggle(
-                "set-timeline-curve",
-                settings.timeline_curve,
-                t,
-                (settings.timeline_visibility == TimelineVisibility::Never)
-                    .then(|| s_str::timeline_curve_hidden_reason(loc).into()),
-                model_listener(model, |this, next: &bool, w, cx| {
-                    this.set_timeline_curve_pref(*next, Some(w), cx);
-                }),
-            ),
+        .child(wb_toggle_row(
+            model,
+            "set-timeline-curve",
+            s_str::timeline_curve_copy(loc),
+            settings.timeline_curve,
+            (settings.timeline_visibility == TimelineVisibility::Never)
+                .then(|| s_str::timeline_curve_hidden_reason(loc).into()),
             t,
+            |this, next| this.app.workbench_mut().set_timeline_curve(next),
         ))
-        .child(setting_row(
-            s_str::always_on_top_label(loc),
-            s_str::always_on_top_hint(loc),
-            segmented(
-                "set-always-on-top-mode",
-                &s_str::always_on_top_options(loc),
-                settings.always_on_top_mode,
-                t,
-                model,
-                |this, val, w, cx| this.set_always_on_top_mode_pref(val, Some(w), cx),
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-always-on-top-mode",
+            s_str::always_on_top_copy(loc),
+            &s_str::always_on_top_options(loc),
+            settings.always_on_top_mode,
             t,
+            |this, val| this.app.workbench_mut().set_always_on_top_mode(val),
         ))
-        .child(setting_row(
-            s_str::dock_precision_controls_label(loc),
-            s_str::dock_precision_controls_hint(loc),
-            toggle(
-                "set-dock-precision-controls",
-                settings.dock_precision_controls,
-                t,
-                None,
-                model_listener(model, |this, next: &bool, w, cx| {
-                    this.set_dock_precision_controls_pref(*next, Some(w), cx);
-                }),
-            ),
+        .child(wb_toggle_row(
+            model,
+            "set-dock-precision-controls",
+            s_str::dock_precision_controls_copy(loc),
+            settings.dock_precision_controls,
+            None,
             t,
+            |this, next| this.app.workbench_mut().set_dock_precision_controls(next),
         ))
         .into_any_element()
 }
@@ -458,54 +427,39 @@ fn render_layout_overlays_page(
     } else {
         format!("{:.0} px", s.directory_width)
     };
+    let (side_t, side_h) = s_str::sidebar_side_copy(loc);
     vstack(14.)
         .w_full()
-        .child(setting_row(
-            s_str::fit_window_to_video_title(loc),
-            s_str::fit_window_to_video_hint(loc),
-            segmented(
-                "set-fit-window-to-video",
-                &s_str::fit_window_to_video_options(loc),
-                s.fit_window_to_video,
-                t,
-                model,
-                |this, val, w, cx| this.set_fit_window_to_video_pref(val, Some(w), cx),
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-fit-window-to-video",
+            s_str::fit_window_to_video_copy(loc),
+            &s_str::fit_window_to_video_options(loc),
+            s.fit_window_to_video,
             t,
+            |this, val| this.app.workbench_mut().set_fit_window_to_video(val),
+        ))
+        .child(wb_segmented_row(
+            model,
+            "set-open-window-size",
+            s_str::open_window_size_copy(loc),
+            &s_str::open_window_size_options(loc),
+            s.open_window_size,
+            t,
+            |this, val| this.app.workbench_mut().set_open_window_size(val),
+        ))
+        .child(wb_toggle_row(
+            model,
+            "set-music-fit-window",
+            s_str::music_fit_window_copy(loc),
+            s.music_fit_window,
+            None,
+            t,
+            |this, next| this.app.workbench_mut().set_music_fit_window(next),
         ))
         .child(setting_row(
-            s_str::open_window_size_title(loc),
-            s_str::open_window_size_hint(loc),
-            segmented(
-                "set-open-window-size",
-                &s_str::open_window_size_options(loc),
-                s.open_window_size,
-                t,
-                model,
-                |this, val, _, cx| {
-                    let wb = this.app.set_open_window_size(val);
-                    this.apply_workbench_changes(wb, None, cx);
-                },
-            ),
-            t,
-        ))
-        .child(setting_row(
-            s_str::music_fit_window_title(loc),
-            s_str::music_fit_window_hint(loc),
-            toggle(
-                "set-music-fit-window",
-                s.music_fit_window,
-                t,
-                None,
-                model_listener(model, |this, next: &bool, w, cx| {
-                    this.set_music_fit_window_pref(*next, Some(w), cx);
-                }),
-            ),
-            t,
-        ))
-        .child(setting_row(
-            s_str::sidebar_side_title(loc),
-            s_str::sidebar_side_hint(loc),
+            side_t,
+            side_h,
             segmented(
                 "set-dir-side",
                 &s_str::side_options(loc),
@@ -516,114 +470,72 @@ fn render_layout_overlays_page(
             ),
             t,
         ))
-        .child(setting_row(
-            s_str::windowed_edge_hover_sidebar_title(loc),
-            s_str::windowed_edge_hover_sidebar_hint(loc),
-            toggle(
-                "set-windowed-edge-hover-sidebar",
-                s.windowed_edge_hover_sidebar,
-                t,
-                None,
-                model_listener(model, |this, next: &bool, w, cx| {
-                    let wb = this
-                        .app
-                        .workbench_mut()
-                        .set_windowed_edge_hover_sidebar(*next);
-                    this.apply_workbench_changes(wb, Some(w), cx);
-                }),
-            ),
+        .child(wb_toggle_row(
+            model,
+            "set-windowed-edge-hover-sidebar",
+            s_str::windowed_edge_hover_sidebar_copy(loc),
+            s.windowed_edge_hover_sidebar,
+            None,
             t,
+            |this, next| {
+                this.app
+                    .workbench_mut()
+                    .set_windowed_edge_hover_sidebar(next)
+            },
         ))
-        .child(setting_row(
-            s_str::sidebar_width_title(loc),
-            s_str::sidebar_width_hint(loc),
-            stepper_for(
-                "set-dir-width",
-                width_display,
-                StepAvailability::between(eff_w, MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH),
-                !s.directory_width_auto,
-                loc,
-                t,
-                cx,
-                workbench_listener(model, |this| {
-                    let cur = this.effective_sidebar_width();
-                    this.app
-                        .workbench_mut()
-                        .step_directory_width_from(cur, -20.)
-                }),
-                workbench_listener(model, |this| {
-                    let cur = this.effective_sidebar_width();
-                    this.app.workbench_mut().step_directory_width_from(cur, 20.)
-                }),
-                workbench_listener(model, |this| {
-                    this.app.workbench_mut().reset_directory_width_auto()
-                }),
-            ),
+        .child(wb_stepper_row(
+            model,
+            "set-dir-width",
+            s_str::sidebar_width_copy(loc),
+            width_display,
+            (eff_w, MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH),
+            !s.directory_width_auto,
+            loc,
             t,
+            cx,
+            |this, dir| {
+                let cur = this.effective_sidebar_width();
+                this.app
+                    .workbench_mut()
+                    .step_directory_width_from(cur, dir as f32 * 20.)
+            },
+            |this| this.app.workbench_mut().reset_directory_width_auto(),
         ))
-        .child(setting_row(
-            s_str::sidebar_row_density_title(loc),
-            s_str::sidebar_row_density_hint(loc),
-            segmented(
-                "set-sidebar-row-density",
-                &s_str::sidebar_row_density_options(loc),
-                s.sidebar_row_density,
-                t,
-                model,
-                |this, val, _, cx| {
-                    let wb = this.app.workbench_mut().set_sidebar_row_density(val);
-                    this.apply_workbench_changes(wb, None, cx);
-                },
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-sidebar-row-density",
+            s_str::sidebar_row_density_copy(loc),
+            &s_str::sidebar_row_density_options(loc),
+            s.sidebar_row_density,
             t,
+            |this, val| this.app.workbench_mut().set_sidebar_row_density(val),
         ))
-        .child(setting_row(
-            s_str::fullscreen_clock_title(loc),
-            s_str::fullscreen_clock_hint(loc),
-            segmented(
-                "set-fullscreen-clock",
-                &s_str::fullscreen_clock_options(loc),
-                s.fullscreen_clock,
-                t,
-                model,
-                |this, val, _, cx| {
-                    let wb = this.app.workbench_mut().set_fullscreen_clock(val);
-                    this.apply_workbench_changes(wb, None, cx);
-                },
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-fullscreen-clock",
+            s_str::fullscreen_clock_copy(loc),
+            &s_str::fullscreen_clock_options(loc),
+            s.fullscreen_clock,
             t,
+            |this, val| this.app.workbench_mut().set_fullscreen_clock(val),
         ))
-        .child(setting_row(
-            s_str::osd_anchor_title(loc),
-            s_str::osd_anchor_hint(loc),
-            segmented(
-                "set-osd-anchor",
-                &s_str::osd_anchor_options(loc),
-                s.osd_anchor,
-                t,
-                model,
-                |this, val, _, cx| {
-                    let wb = this.app.workbench_mut().set_osd_anchor(val);
-                    this.apply_workbench_changes(wb, None, cx);
-                },
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-osd-anchor",
+            s_str::osd_anchor_copy(loc),
+            &s_str::osd_anchor_options(loc),
+            s.osd_anchor,
             t,
+            |this, val| this.app.workbench_mut().set_osd_anchor(val),
         ))
-        .child(setting_row(
-            s_str::fullscreen_hide_title(loc),
-            s_str::fullscreen_hide_hint(loc),
-            segmented(
-                "set-hide-ms",
-                &[("1.5s", 1500), ("2s", 2000), ("3s", 3000), ("5s", 5000)],
-                s.fullscreen_hide_ms,
-                t,
-                model,
-                |this, val, _, cx| {
-                    let wb = this.app.workbench_mut().set_fullscreen_hide_ms(val);
-                    this.apply_workbench_changes(wb, None, cx);
-                },
-            ),
+        .child(wb_segmented_row(
+            model,
+            "set-hide-ms",
+            s_str::fullscreen_hide_copy(loc),
+            &[("1.5s", 1500), ("2s", 2000), ("3s", 3000), ("5s", 5000)],
+            s.fullscreen_hide_ms,
             t,
+            |this, val| this.app.workbench_mut().set_fullscreen_hide_ms(val),
         ))
         .into_any_element()
 }
@@ -639,7 +551,6 @@ fn custom_fonts_section(
     let ui_seed = s.ui_font.clone();
     let mono_seed = s.mono_font.clone();
     let has_custom = !ui_seed.is_empty() || !mono_seed.is_empty();
-    // Highlight Apply only while either font field holds an unapplied edit.
     let fonts_dirty = {
         let fields = &model.read(cx).text_inputs.form_fields;
         fields
@@ -654,115 +565,73 @@ fn custom_fonts_section(
         this.blur_modal_form_focus(w, cx);
         this.notify_ui(cx);
     });
+    let labeled_font_field = |label: &'static str,
+                              id: &'static str,
+                              key: &'static str,
+                              seed: String,
+                              placeholder: &'static str| {
+        vstack(SPACE_XS)
+            .flex_1()
+            .min_w(px(SECTION_HEADING_MIN_W))
+            .child(
+                div()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim)
+                    .child(label),
+            )
+            .child(font_text_field(
+                model,
+                id,
+                key,
+                seed,
+                placeholder,
+                enter_apply.clone(),
+                window,
+                cx,
+            ))
+    };
+
     vstack(8.)
         .w_full()
-        .child(
-            hbetween(8.)
-                .w_full()
-                .flex_wrap()
-                .gap_y(px(THEME_ROW_GAP))
-                .child(section_heading(
-                    s_str::custom_fonts_title(loc),
-                    s_str::custom_fonts_hint(loc),
-                    t,
-                ))
-                .child(
-                    hstack(6.)
-                        .flex_shrink_0()
-                        .max_w_full()
-                        .flex_wrap()
-                        .child(
-                            chip_button(
-                                "apply-fonts-btn",
-                                s_str::apply_fonts_btn(loc),
-                                fonts_dirty,
-                                t,
-                            )
-                            .on_click(model_listener(
-                                model,
-                                |this, _, _, cx| {
-                                    apply_custom_font_fields(this, cx);
-                                },
-                            )),
-                        )
-                        .when(has_custom, |d| {
-                            d.child(
-                                chip_button("reset-fonts-btn", s_str::reset_default(loc), false, t)
-                                    .on_click(model_listener(model, |this, _, _, cx| {
-                                        this.set_form_value(settings_keys::UI_FONT, "");
-                                        this.set_form_value(settings_keys::MONO_FONT, "");
-                                        let mut wb = this.app.workbench_mut().set_ui_font("");
-                                        wb.merge(this.app.workbench_mut().set_mono_font(""));
-                                        this.apply_workbench_changes(wb, None, cx);
-                                        let cur = this.ui_locale();
-                                        this.show_toast(s_str::fonts_reset_toast(cur), cx);
-                                    })),
-                            )
-                        }),
-                ),
-        )
+        .child(font_section_header(
+            model,
+            s_str::custom_fonts_copy(loc),
+            "apply-fonts-btn",
+            s_str::apply_fonts_btn(loc),
+            fonts_dirty,
+            "reset-fonts-btn",
+            has_custom,
+            loc,
+            t,
+            apply_custom_font_fields,
+            |this, cx| {
+                this.set_form_value(settings_keys::UI_FONT, "");
+                this.set_form_value(settings_keys::MONO_FONT, "");
+                let mut wb = this.app.workbench_mut().set_ui_font("");
+                wb.merge(this.app.workbench_mut().set_mono_font(""));
+                this.apply_workbench_changes(wb, None, cx);
+                let cur = this.ui_locale();
+                this.show_toast(s_str::fonts_reset_toast(cur), cx);
+            },
+        ))
         .child(
             hstack(8.)
                 .w_full()
                 .flex_wrap()
-                .child(
-                    vstack(SPACE_XS)
-                        .flex_1()
-                        .min_w(px(SECTION_HEADING_MIN_W))
-                        .child(
-                            div()
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .child(s_str::ui_font_label(loc)),
-                        )
-                        .child(render_text_field(
-                            model,
-                            TextFieldSpec {
-                                id: "settings-ui-font".into(),
-                                kind: TextFieldKind::Form {
-                                    key: settings_keys::UI_FONT.into(),
-                                    seed: Some(ui_seed),
-                                    secret: false,
-                                    on_enter: Some(enter_apply.clone()),
-                                },
-                                placeholder: s_str::ui_font_placeholder(loc).into(),
-                                height: px(FONT_FIELD_H),
-                                leading_icon: None,
-                                borderless: false,
-                            },
-                            Some(window),
-                            cx,
-                        )),
-                )
-                .child(
-                    vstack(SPACE_XS)
-                        .flex_1()
-                        .min_w(px(SECTION_HEADING_MIN_W))
-                        .child(
-                            div()
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .child(s_str::mono_font_label(loc)),
-                        )
-                        .child(render_text_field(
-                            model,
-                            TextFieldSpec {
-                                id: "settings-mono-font".into(),
-                                kind: TextFieldKind::Form {
-                                    key: settings_keys::MONO_FONT.into(),
-                                    seed: Some(mono_seed),
-                                    secret: false,
-                                    on_enter: Some(enter_apply),
-                                },
-                                placeholder: s_str::mono_font_placeholder(loc).into(),
-                                height: px(FONT_FIELD_H),
-                                leading_icon: None,
-                                borderless: false,
-                            },
-                            Some(window),
-                            cx,
-                        )),
-                ),
+                .child(labeled_font_field(
+                    s_str::ui_font_label(loc),
+                    "settings-ui-font",
+                    settings_keys::UI_FONT,
+                    ui_seed,
+                    s_str::ui_font_placeholder(loc),
+                ))
+                .child(labeled_font_field(
+                    s_str::mono_font_label(loc),
+                    "settings-mono-font",
+                    settings_keys::MONO_FONT,
+                    mono_seed,
+                    s_str::mono_font_placeholder(loc),
+                )),
         )
         .into_any_element()
 }
@@ -780,7 +649,7 @@ pub(super) fn settings_appearance(
     let page = match view {
         AppearanceView::ThemeFonts => {
             let has_plugin_theme = m.app.active_plugin_theme().is_some();
-            let plugin_themes = m.app.selectable_plugin_themes();
+            let plugin_themes = m.plugins().selectable_plugin_themes();
             vstack(14.)
                 .w_full()
                 .child(ui_size_row(model, s.ui_size, loc, t))

@@ -140,3 +140,65 @@ fn latest_json_asset_url_enforces_same_repo_releases_prefix_on_github_com() {
         );
     }
 }
+
+#[test]
+fn select_plugin_candidate_never_collides_prefix_plugin_ids() {
+    let sha_dial = "11".repeat(32);
+    let sha_marks = "22".repeat(32);
+    let candidates = vec![
+        CandidateEntry {
+            name: "example.amber-dial.irisplugin".into(),
+            url: "https://github.com/example/themes/releases/download/v0.1.0/example.amber-dial.irisplugin".into(),
+            sha256: sha_dial.clone(),
+        },
+        CandidateEntry {
+            name: "example.amber-dial-v0.1.0.irisplugin".into(),
+            url: "https://github.com/example/themes/releases/download/v0.1.0/example.amber-dial-v0.1.0.irisplugin".into(),
+            sha256: sha_dial.clone(),
+        },
+        CandidateEntry {
+            name: "example.amber-dial-marks-v0.1.0.irisplugin".into(),
+            url: "https://github.com/example/themes/releases/download/v0.1.0/example.amber-dial-marks-v0.1.0.irisplugin".into(),
+            sha256: sha_marks.clone(),
+        },
+    ];
+
+    let chosen_dial = select_plugin_candidate(
+        &candidates,
+        None,
+        Some("example.amber-dial"),
+        "example",
+        "themes",
+    )
+    .expect("must resolve exact example.amber-dial without colliding with amber-dial-marks");
+    assert_eq!(chosen_dial.name, "example.amber-dial-v0.1.0.irisplugin");
+    assert_eq!(chosen_dial.sha256, sha_dial);
+
+    let chosen_marks = select_plugin_candidate(
+        &candidates,
+        None,
+        Some("example.amber-dial-marks"),
+        "example",
+        "themes",
+    )
+    .expect("must resolve example.amber-dial-marks");
+    assert_eq!(
+        chosen_marks.name,
+        "example.amber-dial-marks-v0.1.0.irisplugin"
+    );
+    assert_eq!(chosen_marks.sha256, sha_marks);
+
+    // When only `example.amber-dial-marks-v0.1.0.irisplugin` is present, querying
+    // `example.amber-dial` must reject rather than silently matching the prefix!
+    let marks_only = vec![candidates[2].clone()];
+    assert!(
+        select_plugin_candidate(
+            &marks_only,
+            None,
+            Some("example.amber-dial"),
+            "example",
+            "themes",
+        )
+        .is_err()
+    );
+}

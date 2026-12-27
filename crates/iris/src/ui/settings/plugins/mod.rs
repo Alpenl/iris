@@ -19,7 +19,7 @@ use iris_plugin_host::{
 };
 
 use super::super::WindowShell;
-use super::super::kit::form::{chip_button, setting_row, toggle};
+use super::super::kit::form::chip_button;
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hstack, icon, section_label,
     surface_card, vstack,
@@ -27,7 +27,7 @@ use super::super::kit::{
 use super::super::state::{BuiltinDialog, PluginsView, SettingsTab};
 use super::super::strings::settings::{account, workspace as s_ws};
 use super::super::views::model_listener;
-use super::{SubViewTabStrip, render_sub_view_tabs};
+use super::{SubViewTabStrip, render_sub_view_tabs, wb_toggle_row};
 use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
@@ -90,15 +90,11 @@ impl WindowShell {
         if self.app.is_safe_mode() {
             self.overlays.plugins_view = PluginsView::Installed;
             self.overlays.plugin_detail = None;
-            self.blur_modal_form_focus(window, cx);
-            self.overlays.reset_settings_scroll();
-            self.notify_ui(cx);
+            self.switch_settings_sub_view(window, cx);
             return;
         }
         self.overlays.plugins_view = view;
         self.overlays.plugin_detail = None;
-        self.blur_modal_form_focus(window, cx);
-        self.overlays.reset_settings_scroll();
         let dir = self.plugins().plugin_directory();
         if view == PluginsView::Discover && dir.registry.is_none() && !dir.loading {
             let wid = self.window_id;
@@ -108,7 +104,7 @@ impl WindowShell {
                 super::super::window_manager::WindowManager::broadcast_github_mirror(wid, cx);
             });
         }
-        self.notify_ui(cx);
+        self.switch_settings_sub_view(window, cx);
     }
 
     /// Opens the detail page of an installed plugin from any Plugins sub-page.
@@ -120,9 +116,7 @@ impl WindowShell {
     ) {
         self.overlays.plugins_view = PluginsView::Installed;
         self.overlays.plugin_detail = Some(plugin_id.to_owned());
-        self.blur_modal_form_focus(window, cx);
-        self.overlays.reset_settings_scroll();
-        self.notify_ui(cx);
+        self.switch_settings_sub_view(window, cx);
     }
 }
 
@@ -276,6 +270,7 @@ impl<'a> PluginFacts<'a> {
             theme: m.app.plugin_theme_status(&info.id),
             source_count: m
                 .plugins()
+                .window()
                 .media_sources()
                 .into_iter()
                 .filter(|(pid, _, _)| *pid == info.id)
@@ -438,22 +433,15 @@ fn render_discover(
                     })),
                 ),
         );
-    let (dev_title, dev_hint) = s_ws::developer_mode_copy(loc);
     let developer = surface_card(8., t)
-        .child(setting_row(
-            dev_title,
-            dev_hint,
-            toggle(
-                "plugin-developer-mode",
-                m.settings().plugin_developer_mode,
-                t,
-                None,
-                model_listener(model, |this, _, _, cx| {
-                    let wb = this.app.workbench_mut().toggle_plugin_developer_mode();
-                    this.apply_workbench_changes(wb, None, cx);
-                }),
-            ),
+        .child(wb_toggle_row(
+            model,
+            "plugin-developer-mode",
+            s_ws::developer_mode_copy(loc),
+            m.settings().plugin_developer_mode,
+            None,
             t,
+            |this, _| this.app.workbench_mut().toggle_plugin_developer_mode(),
         ))
         .when_some(dev_open_dir_button(model, m, loc, t), |d, btn| {
             d.child(div().flex().child(btn))

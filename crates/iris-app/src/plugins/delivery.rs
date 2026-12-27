@@ -192,7 +192,7 @@ impl PluginController {
         }
     }
 
-    pub(crate) fn confirm_delivery(
+    pub fn confirm_delivery(
         &mut self,
         id: Id,
         approved: bool,
@@ -283,7 +283,7 @@ impl PluginController {
         }
     }
 
-    pub(crate) fn expire_delivery(&mut self, id: Id) {
+    pub fn expire_delivery(&mut self, id: Id) {
         if let Some(p) = self.deliveries.pending.take_if(|p| p.id == id) {
             let outcome = match p.stage {
                 Stage::Awaiting(_) => Outcome::Failed,

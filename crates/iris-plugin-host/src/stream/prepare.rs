@@ -374,11 +374,7 @@ fn prepare_primary_source(ctx: PrimarySourceCtx<'_>) -> Result<PrimaryOutcome, E
                     }
                     _ => remote_manifest::convert(factory, primary, cancel)?,
                 };
-                session.commit(session.prepare_manifest(
-                    Id(0),
-                    document.format,
-                    &document.bytes,
-                )?)?;
+                session.commit(session.prepare_converted_manifest(Id(0), &document)?)?;
                 is_live = document.live;
                 remote_manifest::live::attach(session, primary.clone(), &document)?;
             } else if !sniff_eof && adaptive_undecided(sniff) {
@@ -597,7 +593,7 @@ fn prepare_attachment(
     } else {
         let fetched = factory.fetch_bytes(&attachment.resource, session_cancel, 10 << 20)?;
         let extension = subtitle_format(&fetched.bytes)?;
-        let reader = MemoryReader::new(fetched.bytes.clone(), factory.owner(), factory.ledger())?;
+        let reader = MemoryReader::new(fetched.into_bytes(), factory.owner(), factory.ledger())?;
         Ok((Arc::new(reader) as Arc<dyn Reader>, extension))
     }
 }
@@ -763,9 +759,7 @@ fn validate(spec: &StreamSpec) -> Result<(), ErrorCode> {
                 || !ids.insert(&attachment.id)
                 || attachment.label.len() > 256
                 || attachment.label.chars().any(char::is_control)
-                || attachment.lang.as_ref().is_some_and(|v| {
-                    v.len() > 48 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
+                || crate::validation::validate_optional_lang(attachment.lang.as_deref()).is_err()
             {
                 log::warn!("stream prepare invalid argument: reason=invalid_attachment_metadata");
                 return Err(ErrorCode::InvalidArgument);

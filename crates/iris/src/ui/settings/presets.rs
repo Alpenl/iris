@@ -17,8 +17,8 @@ use super::super::kit::{
 };
 use super::super::popover::presets::render_preset_icon;
 use super::super::strings::presets as p_str;
-use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
+use super::confirm_button;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
 
 const PRESET_CARD_PAD: f32 = 10.;
@@ -193,19 +193,12 @@ fn render_preset_card(
         let del_id = id.clone();
         let del_key = format!("delete-preset:{id}");
         actions = actions.child(
-            Button::text(
+            confirm_button(
                 preset_action_element_id("preset-delete", &del_id),
-                if confirming_delete {
-                    s_str::confirm_again(loc)
-                } else {
-                    p_str::delete_btn(loc)
-                },
-                if confirming_delete {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Secondary
-                },
+                p_str::delete_btn(loc),
+                confirming_delete,
                 ButtonSize::Sm,
+                loc,
                 t,
             )
             .on_click(model_listener(model, move |this, _, w, cx| {
@@ -320,7 +313,7 @@ pub(super) fn render_presets_page(
     let m = model.read(cx);
     let loc = m.ui_locale();
     let active_id = m.settings().active_preset.as_str();
-    let modified = m.app.is_preset_modified();
+    let modified = m.app.workbench().is_preset_modified();
     let all = m.app.all_presets();
     let active_preset = all.iter().find(|p| p.id == active_id);
 

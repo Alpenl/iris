@@ -59,6 +59,9 @@ impl Socket {
         // immediate peer protocol/size violation) closes only this socket and never
         // retroactively cancels the parent connect task's `context.cancel`.
         let socket_cancel = cancel.child().map_err(|_| ErrorCode::Cancelled)?;
+        if ws {
+            protocol::validate_ws_headers(headers)?;
+        }
         let wire = duplex::connect(url, grant.clone(), &socket_cancel)?;
         let mut protocol = protocol::Protocol::new(wire, url, headers, ws)?;
         protocol

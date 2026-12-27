@@ -396,7 +396,15 @@ fn theme_and_workbench_font_assets_validate_sfnt_and_api_floor() {
         ("assets/ui.ttf", &real_ttf),
     ]);
     let pkg = Package::from_zip(&wb_bytes, Provenance::User).expect("valid RTL workbench");
+    let assets = pkg.assets();
     let bundle = pkg.workbench.expect("bundle present");
     assert!(bundle.font_assets.contains_key("ui"));
+    assert!(
+        std::sync::Arc::ptr_eq(
+            assets.get("assets/ui.ttf").expect("font in package assets"),
+            bundle.font_assets.get("ui").expect("font in bundle"),
+        ),
+        "Package.assets and ValidatedWorkbenchBundle.font_assets must share zero-copy Arc<[u8]> buffer"
+    );
     assert!(bundle.derived_scope.uses_workbench_ext);
 }
