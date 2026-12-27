@@ -1,0 +1,20 @@
+[package]
+name = "iris-plugin-pipigx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Anonymous Pipi Gaoxiao share-link resolver for Iris"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+iris-plugin-sdk = "0.8"
+url = "2"
+
+[profile.release]
+debug = 0
+strip = "debuginfo"
+lto = "thin"
