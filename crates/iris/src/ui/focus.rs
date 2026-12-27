@@ -336,7 +336,7 @@ impl WindowShell {
                         .app
                         .active_custom_workbench()
                         .is_some_and(|wb| wb.workbench_instance_id.0 == instance)
-                    && self.plugins().catalog_visits.visit(visit).is_some()
+                    && self.plugins().live_catalog_visit(visit).is_some()
             }
             FormKeyScope::Other(_) => false,
         }

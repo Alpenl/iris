@@ -1207,6 +1207,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         if !enabled {
+            self.close_provider_visits(id);
             out.merge(self.cleanup_playback(&mut ctx, Some(id), None, now));
             self.cancel_pending_intents(Some(id));
             push_reset_thumbnails(&mut out);

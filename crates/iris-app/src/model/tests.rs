@@ -45,6 +45,7 @@ mod archive;
 mod photo_edits;
 mod photo_fallback;
 mod wave3;
+mod workbench_navigation;
 
 struct TempAppDir {
     path: PathBuf,
