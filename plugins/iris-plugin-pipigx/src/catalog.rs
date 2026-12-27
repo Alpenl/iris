@@ -153,7 +153,7 @@ fn parse_post_card(card: &Value) -> Option<SourceEntry> {
         name: display_title,
         kind,
         size: None,
-        modified_secs: card.get("ct").and_then(Value::as_u64),
+        modified_secs: None,
         duration: None,
         subtitle: Some(meta.join(" · ")),
         variants: Vec::new(),
@@ -206,7 +206,7 @@ fn clip(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{parse_recommend_page, recommend_request};
-    use iris_plugin_sdk::serde_json::json;
+    use iris_plugin_sdk::serde_json::{self, json};
 
     #[test]
     fn builds_android_compatible_anonymous_recommend_request() {
