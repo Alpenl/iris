@@ -189,6 +189,18 @@ impl PanelWorkspace {
         let rect = rects.iter().find(|rect| rect.key == drag.id)?;
         if drag.resize {
             p = p.with_visible_size(rect.width, rect.height);
+            if p == drag.initial {
+                return None;
+            }
+            // A constrained floating panel can grow on one axis while the
+            // other is clipped. Only remember the extent that actually moved.
+            let saved = self.deck.get(drag.id)?;
+            if p.width == drag.initial.width {
+                p.width = saved.width;
+            }
+            if p.height == drag.initial.height {
+                p.height = saved.height;
+            }
         } else if let Some(edge) = drag.snap {
             p.mode = Placement::Docked;
             p.edge = edge;
@@ -1231,6 +1243,27 @@ mod tests {
         assert!(rects(&panels, 900.).is_empty());
         assert!(panels.finish_drag(&[]).is_none());
         assert!(panels.deck.entries.is_empty());
+    }
+
+    #[test]
+    fn floating_resize_preserves_the_preferred_size_on_the_clipped_axis() {
+        let id = Native(Browse);
+        let mut panels = PanelWorkspace::default();
+        for (width, height, dx, dy) in [(1100., 248., 0., 20.), (342., 760., 10., 0.)] {
+            let layout = PanelLayout {
+                mode: Placement::Floating { x: 0., y: 0. },
+                width,
+                height,
+                ..PanelLayout::new(Left)
+            };
+            panels.deck.put(id, layout);
+            start_resize(&mut panels, id);
+            let drag = panels.drag.as_mut().unwrap();
+            drag.drag_to(drag.origin + point(px(dx), px(dy)));
+            let visible = rects(&panels, 900.);
+            let (_, resized, _) = panels.finish_drag(&visible).unwrap();
+            assert_eq!((resized.width, resized.height), (width + dx, height + dy));
+        }
     }
 
     #[test]
