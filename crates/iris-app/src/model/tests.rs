@@ -6038,3 +6038,24 @@ fn plugin_control_playback_seek_interrupts_folder_intro_skip() {
 
     app.shutdown_plugins();
 }
+
+#[test]
+fn timeline_levels_do_not_require_or_authorize_a_workbench() {
+    use iris_core::player::AudioAnalysisMode::{Levels, Off, Spectrum};
+    let dir = TempAppDir::new("timeline-levels");
+    let (mut app, ..) = build_test_app_model(&dir, Rc::default());
+    app.workbench.settings.timeline_curve = true;
+    app.set_audio_analysis_mode(Off, true);
+    assert_eq!(app.playback.session().analysis, Levels);
+    app.set_audio_analysis_mode(Spectrum, true);
+    assert_eq!(app.playback.session().analysis, Levels);
+    app.set_audio_analysis_mode(Levels, false);
+    assert_eq!(app.playback.session().analysis, Off);
+    app.workbench.settings.timeline_curve = false;
+    app.set_audio_analysis_mode(Off, true);
+    assert_eq!(app.playback.session().analysis, Off);
+    app.workbench.settings.timeline_curve = true;
+    app.set_privacy_mode(true);
+    app.set_audio_analysis_mode(Off, true);
+    assert_eq!(app.playback.session().analysis, Off);
+}
