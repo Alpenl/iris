@@ -6,7 +6,7 @@
 
 - 不登录、不保存 Cookie。
 - 识别皮皮搞笑分享链接（旧版 `/pp/post/{pid}` 与新版 `/spacey/post/{pid}`）。
-- 通过皮皮搞笑 H5 分享接口读取帖子数据。
+- 通过皮皮搞笑 H5 分享接口（`h5.pipigx.com/ppapi/share/fetch_content`）读取帖子数据；保留旧域名分享链接兼容。
 - 支持将公开视频交给 Iris / libmpv 原生播放；图片帖子先打开首张图片。
 - 不依赖第三方解析站点。
 
