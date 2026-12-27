@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use iris_core::keymap::HeldKey;
 use iris_core::settings::HoldSpeedBoostRate;
 
 /// Hold threshold for Right Arrow temporary speed boost before engaging boost.
@@ -54,164 +55,23 @@ pub enum SpeedBoostInputOutcome {
     BoostEnded,
 }
 
-/// Pure key/modifier descriptor used to match key-up and modifier-release events without
-/// coupling `iris-app` to GPUI types.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeldBoostKey {
-    pub key: String,
-    pub requires_shift: bool,
-    pub requires_control: bool,
-    pub requires_alt: bool,
-    pub requires_platform: bool,
-}
-
-fn unshifted_us_symbol(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "!" => "1",
-        "@" => "2",
-        "#" => "3",
-        "$" => "4",
-        "%" => "5",
-        "^" => "6",
-        "&" => "7",
-        "*" => "8",
-        "(" => "9",
-        ")" => "0",
-        "_" => "-",
-        "+" => "=",
-        "{" => "[",
-        "}" => "]",
-        "|" => "\\",
-        ":" => ";",
-        "\"" => "'",
-        "<" => ",",
-        ">" => ".",
-        "?" => "/",
-        "~" => "`",
-        _ => return None,
-    })
-}
-
-fn normalize_release_key(raw: &str) -> &str {
-    if raw == " " {
-        return "space";
-    }
-    if raw.eq_ignore_ascii_case("arrowright") {
-        "right"
-    } else if raw.eq_ignore_ascii_case("arrowleft") {
-        "left"
-    } else if raw.eq_ignore_ascii_case("arrowup") {
-        "up"
-    } else if raw.eq_ignore_ascii_case("arrowdown") {
-        "down"
-    } else if raw.eq_ignore_ascii_case("return") {
-        "enter"
-    } else if raw.eq_ignore_ascii_case("esc") {
-        "escape"
-    } else if raw.eq_ignore_ascii_case("pgup") {
-        "pageup"
-    } else if raw.eq_ignore_ascii_case("pgdn") {
-        "pagedown"
-    } else if raw.eq_ignore_ascii_case("del") {
-        "delete"
-    } else if raw.eq_ignore_ascii_case("ins") {
-        "insert"
-    } else {
-        raw
-    }
-}
-
-impl HeldBoostKey {
-    pub fn bare(key: impl Into<String>) -> Self {
-        Self {
-            key: key.into(),
-            requires_shift: false,
-            requires_control: false,
-            requires_alt: false,
-            requires_platform: false,
-        }
-    }
-
-    pub fn right_arrow() -> Self {
-        Self::bare("right")
-    }
-
-    pub const fn has_modifiers(&self) -> bool {
-        self.requires_shift || self.requires_control || self.requires_alt || self.requires_platform
-    }
-
-    pub fn from_parts(
-        key: impl Into<String>,
-        shift: bool,
-        control: bool,
-        alt: bool,
-        platform: bool,
-    ) -> Self {
-        let key = key.into();
-        let shifted_symbol =
-            unshifted_us_symbol(&key).is_some() || key.chars().any(char::is_uppercase);
-        Self {
-            key,
-            requires_shift: shift || shifted_symbol,
-            requires_control: control,
-            requires_alt: alt,
-            requires_platform: platform,
-        }
-    }
-
-    pub fn matches_key_up(&self, released_key: &str) -> bool {
-        let held = normalize_release_key(&self.key);
-        let released = normalize_release_key(released_key);
-        if released.eq_ignore_ascii_case(held) {
-            return true;
-        }
-        if unshifted_us_symbol(held).is_some_and(|base| released.eq_ignore_ascii_case(base))
-            || unshifted_us_symbol(released).is_some_and(|base| held.eq_ignore_ascii_case(base))
-        {
-            return true;
-        }
-        let lower = released.to_ascii_lowercase();
-        (self.requires_shift && lower == "shift")
-            || (self.requires_control && matches!(lower.as_str(), "control" | "ctrl"))
-            || (self.requires_alt && matches!(lower.as_str(), "alt" | "option"))
-            || (self.requires_platform
-                && matches!(
-                    lower.as_str(),
-                    "platform" | "cmd" | "super" | "win" | "meta"
-                ))
-    }
-
-    pub const fn matches_modifiers_released(
-        &self,
-        shift: bool,
-        control: bool,
-        alt: bool,
-        platform: bool,
-    ) -> bool {
-        (self.requires_shift && !shift)
-            || (self.requires_control && !control)
-            || (self.requires_alt && !alt)
-            || (self.requires_platform && !platform)
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) enum SpeedBoostState {
     #[default]
     Idle,
     /// Bare Right Arrow is held and awaiting [`HOLD_RIGHT_SPEED_BOOST_DELAY`].
-    PendingRightHold { token: u64, key: HeldBoostKey },
+    PendingRightHold { token: u64, key: HeldKey },
     /// Temporary speed boost is actively applied to the playback session.
     Active {
         trigger: SpeedBoostTrigger,
-        key: HeldBoostKey,
+        key: HeldKey,
         pre_boost_speed: f64,
         rate: HoldSpeedBoostRate,
     },
     /// Cancelled mid-hold while window remained active; ignore OS repeats until key-up.
     SuppressedUntilRelease {
         trigger: SpeedBoostTrigger,
-        key: HeldBoostKey,
+        key: HeldKey,
     },
 }
 
@@ -254,14 +114,14 @@ impl TemporarySpeedBoost {
         }
     }
 
-    pub(super) fn pending_right_hold_key(&self) -> Option<&HeldBoostKey> {
+    pub(super) fn pending_right_hold_key(&self) -> Option<&HeldKey> {
         match &self.state {
             SpeedBoostState::PendingRightHold { key, .. } => Some(key),
             _ => None,
         }
     }
 
-    pub(super) fn hold_right_key(&self) -> Option<&HeldBoostKey> {
+    pub(super) fn hold_right_key(&self) -> Option<&HeldKey> {
         match &self.state {
             SpeedBoostState::PendingRightHold { key, .. } => Some(key),
             SpeedBoostState::Active {
@@ -282,7 +142,7 @@ impl TemporarySpeedBoost {
         &self.state
     }
 
-    pub(super) fn arm_right_hold(&mut self, key: HeldBoostKey) -> u64 {
+    pub(super) fn arm_right_hold(&mut self, key: HeldKey) -> u64 {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let token = self.next_token;
         self.state = SpeedBoostState::PendingRightHold { token, key };
@@ -292,7 +152,7 @@ impl TemporarySpeedBoost {
     pub(super) fn enter_active(
         &mut self,
         trigger: SpeedBoostTrigger,
-        key: HeldBoostKey,
+        key: HeldKey,
         pre_boost_speed: f64,
         rate: HoldSpeedBoostRate,
     ) {
@@ -304,7 +164,7 @@ impl TemporarySpeedBoost {
         };
     }
 
-    pub(super) fn enter_suppressed(&mut self, trigger: SpeedBoostTrigger, key: HeldBoostKey) {
+    pub(super) fn enter_suppressed(&mut self, trigger: SpeedBoostTrigger, key: HeldKey) {
         self.state = SpeedBoostState::SuppressedUntilRelease { trigger, key };
     }
 
@@ -417,37 +277,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn held_boost_key_matches_aliases_shifted_symbols_and_modifiers() {
-        let right = HeldBoostKey::right_arrow();
-        assert!(right.matches_key_up("right"));
-        assert!(right.matches_key_up("ArrowRight"));
-        assert!(!right.matches_key_up("left"));
-        assert!(!right.matches_modifiers_released(false, false, false, false));
-
-        let shifted = HeldBoostKey::from_parts("d", true, false, false, false);
-        assert!(shifted.matches_key_up("d"));
-        assert!(shifted.matches_key_up("D"));
-        assert!(shifted.matches_key_up("shift"));
-        assert!(!shifted.matches_key_up("control"));
-        assert!(shifted.matches_modifiers_released(false, false, false, false));
-        assert!(!shifted.matches_modifiers_released(true, false, false, false));
-
-        let bang = HeldBoostKey::from_parts("!", false, false, false, false);
-        assert!(bang.matches_key_up("!"));
-        assert!(bang.matches_key_up("1"));
-        assert!(bang.matches_key_up("shift"));
-        assert!(bang.matches_modifiers_released(false, false, false, false));
-
-        let chord = HeldBoostKey::from_parts("d", false, true, false, false);
-        assert!(chord.matches_key_up("ctrl"));
-        assert!(chord.matches_key_up("control"));
-        assert!(chord.matches_modifiers_released(false, false, false, false));
-        assert!(!chord.matches_modifiers_released(false, true, false, false));
-    }
-
-    #[test]
     fn cancel_superseded_by_explicit_speed_change_reports_was_active_without_restore() {
-        let key = HeldBoostKey::from_parts("d", false, false, false, false);
+        let key = HeldKey::from_parts("d", false, false, false, false);
         let mut boost = TemporarySpeedBoost::default();
         assert_eq!(
             boost.cancel(SpeedBoostCancelReason::SupersededByExplicitSpeedChange),

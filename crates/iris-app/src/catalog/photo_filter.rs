@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use iris_core::catalog::MediaFilter;
+use iris_core::catalog::{MediaFilter, step_index};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{ColorLabel, Store};
@@ -135,7 +135,12 @@ impl CatalogController {
     /// An edited or newly excluded current photo still anchors both directions
     /// in the original sort order. Membership follows the filtered rows, so text
     /// search, favorites and the user's current sort all remain in force.
-    pub(super) fn step_from_excluded_photo(&self, current: &MediaUri, dir: isize) -> Option<usize> {
+    pub(super) fn step_from_excluded_photo(
+        &self,
+        current: &MediaUri,
+        dir: isize,
+        wrap: bool,
+    ) -> Option<usize> {
         if !self.photo_filter.active() || self.cache.photo_uris.is_empty() {
             return None;
         }
@@ -144,12 +149,14 @@ impl CatalogController {
         } else {
             self.cache.sorted_source_items.as_slice()
         };
-        let anchor = source.iter().position(|item| &item.uri == current)?;
+        let mut i = source.iter().position(|item| &item.uri == current)?;
         let slots = self.uri_slots();
-        (1..source.len()).find_map(|distance| {
-            let i = (anchor as isize + dir * distance as isize).rem_euclid(source.len() as isize)
-                as usize;
-            slots.get(&source[i].uri)?.photo_index
-        })
+        for _ in 1..source.len() {
+            i = step_index(source.len(), i, dir, wrap)?;
+            if let Some(photo) = slots.get(&source[i].uri).and_then(|s| s.photo_index) {
+                return Some(photo);
+            }
+        }
+        None
     }
 }

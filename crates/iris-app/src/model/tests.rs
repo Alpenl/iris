@@ -3629,6 +3629,7 @@ fn unified_playback_modes_cycle_toggle_loop_queue_pause_after_each_and_snapshot(
     let _ = app.set_playback_mode(OnEof::RepeatAll);
 
     // 5. DebugStateSnapshot and Plugin WorkspaceSnapshotMeta expose active `on_eof`.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     assert_eq!(app.debug_state_snapshot().on_eof, OnEof::RepeatAll);
     let _ = app.broadcast_plugin_state_changed(now);
     assert_eq!(app.plugins.workspace_meta_mut().on_eof, OnEof::RepeatAll);
@@ -5144,7 +5145,8 @@ fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_bound
 
 #[test]
 fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_settings() {
-    use crate::playback::{HeldBoostKey, SpeedBoostInputOutcome};
+    use crate::playback::SpeedBoostInputOutcome;
+    use iris_core::keymap::HeldKey;
     use iris_core::preset::PresetCaptureScope;
     use iris_core::settings::{HoldSpeedBoostRate, Settings};
 
@@ -5182,7 +5184,7 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
     assert!(wb.changed);
     assert_eq!(app.playback().session().state().speed, 1.25);
 
-    let key = HeldBoostKey::from_parts("d", false, false, false, false);
+    let key = HeldKey::from_parts("d", false, false, false, false);
     let (engaged, err) = app
         .playback_mut()
         .on_hold_speed_boost_key_down(key, HoldSpeedBoostRate::TwoPointFive);
@@ -5227,7 +5229,7 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
     let _ = app.playback_mut().on_speed_boost_key_up("d");
     assert!(app.switch_preset("default", None, now).is_some());
     assert!(app.set_speed(1.25).0.error.is_none());
-    let key2 = HeldBoostKey::from_parts("d", false, false, false, false);
+    let key2 = HeldKey::from_parts("d", false, false, false, false);
     let (engaged2, err2) = app
         .playback_mut()
         .on_hold_speed_boost_key_down(key2, HoldSpeedBoostRate::TwoPointFive);

@@ -560,7 +560,7 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Result<Prepared> {
             });
         }
     }
-    crate::catalog::dedup_suffix(&mut entries, 0, |entry| &entry.path);
+    crate::catalog::retain_first_by_key(&mut entries, |entry| &entry.path);
     let first = entries
         .first()
         .ok_or_else(|| anyhow::anyhow!("no playable media in selection"))?;

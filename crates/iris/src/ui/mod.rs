@@ -291,6 +291,17 @@ pub(in crate::ui) struct WindowShell {
     _plugin_events: Task<()>,
 }
 
+fn held_key(binding: gpui::Keystroke) -> iris_core::keymap::HeldKey {
+    let mods = binding.modifiers;
+    iris_core::keymap::HeldKey::from_parts(
+        binding.key,
+        mods.shift,
+        mods.control,
+        mods.alt,
+        mods.platform,
+    )
+}
+
 impl WindowShell {
     pub(in crate::ui) fn active_audio_cover(&self) -> Option<&platform::DecodedAudioCover> {
         let session = self.playback_view();
@@ -576,7 +587,13 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.handle_speed_boost_modifiers_changed(event.modifiers, cx);
+        let mods = event.modifiers;
+        if self.photos.peek_key().is_some_and(|key| {
+            key.matches_modifiers_released(mods.shift, mods.control, mods.alt, mods.platform)
+        }) {
+            self.end_photo_peek(None, cx);
+        }
+        self.handle_speed_boost_modifiers_changed(mods, cx);
     }
 
     fn handle_pinch(&mut self, ev: &gpui::PinchEvent, _: &mut Window, cx: &mut Context<Self>) {

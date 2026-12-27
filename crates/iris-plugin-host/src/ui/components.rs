@@ -571,7 +571,13 @@ impl WindowSession {
                     None
                 }
             });
-            if let Some(slots) = self.slots.get_mut(id).filter(|s| s.binding.is_live()) {
+            // A global binding can be live before this window is attached.
+            // Keep the successful receipt until commands can use that binding.
+            if let Some(slots) = self
+                .slots
+                .get_mut(id)
+                .filter(|s| Self::binding_ready(&self.ready, &s.binding))
+            {
                 if state.revision != usage.revision {
                     usage.revision = state.revision;
                     usage.values = state.values.clone();
@@ -590,7 +596,6 @@ impl WindowSession {
                         | ComponentStatus::Unknown
                 ))
             ) {
-                // A valid reply may arrive before the window has attached to its new binding.
                 continue;
             }
             if let Some((purpose, status)) = done {

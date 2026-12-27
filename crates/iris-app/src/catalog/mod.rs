@@ -17,7 +17,7 @@ mod taken;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use iris_base::net::http_client::HttpCancel;
 use iris_core::archive::ArchiveDirectory;
@@ -118,42 +118,21 @@ struct PlaySource {
 }
 
 impl PlaySource {
+    fn set_items(&mut self, items: Arc<Vec<CatalogItem>>, offset: usize) {
+        let slice = &items[offset..];
+        let mut positions = HashMap::with_capacity(slice.len());
+        for (pos, item) in slice.iter().enumerate() {
+            positions.entry(item.row_uri().clone()).or_insert(pos);
+        }
+        self.shuffle.prepare(slice.len());
+        self.episode_grid.take();
+        self.positions = positions;
+        self.items = items;
+        self.offset = offset;
+    }
+
     fn slice(&self) -> &[CatalogItem] {
         self.items.get(self.offset..).unwrap_or(&[])
-    }
-}
-
-/// Cached shuffle permutation and $O(1)$ inverse `index -> slot` table for `PlayQueue`.
-#[derive(Debug)]
-pub(crate) struct QueueShuffleIndex {
-    revision: u64,
-    order: Vec<usize>,
-    slot_for_index: Vec<u32>,
-}
-
-impl QueueShuffleIndex {
-    fn build(revision: u64, order: Vec<usize>) -> Self {
-        let mut slot_for_index = vec![u32::MAX; order.len()];
-        for (slot, &ix) in order.iter().enumerate() {
-            if let Some(cell) = slot_for_index.get_mut(ix) {
-                *cell = slot as u32;
-            }
-        }
-        Self {
-            revision,
-            order,
-            slot_for_index,
-        }
-    }
-
-    pub(crate) fn order(&self) -> &[usize] {
-        &self.order
-    }
-
-    #[inline]
-    pub(crate) fn slot_of(&self, index: usize) -> Option<usize> {
-        let slot = *self.slot_for_index.get(index)?;
-        (slot != u32::MAX).then_some(slot as usize)
     }
 }
 
@@ -344,12 +323,11 @@ pub struct CatalogController {
     queue_return: Option<QueueReturn>,
     queue_played: Vec<PlayedQueueItem>,
     queue_metadata: HashMap<MediaUri, crate::plugins::QueuedSourceEntry>,
-    favorite_uris: Vec<MediaUri>,
+    favorite_uris: Arc<[MediaUri]>,
     favorite_uri_set: HashSet<MediaUri>,
     favorite_items: Vec<CatalogItem>,
     jobs: CatalogJobs,
     queue: PlayQueue,
-    queue_shuffle_cache: Mutex<Option<Arc<QueueShuffleIndex>>>,
     queue_before_privacy: Option<PlayQueue>,
     current_media_private: bool,
     queue_store: QueueStore,
@@ -379,7 +357,7 @@ impl CatalogController {
         sort_by: SortBy,
         sort_order: SortOrder,
     ) -> Self {
-        let favorites = store.favorites();
+        let favorites = Arc::clone(store.favorites());
         let favorite_count = favorites.len();
         let favorite_uri_set: HashSet<MediaUri> = favorites.iter().cloned().collect();
         let queue_store = store
@@ -412,7 +390,6 @@ impl CatalogController {
             favorite_items: Vec::new(),
             jobs: CatalogJobs::default(),
             queue,
-            queue_shuffle_cache: Mutex::new(None),
             queue_before_privacy: None,
             current_media_private: false,
             queue_store,
@@ -550,30 +527,6 @@ impl CatalogController {
 
     pub fn queue(&self) -> &PlayQueue {
         &self.queue
-    }
-
-    pub(crate) fn queue_shuffle_index(&self) -> Option<Arc<QueueShuffleIndex>> {
-        if self.queue.order() != QueueOrder::Shuffle {
-            return None;
-        }
-        let rev = self.queue.revision();
-        let len = self.queue.len();
-        let mut guard = self
-            .queue_shuffle_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = guard.as_ref()
-            && cached.revision == rev
-            && cached.order.len() == len
-        {
-            return Some(Arc::clone(cached));
-        }
-        let built = Arc::new(QueueShuffleIndex::build(
-            rev,
-            self.queue.shuffle_order()?.into_owned(),
-        ));
-        *guard = Some(Arc::clone(&built));
-        Some(built)
     }
 
     pub(crate) fn play_source_episode_grid(&self) -> Option<&EpisodeGridLayout> {

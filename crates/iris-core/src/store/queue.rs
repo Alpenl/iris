@@ -63,7 +63,7 @@ impl From<BoundedJsonError> for QueueStoreError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedQueueItem {
     uri: String,
@@ -71,19 +71,14 @@ struct PersistedQueueItem {
     kind: Kind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// Writes borrow validated queue rows. Reads keep the original URI text until
+/// the byte limit and forbidden characters have been checked.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedQueue {
+struct PersistedQueue<T = Vec<PersistedQueueItem>> {
     version: u32,
     order: QueueOrder,
-    items: Vec<PersistedQueueItem>,
-}
-
-#[derive(Serialize)]
-struct BorrowedPersistedQueue<'a> {
-    version: u32,
-    order: QueueOrder,
-    items: &'a [QueueItem],
+    items: T,
 }
 
 type SavedMetadata = HashMap<MediaUri, (String, Kind)>;
@@ -325,11 +320,7 @@ impl super::Store {
 type ReadQueueSnapshot = (Vec<QueueItem>, QueueOrder, Option<FileVersion>);
 
 pub(super) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
-    let decoded: PersistedQueue =
-        bounded_json::decode(bytes, MAX_QUEUE_BYTES).map_err(|e| e.to_string())?;
-    validate_persisted_queue(decoded)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    decode_queue(bytes).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn read_queue_file(path: &Path) -> Result<Option<ReadQueueSnapshot>, QueueStoreError> {
@@ -348,13 +339,12 @@ fn read_queue_file(path: &Path) -> Result<Option<ReadQueueSnapshot>, QueueStoreE
             QueueStoreError::Io
         }
     })?;
-    let decoded: PersistedQueue = bounded_json::decode(&bytes, MAX_QUEUE_BYTES)?;
-    validate_persisted_queue(decoded).map(|(items, order)| Some((items, order, version)))
+    let (items, order) = decode_queue(&bytes)?;
+    Ok(Some((items, order, version)))
 }
 
-fn validate_persisted_queue(
-    persisted: PersistedQueue,
-) -> Result<(Vec<QueueItem>, QueueOrder), QueueStoreError> {
+fn decode_queue(bytes: &[u8]) -> Result<(Vec<QueueItem>, QueueOrder), QueueStoreError> {
+    let persisted: PersistedQueue = bounded_json::decode(bytes, MAX_QUEUE_BYTES)?;
     if persisted.version != QUEUE_SCHEMA_VERSION {
         return Err(QueueStoreError::InvalidSchema);
     }
@@ -362,7 +352,6 @@ fn validate_persisted_queue(
         return Err(QueueStoreError::QuotaExceeded);
     }
     let mut items = Vec::with_capacity(persisted.items.len());
-    let mut seen = HashSet::with_capacity(persisted.items.len());
     for raw in persisted.items {
         if raw.uri.is_empty()
             || raw.uri.len() > MAX_URI_BYTES
@@ -378,15 +367,14 @@ fn validate_persisted_queue(
         if !is_persistable_uri(&uri) {
             return Err(QueueStoreError::InvalidSchema);
         }
-        if seen.insert(uri.clone()) {
-            let title = if raw.title.trim().is_empty() {
-                uri.display_name()
-            } else {
-                raw.title
-            };
-            items.push(QueueItem::new(uri, title, raw.kind));
-        }
+        let title = if raw.title.trim().is_empty() {
+            uri.display_name()
+        } else {
+            raw.title
+        };
+        items.push(QueueItem::new(uri, title, raw.kind));
     }
+    crate::catalog::retain_first_by_key(&mut items, |item| &item.uri);
     Ok((items, persisted.order))
 }
 
@@ -488,7 +476,7 @@ fn write_persisted_queue(
     items: &[QueueItem],
     order: QueueOrder,
 ) -> Result<Option<FileVersion>, QueueStoreError> {
-    let payload = BorrowedPersistedQueue {
+    let payload = PersistedQueue {
         version: QUEUE_SCHEMA_VERSION,
         order,
         items,
@@ -541,7 +529,7 @@ fn is_clean_persisted_title(raw: &str) -> bool {
 
 fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
     let mut out = Vec::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
-    let mut seen = HashSet::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
+    // Both PlayQueue and the merged snapshot already have a unique row per URI.
     for item in items {
         if !is_persistable_uri(&item.uri) {
             continue;
@@ -555,9 +543,6 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
         }) else {
             continue;
         };
-        if !seen.insert(&item.uri) {
-            continue;
-        }
         // Never report a successful save after dropping the end of the queue.
         // Count only distinct, persistable entries (private streams do not count).
         if out.len() >= MAX_QUEUE_ITEMS || encoded_len > MAX_URI_BYTES {
@@ -573,21 +558,9 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
 }
 
 fn is_persistable_uri(uri: &MediaUri) -> bool {
-    if !uri.may_share_identity() || uri.has_forbidden_non_local_char() {
-        return false;
-    }
-    match uri {
-        MediaUri::Local(path) => !path.as_os_str().is_empty(),
-        MediaUri::Archive { archive, entry } => {
-            !archive.as_os_str().is_empty() && crate::archive::validate_entry_path(entry).is_ok()
-        }
-        MediaUri::HttpUrl(url) => validate_stream_url(url).is_ok(),
-        MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } => !plugin_id.is_empty() && !source_id.is_empty() && !entry_id.is_empty(),
-    }
+    uri.may_share_identity()
+        && !uri.has_forbidden_non_local_char()
+        && !matches!(uri, MediaUri::HttpUrl(url) if validate_stream_url(url).is_err())
 }
 
 #[cfg(test)]
@@ -623,6 +596,22 @@ mod tests {
         let reopened = QueueStore::load_from(&path);
         assert!(!reopened.is_write_blocked());
         assert_eq!(reopened.items(), queue.items());
+    }
+
+    #[test]
+    fn decoded_rows_keep_the_first_identity_and_validate_even_discarded_duplicates() {
+        let mut data = serde_json::json!({"version": 1, "order": "sequential", "items": [
+            {"uri":"a.mp4","title":"First","kind":"video"},
+            {"uri":"b.mp4","title":"Second","kind":"video"},
+            {"uri":"a.mp4","title":"Other","kind":"audio"}
+        ]});
+        let (items, _) = super::decode_queue(data.to_string().as_bytes()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "First");
+        assert_eq!(items[0].kind, Kind::Video);
+        assert_eq!(items[1].title, "Second");
+        data["items"][2]["title"] = "bad\nrow".into();
+        assert!(super::validate_persisted_bytes(data.to_string().as_bytes()).is_err());
     }
 
     #[test]

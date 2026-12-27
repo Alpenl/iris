@@ -673,13 +673,9 @@ impl WindowShell {
                     self.open_media_uri(&item.uri, Some(item.title), cx);
                 }
             },
-            PlaylistVirtualRow::Source { source_index } if edit == PlaylistEdit::Play => {
-                let Some(row) = view.source_row(source_index) else {
-                    return false;
-                };
-
-                match row.target {
-                    PlaylistTarget::PluginEntry { .. } => {
+            PlaylistVirtualRow::Source { .. } if edit == PlaylistEdit::Play => {
+                match view.source_target(key) {
+                    Some(PlaylistTarget::PluginEntry) => {
                         self.cancel_media_loads();
                         self.end_photo_peek(None, cx);
                         let out = self
@@ -687,7 +683,8 @@ impl WindowShell {
                             .play_playlist_occurrence(key.occurrence(), std::time::Instant::now());
                         self.apply_plugin_outcome(out, None, cx);
                     }
-                    PlaylistTarget::Catalog(item) => self.open_catalog_item(item, cx),
+                    Some(PlaylistTarget::Catalog(item)) => self.open_catalog_item(item.clone(), cx),
+                    None => return false,
                 }
             }
             PlaylistVirtualRow::PlayedQueue { .. } if edit == PlaylistEdit::Play => {
@@ -793,7 +790,7 @@ pub(super) fn render_playlist_page(
                 .text_color(t.text_dim)
                 .child(subtitle),
         )
-        .when(view.episode_segments().nth(1).is_some(), |d| {
+        .when(view.episode_segments().len() > 1, |d| {
             use crate::ui::kit::text_field::{TextFieldSpec, render_text_field};
             let enter = Rc::new(
                 move |this: &mut WindowShell,
@@ -1346,7 +1343,7 @@ fn render_queue_row(
 
 fn draggable_source(
     row: gpui::Stateful<Div>,
-    target: &PlaylistTarget,
+    target: PlaylistTarget<'_>,
     m: &WindowShell,
 ) -> gpui::Stateful<Div> {
     match target {
@@ -1354,7 +1351,7 @@ fn draggable_source(
             iris_core::catalog::QueueItem::from_catalog_item(item),
             |row, q| super::queue::draggable(row, q, item.row_uri(), m),
         ),
-        PlaylistTarget::PluginEntry { .. } => row,
+        PlaylistTarget::PluginEntry => row,
     }
 }
 
@@ -1375,14 +1372,9 @@ fn render_source_row(
         (!is_anchor && played).then(|| r.watched_ratio.unwrap_or(1.0).clamp(0.0, 1.0));
     let partial_ratio = played_ratio.filter(|ratio| *ratio >= 0.01 && *ratio < 0.98);
     let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
-    let Some(key) = ctx
-        .view
-        .row_key(PlaylistVirtualRow::Source { source_index: six })
-    else {
-        return div().into_any_element();
-    };
+    let key = r.key;
     let guard = ctx.guard.cloned();
-    let cover = matches!(r.target, PlaylistTarget::PluginEntry { .. })
+    let cover = matches!(r.target, PlaylistTarget::PluginEntry)
         .then(|| ctx.m.plugin_playback_cover(Some(key.occurrence())))
         .flatten();
     let row = base_row(stable_element_id("pl-src", &key), ctx.row_h)
@@ -1413,7 +1405,7 @@ fn render_source_row(
             row.child(div().size(px(5.)).flex_none().bg(t.accent))
         });
     let row = if guard.is_none() {
-        draggable_source(row, &r.target, ctx.m)
+        draggable_source(row, r.target, ctx.m)
     } else {
         row
     };
@@ -1428,17 +1420,17 @@ fn render_source_row(
         })
         .cursor_pointer()
         .when(!is_playing_here, |d| d.hover(|s| s.bg(t.hover)));
-    let title = SharedString::from(r.title);
+    let title = SharedString::from(r.title.to_owned());
     let (played_color, unplayed_color, title_ratio) = if kb_focused || is_anchor {
         (t.text, t.text, None)
     } else {
         (t.text_faint, t.text_muted, played_ratio)
     };
     let row = if guard.is_none()
-        && let PlaylistTarget::Catalog(ref catalog_item) = r.target
+        && let PlaylistTarget::Catalog(catalog_item) = r.target
     {
         let already_queued = ctx.m.catalog().queue().contains(&catalog_item.uri);
-        let add_item = catalog_item.clone();
+        let add_key = key.clone();
         let add_btn = row_action_icon(
             stable_element_id("pl-src-add", &key),
             if already_queued {
@@ -1460,12 +1452,13 @@ fn render_source_row(
         ))
         .on_click(model_listener(ctx.model, move |this, _, _, cx| {
             cx.stop_propagation();
-            this.append_catalog_item_to_queue(&add_item, cx);
+            if let Some(PlaylistTarget::Catalog(item)) =
+                this.app.playlist_view().source_target(&add_key)
+            {
+                this.append_catalog_item_to_queue(&item.clone(), cx);
+            }
         }));
-        let menu_uri = catalog_item.uri.clone();
-        let menu_row_uri = catalog_item.row_uri().clone();
-        let menu_title = catalog_item.name.clone();
-        let menu_kind = catalog_item.media_kind();
+        let menu_key = key.clone();
         with_hover_actions(
             row,
             SPACE_SM,
@@ -1484,13 +1477,18 @@ fn render_source_row(
         .on_mouse_down(
             MouseButton::Right,
             model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
+                let Some(PlaylistTarget::Catalog(item)) =
+                    this.app.playlist_view().source_target(&menu_key)
+                else {
+                    return;
+                };
                 this.open_context_menu_at(
                     ev.position,
                     ContextTarget::Media {
-                        uri: menu_uri.clone(),
-                        catalog_row: Some(Box::new(menu_row_uri.clone())),
-                        title: menu_title.clone(),
-                        kind: menu_kind,
+                        uri: item.uri.clone(),
+                        catalog_row: Some(Box::new(item.row_uri().clone())),
+                        title: item.name.clone(),
+                        kind: item.media_kind(),
                         folder_id: None,
                     },
                     w,
@@ -1560,11 +1558,11 @@ fn episode_button(
         .on_a11y_action(AccessibleAction::Click, move |_, _, cx| run(cx))
 }
 
-fn render_episode_ranges(ctx: &PlaylistRowCtx<'_>, ix: usize, from: usize) -> AnyElement {
+fn render_episode_ranges(ctx: &PlaylistRowCtx<'_>, ix: usize) -> AnyElement {
     let t = ctx.t;
     let loc = ctx.m.ui_locale();
-    let ranges: Vec<_> = ctx.view.episode_segments().collect();
-    let Some(current) = ranges.iter().position(|&(_, start, _)| start == from) else {
+    let ranges = ctx.view.episode_segments();
+    let Some(current) = ctx.view.episode_segment_index() else {
         return div().into_any_element();
     };
     let mut bar = div()
@@ -1698,15 +1696,13 @@ fn render_grid_cell(
         .flatten()
         .filter(|ratio| *ratio > 0.01 && *ratio < 0.99);
     let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
-    let label: SharedString = episode_number(&r.title)
+    let label: SharedString = episode_number(r.title)
         .map_or_else(|| (six + 1).to_string(), |n| n.to_string())
         .into();
-    let key = ctx
-        .view
-        .row_key(PlaylistVirtualRow::Source { source_index: six })?;
+    let key = r.key;
     let cell = div().id(stable_element_id("pl-src", &key));
     let cell = if ctx.guard.is_none() {
-        draggable_source(cell, &r.target, ctx.m)
+        draggable_source(cell, r.target, ctx.m)
     } else {
         cell
     };
@@ -1851,7 +1847,7 @@ fn render_row(ctx: &PlaylistRowCtx<'_>, ix: usize, row: PlaylistVirtualRow) -> A
         PlaylistVirtualRow::Source { source_index } => {
             render_source_row(ctx, source_index, kb_focus)
         }
-        PlaylistVirtualRow::GridLabel { from, .. } => render_episode_ranges(ctx, ix, from),
+        PlaylistVirtualRow::GridLabel { .. } => render_episode_ranges(ctx, ix),
         PlaylistVirtualRow::Grid { start, end } => {
             render_grid_row(ctx, start, end, cell_h, kb_focus)
         }
@@ -2383,10 +2379,7 @@ mod tests {
             .collect();
         assert_eq!(grid.len(), 5);
         assert_eq!(grid[4], (24, 30));
-        assert_eq!(
-            view.episode_segments().collect::<Vec<_>>(),
-            [(0, 1, 30), (30, 31, 40)]
-        );
+        assert_eq!(view.episode_segments(), [(0, 1, 30), (30, 31, 40)]);
         let labels: Vec<(usize, usize)> = rows
             .iter()
             .filter_map(|r| match r {
@@ -2424,7 +2417,7 @@ mod tests {
             .collect();
         assert_eq!(labels, [(61, 90)]);
         assert_eq!(
-            view.episode_segments().collect::<Vec<_>>(),
+            view.episode_segments(),
             [(0, 1, 30), (30, 31, 60), (59, 61, 90), (89, 91, 101)]
         );
         // Episode 61 is source slot 59, immediately after a five-cell row.

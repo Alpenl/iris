@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::fs_util;
@@ -35,6 +35,12 @@ pub struct Record {
     pub favorite: bool,
     pub position: f64,
     pub duration: f64,
+}
+
+impl Record {
+    fn resume_position(self) -> Option<f64> {
+        (self.position >= 5. && self.position < self.duration - 5.).then_some(self.position)
+    }
 }
 
 /// Lock wait for the final save on shutdown. A background flush holds `records.lock`
@@ -369,6 +375,8 @@ enum SampleState {
 struct RecordsStore {
     playback: Option<PlaybackRecord>,
     records: Records,
+    /// Shared, sorted identities. Rebuilding a sidebar must not reparse every URI.
+    favorites: OnceLock<Arc<[MediaUri]>>,
     edits: BTreeMap<String, RecordEdit>,
     active_flush: Option<ActiveProgressFlush>,
     next_flush_id: CheckedIdCounter,
@@ -381,6 +389,7 @@ impl Default for RecordsStore {
         Self {
             playback: None,
             records: Records::new(),
+            favorites: OnceLock::new(),
             edits: BTreeMap::new(),
             active_flush: None,
             next_flush_id: CheckedIdCounter::new(1),
@@ -415,15 +424,27 @@ impl RecordsStore {
         }
     }
 
+    fn replace(&mut self, records: Records) {
+        self.records = records;
+        self.favorites.take();
+        self.observe_playback();
+    }
+
     fn set(&mut self, key: String, record: Record) {
-        self.records.insert(key, record);
+        let old = self.records.insert(key, record);
+        if record.favorite != old.is_some_and(|row| row.favorite) {
+            self.favorites.take();
+        }
         self.observe_playback();
     }
 
     fn remove(&mut self, key: &str) -> Option<Record> {
-        let removed = self.records.remove(key);
+        let old = self.records.remove(key);
+        if old.is_some_and(|row| row.favorite) {
+            self.favorites.take();
+        }
         self.observe_playback();
-        removed
+        old
     }
 
     fn abort_active_flush(&mut self) {
@@ -656,13 +677,16 @@ impl Store {
         Ok(self.annotations.accept(snapshot))
     }
 
-    pub fn favorites(&self) -> Vec<MediaUri> {
-        self.records
-            .records
-            .iter()
-            .filter(|(_, r)| r.favorite)
-            .map(|(k, _)| MediaUri::parse(k))
-            .collect()
+    /// Share one ordered snapshot across refreshes until membership changes.
+    pub fn favorites(&self) -> &Arc<[MediaUri]> {
+        self.records.favorites.get_or_init(|| {
+            self.records
+                .records
+                .iter()
+                .filter(|(_, row)| row.favorite)
+                .map(|(key, _)| MediaUri::parse(key))
+                .collect()
+        })
     }
 
     fn read_records(
@@ -897,8 +921,7 @@ impl Store {
                 // an existing snapshot with a partial one would make a paused
                 // sample look like a first play and undo a reset after repair.
                 if self.records.records.is_empty() {
-                    self.records.records = records;
-                    self.records.observe_playback();
+                    self.records.replace(records);
                 }
                 self.records.refresh = false;
             }
@@ -958,8 +981,7 @@ impl Store {
         // canonical rewrite fails. Never publish a failed prune or reset.
         if write.is_ok() || (self.records.refresh && matches!(op, RecordSync::Save)) {
             self.records.write_guard.clear();
-            self.records.records = records;
-            self.records.observe_playback();
+            self.records.replace(records);
         }
         write?;
         self.records.clear_in_flight();
@@ -991,6 +1013,9 @@ impl Store {
 
     #[inline]
     fn record_for(&self, uri: &MediaUri) -> Option<Record> {
+        if self.records.records.is_empty() {
+            return None;
+        }
         uri.with_uri_str(|key| self.records.records.get(key).copied())
     }
 
@@ -1042,11 +1067,7 @@ impl Store {
 
     pub fn progress_ratio(&self, uri: &MediaUri) -> Option<f32> {
         let r = self.record_for(uri)?;
-        if r.duration > 0. && r.position >= 5. && r.position < r.duration - 5. {
-            Some((r.position / r.duration).clamp(0., 1.) as f32)
-        } else {
-            None
-        }
+        Some((r.resume_position()? / r.duration).clamp(0., 1.) as f32)
     }
 
     /// Raw watch progress ratio `(position / duration).clamp(0.0, 1.0)` whenever a record
@@ -1068,17 +1089,21 @@ impl Store {
 
     pub fn resume(&self, uri: &MediaUri) -> f64 {
         self.record_for(uri)
-            .filter(|r| r.position >= 5. && r.position < r.duration - 5.)
-            .map_or(0., |r| r.position)
+            .and_then(Record::resume_position)
+            .unwrap_or_default()
     }
 
     pub fn resume_path(&self, path: &Path) -> f64 {
+        if self.records.records.is_empty() {
+            return 0.;
+        }
         MediaUri::with_local_path_uri_str(path, |key| {
             self.records
                 .records
                 .get(key)
-                .filter(|r| r.position >= 5. && r.position < r.duration - 5.)
-                .map_or(0., |r| r.position)
+                .copied()
+                .and_then(Record::resume_position)
+                .unwrap_or_default()
         })
     }
 

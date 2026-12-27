@@ -27,6 +27,13 @@ use std::{
 pub(super) struct TestDir(pub(super) PathBuf);
 
 impl WindowSession {
+    /// Simulate a reply arriving between reading inbox readiness and
+    /// consuming component receipts in the same window poll.
+    pub(crate) fn poll_before_attachment(&mut self, installation: &str) {
+        self.ready.remove(installation);
+        self.poll_components(&mut super::PollReport::default());
+    }
+
     pub(crate) fn client(&self) -> &crate::hub::Client {
         &self.client
     }

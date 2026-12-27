@@ -810,14 +810,14 @@ fn shutdown_remembers_user_speed_after_another_media_automates_speed() {
 
 #[test]
 fn failed_manual_takeover_keeps_the_hold_and_never_saves_the_boost() {
-    use crate::playback::HeldBoostKey;
+    use iris_core::keymap::HeldKey;
     use iris_core::settings::HoldSpeedBoostRate;
     let dir = TempAppDir::new("held-baseline");
     let (mut app, file, _, _) = build_test_app_model(&dir, Rc::default());
     enable_speed_persistence(&mut app, &file);
     app.playback.session_mut().state.speed = 1.;
     app.playback.session_mut().state.paused = false;
-    let key = HeldBoostKey::from_parts("d", false, false, false, false);
+    let key = HeldKey::from_parts("d", false, false, false, false);
     app.playback
         .on_hold_speed_boost_key_down(key, HoldSpeedBoostRate::Three);
     assert_eq!(app.playback.session().state().speed, 3.);

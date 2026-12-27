@@ -148,13 +148,11 @@ pub(crate) enum IndexedStep {
     End,
 }
 
-/// Lazily generated shuffle-round permutation with wrap-boundary repeat avoidance
-/// and $O(1)$ inverse `index -> slot` lookup.
+/// Lazily generated shuffle-round permutation with wrap-boundary repeat avoidance.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShufflePlan {
     seed: u64,
-    plan: Vec<usize>,
-    slot_for_index: Vec<u32>,
+    plan: iris_core::catalog::ShuffleOrder,
     /// Contiguous played slots ending at the next requested occurrence. Direct
     /// selections and round changes never imply that earlier slots were played.
     walked: Option<(bool, std::ops::Range<usize>)>,
@@ -167,41 +165,21 @@ impl ShufflePlan {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.plan.clear();
-        self.slot_for_index.clear();
+        self.plan = Default::default();
         self.walked = None;
         self.round = self.round.wrapping_add(1);
-    }
-
-    fn set_plan(&mut self, plan: Vec<usize>) {
-        self.slot_for_index.clear();
-        self.slot_for_index.resize(plan.len(), u32::MAX);
-        for (slot, &ix) in plan.iter().enumerate() {
-            if let Some(cell) = self.slot_for_index.get_mut(ix) {
-                *cell = slot as u32;
-            }
-        }
-        self.plan = plan;
     }
 
     /// Only navigation and source installation may create an initial permutation.
     pub(crate) fn prepare(&mut self, len: usize) {
         if self.plan.len() != len {
-            let plan = iris_core::catalog::build_shuffle_plan(len, self.seed);
-            self.set_plan(plan);
+            self.plan = iris_core::catalog::ShuffleOrder::new(len, self.seed);
             self.round = self.round.wrapping_add(1);
         }
     }
 
-    pub(crate) fn order(&self) -> &[usize] {
+    pub(crate) fn order(&self) -> &iris_core::catalog::ShuffleOrder {
         &self.plan
-    }
-
-    /// $O(1)$ lookup of the display slot for `index` in the active shuffle permutation.
-    #[inline]
-    pub(crate) fn slot_of(&self, index: usize) -> Option<usize> {
-        let slot = *self.slot_for_index.get(index)?;
-        (slot != u32::MAX).then_some(slot as usize)
     }
 
     pub(crate) fn round(&self) -> u64 {
@@ -263,65 +241,33 @@ impl ShufflePlan {
                 IndexedStep::Open(0)
             };
         }
-        let next_ix = if shuffle {
+        let slot = if shuffle {
             self.prepare(len);
-            let cur_slot = cur_ix.and_then(|ix| self.slot_of(ix));
-            self.record_step(cur_slot, delta, len, true);
-            match cur_slot {
-                Some(slot) => {
-                    let raw = slot as isize + delta;
-                    if raw >= 0 && (raw as usize) < len {
-                        Some(self.plan[raw as usize])
-                    } else if wrap {
-                        self.seed = self.seed.wrapping_add(1);
-                        self.round = self.round.wrapping_add(1);
-                        let plan = if delta < 0 {
-                            iris_core::catalog::build_shuffle_plan_avoiding_last(
-                                len, self.seed, cur_ix,
-                            )
-                        } else {
-                            iris_core::catalog::build_shuffle_plan_avoiding_first(
-                                len, self.seed, cur_ix,
-                            )
-                        };
-                        self.set_plan(plan);
-                        if delta < 0 {
-                            self.plan.last().copied()
-                        } else {
-                            self.plan.first().copied()
-                        }
-                    } else {
-                        None
-                    }
-                }
-                None => {
-                    if delta < 0 {
-                        self.plan.last().copied()
-                    } else {
-                        self.plan.first().copied()
-                    }
-                }
-            }
+            cur_ix.and_then(|ix| self.plan.slot(ix))
         } else {
-            self.record_step(cur_ix, delta, len, false);
-            match cur_ix {
-                Some(i) => {
-                    let raw = i as isize + delta;
-                    if wrap {
-                        Some(raw.rem_euclid(len as isize) as usize)
-                    } else if raw >= 0 && (raw as usize) < len {
-                        Some(raw as usize)
-                    } else {
-                        None
-                    }
-                }
-                None => Some(if delta < 0 { len - 1 } else { 0 }),
-            }
+            cur_ix
         };
-        match next_ix {
-            Some(ix) if wrap && cur_ix == Some(ix) => IndexedStep::Replay,
-            Some(ix) => IndexedStep::Open(ix),
-            None => IndexedStep::End,
+        self.record_step(slot, delta, len, shuffle);
+        let edge = if delta < 0 { len - 1 } else { 0 };
+        let next = match slot {
+            None => edge,
+            Some(i) => match iris_core::catalog::step_index(len, i, delta, wrap && !shuffle) {
+                Some(next) => next,
+                None if wrap => {
+                    self.seed = self.seed.wrapping_add(1);
+                    self.round = self.round.wrapping_add(1);
+                    self.plan =
+                        iris_core::catalog::ShuffleOrder::next(len, self.seed, cur_ix, delta);
+                    edge
+                }
+                None => return IndexedStep::End,
+            },
+        };
+        let ix = if shuffle { self.plan[next] } else { next };
+        if wrap && cur_ix == Some(ix) {
+            IndexedStep::Replay
+        } else {
+            IndexedStep::Open(ix)
         }
     }
 }
@@ -446,7 +392,7 @@ pub const NUMBER_GRID_COLUMNS: usize = 6;
 pub const NUMBER_GRID_SEGMENT: usize = 30;
 
 /// Episode number of a sequence-style title: pure digits, 第 N 集 / 第 N 话 / 第 N 話, or PN.
-pub(crate) fn episode_number(title: &str) -> Option<u32> {
+pub fn episode_number(title: &str) -> Option<u32> {
     let t = title.trim();
     let digits = |s: &str| -> Option<u32> {
         let s = s.trim();
@@ -468,98 +414,61 @@ pub(crate) fn episode_number(title: &str) -> Option<u32> {
     digits(rest)
 }
 
-/// Immutable virtual row entry in a cached [`EpisodeGridLayout`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EpisodeGridRow {
-    Label { from: usize, to: usize },
-    Cells { start: usize, end: usize },
-}
-
-/// Cached immutable episode-grid layout shared across `PlaylistView` frames.
-///
-/// Computed at most once per `PlaySource` / plugin playlist revision so repeated
-/// `PlaylistView::with_mode` calls per render frame borrow `&EpisodeGridLayout` in $O(1)$
-/// with zero allocations and zero title parsing.
+/// One record per contiguous number range in provider order. Two runs may
+/// have the same label, so the first source slot identifies the run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EpisodeGridLayout {
-    pub(crate) rows: Vec<EpisodeGridRow>,
-    pub(crate) row_for_slot: Vec<usize>,
-    default_visible: std::ops::Range<usize>,
+    pub(crate) segments: Vec<(usize, usize, usize)>,
+    segment_for_slot: Vec<usize>,
 }
 
 impl EpisodeGridLayout {
     pub(crate) fn new<'a>(titles: impl ExactSizeIterator<Item = &'a str>) -> Option<Self> {
-        if titles.len() <= NUMBER_GRID_MIN_ENTRIES {
+        let len = titles.len();
+        if len <= NUMBER_GRID_MIN_ENTRIES {
             return None;
         }
-        let mut rows = Vec::new();
-        let mut row_for_slot = Vec::with_capacity(titles.len());
-        let mut segment = None;
+        let mut segments = Vec::new();
+        let mut segment_for_slot = Vec::with_capacity(len);
         let mut max_number = 0;
         for (slot, title) in titles.enumerate() {
             let number = episode_number(title)? as usize;
-            let group = number.checked_sub(1)? / NUMBER_GRID_SEGMENT;
+            let from = number.checked_sub(1)? / NUMBER_GRID_SEGMENT * NUMBER_GRID_SEGMENT + 1;
             max_number = max_number.max(number);
-            if segment != Some(group) {
-                let from = group * NUMBER_GRID_SEGMENT + 1;
-                rows.push(EpisodeGridRow::Label {
-                    from,
-                    to: from.saturating_add(NUMBER_GRID_SEGMENT - 1),
-                });
-                segment = Some(group);
+            if segments.last().is_none_or(|&(_, start, _)| start != from) {
+                segments.push((slot, from, from.saturating_add(NUMBER_GRID_SEGMENT - 1)));
             }
-            match rows.last_mut() {
-                Some(EpisodeGridRow::Cells { start, end })
-                    if *end - *start < NUMBER_GRID_COLUMNS =>
-                {
-                    *end += 1;
-                }
-                _ => rows.push(EpisodeGridRow::Cells {
-                    start: slot,
-                    end: slot + 1,
-                }),
-            }
-            row_for_slot.push(rows.len() - 1);
+            segment_for_slot.push(segments.len() - 1);
         }
-        for row in &mut rows {
-            if let EpisodeGridRow::Label { to, .. } = row {
-                *to = (*to).min(max_number);
-            }
+        for (_, _, to) in &mut segments {
+            *to = (*to).min(max_number);
         }
-        let mut layout = Self {
-            rows,
-            row_for_slot,
-            default_visible: 0..0,
-        };
-        layout.default_visible = layout.compute_visible_range(0).unwrap_or(0..0);
-        Some(layout)
+        Some(Self {
+            segments,
+            segment_for_slot,
+        })
     }
 
     pub(crate) fn slot_len(&self) -> usize {
-        self.row_for_slot.len()
+        self.segment_for_slot.len()
     }
 
-    pub(crate) fn default_visible(&self) -> std::ops::Range<usize> {
-        self.default_visible.clone()
+    pub(crate) fn segment(&self, slot: usize) -> Option<usize> {
+        self.segment_for_slot.get(slot).copied()
     }
 
-    pub(crate) fn compute_visible_range(&self, slot: usize) -> Option<std::ops::Range<usize>> {
-        let &index = self.row_for_slot.get(slot)?;
-        let is_label = |r: &EpisodeGridRow| matches!(r, EpisodeGridRow::Label { .. });
-        let start = self.rows[..index].iter().rposition(is_label).unwrap_or(0);
-        let end = self.rows[index..]
-            .iter()
-            .position(is_label)
-            .map_or(self.rows.len(), |offset| index + offset);
-        Some(start..end)
+    pub(crate) fn slots(&self, segment: usize) -> std::ops::Range<usize> {
+        self.segments[segment].0
+            ..self
+                .segments
+                .get(segment + 1)
+                .map_or(self.slot_len(), |next| next.0)
     }
 
-    pub(crate) fn cell_range(&self, slot: usize) -> Option<std::ops::Range<usize>> {
-        let index = *self.row_for_slot.get(slot)?;
-        match self.rows[index] {
-            EpisodeGridRow::Cells { start, end } => Some(start..end),
-            EpisodeGridRow::Label { .. } => None,
-        }
+    pub(crate) fn row(&self, slot: usize) -> Option<std::ops::Range<usize>> {
+        let slots = self.slots(self.segment(slot)?);
+        let start = slot - (slot - slots.start) % NUMBER_GRID_COLUMNS;
+        Some(start..(start + NUMBER_GRID_COLUMNS).min(slots.end))
     }
 }
 
@@ -612,6 +521,32 @@ mod tests {
         assert_eq!(slot.finish_if(|&id| id == 1), Some((1, true)));
         assert!(!slot.is_active());
         assert!(!slot.is_rerun_pending());
+    }
+
+    #[test]
+    fn extreme_steps_respect_wrap_without_signed_overflow() {
+        let mut plan = ShufflePlan::default();
+        assert_eq!(
+            plan.step(3, Some(1), isize::MAX, false, false),
+            IndexedStep::End
+        );
+        assert_eq!(
+            plan.step(3, Some(1), isize::MAX, true, false),
+            IndexedStep::Open(2)
+        );
+        assert_eq!(
+            plan.step(3, Some(1), isize::MIN, true, false),
+            IndexedStep::Open(2)
+        );
+        plan.prepare(3);
+        let mid = plan.order()[1];
+        assert_eq!(
+            plan.step(3, Some(mid), isize::MAX, false, true),
+            IndexedStep::End
+        );
+        assert!(
+            matches!(plan.step(3, Some(mid), isize::MAX, true, true), IndexedStep::Open(i) if i != mid)
+        );
     }
 
     #[test]

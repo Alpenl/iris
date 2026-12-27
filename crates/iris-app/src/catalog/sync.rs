@@ -220,10 +220,14 @@ impl CatalogController {
     /// Synchronizes favorite count and invalidates cached `favorite_items` when `Store::favorites()` changed.
     pub(super) fn sync_favorites_from_store(&mut self) -> bool {
         let favorites = self.store.favorites();
+        if Arc::ptr_eq(&self.favorite_uris, favorites) {
+            return false;
+        }
         self.cache.counts.favorite = favorites.len();
-        if self.favorite_uris != favorites {
+        let changed = self.favorite_uris != *favorites;
+        self.favorite_uris = Arc::clone(favorites);
+        if changed {
             self.favorite_uri_set = favorites.iter().cloned().collect();
-            self.favorite_uris = favorites;
             self.favorite_items.clear();
             self.jobs.favorite_scan.invalidate();
             if self.filter == MediaFilter::FavoritesOnly {
@@ -829,65 +833,40 @@ impl CatalogController {
         }
         let origin = self.current_play_source_origin();
         let cur_items = self.items();
-        let same = self.play_source.as_ref().is_some_and(|src| {
-            let slice = src.slice();
-            src.origin == origin
-                && src.positions.contains_key(self.catalog_row_uri(current))
-                && slice.len() == self.cache.playable_indices.len()
-                && slice
-                    .iter()
-                    .zip(&self.cache.playable_indices)
-                    .all(|(a, &ix)| {
-                        a.uri == cur_items[ix].uri && a.row_uri() == cur_items[ix].row_uri()
-                    })
+        let indices = &self.cache.playable_indices;
+        let tail = indices.first().copied().filter(|&start| {
+            matches!(self.cache.filtered, FilteredItems::Source)
+                && start + indices.len() == self.cache.sorted_source_items.len()
         });
-        if same {
+        if let Some(src) = &self.play_source
+            && src.origin == origin
+            && src.positions.contains_key(self.catalog_row_uri(current))
+            && src.slice().len() == indices.len()
+            && ((tail == Some(src.offset)
+                && Arc::ptr_eq(&src.items, &self.cache.sorted_source_items))
+                || src
+                    .slice()
+                    .iter()
+                    .eq(indices.iter().map(|&ix| &cur_items[ix])))
+        {
             return;
         }
-        let contiguous_source_tail = matches!(self.cache.filtered, FilteredItems::Source)
-            && self
-                .cache
-                .playable_indices
-                .first()
-                .copied()
-                .is_some_and(|start| {
-                    start + self.cache.playable_indices.len()
-                        == self.cache.sorted_source_items.len()
-                });
-        let (items, offset) = if contiguous_source_tail {
-            (
-                Arc::clone(&self.cache.sorted_source_items),
-                self.cache.playable_indices[0],
-            )
-        } else {
-            (
-                Arc::new(
-                    self.cache
-                        .playable_indices
-                        .iter()
-                        .map(|&ix| cur_items[ix].clone())
-                        .collect(),
-                ),
+        let (items, offset) = match tail {
+            Some(start) => (Arc::clone(&self.cache.sorted_source_items), start),
+            None => (
+                Arc::new(indices.iter().map(|&ix| cur_items[ix].clone()).collect()),
                 0,
-            )
+            ),
         };
-        let slice = &items[offset..];
-        let mut positions = HashMap::with_capacity(slice.len());
-        for (pos, item) in slice.iter().enumerate() {
-            positions.entry(item.row_uri().clone()).or_insert(pos);
-        }
         self.play_source_revision = self.play_source_revision.wrapping_add(1);
-        let mut shuffle = self.catalog_shuffle.clone();
-        shuffle.prepare(slice.len());
-        self.play_source = Some(super::PlaySource {
+        let mut source = super::PlaySource {
             title: self.sidebar_header_title(),
             origin,
-            items,
-            offset,
-            positions,
-            shuffle,
-            episode_grid: OnceLock::new(),
-        });
+            shuffle: self.catalog_shuffle.clone(),
+            ..Default::default()
+        };
+        source.set_items(items, offset);
+        self.play_source = Some(source);
     }
 
     pub fn set_filter(&mut self, filter: MediaFilter, current_uri: Option<&MediaUri>) {
@@ -1181,33 +1160,15 @@ impl CatalogController {
     /// was the last item (never wrapping), and returns `None` when no remaining photos exist.
     fn next_photo_after_trash(&self, uri: &MediaUri) -> Option<MediaUri> {
         if self.is_queue_active(Some(uri)) {
-            let mut ordered: Vec<MediaUri> = Vec::new();
-            let items = self.queue.items();
-            let push_if_matching = |item: &iris_core::catalog::QueueItem,
-                                    out: &mut Vec<MediaUri>| {
-                if item.kind == Kind::Photo && self.photo_filter.matches(&item.uri, &self.store) {
-                    out.push(item.uri.clone());
-                }
-            };
-            if let Some(order) = self.queue.shuffle_order() {
-                for &ix in order.iter() {
-                    if let Some(item) = items.get(ix) {
-                        push_if_matching(item, &mut ordered);
-                    }
-                }
-            } else {
-                for item in items {
-                    push_if_matching(item, &mut ordered);
-                }
-            }
-            let pos = ordered.iter().position(|u| u == uri)?;
-            return if pos + 1 < ordered.len() {
-                Some(ordered[pos + 1].clone())
-            } else if pos > 0 {
-                Some(ordered[pos - 1].clone())
-            } else {
-                None
-            };
+            // The displayed photo may already be hidden by a new rating.
+            // Locate its original slot and filter only the possible successors.
+            return [1, -1].into_iter().find_map(|dir| {
+                self.queue
+                    .step_photo_matching(uri, dir, false, |candidate| {
+                        self.photo_filter.matches(candidate, &self.store)
+                    })
+                    .map(|item| item.uri.clone())
+            });
         }
 
         let photos = &self.cache.photo_uris;
@@ -1221,30 +1182,19 @@ impl CatalogController {
             };
         }
 
-        // Photo was excluded by an active photo filter (e.g. hide_rejected): pick the first
-        // surviving photo after its original sorted slot, else the last surviving photo before it.
-        if self.photo_filter.active() && !photos.is_empty() {
-            let source = if self.filter == MediaFilter::FavoritesOnly {
-                self.favorite_items.as_slice()
-            } else {
-                self.cache.sorted_source_items.as_slice()
-            };
-            if let Some(anchor) = source.iter().position(|item| &item.uri == uri) {
-                let slots = self.uri_slots();
-                let next_ix = ((anchor + 1)..source.len())
-                    .find_map(|i| slots.get(&source[i].uri)?.photo_index)
-                    .or_else(|| {
-                        (0..anchor)
-                            .rev()
-                            .find_map(|i| slots.get(&source[i].uri)?.photo_index)
-                    });
-                return next_ix.and_then(|ix| photos.get(ix).cloned());
-            }
+        if let Some(index) = [1, -1]
+            .into_iter()
+            .find_map(|dir| self.step_from_excluded_photo(uri, dir, false))
+        {
+            return photos.get(index).cloned();
         }
 
+        // While browsing elsewhere the captured source can predate the current filter.
         if let Some((_, items, Some(pos))) = self.play_source_view(Some(uri)) {
             let photo_uri = |item: &CatalogItem| {
-                (item.media_kind() == Some(Kind::Photo)).then(|| item.uri.clone())
+                (item.media_kind() == Some(Kind::Photo)
+                    && self.photo_filter.matches(&item.uri, &self.store))
+                .then(|| item.uri.clone())
             };
             return ((pos + 1)..items.len())
                 .find_map(|i| photo_uri(&items[i]))
@@ -1274,12 +1224,7 @@ impl CatalogController {
 
         let queue_changed = self.remove_queue_uri(&uri);
         if let Some(pos) = self.queue_played.iter().position(|q| q.item.uri == uri) {
-            self.queue_played.remove(pos);
-            if let Some(ret) = self.queue_return.as_mut()
-                && pos < ret.played_base
-            {
-                ret.played_base = ret.played_base.saturating_sub(1);
-            }
+            self.take_played_item(pos);
         }
         if let Some(ret) = self.queue_return.as_mut()
             && ret.removed.as_ref().is_some_and(|r| r.item.uri == uri)
@@ -1338,15 +1283,8 @@ impl CatalogController {
             if filtered.is_empty() {
                 self.play_source = None;
             } else {
-                let mut positions = HashMap::with_capacity(filtered.len());
-                for (pos, item) in filtered.iter().enumerate() {
-                    positions.entry(item.row_uri().clone()).or_insert(pos);
-                }
-                src.items = Arc::new(filtered);
-                src.offset = 0;
-                src.positions = positions;
                 src.shuffle.clear();
-                src.episode_grid = OnceLock::new();
+                src.set_items(Arc::new(filtered), 0);
             }
             catalog_changed = true;
         }
@@ -1378,7 +1316,7 @@ impl CatalogController {
             return None;
         }
         if self.is_queue_active(Some(current)) {
-            let next = self.queue.step_photo_matching(current, dir, |uri| {
+            let next = self.queue.step_photo_matching(current, dir, true, |uri| {
                 self.photo_filter.matches(uri, &self.store)
             })?;
             return Some(StepAction::OpenMediaUri {
@@ -1394,7 +1332,7 @@ impl CatalogController {
                     (pos as isize + dir).rem_euclid(photos.len() as isize) as usize
                 }
                 Some(_) => return None,
-                None => self.step_from_excluded_photo(current, dir)?,
+                None => self.step_from_excluded_photo(current, dir, true)?,
             };
             return Some(StepAction::OpenMediaUri {
                 replay: None,
@@ -1463,10 +1401,8 @@ impl CatalogController {
         has_local_current: bool,
         has_any_session_uri: bool,
     ) -> (String, String) {
-        if self.is_queue_active(current_uri) {
-            let pos = current_uri
-                .and_then(|u| self.current_queue_index(u))
-                .map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
+        if let (true, index) = self.queue_playback(current_uri) {
+            let pos = index.map_or_else(|| "—".to_string(), |i| (i + 1).to_string());
             return (pos, self.queue.len().to_string());
         }
         let has_local_or_archive =

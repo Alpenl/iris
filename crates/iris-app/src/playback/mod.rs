@@ -27,8 +27,7 @@ pub use ports::{
 pub use shutdown::{VideoAttachSlot, WindowShutdownCoordinator};
 pub use slideshow::{SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick};
 pub use speed_boost::{
-    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome,
-    SpeedBoostTrigger,
+    HOLD_RIGHT_SPEED_BOOST_DELAY, SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostTrigger,
 };
 pub use state::{
     AutomationContext, LocalOpenIntent, NOW_PLAYING_MIN_INTERVAL, PendingSubtitle,

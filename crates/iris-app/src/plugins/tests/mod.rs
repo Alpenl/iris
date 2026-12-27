@@ -4,7 +4,7 @@ mod github;
 mod modal;
 mod playback_group;
 mod resolver_consent;
-mod support;
+mod rig;
 mod variant_handoff;
 
 use std::collections::BTreeMap;
@@ -26,7 +26,10 @@ use super::{
     ActiveSource, PluginContext, PluginSideEffect, ResolveEntryParams, SOURCE_TIMEOUT,
     SourceBrowseParams,
 };
-use support::{AppRig, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until};
+use crate::test_support::{
+    self as support, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until,
+};
+use rig::AppRig;
 
 fn playback_model(
     dir: &support::TempDir,
@@ -781,6 +784,26 @@ fn parent_ticket_resumes_only_the_resolved_child_on_a_fresh_open() {
             .is_none()
     );
     app.shutdown_plugins();
+}
+
+#[test]
+fn clearing_a_plugin_playlist_discards_its_number_grid() {
+    let mut rig = AppRig::new("playlist-grid");
+    rig.ctrl.stream.playlist = (1..=35)
+        .map(|n| PlaylistEntry {
+            details: None,
+            variants: Vec::new(),
+            source_id: "nas".into(),
+            entry_id: format!("ep{n}"),
+            title: n.to_string(),
+            kind: None,
+            duration: None,
+            subtitle: None,
+        })
+        .collect();
+    assert!(rig.ctrl.playlist_episode_grid().is_some());
+    rig.ctrl.stream.clear_playlist();
+    assert!(rig.ctrl.playlist_episode_grid().is_none());
 }
 
 #[test]

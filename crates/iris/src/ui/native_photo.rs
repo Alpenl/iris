@@ -476,8 +476,8 @@ impl NativePhotos {
         true
     }
 
-    pub(super) fn has_peek(&self) -> bool {
-        self.peek.is_some()
+    pub(super) fn peek_key(&self) -> Option<&iris_core::keymap::HeldKey> {
+        self.peek.as_ref().map(|peek| &peek.key)
     }
 
     pub(super) fn set_peek(&mut self, peek: PhotoPeek) {
@@ -489,11 +489,8 @@ impl NativePhotos {
     }
 
     pub(super) fn take_peek_if(&mut self, key: Option<&str>) -> Option<PhotoPeek> {
-        let matches = self
-            .peek
-            .as_ref()
-            .is_some_and(|peek| key.is_none_or(|released| peek.matches_key_up(released)));
-        matches.then(|| self.peek.take()).flatten()
+        self.peek
+            .take_if(|peek| key.is_none_or(|released| peek.key.matches_key_up(released)))
     }
 
     pub(super) fn reconcile_peek(
@@ -1308,7 +1305,7 @@ impl WindowShell {
             self.photos.cache.misses,
             self.photo_comparing_active(),
             self.photos.keep_view,
-            self.photos.has_peek(),
+            self.photos.peek_key().is_some(),
             self.active().image.zoom,
             self.active().image.pan[0],
             self.active().image.pan[1],
@@ -1387,7 +1384,7 @@ mod viewer_state_tests {
 
         assert!(photos.active.is_none());
         assert!(!photos.comparing());
-        assert!(!photos.has_peek());
+        assert!(photos.peek_key().is_none());
         assert_eq!(photos.direction, 0);
         assert!(!photos.is_reusable());
         assert!(!photos.upgrade.in_flight);

@@ -3561,7 +3561,29 @@ fn component_exit_during_dispatch_claim_reply_and_slow_delivery() {
             a.component_view(1, &key).unwrap().status == ComponentStatus::Ready
         });
         a.mount_component(sibling, 2, &key).unwrap();
+        wait(|| {
+            b.poll();
+            b.list()
+                .iter()
+                .any(|i| i.id == plugin && i.status == PluginStatus::Ready)
+        });
         b.mount_component(right, 1, &key).unwrap();
+        wait(|| {
+            b.component_session(plugin)
+                .lock()
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.phase == Phase::Done(ComponentStatus::Ready))
+        });
+        b.poll_before_attachment(&key.installation);
+        assert_eq!(
+            b.component_view(1, &key).unwrap().status,
+            ComponentStatus::Loading
+        );
+        assert_eq!(
+            b.invoke_component(1, &key, "reset", ComponentInput::Trigger),
+            Err(ErrorCode::Backpressure)
+        );
         wait(|| {
             b.poll();
             b.component_view(1, &key).unwrap().status == ComponentStatus::Ready

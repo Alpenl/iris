@@ -814,14 +814,9 @@ impl<S: SessionPort> AppModel<S> {
     /// Validate the whole selection before mutation, then use the normal
     /// removal path for cursor, metadata and return-to-source bookkeeping.
     pub fn remove_queue_indices(&mut self, indices: &std::collections::BTreeSet<usize>) -> bool {
-        if indices
-            .last()
-            .is_none_or(|&last| last >= self.catalog.queue().len())
-        {
+        let indices: Vec<_> = indices.iter().copied().collect();
+        if self.catalog.remove_queue_indices(&indices).is_empty() {
             return false;
-        }
-        for &ix in indices.iter().rev() {
-            self.catalog.remove_queue_at(ix);
         }
         self.queue_items_removed();
         true

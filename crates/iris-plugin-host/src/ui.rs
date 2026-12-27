@@ -737,13 +737,17 @@ impl WindowSession {
             .find(|p| p.id == id && self.is_info_available(p))
     }
 
+    fn binding_ready(ready: &BTreeSet<String>, binding: &Binding) -> bool {
+        binding.is_live() && ready.contains(&binding.installed.installation_id)
+    }
+
     fn is_info_enabled(&self, info: &PluginInfo) -> bool {
         info.enabled
             && info.status == PluginStatus::Ready
             && info
                 .binding
                 .as_ref()
-                .is_some_and(|b| b.is_live() && self.ready.contains(&b.installed.installation_id))
+                .is_some_and(|b| Self::binding_ready(&self.ready, b))
     }
 
     pub(super) fn enabled(&self, id: &str) -> bool {

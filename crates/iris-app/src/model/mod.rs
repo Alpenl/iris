@@ -662,9 +662,9 @@ impl<S: SessionPort> AppModel<S> {
         let queue_index = if queue_len == 0 {
             None
         } else {
-            self.loaded_media_uri()
-                .filter(|u| self.catalog.is_queue_active(Some(u)))
-                .and_then(|u| self.catalog.current_queue_index(&u))
+            self.catalog
+                .queue_playback(self.loaded_media_uri().as_ref())
+                .1
                 .map(|ix| ix as u32)
         };
         let queue_order = self.catalog.queue_order();

@@ -70,7 +70,9 @@ impl StoreFlushReceipt {
 
 #[derive(Default, Debug)]
 pub(super) struct StoreFlushState {
-    queue_error: Option<QueueStoreError>,
+    // Only a successful sync of this window's exact revision can skip work.
+    // Failed writes must retry even without another edit.
+    queue_sync: Option<Result<u64, QueueStoreError>>,
     slot: CoalescingJobSlot<u64>,
 }
 
@@ -271,10 +273,10 @@ impl CatalogController {
         self.queue_store
             .sync_replacement(&next, private)
             .map_err(QueueReplaceError::Store)?;
-        if !private {
-            self.jobs.flush.queue_error = None;
-        }
         self.queue.replace(next);
+        if !private {
+            self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
+        }
         self.queue_metadata.clear();
         self.queue_played.clear();
         self.queue_return = None;
@@ -288,23 +290,24 @@ impl CatalogController {
         } else if self.queue_store.is_write_blocked() {
             Some(QueueStoreError::WriteBlocked)
         } else {
-            self.jobs.flush.queue_error
+            self.jobs.flush.queue_sync.and_then(Result::err)
         }
     }
 
     /// Atomically persists pending `PlayQueue` changes to `queue.json` (fail-closed if corrupt).
     pub fn save_queue(&mut self) -> Result<bool, QueueStoreError> {
-        if self.queue_before_privacy.is_some() {
+        let revision = self.queue.revision();
+        if self.queue_before_privacy.is_some() || self.jobs.flush.queue_sync == Some(Ok(revision)) {
             return Ok(false);
         }
         let res = self.queue_store.sync_from_queue(&self.queue);
         if let Err(err) = &res
-            && Some(*err) != self.jobs.flush.queue_error
+            && Some(Err(*err)) != self.jobs.flush.queue_sync
             && *err != QueueStoreError::WriteBlocked
         {
             log::warn!("saving persistent queue failed: {err}");
         }
-        self.jobs.flush.queue_error = res.err();
+        self.jobs.flush.queue_sync = Some(res.map(|_| revision));
         res
     }
 
@@ -605,7 +608,7 @@ impl CatalogController {
             let queue_store = QueueStore::load_from(&path);
             let loaded_queue = queue_store.to_play_queue();
             self.queue_store = queue_store;
-            self.jobs.flush.queue_error = None;
+            self.jobs.flush.queue_sync = None;
             if self.queue_before_privacy.is_some() {
                 self.queue_before_privacy = Some(loaded_queue);
             } else {
