@@ -359,23 +359,8 @@ impl WindowShell {
         Some((view.current()?.to_path_buf(), track.id))
     }
 
-    /// Synchronizes the pre-rasterized timeline curve sprites for the current
-    /// frame before [`super::state::PresentedImages::take_retired`] collects
-    /// retired GPU textures. Steady frames hit the cache in O(1) with zero
-    /// allocations.
-    pub(in crate::ui) fn sync_timeline_curve_sprites(&mut self, t: ThemeTokens, scale_factor: f32) {
-        if !self.settings().timeline_curve
-            || self.settings().timeline_visibility == TimelineVisibility::Never
-        {
-            self.timeline_curve.clear_sprites();
-            return;
-        }
-        let state = self.playback_view().state();
-        let duration = state.duration;
-        if state.is_live || !duration.is_finite() || duration <= 0. {
-            self.timeline_curve.clear_sprites();
-            return;
-        }
+    /// Only a drawable plugin curve supersedes live audio sampling.
+    pub(super) fn plugin_timeline_curve(&mut self, duration: f64) -> Option<Arc<[f32]>> {
         let plugin_curve = match self.app.plugins().timeline_ranges() {
             Some((heat, _)) if !heat.is_empty() => {
                 // Borrow `app` and `timeline_curve` as disjoint fields of `WindowShell`.
@@ -398,8 +383,29 @@ impl WindowShell {
             timeline.activity_cache = super::highlights::density(samples, duration)
                 .map(|c| (samples.to_vec(), duration.to_bits(), c.into()));
         }
+        plugin_curve.or_else(|| timeline.activity_cache.as_ref().map(|(_, _, v)| v.clone()))
+    }
+
+    /// Synchronizes the pre-rasterized timeline curve sprites for the current
+    /// frame before [`super::state::PresentedImages::take_retired`] collects
+    /// retired GPU textures. Steady frames hit the cache in O(1) with zero
+    /// allocations.
+    pub(in crate::ui) fn sync_timeline_curve_sprites(&mut self, t: ThemeTokens, scale_factor: f32) {
+        if !self.settings().timeline_curve
+            || self.settings().timeline_visibility == TimelineVisibility::Never
+        {
+            self.timeline_curve.clear_sprites();
+            return;
+        }
+        let state = self.playback_view().state();
+        let duration = state.duration;
+        if state.is_live || !duration.is_finite() || duration <= 0. {
+            self.timeline_curve.clear_sprites();
+            return;
+        }
+        let plugin_curve = self.plugin_timeline_curve(duration);
+        let timeline = &mut self.timeline_curve;
         let active = plugin_curve
-            .or_else(|| timeline.activity_cache.as_ref().map(|(_, _, v)| v.clone()))
             .or_else(|| timeline.curve.clone())
             .or_else(|| timeline.stream.clone());
         // Keep a flat, seekable silhouette while data is pending or absent.

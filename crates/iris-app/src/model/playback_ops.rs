@@ -63,8 +63,12 @@ impl<S> AppModel<S> {
 }
 
 impl<S: SessionPort> AppModel<S> {
-    /// Demand across authorized, visible declarative views in this playback window.
-    pub fn set_audio_analysis_mode(&mut self, mode: iris_core::player::AudioAnalysisMode) {
+    /// Only declarative views need a binding. The built-in timeline can request levels alone.
+    pub fn set_audio_analysis_mode(
+        &mut self,
+        mode: iris_core::player::AudioAnalysisMode,
+        timeline: bool,
+    ) {
         use iris_api::ViewBinding;
         use iris_core::player::AudioAnalysisMode;
         let declared = self.active_custom_workbench().is_some_and(|wb| {
@@ -75,10 +79,14 @@ impl<S: SessionPort> AppModel<S> {
                 AudioAnalysisMode::Spectrum => fields.contains(&ViewBinding::AudioSpectrum),
             }
         });
-        let mode = if !declared || self.settings().privacy_mode || self.has_media_load_pending() {
+        let mode = if self.settings().privacy_mode || self.has_media_load_pending() {
             AudioAnalysisMode::Off
-        } else {
+        } else if declared {
             mode
+        } else if timeline && self.settings().timeline_curve {
+            AudioAnalysisMode::Levels
+        } else {
+            AudioAnalysisMode::Off
         };
         self.playback.session_mut().set_audio_analysis_mode(mode);
     }

@@ -4,12 +4,30 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
-- Keep audio pause and photo navigation on Space when assigning it to video frame stepping. Resetting the binding restores the video default. Presenter controls now follow the same media-specific navigation keys as the player.
-- Resize constrained panels from their visible edge and remember the visible size on release. Cancelling a drag preserves the saved sizes and which side gets space first.
 - Show all affected shortcuts before reassigning a key. Holding a rating key no longer rates the next photo after automatic advance.
 - Recheck active streams in every player when confirming a preset change. New sources require a fresh confirmation.
+- Remember the visible size when releasing a constrained panel splitter. Cancelling or returning to the starting position keeps the previous preference.
 - Keep detached forms editable when hiding the player sidebar. Cancelling a document close returns focus to the draft.
 - Restore the selected catalog item, scroll position and keyboard focus on Back. Separate workbench windows retain independent histories.
+
+## [v0.0.64] — 2026-12-27
+
+### 高能进度条
+
+- 修复部分网络视频开启高能模式后只显示平线的问题。平台热度和弹幕数据都无法生成曲线时，Iris 会随播放采集音频响度，无需开启工作区音量表。隐私模式下不采集。
+
+### 多窗口与操作
+
+- 修复多个窗口保存偏好时互相覆盖的问题，当前窗口的临时尺寸和预设不再影响其他窗口。
+- 统一主窗口与投屏控制台的快捷键范围。把视频逐帧键改为空格后，音频仍能用空格暂停。
+- 从面板可见边缘调整宽度，取消拖动后保留原尺寸。重新打开插件表单时，前一次提交的迟到回执不会影响当前表单。
+- 设置页和配置恢复共用更新任务，取消下载时界面仍可操作。
+
+### English
+
+- Fix a flat highlight timeline on streams without usable heat or comment data. Iris samples audio levels as playback progresses, even without a workbench meter. Privacy mode disables sampling.
+- Keep audio pause and photo navigation on Space when assigning it to video frame stepping. Resetting the binding restores the video default. Presenter controls now follow the same media-specific navigation keys as the player.
+- Resize constrained panels from their visible edge. Cancelling a drag preserves the saved sizes and which side gets space first.
 - Keep a reopened plugin form waiting for its own reply, even when a previous submission finishes late.
 - Preserve personal preferences across windows, preset changes, backups and restarts. Edits in another window no longer clear the local preset’s modified indicator. After another window switches presets, Iris remembers manual resizes and excludes the old preset’s temporary size.
 - Apply the same update policy after a restore as after a change in Settings. Changing policy no longer waits for a cancelled download to finish verification. A new manual check can follow immediately without losing its result.

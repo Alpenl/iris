@@ -678,7 +678,7 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
     use iris_core::player::AudioAnalysisMode;
     // The existing workbench does not declare a meter. Simulate an existing session
     // demand directly to check revocation even before the next render.
-    win_a.set_audio_analysis_mode(AudioAnalysisMode::Spectrum);
+    win_a.set_audio_analysis_mode(AudioAnalysisMode::Spectrum, false);
     assert_eq!(win_a.playback.session().analysis, AudioAnalysisMode::Off);
     win_a.playback.session_mut().analysis = AudioAnalysisMode::Spectrum;
     // 6. Direct switch to second custom workbench closes previous auxiliary targets and keeps 1280x800!

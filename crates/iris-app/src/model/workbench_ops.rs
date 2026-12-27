@@ -419,7 +419,7 @@ impl<S: SessionPort> AppModel<S> {
         // Preserve pre-enter normal window size ONCE across workbench-to-workbench switches.
         let mut closed_auxiliary = Vec::new();
         let preserved_normal_size = if let Some(prev) = self.custom_workbench.take() {
-            self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
+            self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off, false);
             if self
                 .plugins
                 .close_catalog_visits(self.playback.session_mut())
@@ -487,7 +487,7 @@ impl<S: SessionPort> AppModel<S> {
     ) -> Option<WorkbenchExitOutcome> {
         self.pending_workbench_exit = None;
         let mut wb = self.custom_workbench.take()?;
-        self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
+        self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off, false);
         if self
             .plugins
             .close_catalog_visits(self.playback.session_mut())
@@ -826,7 +826,7 @@ impl<S: SessionPort> AppModel<S> {
             .sync_queue_privacy(self.workbench.settings.privacy_mode)
         {
             self.privacy_epoch = self.privacy_epoch.wrapping_add(1);
-            self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off);
+            self.set_audio_analysis_mode(iris_core::player::AudioAnalysisMode::Off, false);
             self.plugins
                 .on_privacy_changed(self.playback.session(), &self.workbench.settings);
             self.photo_edits = Default::default();
