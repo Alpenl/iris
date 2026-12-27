@@ -144,6 +144,16 @@ impl Plugin {
         request_id: Id,
         referer: String,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
+        Self::begin_resolve_selected(host, state, request_id, referer, None)
+    }
+
+    fn begin_resolve_selected<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        referer: String,
+        media_id: Option<String>,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
         let (post_id, mid) = match parser::extract_post_identity(&referer) {
             Ok(value) => value,
             Err(message) => {
@@ -160,7 +170,41 @@ impl Plugin {
             "https://h5.pipigx.com".to_owned(),
             referer.clone(),
             body,
-            PendingKind::Resolve { post_id, referer },
+            PendingKind::Resolve { post_id, referer, media_id },
+        )
+    }
+
+    fn begin_post_page<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        folder_id: String,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let Some(rest) = folder_id.strip_prefix("post:") else {
+            return Ok(vec![source_error(request_id, "无法识别帖子目录", SourceErrorKind::Config, None)]);
+        };
+        let mut parts = rest.splitn(2, ':');
+        let pid = parts.next().unwrap_or("");
+        let mid = parts.next().unwrap_or("");
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(vec![source_error(request_id, "帖子目录 ID 无效", SourceErrorKind::Config, None)]);
+        }
+        let referer = if mid.bytes().all(|b| b.is_ascii_digit()) && !mid.is_empty() {
+            format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&mid={mid}&type=post")
+        } else {
+            format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&type=post")
+        };
+        let mid_json = if mid.is_empty() { "null".to_owned() } else { mid.to_owned() };
+        let body = format!(r#"{{"mid":{mid_json},"pid":{pid},"type":"post"}}"#);
+        Self::begin_http(
+            host,
+            state,
+            request_id,
+            SHARE_API_URL,
+            "https://h5.pipigx.com".to_owned(),
+            referer,
+            body,
+            PendingKind::PostPage { post_id: pid.to_owned(), folder_id },
         )
     }
 
@@ -337,14 +381,19 @@ impl Plugin {
             }
         };
         match pending.kind {
-            PendingKind::Resolve { referer, post_id } => {
+            PendingKind::Resolve { referer, post_id, media_id } => {
                 let post = match parser::parse_share_response(&value, &post_id) {
                     Ok(post) => post,
                     Err(message) => {
                         return vec![source_error(pending.request_id, message, SourceErrorKind::NotFound, None)];
                     }
                 };
-                let item = &post.media[0];
+                let Some(item) = media_id.as_deref()
+                    .and_then(|id| post.media.iter().find(|item| item.id == id))
+                    .or_else(|| post.media.first())
+                else {
+                    return vec![source_error(pending.request_id, "帖子中没有可用媒体资源", SourceErrorKind::NotFound, None)];
+                };
                 let kind = match item.kind {
                     parser::MediaKind::Video => SourceEntryKind::Video,
                     parser::MediaKind::Image => SourceEntryKind::Photo,
@@ -384,6 +433,20 @@ impl Plugin {
                         pending.request_id,
                         message,
                         SourceErrorKind::Network,
+                        None,
+                    )],
+                }
+            }
+            PendingKind::PostPage { post_id, folder_id } => {
+                match catalog::parse_post_detail_page(&value, &post_id, &folder_id) {
+                    Ok(page) => vec![HostCommand::ProvideSourcePage {
+                        request_id: pending.request_id,
+                        page: Box::new(page),
+                    }],
+                    Err(message) => vec![source_error(
+                        pending.request_id,
+                        message,
+                        SourceErrorKind::NotFound,
                         None,
                     )],
                 }
