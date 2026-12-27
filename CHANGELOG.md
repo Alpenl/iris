@@ -4,6 +4,22 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+## [v0.0.64] — 2026-12-27
+
+### 高能进度条
+
+- 修复部分网络视频开启高能模式后只显示平线的问题。平台热度和弹幕数据都无法生成曲线时，Iris 会随播放采集音频响度，无需开启工作区音量表。隐私模式下不采集。
+
+### 多窗口与操作
+
+- 修复多个窗口保存偏好时互相覆盖的问题，当前窗口的临时尺寸和预设不再影响其他窗口。
+- 统一主窗口与投屏控制台的快捷键范围。把视频逐帧键改为空格后，音频仍能用空格暂停。
+- 从面板可见边缘调整宽度，取消拖动后保留原尺寸。重新打开插件表单时，前一次提交的迟到回执不会影响当前表单。
+- 设置页和配置恢复共用更新任务，取消下载时界面仍可操作。
+
+### English
+
+- Fix a flat highlight timeline on streams without usable heat or comment data. Iris samples audio levels as playback progresses, even without a workbench meter. Privacy mode disables sampling.
 - Keep audio pause and photo navigation on Space when assigning it to video frame stepping. Resetting the binding restores the video default. Presenter controls now follow the same media-specific navigation keys as the player.
 - Resize constrained panels from their visible edge. Cancelling a drag preserves the saved sizes and which side gets space first.
 - Keep a reopened plugin form waiting for its own reply, even when a previous submission finishes late.
