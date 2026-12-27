@@ -47,6 +47,7 @@ mod photo_transfer;
 mod plugin_ctrl;
 mod plugin_runtime;
 use plugin_ui::panels;
+mod highlights;
 mod plugin_ui;
 mod popover;
 pub(in crate::ui) mod presenter_control;
@@ -270,6 +271,7 @@ pub(in crate::ui) struct WindowShell {
     pub(in crate::ui) trusted_modals: workbench_view::TrustedModalStack,
     pub(in crate::ui) workbench_ui: workbench_view::WorkbenchUiState,
     video_preview: VideoPreviewUiState,
+    highlights: highlights::Highlights,
     timeline_curve: timeline_curve::TimelineCurveState,
     audio_cover: state::AudioCoverState,
     lyrics: audio_card::LyricsState,
@@ -1023,6 +1025,7 @@ impl WindowShell {
             trusted_modals: workbench_view::TrustedModalStack::default(),
             workbench_ui: workbench_view::WorkbenchUiState::default(),
             video_preview: VideoPreviewUiState::default(),
+            highlights: Default::default(),
             timeline_curve: Default::default(),
             audio_cover: state::AudioCoverState::default(),
             lyrics: Default::default(),

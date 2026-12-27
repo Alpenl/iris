@@ -1243,6 +1243,27 @@ impl<S: SessionPort> AppModel<S> {
         {
             self.catalog.playback_advanced();
         }
+        let st = self.playback.session().state();
+        if report.advanced_while_playing
+            && moved
+            && !media_load_pending
+            && !scrub_seeking
+            && !report.changes.seeked
+            && !report.changes.seek_settled
+            && !report.changes.loaded
+            && step == SeekStatus::Settled
+            && st.seek_status == SeekStatus::Settled
+            && !st.is_live
+            && !st.buffering
+            && !st.paused
+            && self.workbench.settings.resume_playback
+            && !self.workbench.settings.privacy_mode
+            && !self.plugins.scoped_released()
+            && st.time_pos - previous_position <= 1.5 * st.speed.max(1.)
+        {
+            self.catalog
+                .watch_interval(previous_position, st.time_pos, st.duration);
+        }
         if step.is_step() {
             if report.changes.seeked || advanced_frame {
                 self.seek_dispatched();

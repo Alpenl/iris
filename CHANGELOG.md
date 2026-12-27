@@ -4,6 +4,26 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+## [v0.0.63] — 2026-12-27
+
+### 进度条与观看记录
+
+- 在「设置 → 外观 → 进度条样式」选择传统或高能。高能曲线可以直接拖动，圆点跟随曲线，着色显示已观看片段。开启续播后分别保存多个观看区间，跳过的部分留空，隐私模式不记录。
+- 优先使用平台热度，其次按弹幕和点赞估算，最后使用音频响度。网络音频只覆盖已播放片段。可在命令面板跳到下一处高能点、连播高能片段，或将时间链接插入笔记。
+- 插件接口升级至 0.1.9，支持分时弹幕数据，继续加载 0.0.3 及 0.1.0 至 0.1.8 的插件。
+
+### 播放与演示
+
+- 新增本地 PDF 和静态 PPTX 演示，支持翻页、跳页和定时播放。PPTX 转换需要本机安装 LibreOffice。全屏时可选显示时钟。
+- 改善长播放列表、目录和分集管理性能，修复 Windows 首次投屏及共享音频问题，改善缺少头部的 SSA/ASS 字幕加载。主题可提供首页插画。
+
+### English
+
+- Choose Classic or Highlights in Appearance. The highlights curve replaces the seek bar and marks watched sections directly.
+
+- Highlight watched intervals, including gaps after seeks. Jump to the next peak, play highlight clips or save a timestamp to media notes from the command palette. Hover over peaks for available previews and comments.
+- Use native heat first, then audience activity from plugin API 0.1.9, then audio levels. Network audio measurements cover played sections only.
+
 - Open large folders with shared filename prefixes faster and spend less time saving and reopening playlists with long local paths.
 - Insert or remove large batches of playlist items faster while keeping the current track, pending selection and shuffle order in place. Switching tracks also reuses the unchanged favorites list.
 - Keep repeated episode ranges selectable, and respect photo filters when choosing what to show after moving a photo to Trash.

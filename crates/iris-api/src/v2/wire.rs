@@ -733,6 +733,8 @@ pub enum HostCommand {
         chapters: Vec<Chapter>,
         #[serde(default)]
         heat: Vec<super::enhance::HeatRange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        activity: Vec<super::enhance::ActivitySample>,
         #[serde(default)]
         skip: Vec<super::enhance::SkipRange>,
     },

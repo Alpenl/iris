@@ -1759,3 +1759,51 @@ fn non_shareable_uri_rows_still_validate_trailing_columns_and_fail_closed_when_c
     assert_eq!(std::fs::read_to_string(&records_path).unwrap(), bad_records);
     assert_eq!(std::fs::read_to_string(&recent_path).unwrap(), bad_recent);
 }
+
+#[test]
+fn watched_intervals_survive_flush_skip_gaps_and_reset_with_progress() {
+    let dir = TestDir::new("watched-intervals");
+    let uri = MediaUri::from(Path::new("/videos/demo.mp4"));
+    let mut store = Store::load_from_dir(dir.path());
+    store.bind_playback_record(Some(&uri));
+    store.watch_interval(0., 10., 100.);
+    store.watch_interval(12., 2., 100.);
+    store.watch_interval(70., 80., 100.);
+    store.remember(&uri, 80., 100., false);
+    let receipt = store.prepare_progress_flush().unwrap().run();
+    store.finish_progress_flush(receipt);
+    let mut reopened = Store::load_from_dir(dir.path());
+    reopened.bind_playback_record(Some(&uri));
+    let ranges = reopened.watched().unwrap().ranges().collect::<Vec<_>>();
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges[0].1 < 0.11 && ranges[1].0 > 0.69);
+    reopened.suppress_playback_progress(true);
+    reopened.watch_interval(10., 70., 100.);
+    assert!(reopened.watched().is_none());
+    reopened.suppress_playback_progress(false);
+    assert_eq!(reopened.watched().unwrap().ranges().count(), 2);
+    reopened.reset_progress(&uri).unwrap();
+    assert!(reopened.watched().is_none());
+}
+
+#[test]
+fn watched_tail_is_strict_and_preserves_unknown_columns() {
+    let dir = TestDir::new("watched-extension");
+    let uri = MediaUri::from(Path::new("/videos/demo.mp4"));
+    let key = hex_str(&uri.to_uri_string());
+    let path = dir.join("records.tsv");
+    std::fs::write(&path, format!("{key}\t0\t15\t100\textra\tvalue\n")).unwrap();
+    let mut store = Store::load_from_dir(dir.path());
+    store.bind_playback_record(Some(&uri));
+    store.watch_interval(15., 18., 100.);
+    store.remember(&uri, 18., 100., false);
+    store.save();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("\twatched=") && saved.ends_with("\textra\tvalue\n"));
+    let corrupt = saved.replace("watched=", "watched=!");
+    std::fs::write(&path, &corrupt).unwrap();
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.is_records_write_blocked());
+    store.save();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), corrupt);
+}

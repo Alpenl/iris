@@ -815,6 +815,7 @@ impl WindowShell {
                 // decoded from the previous file contents.
                 this.catalog_ui.thumbs.clear();
                 this.video_preview.clear_caches();
+                this.timeline_curve.clear_peak_frames();
                 if this.catalog_ui.sidebar_kb_active {
                     this.request_playlist_preview_for_focus(cx);
                 }

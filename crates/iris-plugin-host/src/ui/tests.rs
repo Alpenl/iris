@@ -334,6 +334,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
 
     let timeline_reply = serde_json::to_string(&iris_api::v2::Reply::Ok {
         ok: vec![iris_api::v2::HostCommand::SetTimelineMeta {
+            activity: Vec::new(),
             media: Id(0),
             generation: Generation::default(),
             chapters: vec![iris_api::v2::enhance::Chapter {

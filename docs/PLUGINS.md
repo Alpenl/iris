@@ -2,6 +2,10 @@
 
 [可选依赖、配套包审核及文本交付](PLUGIN_DEPENDENCIES.md) 使用 Iris v0.0.62 的接口。影音纪要通过 `iris.notes` 向[本体通用笔记](PLUGIN_STUDY.md)追加文本。SDK 的学习笔记示例保留独立存储。
 
+## 高能进度条（接口 0.1.9）
+
+有媒体增强授权的插件用 SetTimelineMeta 一次提交当前媒体的章节、原生热度、分时弹幕数据和跳过区间。原生曲线放在 heat。SDK 的 source::audience_activity 可把按毫秒标记的弹幕与点赞数打包成 activity，Iris 统一计算热度。即使有原生曲线，也可以提供弹幕供悬停预览使用。只传公开内容，禁止传递令牌和用户标识。
+
 ## 目录与分季工作台（接口 0.1.8）
 
 - 列表和网格的 source 由 source_id 和可选的 folder_id 组成，必须来自本包声明。每页最多引用四个不同的固定目录。title 设置区块标题，网格 max_rows 取 1 到 16，空的限行区块隐藏标题。限行网格按实际行高参与排版，多个限行区块由外层页面一起滚动。固定目录不出现在顶部标签中。
@@ -12,7 +16,7 @@
 
 > 写插件请从 [`iris-plugins`](https://github.com/iris-plugins) 组织开始：[插件文档](https://iris-plugins.github.io/iris-website/plugins/overview/)、[插件模板](https://github.com/iris-plugins/iris-plugin-template)、[主题模板](https://github.com/iris-plugins/iris-theme-template)。本文记录宿主侧契约与实现细节。
 
-Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.8.0`。清单的 `api_version` 指插件所需的最低线协议版本。当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.1.8"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
+Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.9.0`。清单的 `api_version` 指插件所需的最低线协议版本。当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.1.9"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
 
 [可组合面板与多行文本开发指南](PLUGIN_PANELS.md)介绍四边停靠、浮动、独立窗口、编辑器提交和只读输出，并附两个可运行的 Wasm 示例。文件目录及播放列表也使用这个容器。
 
@@ -60,7 +64,7 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.8.0`。清单�
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，版本号各自独立于宿主，目标接口为 `api_version: "0.1.8"`。当前版本和校验摘要见[内嵌包索引](../Resources/Plugins/index.json)。官方包在构建前生成到 `Resources/Plugins/` 并嵌入宿主，宿主版本号递增不会改动官方包的源码哈希。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，版本号各自独立于宿主，目标接口为 `api_version: "0.1.9"`。当前版本和校验摘要见[内嵌包索引](../Resources/Plugins/index.json)。官方包在构建前生成到 `Resources/Plugins/` 并嵌入宿主，宿主版本号递增不会改动官方包的源码哈希。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 

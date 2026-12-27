@@ -1,4 +1,4 @@
-//! Loudness curve of a local media file, drawn above the timeline.
+//! Loudness curve of a local media file, used by the highlights timeline.
 //!
 //! Two-tier strictly per-instance isolated architecture:
 //! 1. **Pure-Rust direct audio probe fast path** (zero `libmpv` startup, zero

@@ -907,12 +907,12 @@ impl Worker {
             let update = Arc::new(update);
             let exact_gen = update.generation == current_gen;
             let mut indices = Vec::new();
-            let playback_api = binding
+            let api = binding
                 .manifest
                 .api_version
                 .as_deref()
-                .and_then(iris_api::ApiVersion::parse)
-                .is_some_and(|version| version >= iris_api::PLAYBACK_API);
+                .and_then(iris_api::ApiVersion::parse);
+            let playback_api = api.is_some_and(|version| version >= iris_api::PLAYBACK_API);
             for (index, command) in update.commands.iter().enumerate() {
                 let source_cancel = origin_source.as_ref().and_then(|(id, cancel)| {
                     matches!(command, HostCommand::RequestOrigin { request_id, .. } if request_id == id)
@@ -931,6 +931,18 @@ impl Worker {
                             .as_deref()
                             .and_then(iris_api::ApiVersion::parse)
                             .is_none_or(|v| v < iris_api::CATALOG_API) =>
+                    {
+                        Err(ErrorCode::Unsupported)
+                    }
+                    HostCommand::SetTimelineMeta { activity, .. }
+                        if !activity.is_empty()
+                            && api.is_none_or(|v| {
+                                v < iris_api::ApiVersion {
+                                    major: 0,
+                                    minor: 1,
+                                    patch: 9,
+                                }
+                            }) =>
                     {
                         Err(ErrorCode::Unsupported)
                     }

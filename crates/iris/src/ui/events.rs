@@ -83,6 +83,18 @@ impl WindowShell {
         {
             self.sync_viewport_effects(cx);
         }
+        self.step_highlights(changes.seeked, changes.seek_settled, cx);
+        if report.position.is_some()
+            || changes.pause_or_speed_changed
+            || changes.loaded_or_reconfigured
+            || changes.other_session_changed
+        {
+            self.sync_media_views(cx);
+            if report.position.is_some() && !changes.seeked {
+                self.sample_stream_levels();
+                self.capture_stream_peak(cx);
+            }
+        }
         self.sync_lyrics(cx);
         if self.lyric_line_changed() {
             tick_dirty = true;

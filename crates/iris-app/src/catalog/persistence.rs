@@ -341,6 +341,12 @@ impl CatalogController {
         let _ = self.save_queue_if_allowed(privacy_mode);
     }
 
+    pub(crate) fn watch_interval(&mut self, from: f64, to: f64, duration: f64) {
+        if !self.current_media_private {
+            self.store.watch_interval(from, to, duration);
+        }
+    }
+
     pub(crate) fn bind_playback_record(
         &mut self,
         plugins: &PluginController,

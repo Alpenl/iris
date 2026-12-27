@@ -526,6 +526,7 @@ fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves
         ok: vec![
             HostCommand::TogglePlayback,
             HostCommand::SetTimelineMeta {
+                activity: Vec::new(),
                 media: Id(0),
                 generation: Generation::default(),
                 chapters: vec![ApiChapter {
@@ -638,6 +639,7 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
                 message: "batch-done".into(),
             },
             HostCommand::SetTimelineMeta {
+                activity: Vec::new(),
                 media: Id(0),
                 generation: Generation::default(),
                 chapters: vec![ApiChapter {

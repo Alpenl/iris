@@ -190,6 +190,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
 fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
     let timeline_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetTimelineMeta {
+            activity: Vec::new(),
             media: Id(0),
             generation: Generation::default(),
             chapters: vec![ApiChapter {

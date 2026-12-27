@@ -3,6 +3,13 @@
   "packages": [
     {
       "id": "iris.guides",
+      "version": "0.1.6",
+      "file": "iris.guides.irisplugin",
+      "sha256": "33b43a6aaa7acb2ea3f318867f2e0b717e1288ab832567ffdbc90a10c175f3b5",
+      "content_sha256": "a044f2c6180997264f988e33ab1bfff84d738fe3200d123589548238cd816a17"
+    },
+    {
+      "id": "iris.guides",
       "version": "0.1.1",
       "file": "iris.guides.irisplugin",
       "sha256": "df3a750b3cdd5a9c202fb394b71eae106da714ebfe0e7cfcc5138c551f6595f4",
@@ -42,6 +49,13 @@
       "file": "iris.guides.irisplugin",
       "sha256": "276a23618baab69b8831eb3944b6e27c232bd180c1a55aa8da5846bdd2999aca",
       "content_sha256": "b5e2df8903fd73316b0eef28830f63ca8b58fe03e6287094a35f60c049025eef"
+    },
+    {
+      "id": "iris.webdav",
+      "version": "0.1.11",
+      "file": "iris.webdav.irisplugin",
+      "sha256": "63740f753c38f8557e708bc2172dfe713657a42abb888cc97e8a5a97294c17bf",
+      "content_sha256": "3ab15f56d610d477d6006e713c1c6b696da12cc629fef03a54a461d2dda986fb"
     },
     {
       "id": "iris.webdav",

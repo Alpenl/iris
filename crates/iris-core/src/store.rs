@@ -30,14 +30,49 @@ use tsv::{
     read_tsv_reader,
 };
 
+/// Persistent viewing coverage. Unlike resume position, seeking never fills a gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Watched([u64; 16]);
+
+impl Watched {
+    const BINS: usize = 1024;
+    fn mark(&mut self, from: f64, to: f64, duration: f64) {
+        let first = (from / duration * Self::BINS as f64) as usize;
+        let end = (to / duration * Self::BINS as f64).ceil() as usize;
+        for i in first..end.min(Self::BINS) {
+            self.0[i / 64] |= 1 << (i % 64);
+        }
+    }
+
+    pub fn ranges(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
+        let mut start = None;
+        (0..=Self::BINS).filter_map(move |i| {
+            if i < Self::BINS && self.0[i / 64] & (1 << (i % 64)) != 0 {
+                start.get_or_insert(i);
+                None
+            } else {
+                start
+                    .take()
+                    .map(|a| (a as f32 / Self::BINS as f32, i as f32 / Self::BINS as f32))
+            }
+        })
+    }
+}
+
+type ProgressSample = (f64, f64, Watched);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Record {
+    pub watched: Watched,
     pub favorite: bool,
     pub position: f64,
     pub duration: f64,
 }
 
 impl Record {
+    fn sample(self) -> ProgressSample {
+        (self.position, self.duration, self.watched)
+    }
     fn resume_position(self) -> Option<f64> {
         (self.position >= 5. && self.position < self.duration - 5.).then_some(self.position)
     }
@@ -52,7 +87,7 @@ const MAX_RECORDS: usize = 4096;
 const MAX_RECORD_KEY: usize = 128 * 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 // Two fixed-point f64 fields (up to 313 bytes each), flag and separators.
-const MAX_RECORD_FIELDS: usize = 640;
+const MAX_RECORD_FIELDS: usize = 912;
 const MAX_EXTRA_COLUMNS_BYTES: usize = 4096;
 
 type Records = BTreeMap<String, Record>;
@@ -132,6 +167,23 @@ fn parse_record_line(
     if uri.has_forbidden_non_local_char() {
         return RowStatus::Corrupt;
     }
+    let mut watched = Watched::default();
+    let mut tail = tail;
+    if let Some(encoded) = tail.and_then(|v| v.strip_prefix("watched=")) {
+        let (bits, rest) = encoded
+            .split_once('\t')
+            .map_or((encoded, None), |(a, b)| (a, Some(b)));
+        if bits.len() != 256 || !bits.bytes().all(|b| b.is_ascii_hexdigit()) || duration <= 0. {
+            return RowStatus::Corrupt;
+        }
+        for (i, word) in watched.0.iter_mut().enumerate() {
+            let Ok(n) = u64::from_str_radix(&bits[i * 16..i * 16 + 16], 16) else {
+                return RowStatus::Corrupt;
+            };
+            *word = n;
+        }
+        tail = rest;
+    }
     if tail.is_some_and(|extra| !valid_extra_tail(extra)) {
         return RowStatus::Corrupt;
     }
@@ -150,6 +202,7 @@ fn parse_record_line(
             key,
             Record {
                 favorite: favorite == "1",
+                watched,
                 position,
                 duration,
             },
@@ -184,7 +237,8 @@ fn tsv_f64_eq(a: f64, b: f64) -> bool {
 }
 
 fn records_serialize_equal(a: Record, b: Record) -> bool {
-    a.favorite == b.favorite
+    a.watched == b.watched
+        && a.favorite == b.favorite
         && tsv_f64_eq(a.position, b.position)
         && tsv_f64_eq(a.duration, b.duration)
 }
@@ -193,8 +247,8 @@ fn records_serialize_equal(a: Record, b: Record) -> bool {
 struct RecordEdit {
     favorite: Option<bool>,
     // An absent row and a favorite without playback both have zero progress.
-    progress_before: Option<(f64, f64)>,
-    progress: Option<(f64, f64)>,
+    progress_before: Option<ProgressSample>,
+    progress: Option<ProgressSample>,
 }
 
 pub struct ProgressFlush {
@@ -266,7 +320,7 @@ impl ProgressFlush {
         let mut changed = outcome.needs_rewrite;
         let mut conflicts = BTreeMap::new();
         for (key, edit) in &self.edits {
-            let Some((position, duration)) = edit.progress else {
+            let Some((position, duration, watched)) = edit.progress else {
                 continue;
             };
             let old = records.get(key).copied();
@@ -277,6 +331,7 @@ impl ProgressFlush {
             let mut record = old.unwrap_or_default();
             record.position = position;
             record.duration = duration;
+            record.watched = watched;
             if record == Record::default() {
                 changed |= records.remove(key).is_some();
             } else if !old.is_some_and(|prev| records_serialize_equal(prev, record)) {
@@ -322,7 +377,7 @@ impl RecordSync<'_> {
 }
 
 impl RecordEdit {
-    fn remember_progress(&mut self, before: (f64, f64), after: (f64, f64)) {
+    fn remember_progress(&mut self, before: ProgressSample, after: ProgressSample) {
         if self.progress.is_none() {
             self.progress_before = Some(before);
         }
@@ -330,19 +385,22 @@ impl RecordEdit {
     }
 
     fn is_progress_noop(&self) -> bool {
-        let (Some((old_pos, old_dur)), Some((pos, dur))) = (self.progress_before, self.progress)
+        let (Some((old_pos, old_dur, old_bits)), Some((pos, dur, bits))) =
+            (self.progress_before, self.progress)
         else {
             return false;
         };
-        tsv_f64_eq(old_pos, pos) && tsv_f64_eq(old_dur, dur)
+        old_bits == bits && tsv_f64_eq(old_pos, pos) && tsv_f64_eq(old_dur, dur)
     }
 
     fn matches_progress(&self, old: Option<Record>) -> bool {
         // TSV rounds to milliseconds. A conflicting on-disk edit, including a
         // reset by another window while this save was pending, takes precedence.
         let record = old.unwrap_or_default();
-        self.progress_before.is_some_and(|(pos, dur)| {
-            (record.position - pos).abs() <= 0.000_501 && (record.duration - dur).abs() <= 0.000_501
+        self.progress_before.is_some_and(|(pos, dur, bits)| {
+            record.watched == bits
+                && (record.position - pos).abs() <= 0.000_501
+                && (record.duration - dur).abs() <= 0.000_501
         })
     }
 }
@@ -350,7 +408,7 @@ impl RecordEdit {
 #[derive(Debug)]
 struct ActiveProgressFlush {
     id: u64,
-    sent: BTreeMap<String, (f64, f64)>,
+    sent: BTreeMap<String, ProgressSample>,
     cancel: CancelToken,
     publication: Arc<Mutex<Option<ProgressFlushOutcome>>>,
 }
@@ -362,6 +420,9 @@ struct ActiveProgressFlush {
 struct PlaybackRecord {
     key: String,
     state: SampleState,
+    // Only the active playback owns uncommitted coverage. Promote it on
+    // the same discrete boundaries as resume position, never on a timer.
+    coverage: Option<(f64, Watched)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -420,6 +481,7 @@ impl RecordsStore {
         {
             sample.state = SampleState::Recorded;
         } else if sample.state == SampleState::Recorded && !self.write_guard.is_blocked() {
+            sample.coverage = None;
             sample.state = SampleState::Cleared;
         }
     }
@@ -464,7 +526,7 @@ impl RecordsStore {
             .is_some_and(|active| active.sent.contains_key(key))
     }
 
-    fn record_progress_edit(&mut self, key: &str, before: (f64, f64), after: (f64, f64)) {
+    fn record_progress_edit(&mut self, key: &str, before: ProgressSample, after: ProgressSample) {
         let in_flight = self.has_in_flight_for(key);
         let edit = self.edits.entry(key.to_owned()).or_default();
         edit.remember_progress(before, after);
@@ -591,6 +653,7 @@ impl Store {
     /// A sibling replaced records.tsv. Drop pre-import edits before its normal
     /// disk refresh can merge them back, without reusing any pending receipt id.
     pub fn retire_replaced_records(&mut self) {
+        self.forget_coverage(RecordSync::ClearAll);
         self.records.clear_in_flight();
         self.records.edits.clear();
         self.records.refresh = true;
@@ -842,11 +905,7 @@ impl Store {
             let reset =
                 disk.is_some_and(|r| r.is_none_or(|r| r.duration == 0. && r.position == 0.));
             if edit.progress != Some(sent) && !reset {
-                edit.progress_before = Some(
-                    disk.copied()
-                        .flatten()
-                        .map_or(sent, |r| (r.position, r.duration)),
-                );
+                edit.progress_before = Some(disk.copied().flatten().map_or(sent, Record::sample));
                 continue;
             }
             let favorite = edit.favorite;
@@ -938,11 +997,12 @@ impl Store {
                 record.favorite = favorite;
             }
             if !op.clears(key)
-                && let Some((position, duration)) = edit.progress
+                && let Some((position, duration, watched)) = edit.progress
                 && edit.matches_progress(old)
             {
                 record.position = position;
                 record.duration = duration;
+                record.watched = watched;
             }
             if record == Record::default() {
                 changed |= records.remove(key).is_some();
@@ -984,6 +1044,7 @@ impl Store {
             self.records.replace(records);
         }
         write?;
+        self.forget_coverage(op);
         self.records.clear_in_flight();
         self.records.edits.clear();
         self.records.refresh = false;
@@ -1001,6 +1062,12 @@ impl Store {
                 r.position,
                 r.duration
             );
+            if r.watched != Watched::default() {
+                text.push_str("\twatched=");
+                for word in r.watched.0 {
+                    let _ = write!(text, "{word:016x}");
+                }
+            }
             if let Some(tail) = extras.get(k) {
                 text.push('\t');
                 text.push_str(tail);
@@ -1114,6 +1181,7 @@ impl Store {
                 .map(|uri| PlaybackRecord {
                     key: uri.to_uri_string(),
                     state: SampleState::FirstPlay,
+                    coverage: None,
                 });
         self.records.observe_playback();
     }
@@ -1138,6 +1206,49 @@ impl Store {
         self.suppress_playback_progress
     }
 
+    pub fn watched(&self) -> Option<&Watched> {
+        let playback = self.records.playback.as_ref()?;
+        if self.suppress_playback_progress || playback.state == SampleState::Cleared {
+            return None;
+        }
+        playback
+            .coverage
+            .as_ref()
+            .map(|(_, bits)| bits)
+            .or_else(|| self.records.records.get(&playback.key).map(|r| &r.watched))
+    }
+
+    pub fn watch_interval(&mut self, from: f64, to: f64, duration: f64) {
+        let Some(playback) = &mut self.records.playback else {
+            return;
+        };
+        if self.suppress_playback_progress
+            || playback.state == SampleState::Cleared
+            || self.records.write_guard.is_blocked()
+            || playback.key.len() > MAX_RECORD_KEY
+            || !duration.is_finite()
+            || !(0. <= from && from < to && to <= duration)
+            || duration < 0.001
+        {
+            return;
+        }
+        let (bound, bits) = playback.coverage.get_or_insert_with(|| {
+            let watched = self
+                .records
+                .records
+                .get(&playback.key)
+                .filter(|r| (r.duration - duration).abs() < 1.)
+                .map(|r| r.watched)
+                .unwrap_or_default();
+            (duration, watched)
+        });
+        if (*bound - duration).abs() >= 1. {
+            *bits = Watched::default();
+            *bound = duration;
+        }
+        bits.mark(from, to, duration);
+    }
+
     pub fn remember(&mut self, uri: &MediaUri, position: f64, duration: f64, eof: bool) -> bool {
         if self.suppress_playback_progress
             || uri.has_forbidden_non_local_char()
@@ -1160,49 +1271,61 @@ impl Store {
             return false;
         }
         let previous = self.records.records.get(&key).copied();
-        let before = previous.map_or((0., 0.), |r| (r.position, r.duration));
-        if eof {
-            if let Some(r) = previous
-                && (r.position - duration).abs() < 0.01
-                && (r.duration - duration).abs() < 0.01
-            {
+        let before = previous.unwrap_or_default().sample();
+        let watched = self
+            .records
+            .playback
+            .as_mut()
+            .filter(|p| p.key == key)
+            .and_then(|p| p.coverage.take())
+            .filter(|(d, _)| (*d - duration).abs() < 1.)
+            .map_or_else(
+                || {
+                    if (before.1 - duration).abs() < 1. {
+                        before.2
+                    } else {
+                        Watched::default()
+                    }
+                },
+                |(_, bits)| bits,
+            );
+        let position = position.max(0.);
+        // Retain coverage even for short media and near-end ticks without
+        // moving the resume point into the five-second exclusion zone.
+        let next_pos = if eof {
+            duration
+        } else if position < 5. || position >= duration - 5. {
+            if watched == before.2 {
                 return false;
             }
-            self.abort_in_flight_flush();
-            self.records
-                .record_progress_edit(&key, before, (duration, duration));
-            self.records.set(
-                key,
-                Record {
-                    favorite: previous.is_some_and(|r| r.favorite),
-                    position: duration,
-                    duration,
-                },
-            );
-            return true;
-        }
-        let next_pos = position.max(0.);
-        // A sample at or beyond the final five seconds is an EOF-adjacent
-        // tick, even when a prior record exists. Applying this guard to both
-        // first-play and existing records prevents stale progress from being
-        // advanced past the reported duration.
-        if next_pos < 5. || next_pos >= duration - 5. {
-            return false;
-        }
-        if let Some(r) = previous
-            && (r.position - next_pos).abs() < 0.25
-            && (r.duration - duration).abs() < 0.01
+            if (before.1 - duration).abs() < 1. {
+                before.0
+            } else {
+                0.
+            }
+        } else {
+            position
+        };
+        if watched == before.2
+            && previous.is_some_and(|r| {
+                (r.position - next_pos).abs() < if eof { 0.01 } else { 0.25 }
+                    && (r.duration - duration).abs() < 0.01
+            })
         {
             return false;
         }
+        if eof {
+            self.abort_in_flight_flush();
+        }
         self.records
-            .record_progress_edit(&key, before, (next_pos, duration));
+            .record_progress_edit(&key, before, (next_pos, duration, watched));
         self.records.set(
             key,
             Record {
                 favorite: previous.is_some_and(|r| r.favorite),
                 position: next_pos,
                 duration,
+                watched,
             },
         );
         true
@@ -1229,7 +1352,16 @@ impl Store {
         self.clear_progress_matching(RecordSync::ClearAll)
     }
 
+    fn forget_coverage(&mut self, op: RecordSync<'_>) {
+        if let Some(p) = &mut self.records.playback
+            && op.clears(&p.key)
+        {
+            p.coverage = None;
+        }
+    }
+
     fn clear_progress_in_memory(&mut self, op: RecordSync<'_>) -> usize {
+        self.forget_coverage(op);
         let cleared = clear_record_progress(&mut self.records.records, op);
         self.records.observe_playback();
         self.records.edits.retain(|key, edit| {
@@ -1369,6 +1501,7 @@ fn clear_record_progress(records: &mut Records, op: RecordSync<'_>) -> usize {
             cleared += 1;
             r.position = 0.;
             r.duration = 0.;
+            r.watched = Watched::default();
         }
         r.favorite
     });

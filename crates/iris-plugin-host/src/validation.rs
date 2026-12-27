@@ -677,8 +677,27 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             chapters,
             heat,
             skip,
+            activity,
             ..
-        } => validate_timeline_meta(chapters, heat, skip),
+        } => {
+            if activity.len() > 256 {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            let mut last = None;
+            for sample in activity {
+                if sample.count == 0
+                    || sample.start_ms.0 >= 604_800_000
+                    || last.is_some_and(|n| n >= sample.start_ms)
+                {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                if !sample.preview.is_empty() {
+                    single_line(&sample.preview, 96)?;
+                }
+                last = Some(sample.start_ms);
+            }
+            validate_timeline_meta(chapters, heat, skip)
+        }
         SetTimedText {
             track,
             revision,
@@ -973,6 +992,42 @@ mod tests {
         assert!(command(&speed("rule", 1.25)).is_ok());
         assert!(command(&speed("", 1.25)).is_err());
         assert!(command(&speed("rule", f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn activity_is_ordered_bounded_and_single_line() {
+        let sample = iris_api::v2::enhance::ActivitySample {
+            start_ms: iris_api::v2::WireU64(1000),
+            count: 1,
+            likes: 12,
+            preview: "峰值".into(),
+        };
+        let check = |activity| {
+            command(&HostCommand::SetTimelineMeta {
+                media: iris_api::v2::Id(1),
+                generation: Default::default(),
+                activity,
+                heat: vec![],
+                skip: vec![],
+                chapters: vec![],
+            })
+        };
+        assert!(check(vec![sample.clone()]).is_ok());
+        assert_eq!(
+            check(vec![sample.clone(); 257]),
+            Err(ErrorCode::QuotaExceeded)
+        );
+        assert_eq!(
+            check(vec![sample.clone(); 2]),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert!(
+            check(vec![iris_api::v2::enhance::ActivitySample {
+                preview: "a\nb".into(),
+                ..sample
+            }])
+            .is_err()
+        );
     }
 
     #[test]
