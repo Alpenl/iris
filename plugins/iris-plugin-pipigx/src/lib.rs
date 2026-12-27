@@ -1,5 +1,6 @@
 //! Anonymous Pipi Gaoxiao media source and URL resolver for Iris.
 mod catalog;
+mod comments;
 mod parser;
 
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ use iris_plugin_sdk::{
 const SHARE_API_URL: &str = "https://h5.pipigx.com/ppapi/share/fetch_content";
 const RECOMMEND_API_URL: &str = "https://api.ippzone.com/index/recommend";
 const SEARCH_API_URL: &str = "https://api.ippzone.com/search/post";
+const COMMENTS_API_URL: &str = "https://api.ippzone.com/review/reviewsV2";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 256 * 1024;
 
@@ -48,6 +50,7 @@ enum PendingKind {
     Resolve { referer: String, post_id: String, media_id: Option<String> },
     Recommend { cursor: Option<String> },
     Search { query: String, cursor: Option<String> },
+    Comments { post_id: String, folder_id: String, cursor: Option<String> },
     PostPage { post_id: String, folder_id: String },
 }
 
@@ -83,7 +86,11 @@ impl Plugin {
                         if source_id != catalog::RECOMMEND_SOURCE_ID {
                             Ok(vec![source_error(request_id, "未知的皮皮搞笑内容源", SourceErrorKind::Config, None)])
                         } else if let Some(folder_id) = folder_id {
-                            Self::begin_post_page(host, state, request_id, folder_id)
+                            if folder_id.starts_with("comments:") {
+                                Self::begin_comments_page(host, state, request_id, folder_id, page)
+                            } else {
+                                Self::begin_post_page(host, state, request_id, folder_id)
+                            }
                         } else if let Some(query) = query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()) {
                             Self::begin_search_browse(host, state, request_id, query, page)
                         } else {
@@ -204,6 +211,37 @@ impl Plugin {
             referer,
             body,
             PendingKind::PostPage { post_id: pid.to_owned(), folder_id },
+        )
+    }
+
+    fn begin_comments_page<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        folder_id: String,
+        cursor: Option<String>,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let Some(rest) = folder_id.strip_prefix("comments:") else {
+            return Ok(vec![source_error(request_id, "无法识别评论目录", SourceErrorKind::Config, None)]);
+        };
+        let post_id = rest.split(':').next().unwrap_or("");
+        if post_id.is_empty() || !post_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(vec![source_error(request_id, "评论对应的帖子 ID 无效", SourceErrorKind::Config, None)]);
+        }
+        let body = comments::comments_request(post_id, cursor.as_deref());
+        Self::begin_http(
+            host,
+            state,
+            request_id,
+            COMMENTS_API_URL,
+            "https://api.ippzone.com".to_owned(),
+            "https://h5.ippzone.com/".to_owned(),
+            body,
+            PendingKind::Comments {
+                post_id: post_id.to_owned(),
+                folder_id,
+                cursor,
+            },
         )
     }
 
@@ -458,6 +496,20 @@ impl Plugin {
             }
             PendingKind::Search { query, cursor: _ } => {
                 match catalog::parse_search_page(&value, &query) {
+                    Ok(page) => vec![HostCommand::ProvideSourcePage {
+                        request_id: pending.request_id,
+                        page: Box::new(page),
+                    }],
+                    Err(message) => vec![source_error(
+                        pending.request_id,
+                        message,
+                        SourceErrorKind::Network,
+                        None,
+                    )],
+                }
+            }
+            PendingKind::Comments { post_id, folder_id, cursor } => {
+                match comments::parse_comments_page(&value, &post_id, &folder_id, cursor.as_deref()) {
                     Ok(page) => vec![HostCommand::ProvideSourcePage {
                         request_id: pending.request_id,
                         page: Box::new(page),
