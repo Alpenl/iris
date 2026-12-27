@@ -157,7 +157,7 @@ impl WindowManager {
         let (plugin_host, plugin_updater, gh_wake_rx) =
             Self::init_plugin_runtime(launch_mode, &startup.settings().disabled_plugins);
 
-        let mut updater = UpdaterController::live(startup.settings().auto_update);
+        let mut updater = Self::app_updater(startup.settings().auto_update);
         updater.set_locale(ui_locale);
         let updater_rx = updater.take_receiver();
 
@@ -205,6 +205,19 @@ impl WindowManager {
             cx.update(|cx| Self::start_background_coordinators(streams, cx));
             Ok(())
         })
+    }
+
+    fn app_updater(mode: iris_core::settings::AutoUpdateMode) -> UpdaterController {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if platform::is_disposable_devtools_profile(std::env::var_os)
+            && let Ok(port) = std::env::var("IRIS_TEST_UPDATER_PORT")
+        {
+            return UpdaterController::loopback(
+                port.parse().expect("invalid test updater port"),
+                mode,
+            );
+        }
+        UpdaterController::live(mode)
     }
 
     fn start_background_coordinators(streams: BackgroundStreams, cx: &mut App) {

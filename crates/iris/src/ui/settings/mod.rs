@@ -47,6 +47,24 @@ use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
 use crate::theme::ThemeTokens;
 
+/// Painted bounds of the language, shortcut scheme, update mode and check
+/// controls. A newly opened settings window can exist before its first frame.
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn settings_probe(model: &Entity<WindowShell>, index: usize) -> impl IntoElement + use<> {
+    let weak = model.downgrade();
+    gpui::canvas(
+        move |bounds, _, cx| {
+            if let Some(shell) = weak.upgrade() {
+                shell.read(cx).chrome.probes.settings_controls[index].set(Some(bounds));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 pub(in crate::ui) const SETTINGS_TABS: [SettingsTab; 7] = [
     SettingsTab::General,
     SettingsTab::Appearance,

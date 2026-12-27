@@ -18,7 +18,9 @@ import os
 from pathlib import Path
 import re
 import runpy
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -487,6 +489,261 @@ def check_account_settings(binary, log):
             close_last_window(session, "account", shortcut="cmd-w" if sys.platform == "darwin" else None)
         check(preferences() == off, "disabled control or shutdown changed the saved opt-out")
         return preferences()
+
+
+def new_player(session):
+    existing = {r["id"] for r in json.loads(reply(session, "windows"))}
+    check(reply(session, "new-window") == "ok", "new window failed")
+    return wait(lambda: interaction(session), lambda s: s["active"] and s["window_id"] not in existing,
+                "new player received input")["window_id"]
+
+
+def close_player(session, window_id):
+    def close_if_active():
+        focus_window(session, window_id)
+        # macOS can still be activating the successor of a previously closed
+        # player. No close occurs unless the target is active at dispatch.
+        return reply(session, f"close-window {window_id}")
+
+    wait(close_if_active, lambda status: status == "ok", f"close active player {window_id}")
+    wait(lambda: json.loads(reply(session, "windows")),
+         lambda rows: all(r["id"] != window_id for r in rows), "closed player removed")
+    wait(lambda: interaction(session), lambda s: s["active"], "surviving player active")
+
+
+def open_settings_tab(session, index):
+    key(session, f"{MOD}-,")
+    settings_window(session)
+    check(reply(session, f"settings-window key {MOD}-{index}") == "key true",
+          f"could not select Settings tab {index}")
+
+
+def click_setting(session, control, option=0, count=1):
+    bounds = wait(lambda: interaction(session)["settings_controls"][control], bool,
+                  f"painted Settings control {control}")
+    width = bounds["w"] / count
+    click(session, dict(bounds, x=bounds["x"] + option * width, w=width), target="settings-window ")
+
+
+def check_shared_preferences(binary, log):
+    """Observe real serial inputs separately from two controlled edits in one GPUI update."""
+    results = {}
+    for first in ("primary", "secondary"):
+        profile = tempfile.TemporaryDirectory(prefix="iris-shared-")
+        with profile as root:
+            root = Path(root)
+            settings = root / "settings.conf"
+            settings.write_text("auto_update=off\nlocale=zh-hans\nui_size=standard\nfuture_key=keep\n",
+                                encoding="utf-8")
+
+            def saved():
+                return dict(re.findall(r"(?m)^(always_on_top_mode|locale|privacy_mode|future_key)\s*=\s*(\S+)",
+                                       settings.read_text(encoding="utf-8")))
+
+            def remembered():
+                disk = saved()
+                check(disk.get("locale") == "en" and disk.get("always_on_top_mode") == "always"
+                      and disk.get("future_key") == "keep", disk)
+                check(json.loads((root / "keymap.json").read_text(encoding="utf-8"))["scheme"]
+                      == "mpv_classic", "lost shortcut scheme")
+
+            with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+                focus_test_window(session)
+                session.resize(480, 320)
+                a = interaction(session)["window_id"]
+                key(session, "t")
+                wait(session.query_ui_line, lambda s: " top=true " in s, "pinned A")
+                check(saved()["always_on_top_mode"] == "always", "pin not saved")
+                b = new_player(session)
+                check(" top=false " in session.query_ui_line(), "secondary inherited actual pin")
+
+                # One click per setting, in the standard size profile. Do not
+                # assume focus requests have taken effect before sending keys.
+                edits = [(b, 1, (0, 2, 3), "locale", "En"), (a, 5, (1, 1, 4), "scheme", "MpvClassic")]
+                if first == "secondary":
+                    edits.reverse()
+                for owner, tab, at, prop, value in edits:
+                    focus_window(session, owner)
+                    open_settings_tab(session, tab)
+                    click_setting(session, *at)
+                    wait(lambda: interaction(session)[prop], lambda v: v == value, prop)
+                    close_settings(session)
+                    check(saved().get("always_on_top_mode") == "always", "unrelated edit lost pin")
+                remembered()
+
+                def observed(wid, locale, scheme, private):
+                    state = focus_window(session, wid)
+                    check((state["locale"], state["scheme"], state["privacy"]) ==
+                          (locale, scheme, private), (wid, state["locale"], state["scheme"], state["privacy"]))
+                    check((" top=true " if wid == a else " top=false ") in session.query_ui_line(),
+                          f"window {wid} changed native pin")
+                    return state["preview_epoch"]
+
+                epochs = {wid: observed(wid, "En", "MpvClassic", False) for wid in (a, b)}
+                check(reply(session, "profile export") == "true", "B backup export")
+                bundle = json.loads((root / "test-backup.json").read_text(encoding="utf-8"))
+                backed_up = bundle["sections"]["settings_conf"]
+                check("always_on_top_mode = always" in backed_up and "locale = en" in backed_up,
+                      "backup did not represent the personal baseline")
+
+                # The second edit used to publish the first window's stale values.
+                for pair, locale, scheme, private in [
+                    ("zh iris", "ZhHans", "IrisDefault", False),
+                    ("mpv en", "En", "MpvClassic", False),
+                    ("privacy iris", "En", "IrisDefault", True),
+                    ("privacy mpv", "En", "MpvClassic", False),
+                ]:
+                    check(reply(session, f"paired-edits {pair}") == "true", pair)
+                    for wid in (a, b):
+                        epoch = observed(wid, locale, scheme, private)
+                        check(epoch == epochs[wid] + int(pair.startswith("privacy")),
+                              (pair, wid, epochs[wid], epoch))
+                        epochs[wid] = epoch
+                    check(saved()["privacy_mode"] == str(private).lower(), "privacy diverged on disk")
+                c = new_player(session)
+                observed(c, "En", "MpvClassic", False)
+                close_player(session, c)
+                closing, survivor = (a, b) if first == "primary" else (b, a)
+                close_player(session, closing)
+                observed(survivor, "En", "MpvClassic", False)
+                close_last_window(session, "preference shutdown")
+            remembered()
+            with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+                focus_test_window(session)
+                restart = interaction(session)
+                check((restart["locale"], restart["scheme"], restart["privacy"]) ==
+                      ("En", "MpvClassic", False), "preferences changed on restart")
+                wait(session.query_ui_line, lambda s: " top=true " in s, "restored pin")
+                close_last_window(session, "preference restart")
+            remembered()
+            results[first + "_closed_first"] = {
+                "serial": [e[3] for e in edits], "single_turn_pairs": 4, "privacy_edges": 2,
+                "backup": True, "restart": True,
+            }
+    return results
+
+
+def check_update_policy(binary, log, entries=("settings", "backup", "portable")):
+    """Keep one local HTTP request open until the process cancels it. No installers or assets."""
+    results = {}
+    for entry in entries:
+        profile = tempfile.TemporaryDirectory(prefix="iris-updater-")
+        with profile as folder, socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            server.settimeout(5)
+            port = server.getsockname()[1]
+            root = Path(folder)
+            config = root / "settings.conf"
+            config.write_text("locale=zh-hans\nui_size=standard\nauto_update=off\n", encoding="utf-8")
+            backup = root / "test-backup.json"
+            portable = root / "test-portable"
+            portable.mkdir()
+            shutil.copyfile(config, portable / "settings.conf")
+
+            def launch():
+                return IrisHarnessSession(binary, profile=profile, log_path=log,
+                                          safe_mode=True, updater_port=port)
+
+            def request():
+                conn, _ = server.accept()
+                conn.settimeout(4)
+                with conn.makefile("rb") as stream:
+                    check(stream.readline().startswith(b"GET /latest.json "), "unexpected request")
+                    while (line := stream.readline()) != b"\r\n":
+                        check(line, "truncated update request")
+                return conn
+
+            def state(expected):
+                wait(lambda: reply(session, "update-state"), lambda s: s == expected, expected)
+
+            def saved_policy():
+                # Portable import preserves the caller's original whitespace.
+                return re.findall(r"(?m)^auto_update\s*=\s*(\w+)", config.read_text(encoding="utf-8"))
+
+            def both(expected):
+                for player in (a, b):
+                    focus_window(session, player)
+                    state(expected)
+
+            def choose(index):
+                open_settings_tab(session, 7)
+                click_setting(session, 2, index, 3)
+                close_settings(session)
+
+            with launch() as session:
+                focus_test_window(session)
+                a = interaction(session)["window_id"]
+                state("Off idle")
+                check(reply(session, "profile export") == "true", "export disabled update policy")
+                off = backup.read_bytes()
+                b = new_player(session)
+                state("Off idle")
+                choose(1)
+                with request() as pending:
+                    both("NotifyOnly checking")
+                    choose(0)
+                    both("AutoDownload checking")
+                    choose(1)
+                    choose(1)
+                    both("NotifyOnly checking")
+
+                    # Prove the failed restore did not cancel or replace the job.
+                    backup.write_bytes(b'{"schema_version":1')
+                    check(reply(session, "profile restore") == "true", "dispatch malformed backup")
+                    both("NotifyOnly checking")
+                    check(saved_policy() == ["notify"], "bad restore wrote settings")
+                    check(not select.select([pending, server], [], [], 0)[0], "task stopped or duplicated")
+                    backup.write_bytes(off)
+                    if entry == "settings":
+                        choose(2)
+                    elif entry == "backup":
+                        check(reply(session, "profile restore") == "true", "dispatch backup")
+                    else:
+                        check(reply(session, "profile portable") == "true", "show portable import")
+                        button = wait(lambda: interaction(session)["dialog_submit"], bool,
+                                      "painted portable confirmation")
+                        key(session, "enter")
+                        check(interaction(session)["dialog_open"], "Enter bypassed overwrite confirmation")
+                        click(session, button)
+                        wait(lambda: interaction(session)["dialog_open"], lambda opened: not opened,
+                             "portable import committed")
+                    both("Off idle")
+                    with suppress(ConnectionAbortedError, ConnectionResetError):
+                        check(not pending.recv(1), "request remained open")
+                check(saved_policy() == ["off"], "off not saved")
+                check(not select.select([server], [], [], 0)[0], "unexpected second task")
+                c = new_player(session)
+                state("Off idle")
+                close_player(session, c)
+
+                # Off still permits one deliberate check. A repeated Off selection must
+                # leave that request alone. Supply an older, asset-free manifest.
+                focus_window(session, a)
+                open_settings_tab(session, 7)
+                click_setting(session, 3)
+                close_settings(session)
+                with request() as manual:
+                    both("Off manual")
+                    choose(2)
+                    both("Off manual")
+                    body = json.dumps({"schema": 1, "version": "0.0.1", "tag": "v0.0.1",
+                                       "html_url": f"http://127.0.0.1:{port}/release",
+                                       "assets": []}).encode()
+                    manual.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                                   + str(len(body)).encode() + b"\r\n\r\n" + body)
+                both("Off current")
+                close_player(session, b)
+                close_last_window(session, "updater")
+            with launch() as session:
+                focus_test_window(session)
+                state("Off idle")
+                close_last_window(session, "update policy restart")
+            check(not select.select([server], [], [], 0)[0], "unexpected extra update request")
+            results[entry] = {"automatic_requests": 1, "observed_cancellations": 1,
+                              "manual_checks_finished": 1, "restart": "off"}
+            print(f"PASS: {entry} stopped one automatic check and allowed manual retry", flush=True)
+    return results
 
 
 def check_inline_focus(session):
@@ -2698,6 +2955,8 @@ def parse_args(argv=None):
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--playlist-drop", action="store_true", help="Drop local files into the playlist after keyboard input")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
+    mode.add_argument("--update-policy", action="store_true", help="Check live updater policy using loopback")
+    mode.add_argument("--shared-preferences", action="store_true", help="Check two-window settings and restart")
     mode.add_argument("--shortcut-scope", action="store_true", help="Check Space across video, audio and photos")
     mode.add_argument("--account-settings", action="store_true", help="Only test telemetry opt-out in Settings")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
@@ -2713,6 +2972,10 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.update_policy:
+        return write_report(check_update_policy(args.bin.resolve(), log), args.output_report)
+    if args.shared_preferences:
+        return write_report(check_shared_preferences(args.bin.resolve(), log), args.output_report)
     if args.shortcut_scope:
         return write_report(check_shortcut_scope(args.bin.resolve(), log), args.output_report)
     if args.account_settings:

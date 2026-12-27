@@ -374,6 +374,8 @@ fn scheme_header(
             this.show_toast(s_ws::keymap_scheme_switched_toast(cur, name), cx);
         },
     );
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let switcher = switcher.relative().child(super::settings_probe(model, 1));
     div()
         .w_full()
         .flex()

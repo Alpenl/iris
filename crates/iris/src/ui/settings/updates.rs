@@ -186,6 +186,25 @@ pub(super) fn render_update_section(
         }
     };
 
+    let policy = segmented(
+        "set-auto-update",
+        &s_str::auto_update_options(loc),
+        auto_update_mode,
+        t,
+        model,
+        |this, next_mode, _, cx| {
+            if let Some(wb) = this.app.workbench_mut().set_auto_update_mode(next_mode) {
+                this.apply_workbench_changes(wb, None, cx);
+            }
+        },
+    );
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let policy = policy.relative().child(super::settings_probe(model, 2));
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let action_btn = gpui::div()
+        .relative()
+        .child(action_btn)
+        .child(super::settings_probe(model, 3));
     vstack(10.)
         .w_full()
         .child(section_label(s_str::update_section_label(loc), t))
@@ -193,18 +212,7 @@ pub(super) fn render_update_section(
         .child(setting_row(
             s_str::auto_update_policy_title(loc),
             s_str::auto_update_policy_hint(loc, IS_MACOS),
-            segmented(
-                "set-auto-update",
-                &s_str::auto_update_options(loc),
-                auto_update_mode,
-                t,
-                model,
-                |this, next_mode, _, cx| {
-                    if let Some(wb) = this.app.workbench_mut().set_auto_update_mode(next_mode) {
-                        this.apply_workbench_changes(wb, None, cx);
-                    }
-                },
-            ),
+            policy,
             t,
         ))
         .into_any_element()

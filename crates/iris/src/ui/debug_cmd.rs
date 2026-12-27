@@ -617,8 +617,14 @@ impl WindowShell {
                 );
             }
             "close-window" => {
-                self.close_window(window, cx);
-                eprintln!("[iris/control] close-window ok");
+                if !arg.is_empty()
+                    && (arg.parse::<u64>() != Ok(self.window_id) || !window.is_window_active())
+                {
+                    eprintln!("[iris/control] close-window inactive");
+                } else {
+                    self.close_window(window, cx);
+                    eprintln!("[iris/control] close-window ok");
+                }
             }
             "snap" => {
                 platform::snapshot_window(window, Path::new(arg), |path, result| match result {
@@ -885,8 +891,8 @@ impl WindowShell {
             concat!(
                 "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
                 "\"search_focus\":{},\"search_row_selected\":{},\"overlay_focus\":{},\"form_focus\":{},",
-                "\"add_source\":{},\"focused_form\":{},\"focused_chars\":{},",
-                "\"dialog_open\":{},\"context_menu_scene\":{},",
+                "\"active\":{},\"add_source\":{},\"focused_form\":{},\"focused_chars\":{},",
+                "\"dialog_open\":{},\"dialog_submit\":{},\"context_menu_scene\":{},",
                 "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                 "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
                 "\"locale\":\"{:?}\",\"scheme\":\"{:?}\",",
@@ -899,6 +905,7 @@ impl WindowShell {
                 "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
                 "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                 "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
+                "\"settings_controls\":[{},{},{},{}],",
                 "\"telemetry_controls\":[{},{}],\"account_actions\":[{},{}],",
                 "\"playlist_selected_slot\":{},\"playlist_preview_ready\":{},\"playlist_upcoming_expanded\":{},",
                 "\"painted_preview\":{},\"timeline\":{}}}"
@@ -910,10 +917,19 @@ impl WindowShell {
                 && self.catalog_ui.dir_focus_index.is_some(),
             self.text_inputs.overlay_focus.is_focused(window),
             self.text_inputs.form_focus.is_focused(window),
+            window.is_window_active(),
             json_bounds(self.chrome.probes.add_source.get()),
             json_bounds(self.text_inputs.focused_form_bounds(window)),
             focused_chars,
             self.overlays.dialog.is_some(),
+            json_bounds(
+                self.chrome
+                    .probes
+                    .dialog_submit
+                    .get()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.bounds)
+            ),
             self.chrome.render.context_menu_scene.get(),
             self.overlays.palette_open,
             self.text_inputs.palette_focus.is_focused(window),
@@ -958,6 +974,10 @@ impl WindowShell {
             covers,
             culling,
             json_bounds(self.chrome.probes.retry_settings.get()),
+            json_bounds(self.chrome.probes.settings_controls[0].get()),
+            json_bounds(self.chrome.probes.settings_controls[1].get()),
+            json_bounds(self.chrome.probes.settings_controls[2].get()),
+            json_bounds(self.chrome.probes.settings_controls[3].get()),
             json_bounds(self.chrome.probes.account_controls[0].get()),
             json_bounds(self.chrome.probes.account_controls[1].get()),
             json_bounds(self.chrome.probes.account_controls[2].get()),
@@ -1181,6 +1201,55 @@ impl WindowShell {
     ) -> bool {
         let disposable_profile = || platform::is_disposable_devtools_profile(std::env::var_os);
         match cmd {
+            "profile" if disposable_profile() => {
+                let root = PathBuf::from(std::env::var_os("IRIS_SETTINGS").unwrap());
+                let dir = root.parent().unwrap();
+                let dispatched = match arg {
+                    "export" | "restore" => self.debug_profile_backup(
+                        &dir.join("test-backup.json"),
+                        arg == "restore",
+                        window,
+                        cx,
+                    ),
+                    "portable" => iris_core::portable_import::probe_portable_import_in(
+                        &dir.join("test-portable"),
+                        dir,
+                    )
+                    .is_some_and(|candidate| {
+                        use super::state::{BuiltinDialog, PortableImportPromptMode};
+                        self.open_builtin_dialog(
+                            BuiltinDialog::PortableConfigImport {
+                                candidate,
+                                mode: PortableImportPromptMode::SettingsManual,
+                            },
+                            window,
+                            cx,
+                        );
+                        self.overlays.dialog.is_some()
+                    }),
+                    _ => false,
+                };
+                eprintln!("[iris/control] profile {dispatched}");
+            }
+            "update-state"
+                if disposable_profile() && std::env::var_os("IRIS_TEST_UPDATER_PORT").is_some() =>
+            {
+                use iris_app::UpdaterState;
+                let state = match self.app.updater_state() {
+                    UpdaterState::Idle => "idle",
+                    UpdaterState::Checking { manual: true } => "manual",
+                    UpdaterState::Checking { manual: false } => "checking",
+                    UpdaterState::UpToDate { .. } => "current",
+                    UpdaterState::Available { .. } => "available",
+                    UpdaterState::Downloading { .. } => "downloading",
+                    UpdaterState::ReadyToRestart { .. } => "ready",
+                    UpdaterState::Error { .. } => "error",
+                };
+                eprintln!(
+                    "[iris/control] update-state {:?} {state}",
+                    self.settings().auto_update
+                );
+            }
             "panel-state" if disposable_profile() => self.debug_panels(),
             "panel-page" if disposable_profile() => self.debug_page_action(arg, cx),
             "notes-open" if disposable_profile() => {

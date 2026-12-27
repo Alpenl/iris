@@ -86,27 +86,30 @@ fn language_section(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
+    let language = segmented(
+        "set-locale",
+        &[
+            (s_str::locale_system_label(loc), AppLocale::System),
+            (UiLocale::ZhHans.native_name(), AppLocale::ZhHans),
+            (UiLocale::En.native_name(), AppLocale::En),
+        ],
+        locale_pref,
+        t,
+        model,
+        |this, val, w, cx| {
+            if let Some(wb) = this.app.set_locale(val) {
+                this.apply_workbench_changes(wb, Some(w), cx);
+                let active = this.ui_locale();
+                this.show_toast(s_str::locale_switched_toast(active, val), cx);
+            }
+        },
+    );
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let language = language.relative().child(super::settings_probe(model, 0));
     setting_row(
         s_str::LANGUAGE_ROW_TITLE,
         s_str::language_row_desc(loc, IS_MACOS),
-        segmented(
-            "set-locale",
-            &[
-                (s_str::locale_system_label(loc), AppLocale::System),
-                (UiLocale::ZhHans.native_name(), AppLocale::ZhHans),
-                (UiLocale::En.native_name(), AppLocale::En),
-            ],
-            locale_pref,
-            t,
-            model,
-            |this, val, w, cx| {
-                if let Some(wb) = this.app.set_locale(val) {
-                    this.apply_workbench_changes(wb, Some(w), cx);
-                    let active = this.ui_locale();
-                    this.show_toast(s_str::locale_switched_toast(active, val), cx);
-                }
-            },
-        ),
+        language,
         t,
     )
     .into_any_element()
