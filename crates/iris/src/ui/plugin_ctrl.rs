@@ -1048,7 +1048,6 @@ impl WindowShell {
             return;
         };
         if self.text_inputs.reconcile_modal_input(pid, modal, false) {
-            self.text_inputs.reset_text_interaction();
             self.text_inputs.reveal_modal_input(pid, modal);
         }
     }
@@ -1119,19 +1118,18 @@ impl WindowShell {
                 .modal_has_visible_input_key(pid, modal, &key)
                 && self.text_inputs.form_fields.contains_key(&key)
             {
-                self.text_inputs.active_form_key = Some(key);
+                self.text_inputs.select_form(key, None);
                 focus_input = true;
             }
         }
-        let owns_focus = self.text_inputs.form_focus.is_focused(window)
+        let owns_focus = self.text_inputs.form_focused_here(window)
             || (self.has_floating_plugin_modal()
                 && self.text_inputs.overlay_focus.is_focused(window));
         if focus_input
             && (!refreshing || owns_focus)
             && self
                 .text_inputs
-                .active_form_key
-                .as_deref()
+                .active_form_key()
                 .is_some_and(|key| self.is_form_key_visible(key))
         {
             self.text_inputs.focus_active_form(window, cx);

@@ -39,7 +39,9 @@ impl WindowShell {
             form_focused,
             for_trusted,
         );
-        ti.reset_text_interaction();
+        if ti.form_belongs_here(window) {
+            ti.reset_text_interaction();
+        }
         ti.overlay_focus.focus(window, cx);
     }
 
@@ -104,7 +106,7 @@ impl WindowShell {
         let form_focused = form_belongs && form_focused_any;
         let foreign_form_focused = form_focused_any && !form_belongs;
         let form_visible = form_focused
-            && ti.active_form_key.as_deref().is_some_and(|key| {
+            && ti.active_form_key().is_some_and(|key| {
                 ti.form_fields.contains_key(key) && self.is_form_key_visible(key)
             });
         let recorder_focused = ti.recorder_focus.is_focused(window);
@@ -123,7 +125,7 @@ impl WindowShell {
             || (recorder_focused && !recording);
         let covering_settings = self.overlays.dialog.is_some() || recording;
         let focused_field = if form_focused {
-            ti.active_form_key.as_deref()
+            ti.active_form_key()
         } else {
             None
         };
@@ -134,17 +136,15 @@ impl WindowShell {
             owns_handle,
             focused_field,
         );
-        let mut dirty =
-            !form_visible && form_belongs && self.text_inputs.active_form_key.take().is_some();
-        if !form_visible && form_belongs {
-            self.text_inputs.form_window = None;
-        }
+        let mut dirty = !form_visible && self.text_inputs.clear_form_key_here(window);
         if settings && !recording && self.overlays.recording_shortcut.take().is_some() {
             self.overlays.shortcut_conflict = None;
             dirty = true;
         }
         if invalid || target.is_some() {
-            self.text_inputs.reset_text_interaction();
+            if form_belongs {
+                self.text_inputs.reset_text_interaction();
+            }
             match target.map(|target| {
                 target.validated(
                     &self.text_inputs,
@@ -156,8 +156,7 @@ impl WindowShell {
                 Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window, cx),
                 Some(FocusTarget::Palette) => self.text_inputs.palette_focus.focus(window, cx),
                 Some(FocusTarget::Form(key)) => {
-                    self.text_inputs.active_form_key = Some(key);
-                    self.text_inputs.focus_active_form(window, cx);
+                    self.text_inputs.focus_form(key, window, cx);
                 }
                 _ => self.focus_surface(window, cx),
             }
@@ -342,12 +341,23 @@ impl WindowShell {
         }
     }
 
+    fn owns_text_drag(&self, window: &Window) -> bool {
+        self.text_inputs.active_drag.as_ref().is_some_and(|drag| {
+            active_slot(self, window) == Some(drag.slot)
+                && (drag.slot != ActiveSlot::Form
+                    || drag.form_key.as_deref() == self.text_inputs.active_form_key())
+        })
+    }
+
     pub(in crate::ui) fn handle_text_field_drag_move(
         &mut self,
         ev: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.owns_text_drag(window) {
+            return false;
+        }
         if let Some(mut drag) = self
             .text_inputs
             .active_drag
@@ -374,9 +384,7 @@ impl WindowShell {
         else {
             return false;
         };
-        if ev.pressed_button != Some(MouseButton::Left)
-            || (slot_id == ActiveSlot::Form && form_key != self.text_inputs.active_form_key)
-        {
+        if ev.pressed_button != Some(MouseButton::Left) {
             self.text_inputs.active_drag = None;
             return false;
         }
@@ -418,11 +426,13 @@ impl WindowShell {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.owns_text_drag(w) {
+            return false;
+        }
         let Some(active) = self.text_inputs.active_drag.take() else {
             return false;
         };
         if let Some(mut drag) = active.picture
-            && active.form_key == self.text_inputs.active_form_key
             && let Some(field) = slot_mut(self, ActiveSlot::Form)
             && field
                 .area
@@ -628,7 +638,7 @@ impl WindowShell {
                 model,
                 move |shell, _: &FindMarkdown, w, cx| {
                     if active_slot(shell, w) == Some(slot_id)
-                        && let Some(key) = shell.text_inputs.active_form_key.clone()
+                        && let Some(key) = shell.text_inputs.active_form_key().map(str::to_owned)
                     {
                         shell.open_note_find(&key, w, cx);
                     }
@@ -642,8 +652,11 @@ impl WindowShell {
                         && slot_ref(shell, slot_id)
                             .is_some_and(|i| i.is_markdown() && i.marked_range.is_none())
                         && let TextFieldKind::Form {
-                            on_enter: Some(cb), ..
+                            key,
+                            on_enter: Some(cb),
+                            ..
                         } = &save
+                        && shell.text_inputs.active_form_key() == Some(key.as_str())
                     {
                         cb(shell, w, cx);
                     }
@@ -651,21 +664,29 @@ impl WindowShell {
                 },
             ))
             .on_action(model_listener(model, move |this, _: &OsCut, w, cx| {
-                exec_cut(this, slot_id, w, cx);
+                if active_slot(this, w) == Some(slot_id) {
+                    exec_cut(this, slot_id, w, cx);
+                }
                 cx.stop_propagation();
             }))
-            .on_action(model_listener(model, move |this, _: &OsCopy, _, cx| {
-                exec_copy(this, slot_id, cx);
+            .on_action(model_listener(model, move |this, _: &OsCopy, w, cx| {
+                if active_slot(this, w) == Some(slot_id) {
+                    exec_copy(this, slot_id, cx);
+                }
                 cx.stop_propagation();
             }))
             .on_action(model_listener(model, move |this, _: &OsPaste, w, cx| {
-                exec_paste(this, slot_id, w, cx);
+                if active_slot(this, w) == Some(slot_id) {
+                    exec_paste(this, slot_id, w, cx);
+                }
                 cx.stop_propagation();
             }))
             .on_action(model_listener(
                 model,
                 move |this, _: &OsSelectAll, w, cx| {
-                    exec_select_all(this, slot_id, w, cx);
+                    if active_slot(this, w) == Some(slot_id) {
+                        exec_select_all(this, slot_id, w, cx);
+                    }
                     cx.stop_propagation();
                 },
             ))
@@ -684,9 +705,9 @@ fn active_slot(shell: &WindowShell, window: &Window) -> Option<ActiveSlot> {
     } else if ti.search_open && ti.search_focus.is_focused(window) {
         Some(ActiveSlot::Search)
     } else if ti.form_focused_here(window)
-        && ti.active_form_key.as_deref().is_some_and(|key| {
-            !(key.starts_with("doc:") || key.starts_with("dock:")) || shell.panel_key_visible(key)
-        })
+        && ti
+            .active_form_key()
+            .is_some_and(|key| ti.form_fields.contains_key(key) && shell.is_form_key_visible(key))
     {
         Some(ActiveSlot::Form)
     } else {
@@ -699,7 +720,7 @@ fn slot_ref(shell: &WindowShell, slot: ActiveSlot) -> Option<&TextInputState> {
     match slot {
         ActiveSlot::Search => Some(&ti.search_input),
         ActiveSlot::Palette => Some(&ti.palette_input),
-        ActiveSlot::Form => ti.form_fields.get(ti.active_form_key.as_deref()?),
+        ActiveSlot::Form => ti.form_fields.get(ti.active_form_key()?),
     }
 }
 
@@ -708,9 +729,7 @@ fn slot_mut(shell: &mut WindowShell, slot: ActiveSlot) -> Option<&mut TextInputS
     match slot {
         ActiveSlot::Search => Some(&mut buffers.search_input),
         ActiveSlot::Palette => Some(&mut buffers.palette_input),
-        ActiveSlot::Form => buffers
-            .form_fields
-            .get_mut(buffers.active_form_key.as_deref()?),
+        ActiveSlot::Form => buffers.active_form_mut(),
     }
 }
 
@@ -747,8 +766,7 @@ impl WindowShell {
             state.mark_secret();
         }
 
-        ti.active_form_key = Some(key);
-        ti.focus_active_form(window, cx);
+        ti.focus_form(key, window, cx);
     }
 }
 fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
@@ -769,17 +787,13 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
         }
         ActiveSlot::Form => {
             shell.document_edited(cx);
-            if shell.text_inputs.active_form_key.as_deref() == Some(settings_keys::GLOBAL_SEARCH) {
+            if shell.text_inputs.active_form_key() == Some(settings_keys::GLOBAL_SEARCH) {
                 shell.overlays.settings_search_index = None;
             }
             if slot_ref(shell, slot).is_some_and(|field| field.draft.is_none())
-                && shell
-                    .text_inputs
-                    .active_form_key
-                    .as_deref()
-                    .is_some_and(|key| {
-                        matches!(classify_form_key(key), FormKeyScope::PluginModal(_))
-                    })
+                && shell.text_inputs.active_form_key().is_some_and(|key| {
+                    matches!(classify_form_key(key), FormKeyScope::PluginModal(_))
+                })
             {
                 shell.plugin_modal_draft_changed();
             }
@@ -872,7 +886,7 @@ fn handle_text_field_key(
         TextFieldKind::Search => ActiveSlot::Search,
         TextFieldKind::Palette => ActiveSlot::Palette,
         TextFieldKind::Form { key, .. }
-            if shell.text_inputs.active_form_key.as_deref() == Some(key.as_str()) =>
+            if shell.text_inputs.active_form_key() == Some(key.as_str()) =>
         {
             ActiveSlot::Form
         }
@@ -1000,7 +1014,7 @@ fn handle_text_field_key(
                 .active_layout
                 .borrow()
                 .as_ref()
-                .filter(|l| l.matches(slot, shell.text_inputs.active_form_key.as_deref()))
+                .filter(|l| l.matches(slot, shell.text_inputs.active_form_key()))
                 .map(|l| l.painted.document_step(i.display_caret_index(), key));
             if let Some(pos) = pos
                 && let Some(i) = slot_mut(shell, slot)
@@ -1022,7 +1036,7 @@ fn handle_text_field_key(
                 cx.stop_propagation();
                 return;
             }
-            shell.text_inputs.active_form_key = None;
+            shell.text_inputs.clear_active_form();
             shell.focus_surface(w, cx);
             shell.notify_ui(cx);
             cx.stop_propagation();
@@ -1077,7 +1091,7 @@ fn handle_text_field_key(
                 .active_layout
                 .borrow()
                 .as_ref()
-                .filter(|layout| layout.matches(slot, shell.text_inputs.active_form_key.as_deref()))
+                .filter(|layout| layout.matches(slot, shell.text_inputs.active_form_key()))
                 .map(|layout| layout.painted.clone());
             if let (Some(painted), Some(i)) = (layout, slot_mut(shell, slot)) {
                 painted.navigate(i, direction, mods.shift);
@@ -1203,7 +1217,7 @@ fn handle_text_field_key(
                     on_enter: Some(cb), ..
                 } => cb(shell, w, cx),
                 TextFieldKind::Form { on_enter: None, .. } => {
-                    shell.text_inputs.active_form_key = None;
+                    shell.text_inputs.clear_active_form();
                     shell.focus_surface(w, cx);
                     shell.notify_ui(cx);
                 }
@@ -1345,7 +1359,7 @@ impl EntityInputHandler for WindowShell {
         let layout = self.text_inputs.active_layout.borrow();
         let Some(layout) = layout
             .as_ref()
-            .filter(|l| l.matches(slot, self.text_inputs.active_form_key.as_deref()))
+            .filter(|l| l.matches(slot, self.text_inputs.active_form_key()))
         else {
             return Some(bounds);
         };
@@ -1368,7 +1382,7 @@ impl EntityInputHandler for WindowShell {
         let layout = self.text_inputs.active_layout.borrow();
         if let Some(layout) = layout
             .as_ref()
-            .filter(|l| l.matches(slot, self.text_inputs.active_form_key.as_deref()))
+            .filter(|l| l.matches(slot, self.text_inputs.active_form_key()))
         {
             let (display_idx, _) = layout.painted.hit(point_px);
             let content_idx = state.content_offset_from_display(display_idx);
@@ -1404,6 +1418,55 @@ mod tests {
             PluginFormLayer, PopoverKind, SettingsTab,
         },
     };
+
+    #[test]
+    fn overlay_returns_to_the_edited_field_without_reviving_its_previous_composition() {
+        let mut inputs = TextInputBuffers::default();
+        let mut overlays = OverlayState::default();
+        let key = "doc:5";
+        let player = gpui::WindowId::from(1_u64);
+        let mut field = TextInputState::document("一二三".into(), false, 64);
+        field.area.as_mut().unwrap().revision = 1;
+        inputs.form_fields.insert(key.into(), field);
+        inputs.select_form(key.into(), Some(player));
+        inputs.active_form_mut().unwrap().backspace();
+        assert_eq!(inputs.form_fields[key].text(), "一二");
+        inputs
+            .active_form_mut()
+            .unwrap()
+            .replace_and_mark_utf16(None, "四", None);
+        overlays.open_context_menu(ContextMenu {
+            child: None,
+            pos: Default::default(),
+            target: ContextTarget::Viewport,
+        });
+        overlays
+            .focus
+            .capture(&mut inputs, false, false, true, false);
+        assert_eq!(inputs.form_fields[key].text(), "一二四");
+        assert_eq!(inputs.form_fields[key].area.as_ref().unwrap().revision, 3);
+        assert!(!inputs.clear_form_in_window(player));
+        assert_eq!(
+            overlays.dismiss_next_escape(&mut inputs, PluginFormLayer::None, false, false),
+            EscapeStep::CloseContextMenu
+        );
+        let target = overlays
+            .focus
+            .release(false, false, false, true, None)
+            .unwrap();
+        let FocusTarget::Form(restored) = target.validated(&inputs, false, false, |k| k == key)
+        else {
+            panic!("the editor must receive the next key");
+        };
+        inputs.select_form(restored, Some(player));
+        inputs.active_form_mut().unwrap().replace_utf16(None, " ");
+        assert_eq!(inputs.form_fields[key].text(), "一二四 ");
+        assert!(inputs.form_fields[key].marked_range.is_none());
+        assert_eq!(
+            overlays.focus.release(false, false, false, true, None),
+            None
+        );
+    }
 
     #[test]
     fn menus_and_palette_keep_the_original_search_through_replacements() {
@@ -1460,26 +1523,24 @@ mod tests {
                     .form_fields
                     .insert(field.into(), TextInputState::default());
             }
-            inputs.active_form_key = Some("sb:demo:a".into());
+            inputs.select_form("sb:demo:a".into(), None);
             overlays
                 .focus
                 .capture(&mut inputs, false, false, true, false);
             overlays.open_dialog(BuiltinDialog::OpenUrl);
-            inputs.active_form_key = key.map(str::to_owned);
+            if let Some(key) = key {
+                inputs.select_form(key.to_owned(), None);
+            }
             assert!(!inputs.sync_plugin_modal(None));
             assert_eq!(
                 overlays.dismiss_next_escape(&mut inputs, PluginFormLayer::None, false, false),
                 EscapeStep::CloseBuiltinDialog
             );
-            assert_eq!(inputs.active_form_key.as_deref(), key);
+            assert_eq!(inputs.active_form_key(), key);
             assert_eq!(
-                overlays.focus.release(
-                    false,
-                    false,
-                    false,
-                    owns_handle,
-                    inputs.active_form_key.as_deref()
-                ),
+                overlays
+                    .focus
+                    .release(false, false, false, owns_handle, inputs.active_form_key()),
                 None
             );
             assert!(!overlays.focus.active());
@@ -1494,9 +1555,9 @@ mod tests {
         inputs
             .form_fields
             .insert(key.into(), TextInputState::default());
-        inputs.active_form_key = Some(key.into());
+        inputs.select_form(key.into(), None);
         focus.capture(&mut inputs, false, false, true, false);
-        inputs.active_form_key = Some(settings_keys::UI_FONT.into());
+        inputs.select_form(settings_keys::UI_FONT.into(), None);
 
         // The player still owns the overlay handle, but has no focused field.
         let target = focus.release(false, false, false, true, None).unwrap();
@@ -1504,10 +1565,7 @@ mod tests {
             target.validated(&inputs, false, false, |_| true),
             FocusTarget::Viewport
         );
-        assert_eq!(
-            inputs.active_form_key.as_deref(),
-            Some(settings_keys::UI_FONT)
-        );
+        assert_eq!(inputs.active_form_key(), Some(settings_keys::UI_FONT));
     }
 
     #[test]
@@ -1526,7 +1584,7 @@ mod tests {
             inputs
                 .form_fields
                 .insert(key.into(), TextInputState::with_text("pause"));
-            inputs.active_form_key = Some(key.into());
+            inputs.select_form(key.into(), None);
             overlays
                 .focus
                 .capture(&mut inputs, false, false, true, false);
@@ -1600,19 +1658,19 @@ mod tests {
         let mut focus = OverlayFocus::default();
         focus.capture(&mut inputs, false, false, false, false);
         assert!(inputs.sync_plugin_modal(Some(("demo", &modal))));
-        let account = inputs.active_form_key.take().unwrap();
+        let account = inputs.take_active_form().unwrap();
         let server = "modal:demo:login:server";
         for moved in [false, true] {
-            inputs.active_form_key = Some(server.into());
+            inputs.select_form(server.into(), None);
             focus.capture(&mut inputs, false, false, true, true);
             assert_eq!(focus.release(true, true, false, true, None), None);
             if moved {
-                inputs.active_form_key = Some(account.clone());
+                inputs.select_form(account.clone(), None);
             }
             assert!(!inputs.sync_plugin_modal(Some(("demo", &modal))));
-            let target = focus.release(true, false, false, true, inputs.active_form_key.as_deref());
+            let target = focus.release(true, false, false, true, inputs.active_form_key());
             assert_eq!(target, (!moved).then(|| FocusTarget::Form(server.into())));
-            assert_eq!(inputs.active_form_key.as_ref(), moved.then_some(&account));
+            assert_eq!(inputs.active_form_key(), moved.then_some(account.as_str()));
         }
     }
 
@@ -1629,12 +1687,12 @@ mod tests {
         inputs
             .form_fields
             .insert(field.into(), TextInputState::with_text("keep"));
-        inputs.active_form_key = Some(field.into());
+        inputs.select_form(field.into(), None);
         overlays
             .focus
             .capture(&mut inputs, false, false, true, false);
         overlays.open_dialog_over_settings(BuiltinDialog::InstallGithubPlugin);
-        inputs.active_form_key = Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
+        inputs.select_form(dialog_keys::GITHUB_PLUGIN_SPEC.into(), None);
         assert_eq!(
             overlays.dismiss_settings_escape(&mut inputs),
             EscapeStep::CloseBuiltinDialog
@@ -1646,7 +1704,7 @@ mod tests {
                 false,
                 overlays.dialog.is_some(),
                 true,
-                inputs.active_form_key.as_deref(),
+                inputs.active_form_key(),
             )
             .unwrap();
         assert_eq!(
@@ -1685,7 +1743,7 @@ mod tests {
         inputs
             .form_fields
             .insert(field.into(), TextInputState::with_text("query"));
-        inputs.active_form_key = Some(field.into());
+        inputs.select_form(field.into(), None);
 
         // 2. The workbench can reconcile focus before any plugin focus sync.
         // Capture the search field once, before visibility checks clear its key.
@@ -1700,7 +1758,7 @@ mod tests {
         overlays
             .focus
             .capture(&mut inputs, false, false, true, has_trusted_modal);
-        assert!(inputs.active_form_key.is_none());
+        assert!(inputs.active_form_key().is_none());
         assert!(
             !overlays
                 .focus
@@ -1759,13 +1817,13 @@ mod tests {
             inputs
                 .form_fields
                 .insert(key.into(), TextInputState::with_text("draft"));
-            inputs.active_form_key = Some(key.into());
+            inputs.select_form(key.into(), None);
 
             // Trusted modal arrives over the BuiltinDialog.
             overlays
                 .focus
                 .capture(&mut inputs, false, false, true, true);
-            assert!(inputs.active_form_key.is_none());
+            assert!(inputs.active_form_key().is_none());
             assert_eq!(overlays.focus.release(true, true, true, true, None), None);
 
             // Trusted modal closes while BuiltinDialog is still open -> restores dialog key!
@@ -1815,7 +1873,7 @@ mod tests {
             settings_keys::GLOBAL_SEARCH.into(),
             TextInputState::with_text("q"),
         );
-        inputs.active_form_key = Some(settings_keys::GLOBAL_SEARCH.into());
+        inputs.select_form(settings_keys::GLOBAL_SEARCH.into(), None);
         overlays
             .focus
             .capture(&mut inputs, false, false, true, false);
@@ -1824,7 +1882,7 @@ mod tests {
             dialog_keys::GITHUB_PLUGIN_SPEC.into(),
             TextInputState::with_text("owner/repo"),
         );
-        inputs.active_form_key = Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
+        inputs.select_form(dialog_keys::GITHUB_PLUGIN_SPEC.into(), None);
 
         // TrustedModal covers BuiltinDialog.
         overlays

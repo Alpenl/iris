@@ -547,7 +547,7 @@ impl WindowShell {
         let ti = &self.text_inputs;
         (ti.search_open && ti.search_focus.is_focused(window))
             || (self.overlays.palette_open && ti.palette_focus.is_focused(window))
-            || (ti.active_form_key.is_some() && ti.form_focused_here(window))
+            || (ti.active_form_key().is_some() && ti.form_focused_here(window))
             || ti.recorder_focus.is_focused(window)
     }
 

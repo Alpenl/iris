@@ -75,14 +75,11 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) search_focus: FocusHandle,
     pub(in crate::ui) palette_focus: FocusHandle,
     pub(in crate::ui) form_focus: FocusHandle,
-    pub(in crate::ui) form_window: Option<gpui::WindowId>,
     pub(in crate::ui) recorder_focus: FocusHandle,
     pub(in crate::ui) buffers: TextInputBuffers,
     pub(in crate::ui) draft_prompt_pending: bool,
     pub(in crate::ui) modal_scroll: ScrollHandle,
     modal_scroll_tag: RefCell<Option<(u64, String)>>,
-    pub(in crate::ui) active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
-    pub(in crate::ui) active_drag: Option<TextFieldDrag>,
 }
 
 impl Deref for TextInputHub {
@@ -106,14 +103,11 @@ impl TextInputHub {
             search_focus: cx.focus_handle(),
             palette_focus: cx.focus_handle(),
             form_focus: cx.focus_handle(),
-            form_window: None,
             recorder_focus: cx.focus_handle(),
             buffers: TextInputBuffers::default(),
             draft_prompt_pending: false,
             modal_scroll: ScrollHandle::new(),
             modal_scroll_tag: RefCell::new(None),
-            active_layout: Rc::new(RefCell::new(None)),
-            active_drag: None,
         }
     }
 
@@ -136,7 +130,7 @@ impl TextInputHub {
         if let Some((_, Some(index))) = self
             .modal_input_targets(pid, modal)
             .into_iter()
-            .find(|(key, _)| self.active_form_key.as_ref() == Some(key))
+            .find(|(key, _)| self.active_form_key() == Some(key))
         {
             self.modal_scroll.scroll_to_item(index);
         }
@@ -150,23 +144,12 @@ impl TextInputHub {
         self.active_drag.take().is_some()
     }
 
-    pub(in crate::ui) fn reset_text_interaction(&mut self) {
-        self.active_drag = None;
-        self.active_layout.borrow_mut().take();
-    }
-
-    pub(in crate::ui) fn clear_active_form(&mut self) {
-        self.active_form_key = None;
-        self.form_window = None;
-        self.reset_text_interaction();
-    }
-
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn focused_form_bounds(&self, window: &Window) -> Option<Bounds<Pixels>> {
         if !self.form_focused_here(window) {
             return None;
         }
-        let key = self.active_form_key.as_deref()?;
+        let key = self.active_form_key()?;
         self.active_layout
             .borrow()
             .as_ref()
@@ -176,17 +159,23 @@ impl TextInputHub {
 
     // GPUI may retain the shared form focus handle in multiple native windows.
     // Only the window that focused the current field may edit or clear it.
-    pub(in crate::ui) fn focus_active_form(&mut self, window: &mut Window, cx: &mut App) {
-        self.form_window = Some(window.window_handle().window_id());
+    pub(in crate::ui) fn focus_form(&mut self, key: String, window: &mut Window, cx: &mut App) {
+        self.select_form(key, Some(window.window_handle().window_id()));
         self.form_focus.focus(window, cx);
     }
+
+    pub(in crate::ui) fn focus_active_form(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(key) = self.active_form_key() {
+            self.focus_form(key.to_owned(), window, cx);
+        }
+    }
+
     pub(in crate::ui) fn form_belongs_here(&self, window: &Window) -> bool {
-        self.form_window
-            .is_none_or(|id| id == window.window_handle().window_id())
+        self.form_belongs_to(window.window_handle().window_id())
     }
 
     pub(in crate::ui) fn clear_form_key_here(&mut self, window: &Window) -> bool {
-        self.form_belongs_here(window) && self.active_form_key.take().is_some()
+        self.form_belongs_here(window) && self.clear_active_form()
     }
 
     pub(in crate::ui) fn form_focused_here(&self, window: &Window) -> bool {
@@ -343,7 +332,7 @@ fn capture_text_field_snapshot(
             let current = area
                 .and_then(|a| a.owner.as_ref())
                 .is_none_or(|(pid, owner)| ti.owns_text_area(pid, owner));
-            let active = current && ti.active_form_key.as_deref() == Some(key.as_str());
+            let active = current && ti.active_form_key() == Some(key.as_str());
             let is_foc = window.map_or(active, |w| active && ti.form_focused_here(w));
             let st = if let Some(s) = ti.form_fields.get(key).filter(|_| current) {
                 s
@@ -812,4 +801,66 @@ fn render_input(
     el.child(text_el)
         .when_some(clear_btn, |d, btn| d.child(btn))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_form_preserves_preedit_until_its_own_window_closes() {
+        let mut inputs = TextInputBuffers::default();
+        let player = gpui::WindowId::from(1_u64);
+        let child = gpui::WindowId::from(2_u64);
+        let key = "doc:7";
+        let mut field = TextInputState::document("草稿".into(), false, 128);
+        field.area.as_mut().unwrap().revision = 1;
+        field.replace_and_mark_utf16(None, "未确认", None);
+        inputs.form_fields.insert(key.into(), field);
+        inputs.select_form(key.into(), Some(child));
+        let painted = PaintedTextLayout {
+            bounds: Default::default(),
+            origin: Default::default(),
+            line_height: px(18.),
+            lines: FieldLines::Single(Default::default()),
+            scroll: None,
+        };
+        let canvas = inputs.active_layout.clone();
+        let layout = || ActiveTextLayout {
+            slot: ActiveSlot::Form,
+            form_key: Some(key.into()),
+            painted: painted.clone(),
+        };
+        canvas.replace(Some(layout()));
+        inputs.active_drag = Some(TextFieldDrag {
+            slot: ActiveSlot::Form,
+            form_key: Some(key.into()),
+            picture: None,
+            painted: painted.clone(),
+        });
+
+        assert!(!inputs.clear_form_in_window(player));
+        inputs.select_form(key.into(), Some(child));
+        assert!(inputs.active_drag.is_some());
+        assert!(Rc::ptr_eq(&canvas, &inputs.active_layout));
+        assert!(inputs.form_fields[key].marked_range.is_some());
+        assert_eq!(inputs.form_fields[key].area.as_ref().unwrap().revision, 1);
+
+        assert!(inputs.clear_form_in_window(child));
+        assert!(!inputs.clear_form_in_window(child));
+        assert!(inputs.active_form_key().is_none());
+        assert!(inputs.active_drag.is_none());
+        assert!(inputs.active_layout.borrow().is_none());
+        assert!(inputs.form_belongs_to(player));
+        assert_eq!(inputs.form_fields[key].text(), "草稿未确认");
+        assert!(inputs.form_fields[key].marked_range.is_none());
+        assert_eq!(inputs.form_fields[key].area.as_ref().unwrap().revision, 2);
+
+        inputs.select_form(key.into(), Some(player));
+        canvas.replace(Some(layout()));
+        assert!(inputs.active_layout.borrow().is_none());
+        assert!(!inputs.clear_form_in_window(child));
+        inputs.active_form_mut().unwrap().backspace();
+        assert_eq!(inputs.form_fields[key].text(), "草稿未确");
+    }
 }

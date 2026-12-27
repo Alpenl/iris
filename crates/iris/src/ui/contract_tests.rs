@@ -201,7 +201,11 @@ fn text_input_context_firewall_tracks_focus() {
     ];
     for (search_open, form_key, search, palette, form, expected) in cases {
         buf.search_open = search_open;
-        buf.active_form_key = form_key.then(|| "url".into());
+        if form_key {
+            buf.select_form("url".into(), None);
+        } else {
+            buf.clear_active_form();
+        }
         assert_eq!(buf.is_focused_given(search, palette, form), expected);
     }
 }
@@ -456,7 +460,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
         target: ContextTarget::Viewport,
     });
     ov.dialog = Some(BuiltinDialog::OpenUrl);
-    buf.active_form_key = Some("url".into());
+    buf.select_form("url".into(), None);
     ov.recording_shortcut = Some(super::state::RecordingShortcut {
         target_id: "open_file".into(),
         mode: iris_app::ShortcutRecordMode::Replace(None),
@@ -519,32 +523,29 @@ fn modal_refresh_keeps_the_chosen_field_and_never_resurrects_a_blurred_input() {
     let current = Some(("demo", &modal));
     assert!(buffers.sync_plugin_modal(current));
     let key = "modal:demo:demo-auth:pass";
-    buffers.active_form_key = Some(key.into());
+    buffers.select_form(key.into(), None);
     buffers
         .form_fields
         .get_mut(key)
         .unwrap()
         .replace_and_mark_utf16(None, "中", None);
     assert!(!buffers.sync_plugin_modal(current));
-    assert_eq!(buffers.active_form_key.as_deref(), Some(key));
+    assert_eq!(buffers.active_form_key(), Some(key));
     assert!(buffers.form_fields[key].marked_range.is_some());
 
-    buffers.active_form_key = None;
+    buffers.clear_active_form();
     assert!(!buffers.sync_plugin_modal(current));
-    assert_eq!(buffers.active_form_key, None);
-    buffers.active_form_key = Some("sb:demo:other".into());
+    assert_eq!(buffers.active_form_key(), None);
+    buffers.select_form("sb:demo:other".into(), None);
     assert!(!buffers.sync_plugin_modal(current));
-    assert_eq!(buffers.active_form_key.as_deref(), Some("sb:demo:other"));
+    assert_eq!(buffers.active_form_key(), Some("sb:demo:other"));
 
     let mut replacement = modal.clone();
     replacement.id = "other".into();
     assert!(!buffers.is_current_modal("demo", &replacement));
     assert!(buffers.sync_plugin_modal(Some(("demo", &replacement))));
     assert!(!buffers.form_fields.contains_key(key));
-    assert_eq!(
-        buffers.active_form_key.as_deref(),
-        Some("modal:demo:other:url")
-    );
+    assert_eq!(buffers.active_form_key(), Some("modal:demo:other:url"));
 }
 
 #[test]
@@ -631,7 +632,7 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     modal_state.on_cancel();
     buf.clear_modal_fields();
     assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
-    assert!(buf.active_form_key.is_none());
+    assert!(buf.active_form_key().is_none());
     assert!(!buf.form_fields.keys().any(|k| k.starts_with("modal:")));
 }
 
@@ -1563,7 +1564,7 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
 
     // Focused non-empty global search clears text AND blurs active_form_key in one Esc step.
     ov.open_settings(Some(SettingsTab::General));
-    buf.active_form_key = Some("settings:global-search".into());
+    buf.select_form("settings:global-search".into(), None);
     buf.form_fields.insert(
         "settings:global-search".into(),
         TextInputState::with_text("webp"),
@@ -1572,7 +1573,7 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
         ov.dismiss_settings_escape(&mut buf),
         EscapeStep::BlurSidebarForm
     );
-    assert!(buf.active_form_key.is_none());
+    assert!(buf.active_form_key().is_none());
     assert!(buf.form_fields["settings:global-search"].is_empty());
     assert_eq!(
         ov.dismiss_settings_escape(&mut buf),
@@ -2112,13 +2113,13 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
         scope: iris_core::preset::PresetCaptureScope::default(),
     });
     assert!(ov.dialog.is_some());
-    buffers.active_form_key = Some("preset_name".into());
+    buffers.select_form("preset_name".into(), None);
     assert_eq!(
         ov.dismiss_settings_escape(&mut buffers),
         EscapeStep::CloseBuiltinDialog
     );
     assert!(ov.dialog.is_none());
-    assert!(buffers.active_form_key.is_none());
+    assert!(buffers.active_form_key().is_none());
 
     let zh_hits = matching_settings_entries(UiLocale::ZhHans, "预设");
     assert!(
@@ -2317,13 +2318,13 @@ fn player_escape_preserves_detached_sidebar_input() {
     let mut overlays = OverlayState::default();
     let mut inputs = TextInputBuffers::default();
     let key = "sb:example.notebook:query";
-    inputs.active_form_key = Some(key.into());
+    inputs.select_form(key.into(), None);
     let layer = PluginFormLayer::sidebar(&inputs, false);
     assert_eq!(
         overlays.dismiss_next_escape(&mut inputs, layer, false, true),
         EscapeStep::ExitFullscreen
     );
-    assert_eq!(inputs.active_form_key.as_deref(), Some(key));
+    assert_eq!(inputs.active_form_key(), Some(key));
 }
 
 #[test]
@@ -2333,7 +2334,7 @@ fn floating_sidebar_escape_peels_search_and_source_tab_dropdown_before_drawer_an
         ..Default::default()
     };
     let mut buf = TextInputBuffers::default();
-    buf.active_form_key = Some("sb:demo.plugin:filter".into());
+    buf.select_form("sb:demo.plugin:filter".into(), None);
     buf.search_open = true;
     buf.search_input = TextInputState::with_text("episode");
     let mut dropdown_open = true;

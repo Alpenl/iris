@@ -415,7 +415,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
     fn drop_hidden_field(&mut self) {
-        if let Some(key) = self.text_inputs.active_form_key.as_deref()
+        if let Some(key) = self.text_inputs.active_form_key()
             && (key.starts_with("doc:") || key.starts_with("dock:"))
             && !self.panel_key_visible(key)
         {
@@ -519,8 +519,7 @@ impl WindowShell {
         self.text_inputs.form_focused_here(window)
             && self
                 .text_inputs
-                .active_form_key
-                .as_deref()
+                .active_form_key()
                 .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::PluginModal(_)))
     }
 
@@ -672,9 +671,8 @@ impl WindowShell {
         self.dismiss_detached_menu();
         if self
             .detached_window(id, cx)
-            .is_some_and(|handle| self.text_inputs.form_window == Some(handle.window_id()))
+            .is_some_and(|handle| self.text_inputs.clear_form_in_window(handle.window_id()))
         {
-            self.text_inputs.form_window = None;
             self.chrome.pending_focus_reconcile = true;
         }
         if let Some(mut p) = self.panels.deck.get(id)
