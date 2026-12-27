@@ -889,7 +889,7 @@ impl WindowShell {
             self.begin_overlay_focus(window, cx);
             self.finish_overlay_transition_from_dir_popup(was_dir_open, true, Some(window), cx);
             self.text_inputs.palette_input.clear();
-            self.overlays.palette_index = 0;
+            self.overlays.palette_selection.take();
             self.text_inputs.palette_focus.focus(window, cx);
         }
         self.reconcile_input_focus(window, cx);

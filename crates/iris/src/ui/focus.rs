@@ -782,7 +782,7 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
             shell.filter_directory_rows(cx);
         }
         ActiveSlot::Palette => {
-            shell.overlays.palette_index = 0;
+            shell.overlays.palette_selection.take();
             shell.overlays.palette_scroll.scroll_to_item(0);
         }
         ActiveSlot::Form => {
