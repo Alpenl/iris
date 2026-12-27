@@ -13,6 +13,63 @@ Session = driver["IrisHarnessSession"]
 reply, wait, mod = driver["reply"], driver["wait"], driver["MOD"]
 
 
+def constrained_panels(binary, movie):
+    """Lose focus while resizing the constrained side, then enlarge the same window."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-splitter-")
+    with profile as root:
+        layout = Path(root) / "panel-layout"
+        layout.mkdir()
+        saved = {"files": b"left\t342\t248\n", "playlist": b"right\t342\t248\n"}
+        for name, data in saved.items():
+            (layout / f"{name}.tsv").write_bytes(data)
+        (Path(root) / "settings.conf").write_text("auto_update=off\n", encoding="utf-8")
+        with Session(binary, profile=profile) as s:
+            driver["focus_test_window"](s)
+            s.open_and_wait(movie)
+            assert s.pause_playback()
+            owner = driver["interaction"](s)["window_id"]
+
+            def widths(expected):
+                # Read the painted picture, independently of the panel preference and tab order.
+                def measured():
+                    rect = driver["video_rect"](s)
+                    if not rect:
+                        return None
+                    window = s.query_ui_json()["window"]
+                    return (rect[0], rect[2], window["w"] - rect[0] - rect[2])
+
+                return wait(measured, lambda got: got and all(
+                    abs(actual - want) < 0.6 for actual, want in zip(got, expected)
+                ), f"painted left / center / right {expected}")
+
+            for side, priority, dx, before, during in [
+                ("files", "playlist", -1, (258, 300, 342), (257, 301, 342)),
+                ("playlist", "browse", 1, (342, 300, 258), (342, 301, 257)),
+            ]:
+                s.resize(900, 640)
+                reply(s, f"sidebar {priority}")
+                initial = widths(before)
+                panels = json.loads(reply(s, "panel-state"))["native"]
+                x, y, w, h = next(p["header"] for p in panels if p["panel"] == side)
+                grip = x + w - 2 if dx < 0 else x + 2
+                assert reply(s, f"drag-start {grip} {y+h+20}") == "ok"
+                assert reply(s, f"drag-move {grip+dx} {y+h+20}") == "ok"
+                preview = widths(during)
+                assert preview[0 if dx < 0 else 2] < initial[0 if dx < 0 else 2]
+                assert reply(s, "new-window") == "ok"
+                wait(lambda: driver["interaction"](s), lambda i: i["window_id"] != owner,
+                     "second player takes focus and cancels the original drag")
+                driver["focus_window"](s, owner)
+                cancelled = widths(before)
+                s.resize(1200, 640)
+                wide = widths((342, 516, 342))
+                assert s.get_prop("pause") == "yes" and s.media_is_ready(movie)
+                assert driver["interaction"](s)["viewport_focus"]
+                for name, data in saved.items():
+                    assert (layout / f"{name}.tsv").read_bytes() == data
+                print(f"PASS: {side} start={initial} drag={preview} cancel={cancelled} wide={wide}")
+
+
 def native_panels(s, movie):
     """Drive the actual frame, including tab selection and native child windows."""
     def panels():
@@ -308,6 +365,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=Path("target/debug/iris"))
     parser.add_argument("--examples", type=Path, default=Path("target/plugin-v2/examples"))
+    parser.add_argument("--constrained", action="store_true", help="Only check constrained splitters")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         movie = Path(tmp) / "sample.mp4"
@@ -315,6 +373,9 @@ def main():
                         "testsrc2=duration=30:size=480x270:rate=24", "-an", "-c:v", "libx264",
                         "-preset", "ultrafast", str(movie)], check=True)
         movie.with_name("z-study.mp4").write_bytes(movie.read_bytes())
+        constrained_panels(args.bin.resolve(), movie)
+        if args.constrained:
+            return
         with Session(args.bin.resolve()) as session:
             native_panels(session, movie)
         with Session(args.bin.resolve()) as session:

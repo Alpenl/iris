@@ -552,10 +552,16 @@ def check_inline_focus(session):
     field(second)
     key(session, "b")
     field(second)
+    draft = interaction(session)["focused_chars"]
+    check(draft and draft >= 1, "second field did not receive input")
 
     open_menu()
     key(session, "escape")
     field(second)
+    check(interaction(session)["focused_chars"] == draft, "Escape lost the form draft")
+    key(session, "space")
+    field(second)
+    check(interaction(session)["focused_chars"] == draft + 1, "Space missed the restored field")
     open_menu()
     x1, y1 = first["x"] + first["w"] / 2, first["y"] + first["h"] / 2
     check(reply(session, f"right-click {x1:.1f} {y1:.1f}") != "failed", "field right-click failed")
@@ -584,6 +590,7 @@ def check_inline_focus(session):
     check(reply(session, "settings-window key escape") == "key true", "blur font field")
     close_settings(session)
     return {"single_click": True, "field_after_refresh": 2, "escape_and_backdrop": True,
+            "typing_after_menu": True,
             "right_click_preserved_focus": True, "popover_switch": True}
 
 
@@ -1677,6 +1684,58 @@ def make_movie(movie, source):
     ], check=True)
 
 
+def check_shortcut_scope(binary, log):
+    """Load the saved keymap into real GPUI windows. The workbench tests drive recording/reset."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-keys-")
+    with profile as root:
+        root = Path(root)
+        (root / "settings.conf").write_text("auto_update=off\n", encoding="utf-8")
+        movie, audio = root / "test.mp4", root / "silence.wav"
+        make_movie(movie, "testsrc2=")
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                        "anullsrc=r=44100:cl=stereo", "-t", "30", str(audio)], check=True)
+        album = root / "album"
+        album.mkdir()
+        first, second = album / "1.png", album / "2.png"
+        for path, color in [(first, "blue"), (second, "red")]:
+            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                            f"color=c={color}:s=200x120", "-frames:v", "1", str(path)], check=True)
+        keymap = root / "keymap.json"
+        keymap.write_text(json.dumps({"scheme": "iris_default", "overrides": {
+            "frame_forward": "space"
+        }}), encoding="utf-8")
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            focus_test_window(session)
+            session.open_and_wait(movie)
+            check(session.pause_playback(), "could not pause test video")
+            wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "paused video")
+            count = interaction(session)["pause_dispatches"]
+            before = number(session, "time-pos")
+            key(session, "space")
+            after = wait(lambda: number(session, "time-pos"),
+                         lambda t: t is not None and t > before, "one video frame")
+            check(abs(after - before - 0.25) < 0.01 and session.get_prop("pause") == "yes",
+                  f"expected one paused 4 fps step, got {before} to {after}")
+            check(interaction(session)["pause_dispatches"] == count, "step also toggled pause")
+
+            previous = int(reply(session, f"open {audio}"))
+            wait(lambda: interaction(session), lambda r: (
+                r["committed_generation"] != previous and r["media_ready"] and r["viewport_focus"]
+                and at_path(session, audio) and session.get_prop("audio-params/samplerate") == "44100"
+            ), "audio committed and focused")
+            check(session.pause_playback(), "could not pause test audio")
+            wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "paused audio")
+            for expected in ("no", "yes"):
+                key(session, "space")
+                wait(lambda: session.get_prop("pause"), lambda p: p == expected, "audio toggle")
+            session.open_and_wait(first)
+            key(session, "space")
+            wait(lambda: session.media_is_ready(second), bool, "next picture")
+            check(interaction(session)["pause_dispatches"] == count + 2, "unexpected pause target")
+            close_last_window(session, "shortcut scope")
+        return {"video_frame_seconds": after - before, "audio_toggles": 2, "photo": second.name}
+
+
 def check_startup_recovery(binary):
     """Exercise the real profile lock and noninteractive crash-loop choice."""
     results = {}
@@ -2639,6 +2698,7 @@ def parse_args(argv=None):
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--playlist-drop", action="store_true", help="Drop local files into the playlist after keyboard input")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
+    mode.add_argument("--shortcut-scope", action="store_true", help="Check Space across video, audio and photos")
     mode.add_argument("--account-settings", action="store_true", help="Only test telemetry opt-out in Settings")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
@@ -2653,6 +2713,8 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.shortcut_scope:
+        return write_report(check_shortcut_scope(args.bin.resolve(), log), args.output_report)
     if args.account_settings:
         return write_report(check_account_settings(args.bin.resolve(), log), args.output_report)
     if args.workbench_suite:

@@ -773,6 +773,19 @@ impl WindowShell {
 
     fn debug_dump_interaction(&self, window: &Window) {
         // Do not dump media paths, clipboard data or user-entered text.
+        let focused_chars = self
+            .text_inputs
+            .active_form_key
+            .as_ref()
+            .filter(|_| {
+                self.text_inputs.form_focused_here(window)
+                    && platform::is_disposable_devtools_profile(std::env::var_os)
+            })
+            .and_then(|key| self.text_inputs.form_fields.get(key))
+            .map_or_else(
+                || "null".to_owned(),
+                |field| field.text().chars().count().to_string(),
+            );
         let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
         let image = self.active().image;
         let width_index = self
@@ -872,7 +885,7 @@ impl WindowShell {
             concat!(
                 "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
                 "\"search_focus\":{},\"search_row_selected\":{},\"overlay_focus\":{},\"form_focus\":{},",
-                "\"add_source\":{},\"focused_form\":{},",
+                "\"add_source\":{},\"focused_form\":{},\"focused_chars\":{},",
                 "\"dialog_open\":{},\"context_menu_scene\":{},",
                 "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                 "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
@@ -898,6 +911,7 @@ impl WindowShell {
             self.text_inputs.form_focus.is_focused(window),
             json_bounds(self.chrome.probes.add_source.get()),
             json_bounds(self.text_inputs.focused_form_bounds(window)),
+            focused_chars,
             self.overlays.dialog.is_some(),
             self.chrome.render.context_menu_scene.get(),
             self.overlays.palette_open,
