@@ -404,10 +404,10 @@ mod tests {
     fn floating_timeline_reserves_its_scaled_height_above_the_controls() {
         use iris_core::settings::UiSize;
         for (size, plain, curve) in [
-            (UiSize::Small, 20., 34.),
-            (UiSize::Standard, 22., 37.),
-            (UiSize::Large, 25., 43.),
-            (UiSize::XLarge, 28., 48.),
+            (UiSize::Small, 20., 37.),
+            (UiSize::Standard, 22., 40.),
+            (UiSize::Large, 25., 46.),
+            (UiSize::XLarge, 28., 52.),
         ] {
             let scale = size.layout_scale();
             assert_eq!(super::floating_timeline_height(scale, false), plain);

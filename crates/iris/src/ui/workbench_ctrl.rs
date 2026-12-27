@@ -573,6 +573,7 @@ impl WindowShell {
         self.photos.clear_history();
         self.sync_native_photo(cx);
         self.video_preview.clear_caches();
+        self.timeline_curve.clear_peak_frames();
         self.timeline_curve.clear();
         self.sync_timeline_curve(cx);
         self.catalog_ui.playlist_selection.reset(None);

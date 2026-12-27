@@ -672,6 +672,49 @@ impl StreamBuilder {
     }
 }
 
+/// Pack counts without assigning heat. Bounded to leave space for other UI commands
+/// in the same reply. Each tuple is (media time in milliseconds, likes, public text).
+pub fn audience_activity<'a>(
+    duration_secs: f64,
+    comments: impl IntoIterator<Item = (u64, u64, &'a str)>,
+) -> Vec<iris_api::v2::enhance::ActivitySample> {
+    use iris_api::v2::enhance::ActivitySample;
+    let mut bins = std::collections::BTreeMap::new();
+    let duration = (duration_secs * 1000.).round() as u64;
+    let width = duration.div_ceil(128).max(1);
+    for (ms, likes, text) in comments {
+        if ms >= duration || ms >= 604_800_000 {
+            continue;
+        }
+        let (sample, best) = bins.entry(ms / width).or_insert_with(|| {
+            (
+                ActivitySample {
+                    start_ms: WireU64(ms / width * width),
+                    count: 0,
+                    likes: 0,
+                    preview: String::new(),
+                },
+                0,
+            )
+        });
+        sample.count = sample.count.saturating_add(1);
+        sample.likes = sample
+            .likes
+            .saturating_add(likes.min(u32::MAX as u64) as u32);
+        if likes > *best || sample.preview.is_empty() {
+            *best = likes;
+            let prefix = &text[..text.floor_char_boundary(48.min(text.len()))];
+            sample.preview = prefix
+                .chars()
+                .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+                .collect::<String>()
+                .trim()
+                .to_owned();
+        }
+    }
+    bins.into_values().map(|(sample, _)| sample).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PageBuilder, SourceEntryBuilder, StreamBuilder, source_error};
@@ -679,6 +722,24 @@ mod tests {
         SourceEntryKind, SourceErrorKind,
         v2::{ErrorCode, HostCommand, Id, stream::StreamContext},
     };
+
+    #[test]
+    fn activity_groups_counts_and_clips_preview_on_utf8_boundaries() {
+        let samples = super::audience_activity(
+            128.,
+            [(502, 2, "a"), (389, 9, "最高赞"), (128000, 1, "ignored")],
+        );
+        assert_eq!(samples.len(), 1);
+        assert_eq!((samples[0].count, samples[0].likes), (2, 11));
+        assert_eq!(samples[0].preview, "最高赞");
+        let long = "弹幕".repeat(80);
+        let full = super::audience_activity(
+            128.,
+            (0..128000).step_by(100).map(|i| (i, 0, long.as_str())),
+        );
+        assert_eq!(full.len(), 128);
+        assert!(full.iter().all(|v| v.preview.len() <= 48));
+    }
 
     #[test]
     fn page_builder_enforces_entry_cap_and_json_byte_budget() {

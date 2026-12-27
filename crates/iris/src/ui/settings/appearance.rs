@@ -12,9 +12,7 @@ use gpui::{
 };
 use iris_app::PluginThemeOption;
 use iris_core::locale::UiLocale;
-use iris_core::settings::{
-    MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, TimelineVisibility, UiSize,
-};
+use iris_core::settings::{MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, UiSize};
 
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented, setting_row};
@@ -321,13 +319,12 @@ fn window_layout_section(
             t,
             |this, val| this.app.workbench_mut().set_timeline_visibility(val),
         ))
-        .child(wb_toggle_row(
+        .child(wb_segmented_row(
             model,
             "set-timeline-curve",
             s_str::timeline_curve_copy(loc),
+            &s_str::timeline_style_options(loc),
             settings.timeline_curve,
-            (settings.timeline_visibility == TimelineVisibility::Never)
-                .then(|| s_str::timeline_curve_hidden_reason(loc).into()),
             t,
             |this, next| this.app.workbench_mut().set_timeline_curve(next),
         ))

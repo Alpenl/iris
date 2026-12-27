@@ -179,7 +179,7 @@ impl WindowShell {
         }
     }
 
-    fn sync_media_views(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn sync_media_views(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         let st = self.playback_view().state();
         let playing = self.workbench_media_ready()
@@ -189,8 +189,16 @@ impl WindowShell {
             && !st.buffering;
         let mut state = self.workbench_ui.media.borrow_mut();
         state.sync_identity(self.media_identity());
-        let mode = state.demand(playing, &st.audio_parameters);
-        let mut wake = (mode != Mode::Off).then_some(Duration::from_millis(80));
+        let view_mode = state.demand(playing, &st.audio_parameters);
+        let mode = if playing
+            && self.wants_stream_levels()
+            && st.audio_parameters.supports_analysis(Mode::Levels)
+        {
+            view_mode.max(Mode::Levels)
+        } else {
+            view_mode
+        };
+        let mut wake = (view_mode != Mode::Off).then_some(Duration::from_millis(80));
         if playing
             && state.text_visible()
             && let Some(next) = self

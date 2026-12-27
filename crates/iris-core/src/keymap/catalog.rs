@@ -88,6 +88,9 @@ impl ActionEntry {
             | "cycle_ab_loop"
             | "clear_ab_loop"
             | "prev_chapter"
+            | "next_highlight"
+            | "play_highlights"
+            | "note_highlight"
             | "next_chapter"
             | "toggle_subs"
             | "cycle_audio"
@@ -310,6 +313,33 @@ pub const ACTIONS: &[ActionEntry] = &[
         "pagedown",
         "shift-pagedown",
         "shift-]",
+    ),
+    act(
+        "next_highlight",
+        C_PLAY,
+        CTX_VID,
+        "ctrl-alt-j",
+        "ctrl-alt-j",
+        "ctrl-alt-j",
+        "ctrl-alt-j",
+    ),
+    act(
+        "play_highlights",
+        C_PLAY,
+        CTX_VID,
+        "ctrl-alt-h",
+        "ctrl-alt-h",
+        "ctrl-alt-h",
+        "ctrl-alt-h",
+    ),
+    act(
+        "note_highlight",
+        C_PLAY,
+        CTX_VID,
+        "ctrl-alt-n",
+        "ctrl-alt-n",
+        "ctrl-alt-n",
+        "ctrl-alt-n",
     ),
     act(
         "jump_to_time",

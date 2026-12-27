@@ -25,7 +25,11 @@ use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 const PREVIEW_MAX_W: f32 = 160.;
 const PREVIEW_MAX_H: f32 = 90.;
 const TIMELINE_HIT_H: f32 = 18.;
-const TIMELINE_CURVE_HIT_H: f32 = 32.;
+// Align the centre of the quietest part of the silhouette with the timestamps.
+const CURVE_BASE_H: f32 = super::super::timeline_curve::CURVE_BASE_H;
+const ACTIVE_RADIUS: f32 = 5.;
+const TIMELINE_CURVE_HIT_H: f32 =
+    ACTIVE_RADIUS + CURVE_MAX_H - CURVE_BASE_H * 0.5 + TIMELINE_HIT_H * 0.5;
 const TIMELINE_MIN_W: f32 = 64.;
 const TRACK_REST_H: f32 = 4.;
 const TRACK_ACTIVE_H: f32 = 6.;
@@ -343,57 +347,43 @@ const fn track_center(curve: bool) -> f32 {
     timeline_hit_height(curve) - TIMELINE_HIT_H * 0.5
 }
 
-fn render_curve(sprites: CurveSprites, pct: f32, geom: TimelineGeometry) -> AnyElement {
+fn render_curve(
+    sprites: CurveSprites,
+    watched: Option<iris_core::store::Watched>,
+    geom: TimelineGeometry,
+) -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
                 return;
             }
-            let pct = pct.clamp(0., 1.);
-            let split = bounds.left() + bounds.size.width * pct;
-            if pct > 0. {
-                let mask = Some(ContentMask {
-                    bounds: Bounds::from_corners(
-                        point(bounds.left(), bounds.top()),
-                        point(split, bounds.bottom()),
-                    ),
-                });
-                window.with_content_mask(mask, |window| {
-                    let _ = window.paint_image(
-                        bounds,
-                        bounds,
-                        Corners::default(),
-                        Arc::clone(&sprites.played),
-                        0,
-                        false,
-                    );
-                });
-            }
-            if pct < 1. {
-                let mask = Some(ContentMask {
-                    bounds: Bounds::from_corners(
-                        point(split, bounds.top()),
-                        point(bounds.right(), bounds.bottom()),
-                    ),
-                });
-                window.with_content_mask(mask, |window| {
-                    let _ = window.paint_image(
-                        bounds,
-                        bounds,
-                        Corners::default(),
-                        Arc::clone(&sprites.rest),
-                        0,
-                        false,
-                    );
-                });
+            let _ = window.paint_image(bounds, bounds, Corners::default(), sprites.rest, 0, false);
+            if let Some(watched) = watched {
+                for (start, end) in watched.ranges() {
+                    let mask = Some(ContentMask {
+                        bounds: Bounds::from_corners(
+                            point(bounds.left() + bounds.size.width * start, bounds.top()),
+                            point(bounds.left() + bounds.size.width * end, bounds.bottom()),
+                        ),
+                    });
+                    window.with_content_mask(mask, |window| {
+                        let _ = window.paint_image(
+                            bounds,
+                            bounds,
+                            Corners::default(),
+                            Arc::clone(&sprites.played),
+                            0,
+                            false,
+                        );
+                    });
+                }
             }
         },
     )
     .absolute()
     .left_0()
     .w_full()
-    // Stays put while the track grows on hover.
     .top(px(geom.curve_bottom - CURVE_MAX_H))
     .h(px(CURVE_MAX_H))
     .into_any_element()
@@ -590,6 +580,10 @@ fn render_hover_preview_bubble(
     let chapter_title = session
         .chapter_index_at(hover_t)
         .map(|(ix, c)| super::super::strings::chrome::chapter_title(loc, ix, &c.title));
+    let chapter_title = match (m.highlight_preview(hover_t), chapter_title) {
+        (Some(peak), Some(chapter)) => Some(format!("{peak} · {chapter}")),
+        (peak, chapter) => peak.or(chapter),
+    };
     let marker_label = annotations.and_then(|a| {
         nearest_time_marker_label(a.markers.values(), hover_t, geom.duration, width, loc)
     });
@@ -599,6 +593,16 @@ fn render_hover_preview_bubble(
         .and_then(|path| {
             let bucket = iris_core::player::quantize_preview_secs(hover_t, geom.duration);
             m.cached_timeline_preview(path, bucket)
+        })
+        .or_else(|| {
+            if session.current().is_none()
+                && !m.settings().privacy_mode
+                && m.settings().timeline_curve
+            {
+                m.timeline_curve.peak_frame(hover_t)
+            } else {
+                None
+            }
         });
     let preview_card = preview_image.and_then(|image| {
         let sz = image.size(0);
@@ -731,6 +735,25 @@ fn render_hover_preview_bubble(
     )
 }
 
+fn render_curve_playhead(
+    pct: f32,
+    height: f32,
+    geom: TimelineGeometry,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    let radius = if geom.active { ACTIVE_RADIUS } else { 3.75 };
+    div()
+        .absolute()
+        .left(relative(pct))
+        .ml(px(-radius))
+        .top(px(geom.curve_bottom - height - radius))
+        .size(px(radius * 2.))
+        .rounded_full()
+        .border_2()
+        .border_color(t.timeline_fill)
+        .bg(gpui::white())
+}
+
 fn render_playhead(pct: f32, geom: TimelineGeometry, t: ThemeTokens) -> AnyElement {
     let (thumb_w, thumb_h, thumb_r) = pill_thumb_geometry(t, geom.active);
     div()
@@ -767,10 +790,19 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         duration,
     );
     let active = valid_dur && (m.chrome.scrub.timeline_hover || m.chrome.scrub.seeking);
-    let track = if active { TRACK_ACTIVE_H } else { TRACK_REST_H };
+    let sprites = (curve_enabled && valid_dur)
+        .then(|| m.timeline_curve.sprites())
+        .flatten();
+    let track = if sprites.is_some() {
+        CURVE_BASE_H
+    } else if active {
+        TRACK_ACTIVE_H
+    } else {
+        TRACK_REST_H
+    };
     let geom = TimelineGeometry {
         hit_h: timeline_hit_height(curve_enabled),
-        curve_bottom: track_center(curve_enabled) - TRACK_REST_H * 0.5,
+        curve_bottom: track_center(curve_enabled) + CURVE_BASE_H * 0.5,
         track,
         track_top: track_center(curve_enabled) - track * 0.5,
         track_radius,
@@ -793,6 +825,12 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         .filter(|_| session.may_share_current_identity() && valid_dur)
         .and_then(|uri| m.catalog().store().annotations(&uri));
     let annotation_marks = render_annotation_marks(annotations, geom, t);
+    let watched = m.catalog().store().watched().filter(|_| {
+        valid_dur
+            && !m.settings().privacy_mode
+            && m.settings().resume_playback
+            && !m.media_load_pending()
+    });
     let hover_cursor_x = active
         .then(|| {
             let b = m.chrome.probes.progress_bounds.get()?;
@@ -806,11 +844,11 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         .flatten();
     let label = render_hover_preview_bubble(m, annotations, geom, t, cx);
     let cursor_bottom = geom.track_top + geom.track + 2.;
-    let curve = (curve_enabled && valid_dur)
-        .then(|| m.timeline_curve.sprites())
-        .flatten()
-        .map(|sprites| render_curve(sprites, pct, geom));
+    let curve = sprites.map(|sprites| render_curve(sprites, watched.copied(), geom));
     // The hover line crosses the curve so a peak can be aimed at directly.
+    let crest = curve
+        .as_ref()
+        .and_then(|_| m.timeline_curve.crest_height(pct));
     let cursor_top = if curve.is_some() {
         geom.curve_bottom - CURVE_MAX_H
     } else {
@@ -870,39 +908,59 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
                 .inset_0()
                 .size_full(),
         )
-        .children(curve)
-        .child(
-            div()
-                .absolute()
-                .top(px(geom.track_top))
-                .left_0()
-                .right_0()
-                .h(px(geom.track))
-                .rounded(geom.track_radius)
-                .bg(t.timeline_track),
-        )
-        .when(buf_pct > 0., |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top(px(geom.track_top))
-                    .left_0()
-                    .w(relative(buf_pct))
-                    .h(px(geom.track))
-                    .rounded(geom.track_radius)
-                    .bg(t.timeline_buffer),
-            )
+        .map(|shell| match curve {
+            Some(shape) => shell.child(shape),
+            None => {
+                let watched_marks =
+                    watched
+                        .into_iter()
+                        .flat_map(|bits| bits.ranges())
+                        .map(|(start, end)| {
+                            div()
+                                .absolute()
+                                .top(px(track_center(curve_enabled) + 4.))
+                                .left(relative(start))
+                                .w(relative(end - start))
+                                .h(px(1.))
+                                .rounded_full()
+                                .bg(t.timeline_marker)
+                        });
+                shell
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(geom.track_top))
+                            .left_0()
+                            .right_0()
+                            .h(px(geom.track))
+                            .rounded(geom.track_radius)
+                            .bg(t.timeline_track),
+                    )
+                    .when(buf_pct > 0., |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(geom.track_top))
+                                .left_0()
+                                .w(relative(buf_pct))
+                                .h(px(geom.track))
+                                .rounded(geom.track_radius)
+                                .bg(t.timeline_buffer),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(geom.track_top))
+                            .left_0()
+                            .w(relative(pct))
+                            .h(px(geom.track))
+                            .rounded(geom.track_radius)
+                            .bg(t.timeline_fill),
+                    )
+                    .children(watched_marks)
+            }
         })
-        .child(
-            div()
-                .absolute()
-                .top(px(geom.track_top))
-                .left_0()
-                .w(relative(pct))
-                .h(px(geom.track))
-                .rounded(geom.track_radius)
-                .bg(t.timeline_fill),
-        )
         .children(chapter_marks)
         .children(plugin_ranges)
         .children(annotation_marks)
@@ -919,7 +977,13 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
                     .bg(t.text_muted),
             )
         })
-        .when(valid_dur, |d| d.child(render_playhead(pct, geom, t)))
+        .when(valid_dur, |d| {
+            if let Some(height) = crest {
+                d.child(render_curve_playhead(pct, height, geom, t))
+            } else {
+                d.child(render_playhead(pct, geom, t))
+            }
+        })
         .children(label)
         .into_any_element()
 }
@@ -956,11 +1020,13 @@ mod tests {
     }
 
     #[test]
-    fn curve_keeps_clear_of_the_track() {
-        for active in [TRACK_REST_H, TRACK_ACTIVE_H] {
-            assert!(track_center(true) + active * 0.5 + 4. <= timeline_hit_height(true));
+    fn curve_and_playhead_fit_within_the_seek_target() {
+        let baseline = track_center(true) + super::CURVE_BASE_H * 0.5;
+        assert_eq!(baseline - CURVE_MAX_H, super::ACTIVE_RADIUS);
+        assert!(track_center(true) + 5. <= timeline_hit_height(true));
+        for h in [TRACK_REST_H, TRACK_ACTIVE_H] {
+            assert!(track_center(false) + h * 0.5 + 4. <= timeline_hit_height(false));
         }
-        assert!(track_center(true) - TRACK_REST_H * 0.5 - CURVE_MAX_H >= 0.);
         assert_eq!(track_center(false), 9.);
     }
 

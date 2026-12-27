@@ -16,11 +16,12 @@ use super::WindowShell;
 use super::state::LiveImageSet;
 use crate::theme::ThemeTokens;
 
-/// Logical height of the curve area drawn above the timeline track.
-pub(in crate::ui) const CURVE_MAX_H: f32 = 20.;
-/// Fixed horizontal sprite resolution (2× oversampled over `CURVE_POINTS = 256`
-/// and `<= 512` so GPUI keeps it in the fast default sprite atlas tier).
-const CURVE_TEX_W: u32 = 512;
+/// The curve itself is the seek surface, including a continuous quiet floor.
+pub(in crate::ui) const CURVE_BASE_H: f32 = 2.;
+pub(in crate::ui) const CURVE_MAX_H: f32 = 22.;
+const CREST_H: f32 = 1.25;
+/// Four columns per sample keep steep crests smooth on wide timelines.
+const CURVE_TEX_W: u32 = 1024;
 /// Skipping through a playlist should not start a decode for every item.
 const SETTLE_DELAY: Duration = Duration::from_millis(150);
 /// Short cooperative breather between multi-step sparse probe batches so
@@ -67,11 +68,55 @@ pub(in crate::ui) struct TimelineCurveState {
     /// Most recent last. A silent track is remembered as `None`.
     finished: VecDeque<(LoudnessKey, Option<Arc<[f32]>>)>,
     heat_cache: Option<CachedHeatCurve>,
+    activity_cache: Option<(Vec<iris_api::v2::enhance::ActivitySample>, u64, Arc<[f32]>)>,
+    stream: Option<Arc<[f32]>>,
+    peaks: Vec<f64>,
+    thumbnails: VecDeque<(f64, Arc<RenderImage>)>,
+    capture: Option<Task<()>>,
+    last_capture: Option<std::time::Instant>,
+    peak_duration: f64,
     sprites: Option<CachedCurveSprites>,
     image_rev: u64,
 }
 
 impl TimelineCurveState {
+    pub(super) fn peaks(&self) -> &[f64] {
+        if self.sprites.is_some() {
+            &self.peaks
+        } else {
+            &[]
+        }
+    }
+    pub(super) fn stream_levels(&mut self, levels: &[f32]) {
+        self.stream = Some(smooth_curve(levels).into());
+    }
+    pub(super) fn reset_stream(&mut self) {
+        self.clear_peak_frames();
+        self.stream = None;
+        self.activity_cache = None;
+        self.clear_sprites();
+    }
+    pub(super) fn clear_peak_frames(&mut self) {
+        self.capture = None;
+        self.last_capture = None;
+        if !self.thumbnails.is_empty() {
+            self.thumbnails.clear();
+            self.image_rev = self.image_rev.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn peak_frame(&self, t: f64) -> Option<Arc<RenderImage>> {
+        self.thumbnails
+            .iter()
+            .find(|(pos, _)| (*pos - t).abs() < 1.5)
+            .map(|(_, img)| img.clone())
+    }
+
+    pub(in crate::ui) fn crest_height(&self, ratio: f32) -> Option<f32> {
+        let samples = &self.sprites.as_ref()?.curve;
+        Some(curve_height(samples, ratio) - CREST_H * 0.5)
+    }
+
     pub(in crate::ui) fn sprites(&self) -> Option<CurveSprites> {
         self.sprites.as_ref().map(|entry| entry.sprites.clone())
     }
@@ -86,6 +131,7 @@ impl TimelineCurveState {
 
     pub(in crate::ui) fn clear(&mut self) {
         self.stop();
+        self.reset_stream();
         self.finished.clear();
         self.heat_cache = None;
     }
@@ -128,11 +174,11 @@ impl TimelineCurveState {
         } else {
             1.
         };
-        let phys_h = (CURVE_MAX_H * scale).round().clamp(CURVE_MAX_H, 80.) as u32;
+        let phys_h = (CURVE_MAX_H * scale).round().max(CURVE_MAX_H) as u32;
         let mut played = t.timeline_fill;
-        played.a *= 0.5;
-        let mut rest = t.timeline_track;
-        rest.a *= 0.6;
+        played.a *= 0.98;
+        let mut rest = t.text;
+        rest.a *= 0.66;
         let played_bgra = rgba_to_bgra(played);
         let rest_bgra = rgba_to_bgra(rest);
 
@@ -211,10 +257,84 @@ impl LiveImageSet for TimelineCurveState {
             f(&entry.sprites.played);
             f(&entry.sprites.rest);
         }
+        for (_, frame) in &self.thumbnails {
+            f(frame);
+        }
     }
 }
 
 impl WindowShell {
+    /// Stream URLs and credentials stay inside the active player. Keep only
+    /// small previews of peaks actually reached, scoped to this open media.
+    pub(super) fn capture_stream_peak(&mut self, cx: &mut Context<Self>) {
+        let view = self.playback_view();
+        let pos = view.state().time_pos;
+        if self.settings().privacy_mode
+            || !self.settings().timeline_curve
+            || self.media_load_pending()
+            || view.kind() != Some(Kind::Video)
+            || view.current().is_some()
+            || view.state().paused
+            || self.timeline_curve.capture.is_some()
+            || self
+                .timeline_curve
+                .last_capture
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(800))
+            || !self
+                .timeline_curve
+                .peaks()
+                .iter()
+                .any(|p| (*p - pos).abs() < 0.8)
+            || self.timeline_curve.peak_frame(pos).is_some()
+        {
+            return;
+        }
+        let generation = self.playback().committed_generation();
+        let capture = self.playback().frame_capture();
+        self.timeline_curve.last_capture = Some(std::time::Instant::now());
+        self.timeline_curve.capture = Some(cx.spawn(async move |this, cx| {
+            let frame = cx
+                .background_executor()
+                .spawn(async move {
+                    let frame = capture.capture().ok()?;
+                    if (frame.pts - pos).abs() > 1. {
+                        return None;
+                    }
+                    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)?;
+                    let thumb = image::DynamicImage::ImageRgba8(image)
+                        .thumbnail(240, 136)
+                        .into_rgba8();
+                    let (w, h) = thumb.dimensions();
+                    let mut pixels = thumb.into_raw();
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
+                        pixel.swap(0, 2);
+                    }
+                    Some((frame.pts, w, h, pixels))
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.timeline_curve.capture = None;
+                if shell.settings().privacy_mode
+                    || shell.media_load_pending()
+                    || shell.playback().committed_generation() != generation
+                {
+                    return;
+                }
+                if let Some((pts, w, h, pixels)) = frame
+                    && let Some(img) = crate::platform::render_image_from_bgra(w, h, pixels)
+                {
+                    let cache = &mut shell.timeline_curve;
+                    if cache.thumbnails.len() >= 12 {
+                        cache.thumbnails.pop_front();
+                    }
+                    cache.thumbnails.push_back((pts, img));
+                    cache.image_rev = cache.image_rev.wrapping_add(1);
+                    shell.notify_ui(cx);
+                }
+            });
+        }));
+    }
+
     fn timeline_curve_source(&self) -> Option<(PathBuf, i64)> {
         if !self.settings().timeline_curve
             || self.settings().timeline_visibility == TimelineVisibility::Never
@@ -266,9 +386,37 @@ impl WindowShell {
                 None
             }
         };
-        let active = plugin_curve.or_else(|| self.timeline_curve.curve.clone());
+        let samples = self.app.plugins().window().timeline_activity();
+        let timeline = &mut self.timeline_curve;
+        if samples.is_empty() || plugin_curve.is_some() {
+            timeline.activity_cache = None;
+        } else if timeline
+            .activity_cache
+            .as_ref()
+            .is_none_or(|(s, d, _)| *d != duration.to_bits() || s != samples)
+        {
+            timeline.activity_cache = super::highlights::density(samples, duration)
+                .map(|c| (samples.to_vec(), duration.to_bits(), c.into()));
+        }
+        let active = plugin_curve
+            .or_else(|| timeline.activity_cache.as_ref().map(|(_, _, v)| v.clone()))
+            .or_else(|| timeline.curve.clone())
+            .or_else(|| timeline.stream.clone());
+        // Keep a flat, seekable silhouette while data is pending or absent.
+        static FLAT: std::sync::LazyLock<Arc<[f32]>> =
+            std::sync::LazyLock::new(|| Arc::from([0., 0.]));
+        let curve = active.unwrap_or_else(|| Arc::clone(&FLAT));
+        if timeline.peak_duration != duration
+            || timeline
+                .sprites
+                .as_ref()
+                .is_none_or(|s| !Arc::ptr_eq(&s.curve, &curve))
+        {
+            timeline.peaks = super::highlights::peaks(&curve, duration);
+            timeline.peak_duration = duration;
+        }
         self.timeline_curve
-            .sync_sprites_for_curve(active, t, scale_factor);
+            .sync_sprites_for_curve(Some(curve), t, scale_factor);
     }
 
     /// Keeps the scan bound to the current file and audio track.
@@ -402,6 +550,13 @@ fn eval_curve_spline(curve: &[f32], u: f32) -> f32 {
     0.5 * omt * omt * y(i - 1) + (0.5 + t - t * t) * y(i) + 0.5 * t * t * y(i + 1)
 }
 
+/// Share the display transform between the thumb and the rasterized silhouette.
+fn curve_height(curve: &[f32], ratio: f32) -> f32 {
+    let u = ratio.clamp(0., 1.) * (curve.len() - 1) as f32;
+    let amp = eval_curve_spline(curve, u).clamp(0., 1.);
+    CURVE_BASE_H + (CURVE_MAX_H - CURVE_BASE_H) * amp.powf(0.8)
+}
+
 /// Rasterizes `(played, rest)` straight-BGRA [`RenderImage`] sprites with 4-tap
 /// horizontal supersampling and exact analytical vertical edge coverage.
 ///
@@ -420,7 +575,7 @@ fn rasterize_curve_sprites(
     let w = width as usize;
     let h = height as usize;
     let h_f = height as f32;
-    let span = (curve.len() - 1) as f32;
+    let scale = h_f / CURVE_MAX_H;
     let inv_w = 1. / width as f32;
     const SUB_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
 
@@ -429,9 +584,8 @@ fn rasterize_curve_sprites(
     for px in 0..w {
         let mut tops = [h_f; 4];
         for (k, &off) in SUB_OFFSETS.iter().enumerate() {
-            let u = ((px as f32 + off) * inv_w) * span;
-            let amp = eval_curve_spline(curve, u).clamp(0., 1.);
-            tops[k] = h_f - amp * h_f;
+            let ratio = (px as f32 + off) * inv_w;
+            tops[k] = h_f - curve_height(curve, ratio) * scale;
         }
         col_tops.push(tops);
     }
@@ -446,11 +600,15 @@ fn rasterize_curve_sprites(
         let row_bottom = (py + 1) as f32;
         let row_offset = py * w * 4;
         for (px, tops) in col_tops.iter().enumerate() {
-            let cov = 0.25
-                * ((row_bottom - tops[0]).clamp(0., 1.)
-                    + (row_bottom - tops[1]).clamp(0., 1.)
-                    + (row_bottom - tops[2]).clamp(0., 1.)
-                    + (row_bottom - tops[3]).clamp(0., 1.));
+            // Keep a crisp contour and fade its fill toward the baseline.
+            let mut cov = 0.;
+            for top in tops {
+                let depth = row_bottom - top;
+                let area = depth.clamp(0., 1.);
+                let interior = (depth - CREST_H * scale).clamp(0., 1.);
+                let fade = (h_f - row_bottom + 0.5) / (h_f - top);
+                cov += (area - interior + interior * (0.035 + 0.38 * fade)) * 0.25;
+            }
             let idx = row_offset + px * 4;
             played_buf[idx] = played_bgra[0];
             played_buf[idx + 1] = played_bgra[1];
@@ -570,10 +728,20 @@ mod tests {
         for chunk in bytes.as_chunks::<4>().0 {
             assert_eq!(&chunk[..3], &played_bgra[..3]);
         }
-        // Top-left is above a 0-height curve -> alpha 0; bottom-right is inside a 1-height curve -> full alpha.
+        // Top-left is above the quiet floor -> alpha 0; the full-height crest is brighter than its interior.
         assert_eq!(bytes[3], 0);
         let bottom_right = ((19 * 16) + 15) * 4;
-        assert_eq!(bytes[bottom_right + 3], played_bgra[3]);
+        let crest = bytes[15 * 4 + 3];
+        let fill = bytes[bottom_right + 3];
+        assert!(crest > fill && fill > 0 && crest <= played_bgra[3]);
+        let middle = bytes[(10 * 16 + 15) * 4 + 3];
+        assert!(crest > middle && middle > fill);
+        assert_eq!(curve_height(&[0., 1.], 0.), CURVE_BASE_H);
+        assert_eq!(curve_height(&[0., 1.], 1.), CURVE_MAX_H);
+        let flat = rasterize_curve_sprites(&[0., 0.], 16, 22, played_bgra, rest_bgra).unwrap();
+        let pixels = flat.rest.as_bytes(0).unwrap();
+        assert_eq!(pixels[19 * 16 * 4 + 3], 0);
+        assert!(pixels[20 * 16 * 4 + 3] > 0);
     }
 
     #[test]

@@ -105,6 +105,17 @@ pub struct Chapter {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ActivitySample {
+    /// Start of an observation bucket in media time, strictly increasing.
+    pub start_ms: WireU64,
+    pub count: u32,
+    pub likes: u32,
+    /// A representative public comment, one line, at most 96 UTF-8 bytes.
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HeatRange {
     pub start_ms: WireU64,
     pub end_ms: WireU64,

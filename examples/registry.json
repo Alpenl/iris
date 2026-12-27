@@ -1,13 +1,13 @@
 {
   "schema_version": 2,
-  "updated_at": "2026-12-26",
+  "updated_at": "2026-12-27",
   "entries": [
     {
       "id": "community.bilibili",
       "name": "哔哩哔哩 (BiliSail)",
       "name_en": "Bilibili (BiliSail)",
-      "summary": "面向 Iris 的哔哩哔哩 Wasm 插件：一体化三页侧栏（在看 / 发现 / 我的）、扫码/Cookie 登录、WBI 签名、DASH 分轨选流、CC/AI 字幕、章节与实时弹幕。",
-      "summary_en": "Bilibili Wasm plugin: 3-tab sidebar, QR/Cookie sign-in, WBI signing, DASH streams, CC/AI subtitles, chapters, and live danmaku.",
+      "summary": "面向 Iris 的哔哩哔哩 Wasm 插件：一体化三页侧栏（在看 / 发现 / 我的）、扫码/Cookie 登录、WBI 签名、DASH 分轨选流、CC/AI 字幕、章节、实时弹幕与高能进度条。优先显示 B 站原生热度，缺失时按弹幕密度估算。",
+      "summary_en": "Bilibili Wasm plugin: 3-tab sidebar, QR/Cookie sign-in, WBI signing, DASH streams, CC/AI subtitles, chapters, live danmaku and a timeline using native Bilibili highlights or estimated danmaku density.",
       "kind": "source",
       "github_spec": "iris-plugins/iris-plugin-bilibili",
       "author": "Alpenl",

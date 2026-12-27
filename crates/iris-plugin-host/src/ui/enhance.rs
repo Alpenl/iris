@@ -409,6 +409,19 @@ impl WindowSession {
         self.sync_retained_dependencies();
     }
 
+    pub fn timeline_activity(&self) -> &[iris_api::v2::enhance::ActivitySample] {
+        self.enhance
+            .timeline
+            .as_ref()
+            .filter(|lease| {
+                self.enhance
+                    .bindings
+                    .get(lease.owner())
+                    .is_some_and(|b| b.is_live())
+            })
+            .map_or(&[], TimelineLease::activity)
+    }
+
     pub fn timeline_ranges(&self) -> Option<(&[HeatRange], &[SkipRange])> {
         let lease = self.enhance.timeline.as_ref()?;
         if !self.enhance.bindings.get(lease.owner())?.is_live() {

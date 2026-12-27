@@ -292,6 +292,37 @@ impl WindowShell {
         }
         self.notify_ui(cx);
     }
+    pub(in crate::ui) fn note_highlight(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        if self.settings().privacy_mode || self.media_load_pending() {
+            return self.show_error_toast(
+                self.ui_locale().pick(
+                    "隐私模式或加载期间无法记笔记",
+                    "Cannot add a note while loading or in private mode",
+                ),
+                cx,
+            );
+        }
+        self.open_notes(true, cx);
+        let Some((&id, _)) = self.panels.docs.iter().find(|(_, doc)| {
+            doc.info
+                .local
+                .as_ref()
+                .is_some_and(|n| n.media.is_some() && n.matches(self))
+        }) else {
+            return;
+        };
+        let Some(media) = self.note_media(id) else {
+            return;
+        };
+        let link = anchor((seconds * 1000.).round() as u64, &media);
+        let label = self.ui_locale().pick("高能片段", "Highlight");
+        let Some(mut cursor) = self.note_cursor(id) else {
+            return;
+        };
+        cursor.range = cursor.range.end..cursor.range.end;
+        self.insert_note(id, Some(cursor), &format!("\n{link} {label} "), cx);
+    }
+
     fn note_timestamp(&mut self, id: Id, subtitle: bool, cx: &mut Context<Self>) {
         let Some(media) = self.note_media(id) else {
             self.show_error_toast("请先打开媒体", cx);

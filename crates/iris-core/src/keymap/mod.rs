@@ -1713,7 +1713,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 97);
+        assert_eq!(ACTIONS.len(), 100);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,

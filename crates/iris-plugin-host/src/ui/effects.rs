@@ -538,6 +538,13 @@ impl TimelineLease {
         }
     }
 
+    pub fn activity(&self) -> &[iris_api::v2::enhance::ActivitySample] {
+        match &self.update.commands[self.index] {
+            HostCommand::SetTimelineMeta { activity, .. } if self.is_live() => activity,
+            _ => &[],
+        }
+    }
+
     pub fn ranges(&self) -> Option<(&[HeatRange], &[SkipRange])> {
         if !self.is_live() {
             return None;

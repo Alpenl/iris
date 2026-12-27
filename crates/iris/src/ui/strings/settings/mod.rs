@@ -431,7 +431,6 @@ l10n! {
         window_layout_section_hint => ("无边框播放时，将指针移到顶部可显示工具栏，拖动画面可移动窗口。展开停靠侧栏后，工具栏保持显示。", "In frameless playback, move to the top to show the toolbar or drag the picture to move the window. The toolbar stays visible with a docked sidebar.");
         window_frame_label => ("窗口", "Window");
         dock_style_label => ("控制栏", "Controls");
-        timeline_curve_hidden_reason => ("进度条已隐藏", "The timeline is hidden");
         ui_size_title => ("界面大小", "Interface Size");
         ui_size_hint => ("文字、图标和按钮一起变，不影响画面和字幕", "Text, icons and buttons resize together; video and subtitles stay unchanged");
         sidebar_width_auto_label => ("自动", "Auto");
@@ -459,7 +458,7 @@ l10n! {
 
 l10n_copy! {
     timeline_visibility_copy => ("进度条显示", "Timeline Visibility"; "选择进度条跟随悬停、始终显示或完全隐藏", "Show the timeline on hover, always, or never"),
-    timeline_curve_copy => ("进度条曲线", "Timeline Curve"; "在进度条上方显示响度起伏，插件提供热度时改为显示热度", "Show loudness above the timeline, or heat when a plugin provides it"),
+    timeline_curve_copy => ("进度条样式", "Timeline style"; "高能模式用曲线显示热度或响度，着色部分表示看过的片段", "Highlights shows heat or loudness. Tinted sections mark watched intervals."),
     dock_precision_controls_copy => ("控制栏精修工具", "Dock Precision Controls"; "在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮", "Show frame-step (-1f / +1f) and A-B loop buttons on the dock"),
     always_on_top_copy => ("窗口置顶", "Always on Top"; "选择窗口置顶的时机", "Choose when the window stays above other apps"),
     sidebar_side_copy => ("面板默认停靠侧", "Default Panel Side"; "全屏时将鼠标移到这一侧的屏幕边缘可展开侧栏，移回画面可收起", "Move the cursor to this screen edge in fullscreen to reveal the sidebar"),
@@ -525,6 +524,13 @@ pub(in crate::ui) const fn dock_style_options(loc: UiLocale) -> [(&'static str, 
     [
         (loc.pick("贴底", "Bottom Bar"), DockStyle::Standard),
         (loc.pick("悬浮胶囊", "Floating"), DockStyle::Floating),
+    ]
+}
+
+pub(in crate::ui) const fn timeline_style_options(loc: UiLocale) -> [(&'static str, bool); 2] {
+    [
+        (loc.pick("传统", "Classic"), false),
+        (loc.pick("高能", "Highlights"), true),
     ]
 }
 
@@ -762,9 +768,9 @@ mod tests {
         music_fit_window_copy, open_window_size_copy, open_window_size_options, osd_anchor_options,
         prune_missing_btn, pruned_missing_toast, search_target_badge, side_options,
         sidebar_row_density_copy, sidebar_row_density_options, sidebar_width_auto_label,
-        sidebar_width_copy, sub_view_label, tab_label, timeline_curve_copy,
-        timeline_curve_hidden_reason, timeline_visibility_copy, timeline_visibility_options,
-        update_idle_desc, window_frame_options, window_startup_copy, window_startup_options,
+        sidebar_width_copy, sub_view_label, tab_label, timeline_curve_copy, timeline_style_options,
+        timeline_visibility_copy, timeline_visibility_options, update_idle_desc,
+        window_frame_options, window_startup_copy, window_startup_options,
         windowed_edge_hover_sidebar_copy, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
@@ -1028,7 +1034,8 @@ mod tests {
             dock_precision_controls_copy(UiLocale::En).1,
             timeline_curve_copy(UiLocale::En).0,
             timeline_curve_copy(UiLocale::En).1,
-            timeline_curve_hidden_reason(UiLocale::En),
+            timeline_style_options(UiLocale::En)[0].0,
+            timeline_style_options(UiLocale::En)[1].0,
             timeline_visibility_copy(UiLocale::En).0,
             timeline_visibility_copy(UiLocale::En).1,
             workspace::shortcut_filter_all(UiLocale::En),

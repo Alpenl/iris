@@ -192,7 +192,7 @@ pub struct Settings {
     pub dock_style: DockStyle,
     /// Timeline visibility in the playback dock (`auto`, `always`, `never`).
     pub timeline_visibility: TimelineVisibility,
-    /// Draw the loudness or plugin heat curve above the timeline.
+    /// Use a heat or loudness silhouette instead of the classic seek bar.
     pub timeline_curve: bool,
     /// Show frame-step (-1f/+1f) and idle A-B loop buttons directly on the playback dock.
     pub dock_precision_controls: bool,
