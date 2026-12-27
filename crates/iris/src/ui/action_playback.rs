@@ -759,3 +759,36 @@ impl WindowShell {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_hold_uses_only_effective_bare_keys_including_extra_bindings() {
+        let mut map = Keymap::default();
+        map.import_json(
+            r#"{
+            "scheme":"iris_default",
+            "overrides":{"seek_forward":"shift-d"},
+            "extra_bindings":{"seek_forward":["alt-d","f8","g"]}
+        }"#,
+        )
+        .unwrap();
+        for scope in [keymap::SCOPE_VIDEO, keymap::SCOPE_AUDIO] {
+            assert_eq!(hold_seek_keys(&map, scope), ["f8", "g"]);
+        }
+        assert!(hold_seek_keys(&map, keymap::SCOPE_IMAGE).is_empty());
+        map.import_json(
+            r#"{
+            "scheme":"iris_default",
+            "overrides":{"seek_forward":"shift-d"},
+            "extra_bindings":{"seek_forward":["alt-d"]}
+        }"#,
+        )
+        .unwrap();
+        assert!(hold_seek_keys(&map, keymap::SCOPE_VIDEO).is_empty());
+        assert!(map.reset_binding("seek_forward"));
+        assert_eq!(hold_seek_keys(&map, keymap::SCOPE_AUDIO), ["right"]);
+    }
+}

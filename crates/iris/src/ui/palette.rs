@@ -167,6 +167,7 @@ impl PaletteCapabilities {
             return false;
         }
         match action.id {
+            "open_palette" => false,
             "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" => self.transforms,
             "take_screenshot" => self.screenshot,
             "fullscreen_display_1" => self.target_displays >= 1,
@@ -366,12 +367,7 @@ impl WindowShell {
         primary.extend(
             keymap::actions()
                 .iter()
-                .filter(|a| {
-                    !matches!(
-                        a.id,
-                        "open_file" | "open_folder" | "open_url" | "open_palette"
-                    )
-                })
+                .filter(|a| !matches!(a.id, "open_file" | "open_folder" | "open_url"))
                 .filter_map(action_entry),
         );
 
@@ -1262,6 +1258,77 @@ mod tests {
                     assert!(palette_matches_query(&entry, &tokens), "{id} {query}");
                 }
                 assert!(matches!(entry.target, PaletteTarget::Action(target) if target == id));
+            }
+        }
+    }
+
+    #[test]
+    fn palette_rechecks_hold_only_commands_media_targets_and_displays() {
+        for scope in [
+            keymap::SCOPE_IDLE,
+            keymap::SCOPE_DOCUMENT,
+            keymap::SCOPE_AUDIO,
+            keymap::SCOPE_VIDEO,
+            keymap::SCOPE_IMAGE,
+        ] {
+            let capabilities = PaletteCapabilities {
+                scope,
+                ..Default::default()
+            };
+            for entry in keymap::actions() {
+                let shown = palette_action_entry(UiLocale::En, entry, capabilities).is_some();
+                if entry.scope_mask() & scope == 0
+                    || matches!(
+                        entry.id,
+                        "photo_peek"
+                            | "hold_speed_boost"
+                            | "open_palette"
+                            | "take_screenshot"
+                            | "fullscreen_display_1"
+                            | "fullscreen_display_2"
+                            | "rotate_cw"
+                            | "rotate_ccw"
+                            | "toggle_hflip"
+                            | "toggle_vflip"
+                    )
+                    || entry.id.starts_with("video_window_")
+                {
+                    assert!(!shown, "{} {scope}", entry.id);
+                } else {
+                    assert!(shown, "{} {scope}", entry.id);
+                }
+            }
+            for displays in 0..=2 {
+                let available = PaletteCapabilities {
+                    video_resize: scope == keymap::SCOPE_VIDEO,
+                    screenshot: matches!(scope, keymap::SCOPE_IMAGE | keymap::SCOPE_VIDEO),
+                    target_displays: displays,
+                    ..capabilities
+                };
+                let shows = |id| available.supports(keymap::find_action(id).unwrap());
+                assert_eq!(shows("fullscreen_display_1"), displays >= 1);
+                assert_eq!(shows("fullscreen_display_2"), displays >= 2);
+                assert_eq!(
+                    shows("take_screenshot"),
+                    matches!(scope, keymap::SCOPE_IMAGE | keymap::SCOPE_VIDEO)
+                );
+                for action in keymap::actions()
+                    .iter()
+                    .filter(|a| a.id.starts_with("video_window_"))
+                {
+                    assert_eq!(shows(action.id), scope == keymap::SCOPE_VIDEO);
+                }
+                for id in [
+                    "cycle_sub",
+                    "sub_delay_back",
+                    "sub_delay_forward",
+                    "sub_delay_reset",
+                    "load_subtitle",
+                    "sub_seek_prev",
+                    "sub_seek_next",
+                ] {
+                    assert_eq!(shows(id), scope == keymap::SCOPE_VIDEO);
+                }
             }
         }
     }

@@ -190,6 +190,38 @@ mod tests {
     }
 
     #[test]
+    fn pin_action_labels_follow_the_requested_mode_even_when_playback_changes() {
+        use iris_app::WorkbenchController;
+        use iris_core::keymap::Keymap;
+        use iris_core::settings::{AlwaysOnTopMode::*, Settings};
+
+        for playing in [true, false] {
+            for (mode, next, zh, en) in [
+                (Never, Always, "开启始终置顶", "Enable Always on Top"),
+                (
+                    WhilePlaying,
+                    Always,
+                    "切为始终置顶",
+                    "Switch to Always on Top",
+                ),
+                (Always, Never, "关闭始终置顶", "Disable Always on Top"),
+            ] {
+                let settings = Settings {
+                    always_on_top_mode: mode,
+                    ..Default::default()
+                };
+                let mut wb = WorkbenchController::new(settings, Keymap::default());
+                assert_eq!(super::pin_toggle_label(UiLocale::ZhHans, mode), zh);
+                assert_eq!(super::pin_toggle_label(UiLocale::En, mode), en);
+                let (pinned, _) = wb.toggle_always_on_top();
+                assert_eq!(wb.settings().always_on_top_mode, next);
+                assert_eq!(pinned, next.should_pin(playing));
+                assert_eq!(pinned, next.should_pin(!playing));
+            }
+        }
+    }
+
+    #[test]
     fn media_filter_copy_covers_all_variants_bilingually() {
         use iris_core::catalog::MediaFilter;
 

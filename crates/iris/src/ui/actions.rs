@@ -453,7 +453,9 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     ));
     for entry in keymap::actions() {
         for key in keymap.effective_keys(entry.id) {
-            if keymap::reserved_shortcut(&key).is_some() {
+            if keymap::reserved_shortcut(&key).is_some()
+                || keymap::os_reserved_window_shortcut(&key, platform::IS_MACOS).is_some()
+            {
                 continue;
             }
             let Some(binding) = keymap::gpui_binding(&key) else {
@@ -468,10 +470,10 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
         }
     }
 
-    if platform::IS_MACOS {
+    if let Some(key) = keymap::fixed_binding("quit", platform::IS_MACOS) {
         // Keep `⌘Q` unconditionally bound on macOS so schemes like `MpvClassic` (`q`) or
         // unbound `quit` never break standard macOS application quit (including inside modals).
-        bindings.push(KeyBinding::new("cmd-q", Quit, Some("Workspace")));
+        bindings.push(KeyBinding::new(key, Quit, Some("Workspace")));
     }
 
     for (key, action) in keymap::RESERVED_SHORTCUTS {
@@ -1023,6 +1025,9 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
 
     menus
 }
+
+#[cfg(test)]
+mod catalog_tests;
 
 #[cfg(test)]
 mod tests {
