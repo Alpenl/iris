@@ -2647,7 +2647,7 @@ fn check_resolved_cover(queued: bool, different_row_cover: bool) {
             query: Some("nextlist".into()),
             ..Default::default()
         });
-    app.browse_workbench_visit(id, None, Instant::now());
+    app.plugins.browse_visit(id, None, Instant::now());
     wait_until("revised album", || {
         app.poll_plugins(Instant::now());
         app.plugins

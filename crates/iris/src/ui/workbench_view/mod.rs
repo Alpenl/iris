@@ -42,8 +42,9 @@ use iris_api::v2::{
 use iris_api::{Color, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode};
 use iris_app::{
     ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome, CatalogEntryKey,
-    DialCancelReason, DialReleaseOutcome, DialStepOutcome, NewCatalogVisit, WorkbenchExitReason,
-    WorkbenchPageState, WorkbenchPages, format_workbench_numeric_binding, resolve_workbench_text,
+    DialCancelReason, DialReleaseOutcome, DialStepOutcome, WorkbenchExitReason,
+    WorkbenchNavigation as Nav, WorkbenchPageMount, WorkbenchPageState, WorkbenchPageTarget,
+    WorkbenchPages, format_workbench_numeric_binding, resolve_workbench_text,
 };
 use iris_plugin_host::{
     BeginSubtitleTranslationParams, SUBTITLE_TRANSFER_MAX_BYTES, ValidatedWorkbenchBundle,
@@ -227,6 +228,14 @@ struct CollectionScroll {
     columns: Option<usize>,
 }
 
+struct CatalogRowFocus {
+    visit: u64,
+    key: CatalogEntryKey,
+    handle: gpui::FocusHandle,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    position: Cell<Option<usize>>,
+}
+
 /// Lightweight window-local UI state supporting custom declarative workbenches without
 /// polluting `iris_app::AppModel` with GPUI handles or per-frame paint caches.
 #[derive(Default)]
@@ -253,6 +262,9 @@ pub(in crate::ui) struct WorkbenchUiState {
     pub(in crate::ui) volume_arc: Option<VolumeArcDrag>,
     pub(super) episode_numbers: RefCell<EpisodeNumbersCache>,
     collections: RefCell<BTreeMap<(SharedString, Option<u64>), CollectionScroll>>,
+    catalog_focus: Option<CatalogRowFocus>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    page_scroll: RefCell<Option<ScrollHandle>>,
     pub(super) last_region_sync: Option<RegionStamp>,
     region_retry: Option<(RegionStamp, u8, Instant)>,
     pub(super) decor_effective_secs: Cell<f64>,
@@ -260,6 +272,19 @@ pub(in crate::ui) struct WorkbenchUiState {
 }
 
 impl WorkbenchUiState {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn catalog_focus_position(&self, window: &Window) -> Option<(u64, usize)> {
+        let row = self.catalog_focus.as_ref()?;
+        row.handle
+            .is_focused(window)
+            .then_some((row.visit, row.position.get()?))
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn page_scroll_y(&self) -> Option<f32> {
+        Some(-f32::from(self.page_scroll.borrow().as_ref()?.offset().y))
+    }
+
     fn admit_submission(
         &mut self,
         row: &iris_app::CatalogEntryTarget,
@@ -344,6 +369,7 @@ impl WorkbenchUiState {
         {
             self.arc_geometry.set(None);
             self.probes.reset_frame();
+            self.page_scroll.get_mut().take();
         }
         self.content_provider = None;
         self.tools.close_picker();
@@ -355,6 +381,7 @@ impl WorkbenchUiState {
         self.region_retry = None;
         self.decor_effective_secs.set(0.0);
         self.decor_last_instant.set(None);
+        self.catalog_focus = None;
         self.collections.get_mut().clear();
     }
 }
@@ -466,7 +493,6 @@ impl PageTarget {
         }
     }
 
-    #[cfg(any(debug_assertions, feature = "devtools", test))]
     pub(super) fn main(instance: Id) -> Self {
         Self {
             instance,
@@ -513,42 +539,62 @@ impl PageTarget {
         }
     }
 
-    fn update<T>(
+    fn request(
         &self,
-        wb: &mut ActiveCustomWorkbench,
-        f: impl FnOnce(&mut WorkbenchPageState) -> T,
-    ) -> Option<T> {
-        if wb.workbench_instance_id != self.instance {
-            return None;
-        }
-        self.read(wb, |_| ())?;
-        let path = self.path.as_deref()?;
-        match &self.mount {
-            Some(slot) => Some(f(slot.pages.upgrade()?.borrow_mut().get_mut(path)?)),
-            None => Some(f(wb.pages.get_mut(path)?)),
-        }
-    }
-
-    fn navigate_to(
-        &self,
-        wb: &mut ActiveCustomWorkbench,
-        dest: &str,
-        visit: Option<u64>,
-        selection: Option<CatalogEntryKey>,
+        shell: &mut WindowShell,
+        action: Nav<'_>,
+        window: Option<&mut Window>,
+        cx: &mut Context<WindowShell>,
     ) -> bool {
-        if self.read(wb, |_| ()).is_none() {
-            return false;
-        }
-        let Some(path) = self.path.as_deref() else {
-            return false;
+        let target = WorkbenchPageTarget {
+            instance: self.instance,
+            path: self.path.as_deref(),
+            page: self.page_id.as_deref(),
+            mount: None,
         };
-        match &self.mount {
-            Some(slot) => slot
-                .pages
-                .upgrade()
-                .is_some_and(|s| s.borrow_mut().navigate_to(path, dest, visit, selection)),
-            None => wb.pages.navigate_to(path, dest, visit, selection),
+        let result = match &self.mount {
+            Some(slot) => {
+                let Some(pages) = slot.pages.upgrade() else {
+                    return false;
+                };
+                let mount = WorkbenchPageMount {
+                    generation: slot.generation,
+                    host_path: &slot.host_path,
+                    pages: &mut pages.borrow_mut(),
+                };
+                shell.app.navigate_workbench(
+                    WorkbenchPageTarget {
+                        mount: Some(mount),
+                        ..target
+                    },
+                    action,
+                    Instant::now(),
+                )
+            }
+            None => shell.app.navigate_workbench(target, action, Instant::now()),
+        };
+        let Some(result) = result else { return false };
+        if let Some(window) = window {
+            if result.page_changed {
+                shell.workbench_page_changed(window, cx);
+            }
+            if let Some((visit, key)) = result.focus
+                && !shell.has_blocking_overlay()
+            {
+                let handle = cx.focus_handle();
+                handle.focus(window, cx);
+                shell.workbench_ui.catalog_focus = Some(CatalogRowFocus {
+                    visit,
+                    key,
+                    handle,
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    position: Cell::new(None),
+                });
+            }
         }
+        shell.apply_plugin_outcome(result.plugins, None, cx);
+        shell.notify_ui(cx);
+        true
     }
 
     fn bound_visit<'a>(
@@ -557,16 +603,15 @@ impl PageTarget {
         visits: &'a iris_app::CatalogVisitManager,
     ) -> Option<&'a iris_app::CatalogVisit> {
         let bound = self.read(wb, |p| p.current().and_then(|entry| entry.visit_id))?;
-        visits.page_visit(bound)
+        visits.visit(bound?)
     }
 
     fn visit<'a>(&self, shell: &'a WindowShell) -> Option<&'a iris_app::CatalogVisit> {
         let visit = self.bound_visit(
             shell.app.active_custom_workbench()?,
-            &shell.plugins().catalog_visits,
+            shell.plugins().catalog_visits(),
         )?;
-        let (installation, _) = shell.plugins().plugin_identity(&visit.plugin_id)?;
-        (visit.provider_installation_id == installation).then_some(visit)
+        shell.plugins().live_catalog_visit(visit.visit_id)
     }
 
     fn selected_entry(&self, shell: &WindowShell) -> Option<CatalogEntryKey> {
@@ -585,14 +630,22 @@ impl PageTarget {
         item: Option<&ItemBindContext>,
     ) -> Option<&'a iris_app::CatalogVisit> {
         if let Some(id) = item.and_then(|it| it.visit_id)
-            && let Some(v) = shell.plugins().catalog_visits.visit(id)
-            && v.fixed.is_some()
+            && let Some(v) = shell.plugins().live_catalog_visit(id)
+            && let Some(source) = &v.fixed
         {
             let wb = shell.app.active_custom_workbench()?;
             self.read(wb, |_| ())?;
-            return (wb.plugin_id == v.plugin_id
-                && shell.plugins().plugin_identity(&v.plugin_id)?.0 == v.provider_installation_id)
-                .then_some(v);
+            return shell
+                .plugins()
+                .catalog_visits()
+                .fixed_visit(
+                    &v.plugin_id,
+                    source,
+                    self.mount.as_ref().map(|m| m.generation),
+                    self.path.as_deref(),
+                    self.page_id.as_deref(),
+                )
+                .filter(|visit| visit.visit_id == id);
         }
         self.visit(shell)
     }
@@ -609,34 +662,6 @@ impl PageTarget {
             None => self.selected_entry(shell)?,
         };
         Some(visit.entry_target(key))
-    }
-
-    fn activate_tab(
-        &self,
-        shell: &mut WindowShell,
-        vid: u64,
-        window: &mut Window,
-        cx: &mut Context<WindowShell>,
-    ) {
-        let Some(page) = self.current(shell) else {
-            return;
-        };
-        let Some(visit) = shell.plugins().catalog_visits.visit(vid) else {
-            return;
-        };
-        if !shell
-            .plugins()
-            .plugin_identity(&visit.plugin_id)
-            .is_some_and(|(id, _)| id == visit.provider_installation_id)
-        {
-            return;
-        }
-        let selection = visit.selected_entry_id.clone();
-        if page.visit_id != Some(vid) {
-            shell.navigate_workbench_to(self, &page.page_id, Some(vid), selection, window, cx);
-        }
-        shell.app.plugins_mut().catalog_visits.activate_visit(vid);
-        shell.notify_ui(cx);
     }
 
     fn current(&self, shell: &WindowShell) -> Option<iris_app::WorkbenchPageEntry> {
@@ -973,7 +998,7 @@ fn workbench_binding(
                 pages.entry_target(shell, if binding.is_item_scoped() { item } else { None })?;
             let e = &shell
                 .plugins()
-                .catalog_visits
+                .catalog_visits()
                 .visit(target.visit_id)?
                 .find_entry(&target.key)?
                 .entry;
@@ -1387,6 +1412,23 @@ where
         spec.target,
         spec.item,
     ));
+    let btn = if let Some(item) = spec.item
+        && let Some(row) = &shell.workbench_ui.catalog_focus
+        && item.visit_id == Some(row.visit)
+        && item.entry_key.as_ref() == Some(&row.key)
+        && action.is_page_navigation()
+    {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        row.position.set(
+            shell
+                .plugins()
+                .live_catalog_visit(row.visit)
+                .and_then(|v| v.entry_index(&row.key)),
+        );
+        btn.track_focus(&row.handle)
+    } else {
+        btn
+    };
     let down = painted.clone();
     let up = painted.clone();
     let item = spec.item.cloned();
@@ -1594,7 +1636,13 @@ pub(in crate::ui) fn render_custom_workbench(
             return div().flex_1().size_full().into_any_element();
         };
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        m.workbench_ui.arc_geometry.set(None);
+        {
+            m.workbench_ui.arc_geometry.set(None);
+            m.workbench_ui.page_scroll.borrow_mut().take();
+            if let Some(row) = &m.workbench_ui.catalog_focus {
+                row.position.set(None);
+            }
+        }
         let has_vp = wb.bundle.main_view.as_ref().is_some_and(|doc| {
             active_subtree_contains(&doc.root, "", &wb.pages, &|n| {
                 matches!(n, ViewNode::Viewport { .. })
@@ -2176,130 +2224,40 @@ impl WindowShell {
                 }
             }
             ViewAction::BrowseSource => {
-                let Some(it) = item else {
+                let Some(it) = item else { return };
+                let (Some(plugin), Some(source), Some(installation)) = (
+                    it.source_plugin_id.as_deref(),
+                    it.source_id.as_deref(),
+                    it.source_installation_id.as_deref(),
+                ) else {
                     return;
                 };
-                let (Some(pid), Some(sid)) = (it.source_plugin_id.clone(), it.source_id.clone())
-                else {
-                    return;
-                };
-                let Some(inst_id) = it.source_installation_id.clone() else {
-                    return;
-                };
-                if !self
-                    .plugins()
-                    .plugin_identity(&pid)
-                    .is_some_and(|(id, _)| id == inst_id)
-                {
-                    return;
-                }
-                let folder_id = it.visit_id.and_then(|id| {
-                    self.plugins()
-                        .catalog_visits
-                        .visit(id)?
-                        .fixed
-                        .as_ref()?
-                        .folder_id
-                        .clone()
-                });
-                let visit_id = self
-                    .app
-                    .plugins_mut()
-                    .catalog_visits
-                    .open_visit(NewCatalogVisit {
-                        tab_label: it.item_name.clone(),
-                        provider_installation_id: inst_id,
-                        plugin_id: pid.clone(),
-                        source_id: sid.clone(),
-                        folder_id,
-                        query: None,
-                        filter: BTreeMap::new(),
-                        sort: None,
-                    });
-                self.navigate_workbench_to(
-                    pages,
-                    target.unwrap_or("catalog"),
-                    Some(visit_id),
-                    None,
-                    window,
+                pages.request(
+                    self,
+                    Nav::Browse {
+                        plugin,
+                        source,
+                        installation,
+                        fixed: it.visit_id,
+                        destination: target.unwrap_or("catalog"),
+                    },
+                    Some(window),
                     cx,
                 );
-                self.browse_workbench_visit(visit_id, None, cx);
-                self.notify_ui(cx);
             }
             ViewAction::OpenEntry => {
-                let Some(it) = item else {
+                let Some(row) = pages.entry_target(self, item) else {
                     return;
                 };
-                let Some(key) = it.entry_key.clone() else {
-                    return;
-                };
-                let Some(visit) = pages.item_visit(self, item) else {
-                    return;
-                };
-                if it.visit_id != Some(visit.visit_id)
-                    || visit.replacing_entries()
-                    || visit.error().is_some()
-                {
-                    return;
-                }
-                let Some(row) = visit.find_entry(&key) else {
-                    return;
-                };
-                let vid = visit.visit_id;
-                if row.entry.kind == iris_api::SourceEntryKind::Folder {
-                    let folder = row.clone();
-                    let pid = visit.plugin_id.clone();
-                    let sid = visit.source_id.clone();
-                    let tab_label = row.entry.name.clone();
-                    let inst_id = key.provider_installation_id.clone();
-                    let next_vid =
-                        self.app
-                            .plugins_mut()
-                            .catalog_visits
-                            .open_visit(NewCatalogVisit {
-                                tab_label,
-                                provider_installation_id: inst_id,
-                                plugin_id: pid.clone(),
-                                source_id: sid.clone(),
-                                folder_id: Some(key.entry_id.clone()),
-                                query: None,
-                                filter: BTreeMap::new(),
-                                sort: None,
-                            });
-                    let dest_page = target
-                        .map(String::from)
-                        .or_else(|| pages.current(self).map(|e| e.page_id))
-                        .unwrap_or_else(|| "catalog".into());
-                    if let Some(v) = self.app.plugins_mut().catalog_visits.visit_mut(next_vid) {
-                        v.folder = Some(folder);
-                    }
-                    self.navigate_workbench_to(
-                        pages,
-                        &dest_page,
-                        Some(next_vid),
-                        Some(key),
-                        window,
-                        cx,
-                    );
-                    self.browse_workbench_visit(next_vid, None, cx);
-                } else {
-                    self.app.plugins_mut().catalog_visits.set_visit_focus(
-                        vid,
-                        Some(key.clone()),
-                        Some(key.clone()),
-                        Some(key.clone()),
-                    );
-                    self.navigate_workbench_to(
-                        pages,
-                        target.unwrap_or("detail"),
-                        Some(vid),
-                        Some(key),
-                        window,
-                        cx,
-                    );
-                }
-                self.notify_ui(cx);
+                pages.request(
+                    self,
+                    Nav::OpenEntry {
+                        row: &row,
+                        destination: target,
+                    },
+                    Some(window),
+                    cx,
+                );
             }
             ViewAction::ChooseVariant => self.toggle_popover(PopoverKind::Variants, window, cx),
             ViewAction::ChoosePlaybackMode => {
@@ -2384,12 +2342,13 @@ impl WindowShell {
                         .begin_playback_group(visit_id, key, None, Instant::now());
                     self.apply_plugin_outcome(out, None, cx);
                     if let Some(dest) = target {
-                        self.navigate_workbench_to(
-                            pages,
-                            dest,
-                            Some(visit_id),
-                            Some(key.clone()),
-                            window,
+                        pages.request(
+                            self,
+                            Nav::ShowEntry {
+                                row: &row_target,
+                                destination: dest,
+                            },
+                            Some(window),
                             cx,
                         );
                     }
@@ -2411,12 +2370,13 @@ impl WindowShell {
                 self.clear_media_load_ui();
                 self.end_photo_peek(None, cx);
                 if let Some(dest) = target {
-                    self.navigate_workbench_to(
-                        pages,
-                        dest,
-                        Some(visit_id),
-                        Some(row_target.key),
-                        window,
+                    pages.request(
+                        self,
+                        Nav::ShowEntry {
+                            row: &row_target,
+                            destination: dest,
+                        },
+                        Some(window),
                         cx,
                     );
                 }
@@ -2462,18 +2422,11 @@ impl WindowShell {
                 self.open_subtitle_transfer_prompt(window, cx);
             }
             ViewAction::NavigateBack => {
-                self.navigate_workbench_history(pages, false, window, cx);
+                pages.request(self, Nav::Back, Some(window), cx);
             }
             ViewAction::NavigateTo => {
                 if let Some(dest) = target {
-                    let current = pages.current(self);
-                    let visit = current
-                        .as_ref()
-                        .and_then(|p| p.visit_id)
-                        .or_else(|| pages.visit(self).map(|v| v.visit_id));
-                    let sel = current.and_then(|p| p.selected_entry);
-                    self.navigate_workbench_to(pages, dest, visit, sel, window, cx);
-                    self.notify_ui(cx);
+                    pages.request(self, Nav::Page(dest), Some(window), cx);
                 }
             }
             ViewAction::SeekAbsolute | ViewAction::SetVolume => {}
@@ -2487,7 +2440,7 @@ impl WindowShell {
 
     fn entry_menu_for(&self, visit_id: u64, key: CatalogEntryKey) -> Option<EntryMenu> {
         let wb = self.app.active_custom_workbench()?;
-        let visit = self.plugins().catalog_visits.visit(visit_id)?;
+        let visit = self.plugins().live_catalog_visit(visit_id)?;
         let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
         if key.provider_installation_id != installation
             || visit.provider_installation_id != installation
@@ -2570,11 +2523,14 @@ impl WindowShell {
 
     fn show_workbench_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.hidden_playback_page().is_some()
-            && let Some(wb) = self.app.active_custom_workbench_mut()
+            && let Some(wb) = self.app.active_custom_workbench()
         {
-            wb.pages.reveal_viewport();
-            self.workbench_page_changed(window, cx);
-            self.notify_ui(cx);
+            PageTarget::main(wb.workbench_instance_id).request(
+                self,
+                Nav::RevealViewport,
+                Some(window),
+                cx,
+            );
         }
     }
 
@@ -2605,75 +2561,14 @@ impl WindowShell {
         });
     }
 
-    fn navigate_workbench_to(
-        &mut self,
-        pages: &PageTarget,
-        dest: &str,
-        visit: Option<u64>,
-        selection: Option<CatalogEntryKey>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .app
-            .active_custom_workbench_mut()
-            .is_some_and(|wb| pages.navigate_to(wb, dest, visit, selection))
-        {
-            self.workbench_page_changed(window, cx);
-        }
-    }
-
     fn workbench_page_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workbench_ui.catalog_picker = None;
+        self.workbench_ui.catalog_focus = None;
         // The activating button disappears with its page. Keep shortcuts on
         // the live dispatch path and discard pointer state from the old page.
         self.cancel_workbench_interactions(DialCancelReason::TargetReplaced, cx);
         self.sync_view_timer(cx);
         self.focus_surface(window, cx);
-    }
-
-    /// Back/forward never replay a side effect and only change the originating history.
-    fn navigate_workbench_history(
-        &mut self,
-        pages: &PageTarget,
-        forward: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let restored = self
-            .app
-            .active_custom_workbench_mut()
-            .and_then(|wb| {
-                pages.update(wb, |state| {
-                    if forward {
-                        state.navigate_forward()
-                    } else {
-                        state.navigate_back()
-                    }
-                })
-            })
-            .flatten();
-        self.restore_workbench_visit(restored, window, cx);
-    }
-
-    fn restore_workbench_visit(
-        &mut self,
-        page: Option<iris_app::WorkbenchPageEntry>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(page) = page else {
-            return;
-        };
-        self.workbench_page_changed(window, cx);
-        if let Some(vid) = page.visit_id {
-            let visits = &mut self.app.plugins_mut().catalog_visits;
-            visits.activate_visit(vid);
-            if let Some(sel) = page.selected_entry {
-                visits.set_visit_focus(vid, Some(sel.clone()), Some(sel.clone()), Some(sel));
-            }
-        }
-        self.notify_ui(cx);
     }
 
     /// Opens the host-owned trusted `"graphite"` subtitle transfer consent prompt.
@@ -3214,7 +3109,7 @@ mod tests {
         };
         let mut visits = iris_app::CatalogVisitManager::new();
         let mut open = |id: &str| {
-            visits.open_visit(NewCatalogVisit {
+            visits.open_visit(iris_app::NewCatalogVisit {
                 plugin_id: id.into(),
                 provider_installation_id: format!("inst-{id}"),
                 source_id: "shared".into(),
@@ -3223,8 +3118,16 @@ mod tests {
         };
         let a = open("plugin.a");
         let b = open("plugin.b");
-        assert!(target.navigate_to(&mut wb, "detail", Some(a), None));
-        assert!(second.navigate_to(&mut wb, "second_detail", Some(b), None));
+        assert!(
+            mounted
+                .borrow_mut()
+                .navigate_to("/0", "detail", Some(a), None)
+        );
+        assert!(
+            mounted
+                .borrow_mut()
+                .navigate_to("/1", "second_detail", Some(b), None)
+        );
         assert_eq!(
             target.bound_visit(&wb, &visits).unwrap().plugin_id,
             "plugin.a"
@@ -3240,23 +3143,31 @@ mod tests {
             "plugin.b"
         );
         for page in ["detail", "tool_options"] {
-            assert!(target.navigate_to(&mut wb, page, Some(4), None));
+            assert!(mounted.borrow_mut().navigate_to("/0", page, Some(4), None));
         }
-        assert!(second.navigate_to(&mut wb, "second_detail", None, None));
-        assert!(!target.navigate_to(&mut wb, "player", None, None));
-        assert!(!second.navigate_to(&mut wb, "tools", None, None));
+        assert!(
+            mounted
+                .borrow_mut()
+                .navigate_to("/1", "second_detail", None, None)
+        );
+        assert!(!mounted.borrow_mut().navigate_to("/0", "player", None, None));
+        assert!(!mounted.borrow_mut().navigate_to("/1", "tools", None, None));
         assert_eq!(
-            target
-                .update(&mut wb, WorkbenchPageState::navigate_back)
-                .flatten()
+            mounted
+                .borrow_mut()
+                .get_mut("/0")
+                .unwrap()
+                .navigate_back()
                 .unwrap()
                 .page_id,
             "detail"
         );
         assert_eq!(
-            target
-                .update(&mut wb, WorkbenchPageState::navigate_forward)
-                .flatten()
+            mounted
+                .borrow_mut()
+                .get_mut("/0")
+                .unwrap()
+                .navigate_forward()
                 .unwrap()
                 .page_id,
             "tool_options"
@@ -3279,12 +3190,14 @@ mod tests {
         };
         assert!(range.is_live(&wb, Id(5)));
         assert!(!range.is_live(&wb, Id(6)));
-        assert!(target.navigate_to(&mut wb, "tools", None, None));
+        assert!(mounted.borrow_mut().navigate_to("/0", "tools", None, None));
         assert!(!range.is_live(&wb, Id(5)));
         assert!(
-            target
-                .update(&mut wb, WorkbenchPageState::navigate_back)
-                .flatten()
+            mounted
+                .borrow_mut()
+                .get_mut("/0")
+                .unwrap()
+                .navigate_back()
                 .is_some()
         );
         assert!(range.is_live(&wb, Id(5)));
@@ -3293,7 +3206,7 @@ mod tests {
         assert!(!hidden.is_live(&wb, Id(5)));
         drop(mounted);
         assert!(!range.is_live(&wb, Id(5)));
-        assert!(!target.navigate_to(&mut wb, "detail", None, None));
+        assert!(target.read(&wb, |_| ()).is_none());
         wb.pages = WorkbenchPages::from_view(&siblings);
         for path in ["/0", "/1"] {
             let main = PageTarget {
@@ -3305,7 +3218,11 @@ mod tests {
             } else {
                 "second_detail"
             };
-            assert!(main.navigate_to(&mut wb, dest, None, None));
+            assert!(wb.pages.navigate_to(path, dest, None, None));
+            assert_eq!(
+                main.read(&wb, |state| state.current_page_id() == Some(dest)),
+                Some(true)
+            );
         }
         assert_eq!(
             wb.pages.get("/0").unwrap().current_page_id(),

@@ -348,6 +348,9 @@ pub struct WorkbenchPageEntry {
     pub page_id: String,
     pub visit_id: Option<u64>,
     pub selected_entry: Option<CatalogEntryKey>,
+    /// Originating row. A page may host several fixed sources without binding
+    /// its own detail context to any one of them.
+    pub focus: Option<(u64, CatalogEntryKey)>,
 }
 
 /// Page stack for multi-page declarative workbenches (e.g. Deep Cinema `home -> catalog -> detail -> player`).
@@ -371,6 +374,7 @@ impl WorkbenchPageState {
                     page_id: start.to_owned(),
                     visit_id: None,
                     selected_entry: None,
+                    focus: None,
                 },
                 MAX_NAVIGATION_HISTORY_DEPTH,
             ),
@@ -415,14 +419,22 @@ impl WorkbenchPageState {
             page_id: page_id.to_owned(),
             visit_id,
             selected_entry,
+            focus: None,
         });
         true
     }
 
-    pub fn replace_visit(&mut self, id: u64, selection: Option<CatalogEntryKey>) {
+    pub(crate) fn remember_row(&mut self, visit: u64, key: CatalogEntryKey) {
+        if let Some(entry) = self.history.current_mut() {
+            entry.focus = Some((visit, key));
+        }
+    }
+
+    pub(crate) fn replace_visit(&mut self, id: u64, selection: Option<CatalogEntryKey>) {
         if let Some(mut entry) = self.current().cloned() {
             entry.visit_id = Some(id);
             entry.selected_entry = selection;
+            entry.focus = None;
             self.history.replace(entry);
         }
     }
@@ -543,25 +555,69 @@ impl WorkbenchPages {
 
     pub fn navigate_to(
         &mut self,
-        mut path: &str,
+        path: &str,
         dest: &str,
         visit: Option<u64>,
         selection: Option<CatalogEntryKey>,
     ) -> bool {
-        if !self.is_visible(path) {
+        let Some(scope) = self.destination(path, dest) else {
             return false;
+        };
+        self.histories
+            .get_mut(scope)
+            .is_some_and(|state| state.navigate_to(dest, visit, selection))
+    }
+
+    pub(crate) fn destination<'a>(&self, mut path: &'a str, dest: &str) -> Option<&'a str> {
+        if !self.is_visible(path) {
+            return None;
         }
         loop {
-            let Some(state) = self.histories.get_mut(path) else {
-                return false;
-            };
+            let state = self.histories.get(path)?;
             if state.available_pages.iter().any(|p| p == dest) {
-                return state.navigate_to(dest, visit, selection);
+                return Some(path);
             }
-            let Some((parent, _)) = path.rsplit_once("/page:") else {
-                return false;
+            path = path.rsplit_once("/page:")?.0;
+        }
+    }
+
+    // Hidden parents and sibling containers retain their own back and forward
+    // stacks. Only these real histories own catalog visits.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &WorkbenchPageEntry)> {
+        self.histories.iter().flat_map(|(path, state)| {
+            state
+                .current()
+                .into_iter()
+                .chain(state.back_stack())
+                .chain(state.forward_stack())
+                .map(move |entry| (path.as_str(), entry))
+        })
+    }
+
+    pub(crate) fn current_entries(&self) -> impl Iterator<Item = (&str, &WorkbenchPageEntry)> {
+        self.histories
+            .iter()
+            .filter_map(|(path, state)| Some((path.as_str(), state.current()?)))
+    }
+
+    pub(crate) fn retain_visits(&mut self, keep: impl Fn(u64) -> bool) {
+        for state in self.histories.values_mut() {
+            let Some(current) = state.current() else {
+                continue;
             };
-            path = parent;
+            let fallback = current
+                .visit_id
+                .filter(|id| !keep(*id))
+                .map(|_| current.page_id.clone());
+            state
+                .history
+                .retain(|entry| entry.visit_id.is_none_or(&keep));
+            if let Some(page_id) = fallback
+                && state.navigate_back().is_none()
+                && state.navigate_forward().is_none()
+            {
+                state.navigate_to(&page_id, None, None);
+            }
         }
     }
 
@@ -2318,6 +2374,7 @@ mod tests {
                     page_id: "home".into(),
                     visit_id: None,
                     selected_entry: None,
+                    focus: None,
                 },
                 MAX_NAVIGATION_HISTORY_DEPTH,
             ),

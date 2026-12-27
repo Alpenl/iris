@@ -56,6 +56,10 @@ impl<S: SessionPort> AppModel<S> {
             self.catalog.reconcile_queue_metadata(&self.plugins);
         }
         if out.status_changed || out.domain.uninstalled_changed {
+            if let Some(wb) = &mut self.custom_workbench {
+                wb.pages
+                    .retain_visits(|id| self.plugins.catalog_visits.visit(id).is_some());
+            }
             self.reconcile_automation_owners();
         }
         if out.domain.uninstalled_changed && self.reconcile_missing_plugin_theme() {
@@ -321,13 +325,28 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    pub fn browse_workbench_visit(
+    /// Refresh the source in every page that owns it, preserving the user's
+    /// active tab. Retire in-flight replies before issuing the new generations.
+    pub fn refresh_workbench_source(
         &mut self,
-        visit: u64,
-        cursor: Option<String>,
+        plugin: &str,
+        source: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let mut out = self.plugins.browse_visit(visit, cursor, now);
+        let ids: Vec<_> = self
+            .plugins
+            .catalog_visits
+            .ordered_visits()
+            .into_iter()
+            .filter(|v| v.plugin_id == plugin && v.source_id == source)
+            .map(|v| v.visit_id)
+            .collect();
+        let mut out = PluginBatchOutcome::default();
+        for id in ids {
+            if self.plugins.catalog_visits.prepare_refresh(id) {
+                out.merge(self.plugins.browse_visit(id, None, now));
+            }
+        }
         self.reconcile_plugin_outcome(&mut out);
         out
     }

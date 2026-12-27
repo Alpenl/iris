@@ -6,7 +6,9 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use iris_api::{SourceEntryKind, ViewBinding, ViewNode};
-use iris_app::{CatalogPaginationError, CatalogVisit, CatalogVisitEntry};
+use iris_app::{
+    CatalogPaginationError, CatalogVisit, CatalogVisitEntry, WorkbenchNavigation as Nav,
+};
 use iris_core::locale::UiLocale;
 
 use super::super::super::kit::vstack;
@@ -17,20 +19,6 @@ use crate::theme::ThemeTokens;
 
 /// Collects media sources (live + static `source_summaries` for `Dormant` plugins) for `ViewBinding::MediaSources`.
 fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
-    let inst_map: std::collections::BTreeMap<&str, String> = shell
-        .plugins()
-        .list()
-        .iter()
-        .filter_map(|p| {
-            let inst = p
-                .binding
-                .as_ref()
-                .map(|b| b.installed.installation_id.clone())
-                .or_else(|| p.installed.as_ref().map(|i| i.installation_id.clone()))?;
-            Some((p.id.as_str(), inst))
-        })
-        .collect();
-
     shell
         .plugins()
         .browsable_media_sources()
@@ -39,7 +27,10 @@ fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
             item_name: src.name.to_owned(),
             source_plugin_id: Some(src.plugin_id.to_owned()),
             source_id: Some(src.id.to_owned()),
-            source_installation_id: inst_map.get(src.plugin_id).cloned(),
+            source_installation_id: shell
+                .plugins()
+                .plugin_identity(src.plugin_id)
+                .map(|(id, _)| id.to_owned()),
             visit_id: None,
             entry_key: None,
             is_folder: true,
@@ -73,7 +64,7 @@ fn resolve_collection_visit_and_scroll(
     let visit_id = (bind == ViewBinding::SourceEntries)
         .then(|| {
             if source.is_some() {
-                m.plugins().catalog_visits.visit(fixed?).map(|v| v.visit_id)
+                m.plugins().live_catalog_visit(fixed?).map(|v| v.visit_id)
             } else {
                 ctx.rctx.page_target().visit(m).map(|v| v.visit_id)
             }
@@ -83,7 +74,7 @@ fn resolve_collection_visit_and_scroll(
         ctx.rctx.element_id(kind, id),
         visit_id,
         columns,
-        &m.plugins().catalog_visits,
+        m.plugins().catalog_visits(),
     );
     (visit_id, scroll, reflow_keep_focus)
 }
@@ -127,7 +118,7 @@ pub(super) fn render_list(
     let (total, start_idx, items, top_spacer_h, bottom_spacer_h, pinned_row_h, loc, visit_footer) = {
         let m = model.read(cx);
         let loc = m.ui_locale();
-        let visit = visit_id.and_then(|vid| m.plugins().catalog_visits.visit(vid));
+        let visit = visit_id.and_then(|vid| m.plugins().live_catalog_visit(vid));
         let compute_window = |total: usize| -> (usize, usize, f32, f32, Option<f32>) {
             if total > LIST_VIRTUALIZE_THRESHOLD
                 && let Some(row_h) = fixed_row_h
@@ -355,7 +346,7 @@ pub(super) fn render_grid(
     ) = {
         let m = model.read(cx);
         let loc = m.ui_locale();
-        let visit = visit_id.and_then(|vid| m.plugins().catalog_visits.visit(vid));
+        let visit = visit_id.and_then(|vid| m.plugins().live_catalog_visit(vid));
         if bind != ViewBinding::SourceEntries {
             let sources = collect_media_source_items(m);
             let total = sources.len();
@@ -542,6 +533,7 @@ pub(super) fn render_grid(
 
 struct VisitFooterState {
     visit_id: u64,
+    generation: u64,
     next_cursor: Option<String>,
     show_load_more: bool,
     error: Option<CatalogPaginationError>,
@@ -555,6 +547,7 @@ fn build_visit_footer_state(visit: &iris_app::CatalogVisit) -> Option<VisitFoote
     }
     Some(VisitFooterState {
         visit_id: visit.visit_id,
+        generation: visit.page_generation(),
         next_cursor: visit.next_cursor().map(str::to_owned),
         show_load_more,
         error: visit.error().cloned(),
@@ -568,17 +561,7 @@ fn render_visit_footer(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    let activate = move |shell: &mut WindowShell, vid: u64| {
-        pages
-            .visit(shell)
-            .is_some_and(|visit| visit.visit_id == vid)
-            && shell.app.plugins_mut().catalog_visits.activate_visit(vid)
-            || shell
-                .plugins()
-                .catalog_visits
-                .visit(vid)
-                .is_some_and(|v| v.fixed.is_some())
-    };
+    let generation = st.generation;
     let mut wrap = div()
         .w_full()
         .flex_none()
@@ -615,12 +598,16 @@ fn render_visit_footer(
                 SharedString::from(format!("wb-visit-retry-{vid}")),
                 loc.pick("重试", "Retry"),
                 true,
-                move |shell, _, cx| {
-                    if !activate(shell, vid) {
-                        return;
-                    }
-                    shell.app.plugins_mut().catalog_visits.retry_visit(vid);
-                    shell.browse_workbench_visit(vid, None, cx);
+                move |shell, window, cx| {
+                    pages.request(
+                        shell,
+                        Nav::Retry {
+                            visit: vid,
+                            generation,
+                        },
+                        Some(window),
+                        cx,
+                    );
                 },
             ));
     } else if st.show_load_more
@@ -634,11 +621,17 @@ fn render_visit_footer(
                 SharedString::from(format!("wb-visit-load-more-{vid}")),
                 loc.pick("继续加载", "Load More"),
                 true,
-                move |shell, _, cx| {
-                    if !activate(shell, vid) {
-                        return;
-                    }
-                    shell.browse_workbench_visit(vid, Some(cursor.clone()), cx);
+                move |shell, window, cx| {
+                    pages.request(
+                        shell,
+                        Nav::More {
+                            visit: vid,
+                            generation,
+                            cursor: &cursor,
+                        },
+                        Some(window),
+                        cx,
+                    );
                 },
             )
             .px(px(14.))

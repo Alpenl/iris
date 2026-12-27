@@ -636,19 +636,10 @@ impl WindowShell {
                 source_id,
             } => {
                 self.reload_plugin_source(&plugin_id, &source_id, cx);
-                let ids: Vec<_> = self
-                    .plugins()
-                    .catalog_visits
-                    .ordered_visits()
-                    .into_iter()
-                    .filter(|v| v.plugin_id == plugin_id && v.source_id == source_id)
-                    .map(|v| v.visit_id)
-                    .collect();
-                for id in ids {
-                    if self.app.plugins_mut().catalog_visits.prepare_refresh(id) {
-                        self.browse_workbench_visit(id, None, cx);
-                    }
-                }
+                let out = self
+                    .app
+                    .refresh_workbench_source(&plugin_id, &source_id, Instant::now());
+                self.apply_plugin_outcome(out, None, cx);
                 flags.dirty = true;
             }
             PluginSideEffect::TakeScreenshot { allow_clipboard } => {
@@ -1449,10 +1440,6 @@ impl WindowShell {
     }
 
     fn clear_plugin_workbench_pending(&mut self, plugin_id: &str) {
-        self.app
-            .plugins_mut()
-            .catalog_visits
-            .clear_for_plugin(plugin_id);
         if let Some(prompt) = self.trusted_modals.prune_for_plugin(|pid| pid != plugin_id) {
             self.app.cancel_preset_switch(&prompt);
         }
@@ -1496,18 +1483,6 @@ impl WindowShell {
             },
             |pid, inst_id, digest| plugins.plugin_identity(pid) == Some((inst_id, digest)),
         );
-    }
-
-    pub(in crate::ui) fn browse_workbench_visit(
-        &mut self,
-        visit: u64,
-        cursor: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self
-            .app
-            .browse_workbench_visit(visit, cursor, Instant::now());
-        self.apply_plugin_outcome(out, None, cx);
     }
 
     /// Reconciles active custom workbench UI resources with [`AppModel::reconcile_custom_workbench`]:
