@@ -397,6 +397,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_panel_drag();
         self.cancel_edge_hover_dwell();
         self.cancel_inline_plugin_form(window, cx);
         self.catalog_ui.sidebar_kb_active = false;
@@ -2002,6 +2003,8 @@ impl WindowShell {
     }
 
     fn apply_viewport_size(&mut self, (w, h): (f32, f32), cx: &mut Context<Self>) {
+        // A later resize back to the old coordinates cannot revive a captured grip.
+        self.cancel_panel_drag();
         self.cancel_workbench_interactions(iris_app::DialCancelReason::LayoutDiscontinuity, cx);
         self.cancel_edge_hover_dwell();
         self.chrome.last_viewport_w = w;
@@ -2036,6 +2039,9 @@ impl WindowShell {
         }
         let user_resized = self.snapshot_window_state(window, cx);
         let scale = window.scale_factor() as f64;
+        if self.chrome.geometry.last_scale() != scale && self.cancel_panel_drag() {
+            self.notify_ui(cx);
+        }
         self.chrome.geometry.set_scale(scale);
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
             v.sync_display(scale);

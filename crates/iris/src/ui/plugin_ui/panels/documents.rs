@@ -270,10 +270,7 @@ impl WindowShell {
         self.panels
             .mounts
             .extend(mounts.into_iter().map(|m| (m.mount_id, m.into())));
-        self.panels.deck.entries.retain(|(key, _)| match key {
-            Native(_) => true,
-            Mounted(id) => self.panels.mounts.contains_key(id),
-        });
+        self.panels.prune_unmounted();
         self.text_inputs.form_fields.retain(|k, _| {
             !k.starts_with("dock:")
                 || self

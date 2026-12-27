@@ -904,6 +904,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.close_menus();
+        self.cancel_panel_drag();
         let currently_fs = window.is_fullscreen();
         if self
             .chrome
@@ -936,6 +937,10 @@ impl WindowShell {
             }
             Some(ActiveOverlayLayer::WorkbenchEntryMenu) => {
                 self.close_entry_menu(window, cx);
+                return;
+            }
+            None if window.window_handle() == self.window_handle && self.cancel_panel_drag() => {
+                self.notify_ui(cx);
                 return;
             }
             _ => {}
