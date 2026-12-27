@@ -98,42 +98,21 @@ fn push_file_url_segment(seg: &[u8], buf: &mut [u8], pos: &mut usize) -> bool {
             }
             buf[*pos] = b;
             *pos += 1;
-        } else if !push_bytes(
-            &[
-                b'%',
-                HEX_UPPER[(b >> 4) as usize],
-                HEX_UPPER[(b & 0x0F) as usize],
-            ],
-            buf,
-            pos,
-        ) {
+        } else if matches!(b, 0 | b'\\')
+            || !push_bytes(
+                &[
+                    b'%',
+                    HEX_UPPER[(b >> 4) as usize],
+                    HEX_UPPER[(b & 0x0F) as usize],
+                ],
+                buf,
+                pos,
+            )
+        {
             return false;
         }
     }
     true
-}
-
-#[cfg(unix)]
-#[inline]
-fn fast_unix_file_tail(path: &Path) -> Option<&str> {
-    let raw = path.to_str()?;
-    let bytes = raw.as_bytes();
-    if bytes.first() != Some(&b'/') || bytes.contains(&0) || bytes.contains(&b'\\') {
-        return None;
-    }
-    if bytes.len() == 1 {
-        return Some("");
-    }
-    if bytes[1] == b'/' || bytes.last() == Some(&b'/') {
-        return None;
-    }
-    let tail = &raw[1..];
-    for seg in tail.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return None;
-        }
-    }
-    Some(tail)
 }
 
 #[cfg(windows)]
@@ -173,7 +152,7 @@ fn fast_windows_disk_tail(path: &Path) -> Option<(u8, &str)> {
 fn write_fast_local_file_uri(path: &Path, buf: &mut [u8]) -> Option<usize> {
     #[cfg(unix)]
     {
-        let tail = fast_unix_file_tail(path)?;
+        let tail = path.to_str()?.strip_prefix('/')?;
         let mut pos = 0;
         if tail.is_empty() {
             push_bytes(b"file:///", buf, &mut pos).then_some(pos)
@@ -181,8 +160,11 @@ fn write_fast_local_file_uri(path: &Path, buf: &mut [u8]) -> Option<usize> {
             if !push_bytes(b"file://", buf, &mut pos) {
                 return None;
             }
+            // Validate each component as we write it. Ambiguous paths must
+            // still use the lossless encoder, including parent directories.
             for seg in tail.split('/') {
-                if !push_bytes(b"/", buf, &mut pos)
+                if matches!(seg, "" | "." | "..")
+                    || !push_bytes(b"/", buf, &mut pos)
                     || !push_file_url_segment(seg.as_bytes(), buf, &mut pos)
                 {
                     return None;
@@ -1045,26 +1027,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fast_unix_uri_and_with_uri_str_match_reference_url_encoding() {
-        for sample in [
-            "/",
-            "/a",
-            "/a/",
-            "/Users/alpen/Movies/Season_01/Episode-042.~test.mkv",
-            "/Users/alpen/.hidden/file..mkv",
-            "/a//b",
-            "/a/./b",
-            "/a/../b",
-            "/a/.",
-            "/a/..",
-            "/tmp/with space/file.mp4",
-            "/tmp/中文/视频.mkv",
-            "relative/clip.mp4",
+        for (sample, representable) in [
+            ("/", true),
+            ("/a", true),
+            ("/a/", false),
+            ("/Users/alpen/Movies/Season_01/Episode-042.~test.mkv", true),
+            ("/Users/alpen/.hidden/file..mkv", true),
+            ("/a//b", false),
+            ("/a/./b", false),
+            ("/a/../b", false),
+            ("/a/.", false),
+            ("/a/..", false),
+            ("/tmp/with space/file.mp4", true),
+            ("/tmp/中文/视频.mkv", true),
+            ("/a/zero\0byte", false),
+            ("/a/back\\slash", false),
+            ("relative/clip.mp4", false),
         ] {
             let uri = MediaUri::Local(PathBuf::from(sample));
             let fast = uri.to_uri_string();
             let borrowed = uri.with_uri_str(str::to_owned);
             assert_eq!(fast, borrowed, "with_uri_str mismatch for {sample:?}");
-            if super::fast_unix_file_tail(Path::new(sample)).is_some() {
+            let direct = super::write_fast_local_file_uri(Path::new(sample), &mut [0; 1024]);
+            assert_eq!(direct.is_some(), representable, "{sample:?}");
+            if representable {
                 let ref_url = url::Url::from_file_path(sample).unwrap();
                 assert_eq!(fast, ref_url.as_str(), "{sample:?}");
                 assert_eq!(
