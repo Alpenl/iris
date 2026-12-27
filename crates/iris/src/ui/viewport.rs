@@ -696,7 +696,8 @@ impl WindowShell {
             zoomed: self.image_can_pan(),
             overlay: self.has_blocking_overlay()
                 || self.overlays.dir_popup.is_open()
-                || self.gallery_open(),
+                || self.gallery_open()
+                || self.overlays.info_dismissible_on_viewport_press(),
             video_wheel: s.video_wheel,
             ctrl_wheel: s.ctrl_wheel,
             shift_wheel: s.shift_wheel,

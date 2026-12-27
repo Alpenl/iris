@@ -1145,7 +1145,11 @@ impl WindowShell {
     }
 
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
+        let dismiss_info = self.overlays.info_dismissible_on_viewport_press();
         self.close_all_overlays(None, cx);
+        if dismiss_info {
+            self.overlays.close_stats_overlays();
+        }
         self.clear_plugin_slider_drag();
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;

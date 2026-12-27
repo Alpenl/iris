@@ -878,11 +878,14 @@ pub(super) fn render_info_overlay(
     .tooltip(tip(
         if pinned {
             loc.pick(
-                "取消固定（按 Esc 可关闭）",
-                "Unpin Panel (Allow Esc to Close)",
+                "取消固定（点击视频或按 Esc 可关闭）",
+                "Unpin Panel (Click Video or Press Esc to Close)",
             )
         } else {
-            loc.pick("固定面板（按 Esc 不关闭）", "Pin Panel (Keep Open on Esc)")
+            loc.pick(
+                "固定面板（点击视频或按 Esc 不关闭）",
+                "Pin Panel (Keep Open on Video Click and Esc)",
+            )
         },
         None,
     ))
@@ -907,7 +910,7 @@ pub(super) fn render_info_overlay(
         .when(can_export, |d| {
             d.child(super::kit::copy::CopyButton::new(
                 "info-copy",
-                loc.pick("复制", "Copy"),
+                loc.pick("复制详情", "Copy Details"),
                 loc,
                 t,
                 model,

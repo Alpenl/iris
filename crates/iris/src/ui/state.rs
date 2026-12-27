@@ -846,6 +846,13 @@ impl OverlayState {
         self.info_open || self.stats_hud_open
     }
 
+    /// Whether a press on the media viewport should dismiss the Media Info card.
+    /// Pin keeps the card open across that press, matching `Esc`; the click-through
+    /// Stats HUD never participates in this rule.
+    pub(super) fn info_dismissible_on_viewport_press(&self) -> bool {
+        self.info_open && !self.info_pinned
+    }
+
     /// Closes both the Media Info card and the Stats HUD overlay.
     pub(super) fn close_stats_overlays(&mut self) {
         self.info_open = false;
