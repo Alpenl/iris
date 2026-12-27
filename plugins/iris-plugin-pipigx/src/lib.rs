@@ -8,6 +8,7 @@ use iris_plugin_sdk::{
         RemoteResource, SourceEntryKind, SourceErrorKind,
         v2::{
             ErrorCode, Generation, HostCommand, HostEvent, Id,
+            source::MediaDetails,
             task::Task,
             task_result::{HttpResult, ReadResult},
         },
@@ -37,7 +38,6 @@ struct PendingRequest {
     referer: String,
     post_id: String,
     stream: Option<Id>,
-    status: Option<u16>,
     body: Vec<u8>,
 }
 
@@ -115,7 +115,6 @@ impl Plugin {
             referer,
             post_id,
             stream: None,
-            status: None,
             body: Vec::new(),
         });
         Ok(Vec::new())
@@ -151,7 +150,6 @@ impl Plugin {
                     }) {
                         Ok(read_op) => {
                             pending.stream = Some(stream_handle);
-                            pending.status = Some(status);
                             state.pending.insert(read_op, pending);
                             Ok(Vec::new())
                         }
@@ -249,22 +247,29 @@ impl Plugin {
             parser::MediaKind::Video => SourceEntryKind::Video,
             parser::MediaKind::Image => SourceEntryKind::Photo,
         };
-        let mut headers = vec![
-            ("User-Agent".into(), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36".into()),
-            ("Referer".into(), pending.referer),
-        ];
-        if let Some(cover) = item.cover.as_ref() {
-            headers.push(("X-Iris-Pipi-Cover".into(), cover.clone()));
-        }
         let resource = RemoteResource {
             url: item.url.clone(),
-            headers,
+            headers: vec![
+                ("User-Agent".into(), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36".into()),
+                ("Referer".into(), pending.referer),
+            ],
             origin_grant: None,
         };
-        let title = if post.text.is_empty() { post.title } else { post.text };
+        let cover = item.cover.as_ref().map(|url| RemoteResource {
+            url: url.clone(),
+            headers: Vec::new(),
+            origin_grant: None,
+        });
+        let details = MediaDetails {
+            creator: post.author,
+            cover,
+            ..MediaDetails::default()
+        };
+        let title = if post.text.is_empty() { post.title } else { post.text.chars().take(200).collect() };
         vec![StreamBuilder::direct_http(resource)
             .title(title)
             .kind(kind)
+            .details(details)
             .into_command(pending.request_id)]
     }
 }
