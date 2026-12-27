@@ -155,16 +155,17 @@ fn value_as_id(value: &Value) -> String {
 }
 
 fn image_url(img: &Value, id: &str) -> Option<String> {
-    let urls = img.get("urls")?;
-    for size in ["origin", "540", "360"] {
-        if let Some(url) = urls
-            .get(size)
-            .and_then(|v| v.get("urls"))
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-        {
-            return Some(url.to_owned());
+    if let Some(urls) = img.get("urls") {
+        for size in ["origin", "540", "360"] {
+            if let Some(url) = urls
+                .get(size)
+                .and_then(|v| v.get("urls"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+            {
+                return Some(url.to_owned());
+            }
         }
     }
     Some(format!("https://file.ippzone.com/img/view/id/{id}"))
