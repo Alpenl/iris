@@ -17,7 +17,7 @@ use crate::fs_util;
 use crate::library::Kind;
 use crate::media_uri::{MediaUri, has_malformed_percent_escape, starts_with_known_scheme};
 use crate::photo::FileVersion;
-use crate::playlist::{is_forbidden_export_char, sanitize_single_line_title};
+use crate::playlist::{is_clean_ascii_title, is_forbidden_export_char, sanitize_single_line_title};
 use crate::write_guard::WriteGuard;
 
 /// Allow long, percent-encoded file URIs while bounding the entire snapshot.
@@ -190,11 +190,9 @@ impl QueueStore {
     pub fn sync_from_queue(&mut self, queue: &PlayQueue) -> Result<bool, QueueStoreError> {
         if queue.order() == self.order
             && queue.len() == self.items.len()
-            && self
-                .items
-                .iter()
-                .zip(queue.items())
-                .all(|(saved, live)| saved == live && is_clean_persisted_title(&saved.title))
+            && self.items.iter().zip(queue.items()).all(|(saved, live)| {
+                saved == live && is_clean_ascii_title(&saved.title, MAX_TITLE_BYTES)
+            })
         {
             return Ok(false);
         }
@@ -507,26 +505,6 @@ fn has_forbidden_encoded_uri_char(s: &str) -> bool {
     }
 }
 
-#[inline]
-fn is_clean_persisted_title(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.is_empty()
-        || bytes.len() > MAX_TITLE_BYTES
-        || bytes[0] == b' '
-        || bytes[bytes.len() - 1] == b' '
-    {
-        return false;
-    }
-    let mut prev_space = false;
-    for &b in bytes {
-        if !(0x20..0x7F).contains(&b) || (b == b' ' && prev_space) {
-            return false;
-        }
-        prev_space = b == b' ';
-    }
-    true
-}
-
 fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
     let mut out = Vec::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
     // Both PlayQueue and the merged snapshot already have a unique row per URI.
@@ -534,18 +512,18 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
         if !is_persistable_uri(&item.uri) {
             continue;
         }
-        let Some(encoded_len) = item.uri.with_uri_str(|encoded_uri| {
-            if encoded_uri.is_empty() || has_forbidden_encoded_uri_char(encoded_uri) {
-                None
-            } else {
-                Some(encoded_uri.len())
+        if !item.uri.fits_absolute_file_uri(MAX_URI_BYTES) {
+            let Some(len) = item.uri.with_uri_str(|uri| {
+                (!uri.is_empty() && !has_forbidden_encoded_uri_char(uri)).then_some(uri.len())
+            }) else {
+                continue;
+            };
+            if len > MAX_URI_BYTES {
+                return Err(QueueStoreError::QuotaExceeded);
             }
-        }) else {
-            continue;
-        };
-        // Never report a successful save after dropping the end of the queue.
-        // Count only distinct, persistable entries (private streams do not count).
-        if out.len() >= MAX_QUEUE_ITEMS || encoded_len > MAX_URI_BYTES {
+        }
+        // Count only persistable entries. Never silently drop the tail.
+        if out.len() >= MAX_QUEUE_ITEMS {
             return Err(QueueStoreError::QuotaExceeded);
         }
         let title = sanitize_single_line_title(&item.title, MAX_TITLE_BYTES).unwrap_or_else(|| {
@@ -870,6 +848,39 @@ mod tests {
         assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
         assert_eq!(q.extend((1500..2001).map(item)), 501);
         assert_eq!(store.sync_from_queue(&q), Ok(true));
+        assert_eq!(QueueStore::load_from(&path).items(), q.items());
+    }
+
+    #[test]
+    fn escaped_local_paths_obey_the_encoded_byte_limit_without_losing_the_snapshot() {
+        let dir = TestDir::new("queue-encoded-path-limit");
+        let path = dir.join("queue.json");
+        let mut store = QueueStore::load_from(&path);
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let available = super::MAX_URI_BYTES - MediaUri::Local(root.into()).to_uri_string().len();
+        let exact = format!(
+            "{root}{}{}",
+            "#".repeat(available / 3),
+            "a".repeat(available % 3)
+        );
+        let queue = |name: &str| {
+            let mut q = PlayQueue::new();
+            q.push(QueueItem::new(
+                MediaUri::Local(name.into()),
+                "第 1 集",
+                Kind::Video,
+            ));
+            q
+        };
+        let q = queue(&exact);
+        assert_eq!(q.items()[0].uri.to_uri_string().len(), super::MAX_URI_BYTES);
+        assert_eq!(store.sync_from_queue(&q), Ok(true));
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(
+            store.sync_from_queue(&queue(&format!("{exact}a"))),
+            Err(QueueStoreError::QuotaExceeded)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_eq!(QueueStore::load_from(&path).items(), q.items());
     }
 

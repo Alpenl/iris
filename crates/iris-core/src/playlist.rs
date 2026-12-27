@@ -418,25 +418,31 @@ pub(crate) fn is_forbidden_export_char(ch: char) -> bool {
     crate::text::is_control_or_bidi(ch)
 }
 
-pub(crate) fn sanitize_single_line_title(raw: &str, max_bytes: usize) -> Option<String> {
+/// Shared allocation-free check for a title that can be kept verbatim.
+/// Non-ASCII input goes through the full Unicode whitespace and control rules.
+#[inline]
+pub(crate) fn is_clean_ascii_title(raw: &str, max_bytes: usize) -> bool {
     let bytes = raw.as_bytes();
-    if !bytes.is_empty()
-        && bytes.len() <= max_bytes
-        && bytes[0] != b' '
-        && *bytes.last().unwrap() != b' '
+    if bytes.is_empty()
+        || bytes.len() > max_bytes
+        || bytes[0] == b' '
+        || bytes[bytes.len() - 1] == b' '
     {
-        let mut prev_space = false;
-        let mut clean_ascii = true;
-        for &b in bytes {
-            if !(0x20..0x7f).contains(&b) || (b == b' ' && prev_space) {
-                clean_ascii = false;
-                break;
-            }
-            prev_space = b == b' ';
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if !(0x20..0x7f).contains(&b) || (b == b' ' && prev_space) {
+            return false;
         }
-        if clean_ascii {
-            return Some(raw.to_owned());
-        }
+        prev_space = b == b' ';
+    }
+    true
+}
+
+pub(crate) fn sanitize_single_line_title(raw: &str, max_bytes: usize) -> Option<String> {
+    if is_clean_ascii_title(raw, max_bytes) {
+        return Some(raw.to_owned());
     }
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     let mut pending_space = false;

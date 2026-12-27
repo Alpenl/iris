@@ -4,6 +4,7 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Open large folders with shared filename prefixes faster and spend less time saving and reopening playlists with long local paths.
 - Insert or remove large batches of playlist items faster while keeping the current track, pending selection and shuffle order in place. Switching tracks also reuses the unchanged favorites list.
 - Keep repeated episode ranges selectable, and respect photo filters when choosing what to show after moving a photo to Trash.
 - End a photo preview when its shortcut modifier is released and wait for the current window to attach before enabling plugin component controls.
