@@ -109,7 +109,7 @@ pub fn parse_post_detail_page(
         entries.push(SourceEntry {
             playback_id: None,
             details: None,
-            id: format!("asset:{}:{}:{}", post.id, media.id, index),
+            id: format!("asset:{}:{}:{}:{}", post.id, folder_mid(folder_id), media.id, index),
             name,
             kind,
             size: None,
@@ -143,6 +143,10 @@ pub fn parse_post_detail_page(
         filters: Vec::new(),
         breadcrumbs: Vec::new(),
     })
+}
+
+fn folder_mid(folder_id: &str) -> &str {
+    folder_id.split(':').nth(2).unwrap_or("")
 }
 
 fn parse_post_card(card: &Value) -> Option<SourceEntry> {
