@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use gpui::App;
-use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent, WorkbenchSyncSnapshot};
-use iris_core::locale::UiLocale;
+use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent};
 use iris_core::settings::AutoUpdateMode;
 
 use super::placement::{resolve_playback_claim_winner, select_macos_now_playing_owner};
@@ -39,86 +38,35 @@ pub(in crate::ui) enum PluginLifecycleBroadcast {
 }
 
 impl WindowManager {
-    /// Snapshot each edit before deferring. The source may close, or switch privacy
-    /// twice in one turn, before GPUI runs the broadcast.
-    pub(in crate::ui) fn defer_workbench_sync(source: &WindowShell, cx: &mut App) {
+    /// Commit the shared preferences before the next edit can read a sibling.
+    /// A queued snapshot could skip a privacy edge or undo an unrelated edit
+    /// made in the same GPUI update. Only the window presentation may wait.
+    pub(in crate::ui) fn sync_workbench(source: &WindowShell, cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
-        let source_id = source.window_id;
         let mgr = cx.global_mut::<Self>();
         if mgr.shutting_down_app {
             return;
         }
-        // Apply opt-out immediately, before queued cross-window updates or a timer tick.
         if let Some((telemetry, _)) = &mgr.telemetry {
             telemetry.configure(source.app.telemetry_policy());
         }
-        if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
-            win.pending_workbench_edits += 1;
-        }
-        let snap = source.app.export_workbench_sync_snapshot();
-        let loc = source.ui_locale();
-        cx.defer(move |cx| Self::broadcast_workbench_sync(source_id, &snap, loc, cx));
-    }
-
-    fn broadcast_workbench_sync(
-        source_id: u64,
-        snap: &WorkbenchSyncSnapshot,
-        loc: UiLocale,
-        cx: &mut App,
-    ) {
-        if !cx.has_global::<Self>() {
+        mgr.updater.set_locale(source.ui_locale());
+        let siblings: Vec<_> = mgr
+            .windows
+            .iter()
+            .filter(|win| win.id != source.window_id && win.is_live())
+            .filter_map(|win| win.shell.upgrade())
+            .collect();
+        if siblings.is_empty() {
             return;
         }
-        {
-            let mgr = cx.global_mut::<Self>();
-            if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
-                win.pending_workbench_edits = win.pending_workbench_edits.saturating_sub(1);
-            }
-            if mgr.syncing_workbench || mgr.shutting_down_app {
-                return;
-            }
-            mgr.syncing_workbench = true;
-            mgr.updater.set_locale(loc);
-        }
-        for win in Self::live_windows(cx) {
-            if win.id == source_id {
-                continue;
-            }
-            // A sibling with its own later edit queued must not be rolled back.
-            // It still needs write guards and preview invalidation.
-            if win.pending_workbench_edits > 0 {
-                if let Some(shell) = win.shell.upgrade() {
-                    shell.update(cx, |shell, cx| {
-                        let blocked = shell.app.inherit_workbench_write_blocks(snap);
-                        let privacy_changed =
-                            shell.settings().privacy_mode != snap.active_settings.privacy_mode;
-                        if privacy_changed {
-                            shell.clear_history_previews(cx);
-                        }
-                        if blocked || privacy_changed {
-                            shell.notify_ui(cx);
-                        }
-                    });
-                }
-                continue;
-            }
-            let updated = win.handle.update(cx, |iris, window, cx| {
-                iris.shell_entity().update(cx, |shell, cx| {
-                    shell.apply_synced_workbench_snapshot(snap, Some(window), cx);
-                });
+        let snap = source.app.export_workbench_sync_snapshot();
+        for sibling in siblings {
+            sibling.update(cx, |shell, cx| {
+                shell.apply_synced_workbench_snapshot(&snap, cx)
             });
-            if updated.is_err()
-                && let Some(shell) = win.shell.upgrade()
-            {
-                shell.update(cx, |shell, cx| {
-                    shell.apply_synced_workbench_snapshot(snap, None, cx);
-                });
-            }
-        }
-        if cx.has_global::<Self>() {
-            cx.global_mut::<Self>().syncing_workbench = false;
         }
     }
 

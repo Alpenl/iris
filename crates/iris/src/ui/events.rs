@@ -95,7 +95,7 @@ impl WindowShell {
             self.flush_pending_subtitles(cx);
         }
         if report.workbench_synced {
-            WindowManager::defer_workbench_sync(self, cx);
+            WindowManager::sync_workbench(self, cx);
         }
 
         self.sleep_preventer.set_active(report.sleep_prevent_active);

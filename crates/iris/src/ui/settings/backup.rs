@@ -74,7 +74,7 @@ impl WindowShell {
                     BackupError::RollbackIncomplete(_) | BackupError::WriteBlocked(_)
                 ) {
                     // Propagate the write guards even though no imported values were applied.
-                    super::super::window_manager::WindowManager::defer_workbench_sync(self, cx);
+                    super::super::window_manager::WindowManager::sync_workbench(self, cx);
                     self.notify_ui(cx);
                 }
                 let loc = self.ui_locale();

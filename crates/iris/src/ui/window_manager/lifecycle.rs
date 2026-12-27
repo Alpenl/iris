@@ -1325,7 +1325,6 @@ impl WindowManager {
                     handle,
                     root: view.downgrade(),
                     shell: shell.downgrade(),
-                    pending_workbench_edits: 0,
                     shutdown,
                 },
             );
@@ -1748,7 +1747,7 @@ impl WindowManager {
     ///    its own `Store` progress and drops `InlineSvgCache` + `VideoSurface` before `Session`,
     ///    without overwriting `settings.conf`.
     /// 3. Shuts down the focused/MRU window (`windows[0]`) with `persist_settings = true`
-    ///    so its final window geometry, volume, and speed win cleanly on disk.
+    ///    so its geometry and the latest shared preferences are written once.
     /// 4. Tears down app-level singletons (`UpdaterController`, `PluginUpdaterHandle`,
     ///    macOS `MediaKeyBridge`, and `PluginHost::shutdown()`).
     pub(crate) fn shutdown_all_for_quit(cx: &mut App) {

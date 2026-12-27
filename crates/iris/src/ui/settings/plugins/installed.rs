@@ -266,9 +266,7 @@ fn render_safe_mode_plugin_row(
                 .safe_mode_disable_plugin(&pid_disable)
             {
                 Ok(()) => {
-                    super::super::super::window_manager::WindowManager::defer_workbench_sync(
-                        this, cx,
-                    );
+                    super::super::super::window_manager::WindowManager::sync_workbench(this, cx);
                     let cur = this.ui_locale();
                     this.show_toast(s_ws::safe_mode_disabled_toast(cur, &name_disable), cx);
                 }

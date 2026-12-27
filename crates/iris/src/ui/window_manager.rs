@@ -64,7 +64,6 @@ struct ManagedWindow {
     handle: WindowHandle<IrisWindow>,
     root: WeakEntity<IrisWindow>,
     shell: WeakEntity<WindowShell>,
-    pending_workbench_edits: usize,
     shutdown: iris_app::WindowShutdownCoordinator,
 }
 
@@ -101,7 +100,6 @@ pub(crate) struct WindowManager {
     presenter_windows: PresenterWindowRegistry,
     pending_playback_claims: Vec<u64>,
     shutting_down_app: bool,
-    syncing_workbench: bool,
     syncing_stores: bool,
 }
 
@@ -190,7 +188,6 @@ impl WindowManager {
             presenter_windows: PresenterWindowRegistry::default(),
             pending_playback_claims: Vec::new(),
             shutting_down_app: false,
-            syncing_workbench: false,
             syncing_stores: false,
         });
 
@@ -311,6 +308,56 @@ impl WindowManager {
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
     fn handle_debug_window_command(trimmed: &str, cx: &mut App) -> Option<DebugControlOutcome> {
+        if let Some(pair) = trimmed.strip_prefix("paired-edits ")
+            && platform::is_disposable_devtools_profile(std::env::var_os)
+        {
+            // Run two edits inside one App::update. Real OS events may have a
+            // separate defer queue for each input and cannot force this ordering.
+            use iris_core::{keymap::KeymapScheme, locale::AppLocale};
+            let windows = Self::live_windows(cx);
+            let applied = pair.split_once(' ').is_some_and(|(first, second)| {
+                let [recent, other] = windows.as_slice() else {
+                    return false;
+                };
+                [(other, first), (recent, second)]
+                    .into_iter()
+                    .all(|(win, edit)| {
+                        let Some(shell) = win.shell.upgrade() else {
+                            return false;
+                        };
+                        shell.update(cx, |shell, cx| {
+                            let change = match edit {
+                                "en" => shell.app.set_locale(AppLocale::En),
+                                "zh" => shell.app.set_locale(AppLocale::ZhHans),
+                                "mpv" => shell
+                                    .app
+                                    .workbench_mut()
+                                    .set_keymap_scheme(KeymapScheme::MpvClassic),
+                                "iris" => shell
+                                    .app
+                                    .workbench_mut()
+                                    .set_keymap_scheme(KeymapScheme::IrisDefault),
+                                "privacy" => {
+                                    shell.set_privacy_mode(
+                                        !shell.settings().privacy_mode,
+                                        None,
+                                        cx,
+                                    );
+                                    return true;
+                                }
+                                _ => return false,
+                            };
+                            if let Some(change) = change {
+                                shell.apply_workbench_changes(change, None, cx);
+                                return true;
+                            }
+                            false
+                        })
+                    })
+            });
+            eprintln!("[iris/control] paired-edits {applied}");
+            return Some(DebugControlOutcome::None);
+        }
         if trimmed == "windows" {
             let windows = Self::live_windows(cx);
             let mut entries = Vec::with_capacity(windows.len());

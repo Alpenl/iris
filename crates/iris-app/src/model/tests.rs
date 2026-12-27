@@ -3276,6 +3276,12 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     win_a.playback.session_mut().state.duration = 120.0;
     win_a.playback.session_mut().state.volume = 25.0;
 
+    // Even an accepted, unflushed edit only gets written by the MRU window.
+    assert!(win_a.set_volume(31.0, Instant::now()).0.error.is_none());
+    assert!(win_a.workbench().has_deferred_save());
+    win_b.apply_workbench_sync_snapshot(&win_a.export_workbench_sync_snapshot());
+    assert!(win_b.workbench().has_deferred_save());
+
     // 2. Shutting down background Window A with `persist_settings = false` flushes its Store
     //    progress and shuts down ONLY its Session + WindowSession (NOT settings.conf, and NOT
     //    the shared PluginHost!).

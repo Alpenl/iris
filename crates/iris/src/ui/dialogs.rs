@@ -607,7 +607,7 @@ impl WindowShell {
                             });
                         }
                         if !err.blocked_targets().is_empty() {
-                            WindowManager::defer_workbench_sync(self, cx);
+                            WindowManager::sync_workbench(self, cx);
                         }
                         log::warn!("portable config import failed: {err}");
                         self.overlays.dialog_error =

@@ -2022,6 +2022,9 @@ impl WindowShell {
         self.snapshot_window_state(window, cx);
         platform::hide_window_for_close(window);
         self.shutdown_with_persist(true);
+        // A final retry may have succeeded or acquired a write guard. A
+        // surviving window must inherit that result before its next edit.
+        WindowManager::sync_workbench(self, cx);
         let wid = self.window_id;
         cx.defer(move |cx| {
             WindowManager::close_auxiliary_windows_for_parent(wid, cx);

@@ -348,9 +348,9 @@ impl<S> AppModel<S> {
         snap
     }
 
-    /// A sibling can have a newer edit queued. Adopt the source's file protections
-    /// independently of whether the rest of this snapshot can be applied.
-    pub fn inherit_workbench_write_blocks(&mut self, snap: &WorkbenchSyncSnapshot) -> bool {
+    /// Guards are sticky for the affected files, even if their in-memory
+    /// values did not change or the restored files are readable again.
+    fn inherit_workbench_write_blocks(&mut self, snap: &WorkbenchSyncSnapshot) -> bool {
         let mut changed = false;
         let locations = self.catalog.locations();
         if snap.blocked_locations_path.is_some()
@@ -613,8 +613,6 @@ impl<S: SessionPort> AppModel<S> {
                 );
                 if persist_settings {
                     workbench.persist_shutdown_baseline(effective_window_state);
-                } else if workbench.has_deferred_save() {
-                    let _ = workbench.flush_deferred_save();
                 }
             },
             drop_video_surface_first,

@@ -608,7 +608,7 @@ fn render_save_warning(
                 let saved = this.app.workbench_mut().retry_settings_save();
                 let loc = this.ui_locale();
                 if !this.app.workbench().settings_save_pending() {
-                    super::window_manager::WindowManager::defer_workbench_sync(this, cx);
+                    super::window_manager::WindowManager::sync_workbench(this, cx);
                 }
                 if saved {
                     this.show_toast(s_str::settings_saved(loc), cx);
