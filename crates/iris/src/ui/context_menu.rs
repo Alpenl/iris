@@ -1146,10 +1146,10 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
             loc.pick("切换常驻书签", "Switch Bookmark").to_string(),
         ));
         let current = m.catalog().current_location_bookmark();
-        for (i, bm) in bookmarks.iter().take(8).enumerate() {
+        for bm in bookmarks.iter().take(8) {
             let is_cur = current == Some(bm);
             out.push(ContextEntry::item(
-                format!("cm-sbf-bm-{i}"),
+                format!("cm-sbf-bm:{bm:?}"),
                 Some(Icon::Bookmark),
                 bm.name.clone(),
                 None,
