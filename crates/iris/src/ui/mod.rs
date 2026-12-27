@@ -32,7 +32,6 @@ mod debug_cmd;
 #[cfg(feature = "devtools")]
 mod devtools_mock;
 mod dialogs;
-mod document_viewer;
 mod events;
 mod focus;
 mod info;
@@ -257,7 +256,6 @@ pub(in crate::ui) struct WindowShell {
     settings_window: Option<AnyWindowHandle>,
     focus: FocusHandle,
     viewport: Viewport,
-    document_viewer: document_viewer::DocumentViewerState,
     photos: native_photo::NativePhotos,
     photo_transfer: photo_transfer::PhotoTransfer,
     catalog_ui: CatalogUiState,
@@ -1000,7 +998,6 @@ impl WindowShell {
             settings_window: None,
             focus,
             viewport: Viewport::new(video),
-            document_viewer: document_viewer::DocumentViewerState::default(),
             photos,
             photo_transfer: photo_transfer::PhotoTransfer::default(),
             catalog_ui,
@@ -1605,22 +1602,6 @@ impl WindowShell {
     ) {
         match action {
             WindowLaunchAction::Paths(paths) => self.open_launch_paths(*paths, window, cx),
-            WindowLaunchAction::Document {
-                path,
-                ignored_count,
-            } => {
-                self.open_document(path, cx);
-                if ignored_count > 0 {
-                    let loc = self.ui_locale();
-                    self.show_toast(
-                        loc.pick(
-                            "一次只能打开一个文档，已打开第一个文档",
-                            "Only one document can be opened at a time; opened the first document",
-                        ),
-                        cx,
-                    );
-                }
-            }
             WindowLaunchAction::MediaUri { uri, title } => {
                 self.open_media_uri(&uri, title, cx);
             }
@@ -2533,7 +2514,6 @@ impl Render for IrisWindow {
             [
                 shell.theme_illustration.as_ref(),
                 shell.theme_home_art.as_ref(),
-                shell.document_viewer.image.as_ref(),
             ],
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -2682,7 +2662,7 @@ impl Render for IrisWindow {
         let root_drop_label = drop_overlay_label(
             m.ui_locale(),
             root_has_active_drag && m.playlist_drop_visible(),
-            m.window_occupancy(),
+            m.app.window_occupancy(),
             m.settings().single_window,
         );
 
