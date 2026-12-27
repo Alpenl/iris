@@ -8,17 +8,9 @@ use std::io::Write;
 use super::*;
 use crate::{BookmarkAction, DirRow, LocalOpenIntent, MediaOpenCommit, resolve_queue_paths};
 use iris_core::locale::UiLocale;
-use iris_core::player::{Session, prepare, prepare_archive};
+use iris_core::player::{prepare, prepare_archive};
 use iris_core::store::AnnotationError;
 use zip::write::SimpleFileOptions;
-
-// A valid 16 × 10 RGB PNG.
-const PNG_16X10: &[u8] = &[
-    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 10, 8, 2,
-    0, 0, 0, 50, 220, 73, 203, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 152, 146, 168, 74, 18,
-    98, 24, 213, 48, 52, 53, 0, 0, 254, 98, 176, 65, 217, 35, 84, 0, 0, 0, 0, 0, 73, 69, 78, 68,
-    174, 66, 96, 130,
-];
 
 fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     let file = std::fs::File::create(path).unwrap();
@@ -45,16 +37,6 @@ fn write_encrypted_zip(path: &Path) {
         .expect("central directory signature");
     bytes[cd_pos + 8] |= 0x01;
     std::fs::write(path, bytes).unwrap();
-}
-
-fn build_headless_app(dir: &TempAppDir) -> AppModel<Session> {
-    let (parts, _, _, _) = build_test_app_model(dir, Rc::default());
-    let (player, _rx) =
-        PlaybackOrchestrator::open_window(Session::new_headless(true).unwrap(), Instant::now())
-            .unwrap();
-    let mut app = AppModel::from_parts(player, parts.catalog, parts.plugins, parts.workbench);
-    app.apply_startup_session_settings();
-    app
 }
 
 #[test]
