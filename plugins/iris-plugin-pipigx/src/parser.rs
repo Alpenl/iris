@@ -77,7 +77,9 @@ pub fn parse_share_response(raw: &Value, requested_pid: &str) -> Result<ParsedPo
         .trim()
         .to_owned();
     let author = post
-        .pointer("/user/name")
+        .pointer("/member/name")
+        .or_else(|| post.pointer("/member/nickName"))
+        .or_else(|| post.pointer("/user/name"))
         .or_else(|| post.pointer("/user/nickname"))
         .or_else(|| post.pointer("/author/name"))
         .and_then(Value::as_str)
