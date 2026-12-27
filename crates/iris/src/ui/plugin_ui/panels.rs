@@ -25,6 +25,7 @@ use iris_base::fs_util;
 use iris_core::{catalog::SidebarMode, settings::Side};
 mod native;
 pub(in crate::ui) mod page;
+mod preferences;
 use PanelKey::{Mounted, Native};
 /// A rendered panel can belong to the player or to a Wasm instance.
 /// Host bindings and event capabilities stay in the plugin host.
@@ -294,43 +295,70 @@ fn edge_key(edge: DockEdge) -> &'static str {
         Bottom => "bottom",
     }
 }
-fn preferences(file: PathBuf, default: PanelLayout) -> Option<(PathBuf, PanelLayout)> {
-    let Some(raw) = fs_util::read_regular_utf8_bounded(&file, 256).ok()? else {
-        return Some((file, default));
-    };
-    let mut parts = raw.trim_end_matches('\n').split('\t');
-    let name = parts.next()?;
-    let edge = EDGES.into_iter().find(|e| edge_key(*e) == name)?;
-    let width: f32 = parts.next()?.parse().ok()?;
-    let height: f32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some()
-        || !(232.0..=1280.).contains(&width)
-        || !(156.0..=960.).contains(&height)
-    {
-        return None;
-    }
-    Some((
-        file,
-        PanelLayout {
-            width,
-            height,
-            follows_default: false,
-            ..PanelLayout::new(edge)
-        },
-    ))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelChange {
+    Activate,
+    Session,
+    Arrange,
+    Resize,
+    Reset,
 }
-fn persist(file: Option<PathBuf>, p: PanelLayout) -> bool {
-    let Some((path, _)) = file.and_then(|file| preferences(file, p)) else {
-        return false;
-    };
-    fs_util::create_parent(&path)
-        .and_then(|()| {
-            fs_util::atomic_write_private(
-                &path,
-                format!("{}\t{}\t{}\n", edge_key(p.edge), p.width, p.height),
-            )
-        })
-        .is_ok()
+
+impl PanelWorkspace {
+    /// Resolve the entire frame before touching its files. A real group shares
+    /// one axis; a reset removes only the requested preference and, for native
+    /// panels, its native siblings. Other explicit tabs keep their own records.
+    fn arrange(
+        &self,
+        next: &mut PanelDeck<PanelKey>,
+        id: PanelKey,
+        mut p: PanelLayout,
+        change: PanelChange,
+    ) -> Vec<(PanelKey, Option<PanelLayout>)> {
+        let mut edits = Vec::new();
+        if change == PanelChange::Reset && matches!(id, Native(_)) {
+            for key in self
+                .deck
+                .siblings(id)
+                .into_iter()
+                .filter(|k| matches!(k, Native(_)))
+            {
+                next.put(key, p);
+                edits.push((key, None));
+            }
+        }
+        if matches!(change, PanelChange::Arrange | PanelChange::Resize) {
+            p.follows_default = false;
+        }
+        if change == PanelChange::Activate && self.deck.get(id).is_none() {
+            next.restore(id, p);
+        } else {
+            next.put(id, p);
+        }
+        match change {
+            PanelChange::Activate | PanelChange::Session => return edits,
+            PanelChange::Reset => edits.push((id, None)),
+            // A new tab adopts the target frame's actual preference.
+            PanelChange::Arrange | PanelChange::Resize => {
+                edits.push((id, Some(next.get(id).unwrap_or(p))))
+            }
+        }
+        if matches!(change, PanelChange::Resize | PanelChange::Reset) {
+            let siblings = next.siblings(id);
+            for (key, sibling) in &mut next.entries {
+                if !siblings.contains(key) {
+                    continue;
+                }
+                if change == PanelChange::Resize {
+                    sibling.follows_default = false;
+                }
+                if !sibling.follows_default && self.deck.get(*key) != Some(*sibling) {
+                    edits.push((*key, Some(*sibling)));
+                }
+            }
+        }
+        edits
+    }
 }
 
 impl WindowShell {
@@ -363,35 +391,50 @@ impl WindowShell {
         if self.page_open() && self.panels.page.shows(id) == Some(false) {
             self.collapse_page(cx);
         }
-        self.place_panel(id, p, false, cx);
+        self.place_panel(id, p, PanelChange::Activate, cx);
     }
     fn place_panel(
         &mut self,
         id: PanelKey,
-        mut p: PanelLayout,
-        save: bool,
+        p: PanelLayout,
+        change: PanelChange,
         cx: &mut Context<Self>,
     ) {
-        if let Native(mode) = id {
-            self.app.catalog_mut().set_sidebar_mode(mode);
-        } else if let Mounted(mount) = id
+        if let Mounted(mount) = id
             && !self.panels.mounts.contains_key(&mount)
         {
             return;
         }
-        if save {
-            p.follows_default = false;
-        }
         self.cancel_panel_drag();
-        if save
-            || self.panels.deck.get(id) != Some(p)
-            || !self.panels.select_tab(id, &self.visible_deck())
-        {
-            self.panels.deck.put(id, p);
+        let save = matches!(change, PanelChange::Arrange | PanelChange::Resize);
+        let selected = change == PanelChange::Activate
+            && self.panels.deck.get(id) == Some(p)
+            && self.panels.select_tab(id, &self.visible_deck());
+        let mut saved = true;
+        if !selected {
+            let mut next = self.panels.deck.clone();
+            let edits = self.panels.arrange(&mut next, id, p, change);
+            let batch = preferences::Batch::prepare(
+                edits
+                    .into_iter()
+                    .map(|(key, layout)| (self.layout_file(key), layout)),
+            );
+            if change == PanelChange::Reset && batch.is_err() {
+                self.show_error_toast(
+                    self.ui_locale().pick(
+                        "无法安全恢复默认布局，已保留原文件",
+                        "Could not reset the layout safely. The original files were kept.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            self.panels.deck = next;
+            saved = batch.and_then(preferences::Batch::commit).is_ok();
         }
-        // Joining an edge adopts the size of the frame already there.
-        let p = self.panels.deck.get(id).unwrap_or(p);
-        let ok = !save || persist(self.layout_file(id), p);
+        if let Native(mode) = id {
+            self.app.catalog_mut().set_sidebar_mode(mode);
+        }
         self.panels.menu = None;
         self.cancel_all_pointer_drags(cx);
         if matches!(id, Native(_))
@@ -406,8 +449,14 @@ impl WindowShell {
             self.apply_workbench_changes(wb, None, cx);
         }
         self.schedule_sync_window_fit(cx);
-        if !ok {
-            self.show_error_toast("无法保存面板布局，已保留原文件", cx);
+        if !saved {
+            self.show_error_toast(
+                self.ui_locale().pick(
+                    "面板布局已在当前窗口生效，未全部保存",
+                    "The layout is active in this window. Some changes could not be saved.",
+                ),
+                cx,
+            );
         }
         self.drop_hidden_field();
         self.reconcile_note_jobs(cx);
@@ -421,18 +470,6 @@ impl WindowShell {
         {
             self.text_inputs.clear_active_form();
             self.chrome.pending_focus_reconcile = true;
-        }
-    }
-    /// Keep saved siblings in step after their shared frame changed size.
-    fn save_frame(&mut self, id: PanelKey, cx: &mut Context<Self>) {
-        let mut ok = true;
-        for key in self.panels.deck.siblings(id) {
-            if let Some(p) = self.panels.deck.get(key).filter(|p| !p.follows_default) {
-                ok &= persist(self.layout_file(key), p);
-            }
-        }
-        if !ok {
-            self.show_error_toast("无法保存面板布局，已保留原文件", cx);
         }
     }
     fn panel_visible(&self, id: Id) -> bool {
@@ -549,7 +586,10 @@ impl WindowShell {
         let Some(p) = self.panels.deck.get(id) else {
             return;
         };
-        if p.mode == Placement::Detached || window.window_handle() != self.window_handle {
+        if p.mode == Placement::Detached
+            || window.window_handle() != self.window_handle
+            || self.page_open()
+        {
             return;
         }
         self.cancel_all_pointer_drags(cx);
@@ -595,17 +635,12 @@ impl WindowShell {
             self.notify_ui(cx);
             return;
         };
-        if resize {
-            for key in self.panels.deck.siblings(id) {
-                if let Some((_, p)) = self.panels.deck.entries.iter_mut().find(|(k, _)| *k == key) {
-                    p.follows_default = false;
-                }
-            }
-        }
-        self.place_panel(id, p, true, cx);
-        if resize {
-            self.save_frame(id, cx);
-        }
+        let change = if resize {
+            PanelChange::Resize
+        } else {
+            PanelChange::Arrange
+        };
+        self.place_panel(id, p, change, cx);
     }
     pub(in crate::ui) fn detached_windows(&self, cx: &App) -> Vec<gpui::WindowHandle<PanelWindow>> {
         let owner = self.root_view.as_ref().map(|r| r.entity_id());
@@ -645,7 +680,7 @@ impl WindowShell {
         let root = self.root_view.clone();
         p.mode = Placement::Detached;
         p.collapsed = false;
-        self.place_panel(id, p, false, cx);
+        self.place_panel(id, p, PanelChange::Session, cx);
         PanelWindow::open(
             id,
             title,
@@ -677,7 +712,7 @@ impl WindowShell {
             && p.mode == Placement::Detached
         {
             p.mode = Placement::Docked;
-            self.place_panel(id, p, false, cx);
+            self.place_panel(id, p, PanelChange::Session, cx);
         }
     }
 }
@@ -897,7 +932,7 @@ fn panel_body(
                 collapsed: !p.collapsed,
                 ..p
             },
-            false,
+            PanelChange::Session,
             cx,
         );
     }));
@@ -1047,7 +1082,7 @@ fn panel_body(
                             mode: Placement::Docked,
                             ..p
                         },
-                        true,
+                        PanelChange::Arrange,
                         cx,
                     )
                 })),
@@ -1077,7 +1112,7 @@ fn panel_body(
                                 mode: Placement::Floating { x: 42., y: 32. },
                                 ..p
                             },
-                            false,
+                            PanelChange::Session,
                             cx,
                         )
                     }),
@@ -1496,5 +1531,66 @@ mod tests {
         assert!(panels.finish_drag(&visible).is_none());
         assert!(panels.deck.get(old).is_none());
         assert_eq!(panels.deck.get(new), Some(PanelLayout::new(Left)));
+    }
+
+    #[test]
+    fn resizing_and_resetting_a_shared_frame_only_changes_its_own_records() {
+        let mut panels = PanelWorkspace::default();
+        let files = Native(Browse);
+        let list = Native(Playlist);
+        let notes = Mounted(Id(7));
+        let other = Mounted(Id(8));
+        panels.deck.put(files, PanelLayout::new(Left));
+        panels.deck.put(list, PanelLayout::new(Left));
+        panels.deck.put(
+            notes,
+            PanelLayout {
+                height: 190.,
+                ..PanelLayout::new(Left)
+            },
+        );
+        panels.deck.put(other, PanelLayout::new(Right));
+        let mut next = panels.deck.clone();
+        let edit = PanelLayout {
+            width: 257.,
+            ..PanelLayout::new(Left)
+        };
+        let changes = panels.arrange(&mut next, files, edit, PanelChange::Resize);
+        assert_eq!(changes.len(), 3);
+        for id in [files, list, notes] {
+            let saved = next.get(id).unwrap();
+            assert!(!saved.follows_default);
+            assert_eq!(saved.width, 257.);
+            assert_eq!(saved.height, if id == notes { 190. } else { 248. });
+            assert!(changes.contains(&(id, Some(saved))));
+        }
+        assert_eq!(next.get(other), panels.deck.get(other));
+        panels.deck = next.clone();
+        let default = PanelLayout::new(Left);
+        let changes = panels.arrange(&mut next, list, default, PanelChange::Reset);
+        assert_eq!(changes.len(), 3);
+        for id in [files, list] {
+            assert!(changes.contains(&(id, None)));
+            assert_eq!(next.get(id), Some(default));
+        }
+        let note = next.get(notes).unwrap();
+        assert!(changes.contains(&(notes, Some(note))));
+        assert_eq!(
+            (note.width, note.height, note.follows_default),
+            (342., 190., false)
+        );
+        assert_eq!(next.get(other), panels.deck.get(other));
+        assert_eq!(panels.deck.get(files).unwrap().width, 257.);
+        next = panels.deck.clone();
+        let changes = panels.arrange(
+            &mut next,
+            notes,
+            PanelLayout::new(Right),
+            PanelChange::Reset,
+        );
+        assert_eq!(changes, [(notes, None)]);
+        for id in [files, list, other] {
+            assert_eq!(next.get(id), panels.deck.get(id));
+        }
     }
 }
