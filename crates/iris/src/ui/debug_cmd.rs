@@ -902,7 +902,7 @@ impl WindowShell {
             playlist_selected_slot.map_or_else(|| "null".to_owned(), |slot| slot.to_string());
         eprintln!(
             concat!(
-                "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
+                "[iris/control] interaction {{\"window_id\":{},\"window_bounds\":{},\"viewport_focus\":{},",
                 "\"search_focus\":{},\"search_row_selected\":{},\"overlay_focus\":{},\"form_focus\":{},",
                 "\"active\":{},\"add_source\":{},\"focused_form\":{},\"focused_chars\":{},",
                 "\"dialog_open\":{},\"dialog_submit\":{},\"context_menu_scene\":{},",
@@ -924,6 +924,9 @@ impl WindowShell {
                 "\"painted_preview\":{},\"timeline\":{}}}"
             ),
             self.window_id,
+            json_bounds(
+                platform::is_disposable_devtools_profile(std::env::var_os).then(|| window.bounds()),
+            ),
             self.focus.is_focused(window),
             self.text_inputs.search_focus.is_focused(window),
             self.text_inputs.search_focus.is_focused(window)

@@ -38,6 +38,12 @@ def constrained_panels(binary, movie):
                 assert s.pause_playback()
                 owner = driver["interaction"](s)["window_id"]
 
+                def resize(width):
+                    s.resize(width, 640)
+                    bounds = driver["interaction"](s)["window_bounds"]
+                    assert bounds and bounds["w"] > 0 and bounds["h"] > 0, bounds
+                    return bounds
+
                 def widths(expected):
                     # Measure painted widths independently of preference and tab order.
                     def measured():
@@ -45,13 +51,18 @@ def constrained_panels(binary, movie):
                         if rect:
                             window = s.query_ui_json()["window"]
                             return (rect[0], rect[2], window["w"] - rect[0] - rect[2])
-                    return wait(measured, lambda got: got and all(
+                    observed = wait(measured, lambda got: got and all(
                         abs(actual - want) < 0.6 for actual, want in zip(got, expected)
                     ), f"painted left / center / right {expected}")
+                    state = driver["interaction"](s)
+                    assert state["window_id"] == owner and state["viewport_focus"]
+                    assert state["window_bounds"] == outer, (outer, state["window_bounds"])
+                    return observed
 
-                s.resize(900, 640)
+                outer = resize(900)
                 reply(s, f"sidebar {priority}")
                 initial = widths(before)
+                start_bounds = outer
                 panels = json.loads(reply(s, "panel-state"))["native"]
                 x, y, w, h = next(p["header"] for p in panels if p["panel"] == side)
                 grip = x + w - 2 if dx < 0 else x + 2
@@ -73,10 +84,10 @@ def constrained_panels(binary, movie):
                 driver["key"](s, "escape")
                 widths(before)
                 drag("end", dx)
-                s.resize(1200, 640)
+                outer = resize(1200)
                 widths((342, 516, 342))
                 assert disk() == saved
-                s.resize(900, 640)
+                outer = resize(900)
                 widths(before)
                 # Release at the origin, both with and without a preview.
                 for travel in (0, dx):
@@ -90,19 +101,19 @@ def constrained_panels(binary, movie):
                 drag("start")
                 drag("move", dx)
                 widths(during)
-                s.resize(1200, 640)
+                outer = resize(1200)
                 drag("end", dx)
                 wide = widths((342, 516, 342))
                 assert disk() == saved
-                s.resize(900, 640)
+                outer = resize(900)
                 widths(before)
                 # Returning to the original window size cannot revive a stale drag.
                 drag("start")
                 drag("move", dx)
                 widths(during)
-                s.resize(1200, 640)
+                outer = resize(1200)
                 widths((342, 516, 342))
-                s.resize(900, 640)
+                outer = resize(900)
                 widths(before)
                 drag("end", dx)
                 widths(before)
@@ -111,10 +122,10 @@ def constrained_panels(binary, movie):
                 drag("move", dx)
                 widths(during)
                 drag("end", dx)
-                s.resize(1200, 640)
+                widths(during)
+                outer = resize(1200)
                 actual = widths(committed)
                 assert s.get_prop("pause") == "yes" and s.media_is_ready(movie)
-                assert driver["interaction"](s)["viewport_focus"]
                 expected = {**saved, side: saved[side].replace(b"342", b"257")}
                 assert disk() == expected, disk()
                 if side == "files":
@@ -145,7 +156,8 @@ def constrained_panels(binary, movie):
                     print(f"PASS: fullscreen {full} returned to {normal} and {actual}")
                 driver["close_last_window"](s, "splitter release")
             assert disk() == expected
-            print(f"PASS: {side} start={initial} drag={preview} cancel={cancelled} wide={wide} committed={actual}")
+            print(f"PASS: {side} start={initial} drag={preview} cancel={cancelled} wide={wide} committed={actual}"
+                  f" outer={start_bounds} expanded={outer}")
 
 
 def native_panels(s, movie):
