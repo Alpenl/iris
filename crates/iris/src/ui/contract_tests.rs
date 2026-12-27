@@ -1239,7 +1239,10 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
             pos: Point::new(px(12.), px(12.)),
             target: ContextTarget::Viewport,
         }),
-        context_menu_index: Some(3),
+        context_menu_selection: Some(super::state::MenuSelection {
+            id: "selected".into(),
+            generation: Some(3),
+        }),
         settings_open: true,
         settings_tab: SettingsTab::Plugins,
         plugin_detail: Some("community.bilibili".into()),
@@ -1265,7 +1268,7 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::CloseContextMenu
     );
-    assert_eq!(ov.context_menu_index, None);
+    assert_eq!(ov.context_menu_selection, None);
     assert_eq!(
         ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::ClosePopover

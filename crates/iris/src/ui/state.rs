@@ -2,7 +2,7 @@
 //! handles, scrub/pointer tracking, escape-dismissal priority, and bounded LRU thumbnail cache.
 
 use std::borrow::Borrow;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -87,7 +87,7 @@ impl DirectoryPopup {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum ContextTarget {
     Viewport,
     Queue(iris_app::sidebar_pages::PlaylistRowKey),
@@ -108,7 +108,7 @@ pub(in crate::ui) enum ContextTarget {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct ContextMenu {
     /// None belongs to the main window. Child coordinates must stay in the originating surface.
     pub(in crate::ui) child: Option<gpui::WindowId>,
@@ -700,6 +700,13 @@ pub(super) struct RecordingShortcut {
     pub(super) mode: ShortcutRecordMode,
 }
 
+/// Cursor ownership follows a menu row, never the slot a removed row occupied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MenuSelection {
+    pub(super) id: SharedString,
+    pub(super) generation: Option<u64>,
+}
+
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
 pub(super) struct OverlayState {
     pub(super) focus: OverlayFocus,
@@ -726,10 +733,10 @@ pub(super) struct OverlayState {
     pub(super) popover: Option<PopoverKind>,
     pub(super) popover_index: Option<usize>,
     pub(super) context_menu: Option<ContextMenu>,
-    pub(super) context_menu_index: Option<usize>,
+    pub(super) context_menu_selection: Option<MenuSelection>,
     pub(in crate::ui) app_menu: Option<AppMenuState>,
     pub(super) palette_open: bool,
-    pub(super) palette_index: usize,
+    pub(super) palette_selection: OnceCell<MenuSelection>,
     pub(super) palette_scroll: ScrollHandle,
     pub(super) menu_scroll: ScrollHandle,
     pub(super) dialog: Option<BuiltinDialog>,
@@ -772,10 +779,10 @@ impl Default for OverlayState {
             popover: None,
             popover_index: None,
             context_menu: None,
-            context_menu_index: None,
+            context_menu_selection: None,
             app_menu: None,
             palette_open: false,
-            palette_index: 0,
+            palette_selection: OnceCell::new(),
             palette_scroll: ScrollHandle::new(),
             menu_scroll: ScrollHandle::new(),
             dialog: None,
@@ -937,7 +944,7 @@ impl OverlayState {
 
     fn close_palette_state(&mut self) {
         self.palette_open = false;
-        self.palette_index = 0;
+        self.palette_selection.take();
     }
 
     pub(in crate::ui) fn close_palette_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
@@ -960,7 +967,7 @@ impl OverlayState {
             }
         }
         if !self.palette_open {
-            self.palette_index = 0;
+            self.palette_selection.take();
             if !buffers.palette_input.is_empty() {
                 buffers.palette_input.clear();
             }
@@ -991,7 +998,7 @@ impl OverlayState {
         self.popover = None;
         self.popover_index = None;
         self.context_menu = None;
-        self.context_menu_index = None;
+        self.context_menu_selection = None;
         self.app_menu = None;
     }
 
@@ -1328,7 +1335,7 @@ impl OverlayState {
             Some(ActiveOverlayLayer::Settings) => unreachable!("settings owns its Escape path"),
             Some(ActiveOverlayLayer::ContextMenu) => {
                 self.context_menu = None;
-                self.context_menu_index = None;
+                self.context_menu_selection = None;
                 EscapeStep::CloseContextMenu
             }
             Some(ActiveOverlayLayer::AppMenu) => {
@@ -3291,17 +3298,20 @@ mod tests {
         ov.open_settings_with_inputs(Some(super::SettingsTab::Shortcuts), &mut buf);
         ov.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
         ov.shortcut_conflict = Some(pending_shortcut("seek_back"));
-        ov.palette_index = 4;
+        ov.palette_selection = std::cell::OnceCell::from(super::MenuSelection {
+            id: "selected".into(),
+            generation: Some(4),
+        });
         buf.palette_input = TextInputState::with_text("old");
         buf.form_fields.insert(
             settings_keys::GLOBAL_SEARCH.into(),
             TextInputState::with_text("query"),
         );
 
-        // Opening a dialog over Settings clears shortcut_conflict, palette_index, and palette_input.
+        // Opening a dialog over Settings clears shortcut_conflict, palette_selection, and palette_input.
         ov.open_dialog_over_settings_with_inputs(BuiltinDialog::InstallGithubPlugin, &mut buf);
         assert!(ov.shortcut_conflict.is_none());
-        assert_eq!(ov.palette_index, 0);
+        assert!(ov.palette_selection.get().is_none());
         assert!(buf.palette_input.is_empty());
         assert!(ov.settings_open);
 
