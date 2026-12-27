@@ -10,7 +10,8 @@ All notable changes to Iris are documented in this file.
 
 - 在「设置 → 外观 → 进度条样式」选择传统或高能。高能曲线可以直接拖动，圆点跟随曲线，着色显示已观看片段。开启续播后分别保存多个观看区间，跳过的部分留空，隐私模式不记录。
 - 优先使用平台热度，其次按弹幕和点赞估算，最后使用音频响度。网络音频只覆盖已播放片段。可在命令面板跳到下一处高能点、连播高能片段，或将时间链接插入笔记。
-- 插件接口升级至 0.1.9，支持分时弹幕数据，继续加载 0.0.3 及 0.1.0 至 0.1.8 的插件。
+- GitHub 插件更新支持按发布时间判断。即使新版编号变小，仍可从相同仓库更新。请先升级 Iris 至 v0.0.63，再检查 B 站和红果插件更新。
+- 插件接口升级至 0.0.9，支持分时弹幕数据，继续加载 0.0.3 及 0.1.0 至 0.1.8 的插件。
 
 ### 播放与演示
 
@@ -19,10 +20,11 @@ All notable changes to Iris are documented in this file.
 
 ### English
 
+- GitHub plugin updates accept a higher version or a later verified release date. Upgrade Iris before checking for Bilibili and Hongguo updates.
 - Choose Classic or Highlights in Appearance. The highlights curve replaces the seek bar and marks watched sections directly.
 
 - Highlight watched intervals, including gaps after seeks. Jump to the next peak, play highlight clips or save a timestamp to media notes from the command palette. Hover over peaks for available previews and comments.
-- Use native heat first, then audience activity from plugin API 0.1.9, then audio levels. Network audio measurements cover played sections only.
+- Use native heat first, then audience activity from plugin API 0.0.9, then audio levels. Network audio measurements cover played sections only.
 
 - Open large folders with shared filename prefixes faster and spend less time saving and reopening playlists with long local paths.
 - Insert or remove large batches of playlist items faster while keeping the current track, pending selection and shuffle order in place. Switching tracks also reuses the unchanged favorites list.

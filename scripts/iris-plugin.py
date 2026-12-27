@@ -34,8 +34,8 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.1.9"
-SDK_CRATE_VERSION = "0.9.0"
+PLUGIN_API_VERSION = "0.0.9"
+SDK_CRATE_VERSION = "0.0.9"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -321,6 +321,9 @@ def compatible_api(required, host=PLUGIN_API_VERSION):
         return (0, minor, 0) if minor else api
 
     plugin, current = _strict_version(required), _strict_version(host)
+    if current and plugin and current[:2] == (0, 0) and current[2] >= 9:
+        return (plugin == (0, 0, 3) or (0, 1, 0) <= plugin <= (0, 1, 8)
+                or (0, 0, 9) <= plugin <= current)
     return bool(plugin and current and plugin <= current and floor(plugin) == floor(current))
 
 
@@ -2144,7 +2147,7 @@ def build_parser() -> argparse.ArgumentParser:
              "(declarative workbench; no Rust toolchain needed)",
     )
     p_init.add_argument("--sdk-path", type=Path, default=None, help="Use the API and SDK sources from this checkout (path to crates/iris-plugin-sdk)")
-    p_init.add_argument("--version", default="0.1.0", help="Initial plugin semver version")
+    p_init.add_argument("--version", default="0.0.1", help="Initial plugin semver version")
     p_init.add_argument("--author", default="", help="Optional plugin author name")
     p_init.add_argument("--force", action="store_true", help="Allow scaffolding into a non-empty directory")
 

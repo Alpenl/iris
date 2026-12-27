@@ -12,6 +12,19 @@ pub struct ApiVersion {
 }
 
 impl ApiVersion {
+    /// Wire support follows release order. Package dependencies keep normal SemVer ordering.
+    /// Iris 0.0.43–0.0.62 shipped 0.0.3 and 0.1.0 through 0.1.8.
+    pub fn supports(self, required: Self) -> bool {
+        if let (0, 0, 9..) = (self.major, self.minor, self.patch) {
+            return match (required.major, required.minor, required.patch) {
+                (0, 0, 3) | (0, 1, 0..=8) => true,
+                (0, 0, patch @ 9..) => patch <= self.patch,
+                _ => false,
+            };
+        }
+        required <= self && contract_floor(required) == contract_floor(self)
+    }
+
     /// Parses a strict ASCII `major.minor.patch` version (`<= 32` bytes, no leading zeros
     /// on multi-digit segments, no `+`, `-`, whitespace, or pre-release/build suffixes).
     pub fn parse(raw: &str) -> Option<Self> {
@@ -109,9 +122,9 @@ pub fn check_api_compatibility(plugin_api: Option<&str>, host_api: &str) -> ApiC
         };
     };
 
-    if plugin <= host && contract_floor(plugin) == contract_floor(host) {
+    if host.supports(plugin) {
         ApiCompatibility::Compatible
-    } else if host < plugin {
+    } else if plugin.supports(host) || host < plugin {
         ApiCompatibility::HostTooOld { plugin, host }
     } else {
         ApiCompatibility::PluginTooOld { plugin, host }
@@ -158,6 +171,22 @@ mod tests {
         ] {
             assert_eq!(ApiVersion::parse(bad), None, "expected None for {bad:?}");
         }
+    }
+
+    #[test]
+    fn published_wire_versions_have_an_explicit_boundary() {
+        for api in ["0.0.3", "0.1.0", "0.1.8", "0.0.9"] {
+            assert!(check_api_compatibility(Some(api), "0.0.9").is_compatible());
+        }
+        for api in ["0.0.4", "0.0.8", "0.1.9", "0.0.10"] {
+            assert!(!check_api_compatibility(Some(api), "0.0.9").is_compatible());
+        }
+        assert!(matches!(
+            check_api_compatibility(Some("0.0.9"), "0.1.8"),
+            ApiCompatibility::HostTooOld { .. }
+        ));
+        assert!(check_api_compatibility(Some("0.0.9"), "0.0.10").is_compatible());
+        assert!(ApiVersion::parse("0.0.9") < ApiVersion::parse("0.1.8"));
     }
 
     #[test]

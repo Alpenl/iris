@@ -63,7 +63,7 @@ pub use workbench_view::{
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
-pub const PLUGIN_API_VERSION: &str = "0.1.9";
+pub const PLUGIN_API_VERSION: &str = "0.0.9";
 
 pub const CATALOG_API: ApiVersion = ApiVersion {
     major: 0,
@@ -102,7 +102,8 @@ mod tests {
         // Published SDK 0.1.x constructs SubtitleTranslateRequest without endpoint_index.
         // Its ^0.1 dependency must never select this Rust type.
         let rust = super::ApiVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
-        assert!((rust.major, rust.minor) >= (0, 2));
+        assert_eq!((rust.major, rust.minor), (0, 0));
+        assert!(rust.patch >= 9);
         for version in [
             "0.0.3", "0.1.0", "0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5",
         ] {

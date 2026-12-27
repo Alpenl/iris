@@ -1028,6 +1028,7 @@ mod tests {
                 repo: "Repo".into(),
                 auto_update: true,
                 pinned_tag: None,
+                published_after_archive: None,
                 release_tag: Some("v2".into()),
                 archive_sha256: None,
             };
@@ -1099,6 +1100,7 @@ mod tests {
                             owner: "owner".into(),
                             repo: "repo".into(),
                             pinned_tag: None,
+                            published_after_archive: None,
                             release_tag: Some("v2.0.0".into()),
                             archive_sha256: Some("a".repeat(64)),
                             auto_update: true,

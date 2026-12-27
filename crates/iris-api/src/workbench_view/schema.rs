@@ -572,7 +572,7 @@ impl WorkbenchViewDoc {
         use crate::{PLAYBACK_API, WORKBENCH_EXT_API};
         let scope = self.validate(file, ctx)?;
         let parsed = api_version.and_then(crate::ApiVersion::parse);
-        if scope.uses_catalog && parsed.is_none_or(|v| v < crate::CATALOG_API) {
+        if scope.uses_catalog && parsed.is_none_or(|v| !v.supports(crate::CATALOG_API)) {
             return Err(vec![WorkbenchDiagnostic {
                 file: file.into(),
                 path: "root".into(),
@@ -580,7 +580,7 @@ impl WorkbenchViewDoc {
                 message: "catalog controls require API 0.1.8".into(),
             }]);
         }
-        if scope.requires_extended_playback() && parsed.is_none_or(|v| v < PLAYBACK_API) {
+        if scope.requires_extended_playback() && parsed.is_none_or(|v| !v.supports(PLAYBACK_API)) {
             return Err(vec![WorkbenchDiagnostic {
                 file: file.to_owned(),
                 path: "root".into(),
@@ -590,7 +590,7 @@ impl WorkbenchViewDoc {
                 ),
             }]);
         }
-        if scope.uses_workbench_ext && parsed.is_none_or(|v| v < WORKBENCH_EXT_API) {
+        if scope.uses_workbench_ext && parsed.is_none_or(|v| !v.supports(WORKBENCH_EXT_API)) {
             return Err(vec![WorkbenchDiagnostic {
                 file: file.to_owned(),
                 path: "root".into(),

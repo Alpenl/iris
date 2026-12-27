@@ -64,7 +64,7 @@ pub(super) fn supports_dependency_contract(
                 .api_version
                 .as_deref()
                 .and_then(iris_api::ApiVersion::parse)
-                .is_some_and(|v| v >= iris_api::CATALOG_API)
+                .is_some_and(|v| v.supports(iris_api::CATALOG_API))
     })
 }
 
@@ -85,7 +85,9 @@ pub fn dependency_status(
         let Some(min) = iris_api::ApiVersion::parse(&dep.min_version) else {
             return Status::InvalidPackage;
         };
-        if iris_api::ApiVersion::parse(iris_api::PLUGIN_API_VERSION) < Some(min) {
+        if iris_api::ApiVersion::parse(iris_api::PLUGIN_API_VERSION)
+            .is_none_or(|host| !host.supports(min))
+        {
             return Status::Outdated { pinned: false };
         }
         return if dep

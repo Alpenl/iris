@@ -61,6 +61,7 @@ fn parses_npm_style_github_plugin_specifiers_and_rejects_invalid_inputs() {
         owner: "Alpenl".into(),
         repo: "iris-plugin-youtube".into(),
         pinned_tag: None,
+        published_after_archive: None,
         release_tag: Some("v0.0.2".into()),
         archive_sha256: Some("a".repeat(64)),
         auto_update: true,

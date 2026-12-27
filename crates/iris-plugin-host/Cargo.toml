@@ -25,6 +25,7 @@ httparse.workspace = true
 iris-api = { path = "../iris-api" }
 iris-base = { path = "../iris-base" }
 iris-core = { path = "../iris-core" }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 log.workspace = true
 md-5 = "0.10"
 mio = { workspace = true, features = ["net", "os-poll"] }

@@ -37,6 +37,14 @@ fn with_release(check: impl FnOnce(&PluginUpdaterConfig)) {
 }
 
 fn with_release_bytes(bytes: Vec<u8>, check: impl FnOnce(&PluginUpdaterConfig)) {
+    with_dated_release(bytes, None, check)
+}
+
+fn with_dated_release(
+    bytes: Vec<u8>,
+    dates: Option<(&'static str, &'static str)>,
+    check: impl FnOnce(&PluginUpdaterConfig),
+) {
     let sha: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
         .as_ref()
         .iter()
@@ -46,10 +54,11 @@ fn with_release_bytes(bytes: Vec<u8>, check: impl FnOnce(&PluginUpdaterConfig)) 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{base}/test.example-v2.0.0.irisplugin");
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut requests = Vec::new();
-        while requests.len() < 2 {
+        while requests.len() < if dates.is_some() { 4 } else { 2 } {
             assert!(Instant::now() < deadline, "missing download request");
             let (mut stream, _) = match listener.accept() {
                 Ok(connection) => connection,
@@ -72,7 +81,18 @@ fn with_release_bytes(bytes: Vec<u8>, check: impl FnOnce(&PluginUpdaterConfig)) 
             }
             let request = String::from_utf8(request).unwrap();
             let path = request.split_whitespace().nth(1).unwrap().to_owned();
-            let body = if path.ends_with("/SHA256SUMS") {
+            let doc;
+            let body = if path.starts_with("/repos/") {
+                let (old, new) = dates.unwrap();
+                let (tag, date, digest) = match path.as_str() {
+                    "/repos/test/example/releases/latest" => ("v2.0.0", new, sha.clone()),
+                    "/repos/test/example/releases/tags/v3.0.0" => ("v3.0.0", old, "0".repeat(64)),
+                    _ => panic!("unexpected {path}"),
+                };
+                doc = serde_json::json!({"tag_name":tag,"published_at":date,
+                    "assets":[{"name":"test.example.irisplugin","digest":format!("sha256:{digest}"),"browser_download_url":url}]}).to_string();
+                doc.as_bytes()
+            } else if path.ends_with("/SHA256SUMS") {
                 sums.as_bytes()
             } else {
                 assert!(path.ends_with("/test.example-v2.0.0.irisplugin"));
@@ -127,6 +147,7 @@ fn update_check_rejects_zip_accepted_by_decoder_but_not_preflight() {
                 owner: "test".into(),
                 repo: "example".into(),
                 pinned_tag: None,
+                published_after_archive: None,
                 release_tag: Some("v1.0.0".into()),
                 archive_sha256: Some("0".repeat(64)),
                 auto_update: true,
@@ -158,6 +179,7 @@ fn api_incompatibility_skips_background_update_and_errors_on_manual_and_install(
             owner: "test".into(),
             repo: "example".into(),
             pinned_tag: None,
+            published_after_archive: None,
             release_tag: Some("v1.0.0".into()),
             archive_sha256: Some("0".repeat(64)),
             auto_update: true,
@@ -391,6 +413,7 @@ fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
             owner: "owner".into(),
             repo: "repo".into(),
             pinned_tag: None,
+            published_after_archive: None,
             release_tag: Some(format!("v{ver}")),
             archive_sha256: Some("0".repeat(64)),
             auto_update: true,
@@ -486,6 +509,7 @@ fn updater_deduplicates_active_registry_review_and_check_jobs() {
         owner: "owner".into(),
         repo: "repo".into(),
         pinned_tag: None,
+        published_after_archive: None,
         release_tag: Some("v2.0.0".into()),
         archive_sha256: Some("a".repeat(64)),
         auto_update: true,
@@ -513,4 +537,53 @@ fn updater_deduplicates_active_registry_review_and_check_jobs() {
     assert!(!handle.is_enabled());
     let _ = release_tx.send(());
     server.join().unwrap();
+}
+
+#[test]
+fn github_newer_publication_can_reset_versions_but_requires_two_valid_dates() {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("plugin.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","api_version":"0.0.9","protocol":2,"abi":2,"entry":null,"permissions":[],"theme":{"name":"test"}}"#).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let old = "2026-12-20T12:00:00Z";
+    for (old, new, version, expected) in [
+        (old, "2026-12-21T12:00:00Z", "3.0.0", true),
+        (old, "2026-12-21T12:00:00Z", "2.0.0", true),
+        (old, old, "3.0.0", false),
+        (old, "2026-12-20T11:59:59Z", "3.0.0", false),
+        ("invalid", old, "3.0.0", false),
+    ] {
+        let target = GithubCheckTarget {
+            plugin_id: "test.example".into(),
+            plugin_name: "Test".into(),
+            current_version: Some(version.into()),
+            source: GithubSourceRecord {
+                owner: "test".into(),
+                repo: "example".into(),
+                pinned_tag: None,
+                auto_update: true,
+                release_tag: Some("v3.0.0".into()),
+                archive_sha256: Some("0".repeat(64)),
+                published_after_archive: None,
+            },
+        };
+        with_dated_release(bytes.clone(), Some((old, new)), |config| {
+            let update =
+                execute_single_update_check(&target, false, config, &CancelToken::new()).unwrap();
+            assert_eq!(update.is_some(), expected);
+            if let Some(update) = update {
+                assert!(
+                    update
+                        .source
+                        .is_update_for(&target.source, &update.version, version)
+                );
+                assert!(
+                    !serde_json::to_string(&update.source)
+                        .unwrap()
+                        .contains("published_after_archive")
+                );
+            }
+        });
+    }
 }

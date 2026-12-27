@@ -30,7 +30,9 @@ impl DeliveryContract {
         if contracts.is_empty() {
             return Ok(());
         }
-        if api.and_then(ApiVersion::parse) < Some(DEPENDENCY_API)
+        if api
+            .and_then(ApiVersion::parse)
+            .is_none_or(|v| !v.supports(DEPENDENCY_API))
             || contracts.len() > MAX_DECLARATIONS
         {
             return Err("delivery contracts require API 0.1.7 and at most 8 declarations");
@@ -113,7 +115,10 @@ impl PluginDependency {
         if items.is_empty() {
             return Ok(());
         }
-        if api.and_then(ApiVersion::parse) < Some(DEPENDENCY_API) || items.len() > MAX_DECLARATIONS
+        if api
+            .and_then(ApiVersion::parse)
+            .is_none_or(|v| !v.supports(DEPENDENCY_API))
+            || items.len() > MAX_DECLARATIONS
         {
             return Err("dependencies require API 0.1.7 and at most 8 declarations");
         }

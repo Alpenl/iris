@@ -200,7 +200,7 @@ impl Manifest {
         self.api_version
             .as_deref()
             .and_then(crate::ApiVersion::parse)
-            .is_some_and(|v| v >= crate::WORKBENCH_EXT_API)
+            .is_some_and(|v| v.supports(crate::WORKBENCH_EXT_API))
     }
     /// Dock panels, documents and media notes.
     pub fn supports_documents(&self) -> bool {
@@ -211,39 +211,21 @@ impl Manifest {
             .as_deref()
             .and_then(crate::ApiVersion::parse)
             .is_some_and(|v| {
-                v >= crate::ApiVersion {
+                v.supports(crate::ApiVersion {
                     major: 0,
                     minor: 1,
                     patch,
-                }
+                })
             })
     }
     pub fn supports_content(&self) -> bool {
         self.has_content_api() && self.subscribe_events.iter().any(|event| event == "content")
     }
     pub fn has_content_api(&self) -> bool {
-        self.api_version
-            .as_deref()
-            .and_then(crate::ApiVersion::parse)
-            .is_some_and(|v| {
-                v >= crate::ApiVersion {
-                    major: 0,
-                    minor: 1,
-                    patch: 3,
-                }
-            })
+        self.requires_api_at_least(3)
     }
     pub fn supports_components(&self) -> bool {
-        self.api_version
-            .as_deref()
-            .and_then(crate::ApiVersion::parse)
-            .is_some_and(|v| {
-                v >= crate::ApiVersion {
-                    major: 0,
-                    minor: 1,
-                    patch: 2,
-                }
-            })
+        self.requires_api_at_least(2)
     }
 
     /// Checks whether this manifest's declared `api_version` is compatible with `host_api`.

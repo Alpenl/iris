@@ -6,7 +6,7 @@ use iris_base::rt::CancelToken;
 
 use super::{Installed, Installer, Review};
 use crate::{
-    github::{GithubSourceRecord, is_strictly_newer_version},
+    github::GithubSourceRecord,
     package::{Package, Provenance},
     services::Resources,
 };
@@ -113,15 +113,15 @@ impl Installer {
         if suspended && !manual {
             return Ok(GithubUpgradeDecision::UpToDate);
         }
-        let mut updated_github = prior_gh.as_ref().clone();
-        updated_github.release_tag = github.release_tag;
-        updated_github.archive_sha256 = github.archive_sha256;
         let prior_manifest = self.read_manifest(&prior);
         if let Some(pm) = &prior_manifest
-            && !is_strictly_newer_version(&package.manifest.version, &pm.version)
+            && !github.is_update_for(prior_gh, &package.manifest.version, &pm.version)
         {
             return Ok(GithubUpgradeDecision::UpToDate);
         }
+        let mut updated_github = prior_gh.as_ref().clone();
+        updated_github.release_tag = github.release_tag;
+        updated_github.archive_sha256 = github.archive_sha256;
         let compat = package
             .manifest
             .check_api_compatibility(iris_api::PLUGIN_API_VERSION);

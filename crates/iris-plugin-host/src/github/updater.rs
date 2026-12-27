@@ -760,6 +760,7 @@ fn execute_install_fetch(
         repo: resolved.repo,
         pinned_tag,
         release_tag,
+        published_after_archive: None,
         archive_sha256: Some(resolved.sha256),
         auto_update,
     };
@@ -802,13 +803,6 @@ fn execute_single_update_check(
     if target.source.archive_sha256.as_deref() == Some(resolved.sha256.as_str()) {
         return Ok(None);
     }
-    // Fast path 2: inferred version from filename/manifest/tag is `<= current_version` -> zero download.
-    if let (Some(inferred), Some(current)) = (&resolved.inferred_version, &target.current_version)
-        && !is_strictly_newer_version(inferred, current)
-    {
-        return Ok(None);
-    }
-
     let bytes = download_verified_plugin_bytes(
         &resolved.download_url,
         &resolved.sha256,
@@ -824,10 +818,21 @@ fn execute_single_update_check(
             manifest.id, target.plugin_id
         ));
     }
+    let mut updated_source = target.source.clone();
+    updated_source.published_after_archive = None;
     if let Some(current) = &target.current_version
         && !is_strictly_newer_version(&manifest.version, current)
     {
-        return Ok(None);
+        let Some(tag) = super::remote::later_release_tag(&spec, target, &resolved, config, cancel)?
+        else {
+            return Ok(None);
+        };
+        updated_source.release_tag = Some(tag);
+        updated_source.published_after_archive = target.source.archive_sha256.clone();
+    } else {
+        updated_source.release_tag = resolved
+            .release_tag
+            .or_else(|| Some(format!("v{}", manifest.version)));
     }
     let compat = manifest.check_api_compatibility(iris_api::PLUGIN_API_VERSION);
     if !compat.is_compatible() {
@@ -845,10 +850,6 @@ fn execute_single_update_check(
         }
     }
 
-    let mut updated_source = target.source.clone();
-    updated_source.release_tag = resolved
-        .release_tag
-        .or_else(|| Some(format!("v{}", manifest.version)));
     updated_source.archive_sha256 = Some(resolved.sha256);
 
     Ok(Some(FetchedUpdate {

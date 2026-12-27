@@ -1604,6 +1604,14 @@ def main():
             set(pkgs) == set(host_crates) | set(plugin_crates),
             f"Unexpected workspace crates: {set(pkgs) ^ (set(host_crates) | set(plugin_crates))}",
         )
+        for name, package in pkgs.items():
+            _require(re.fullmatch(r"0\.0\.[0-9]+", package["version"]),
+                     f"{name} must remain below 0.1.0 unless explicitly authorized")
+        for manifest in [*ROOT.glob("examples/plugins/*/plugin.json"), *ROOT.glob("crates/*/plugin.json")]:
+            declared = json.loads(manifest.read_text(encoding="utf-8"))
+            for key in ("version", "api_version"):
+                _require(re.fullmatch(r"0\.0\.[0-9]+", declared[key]),
+                         f"{manifest}: {key} must remain below 0.1.0 unless explicitly authorized")
         for name in host_crates:
             _require(
                 pkgs[name]["version"] == ws_version,

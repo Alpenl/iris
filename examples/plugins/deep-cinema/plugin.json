@@ -1,8 +1,8 @@
 {
   "id": "example.deep-cinema",
   "name": "深海影院",
-  "version": "0.1.0",
-  "api_version": "0.1.9",
+  "version": "0.0.1",
+  "api_version": "0.0.9",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
@@ -13,7 +13,7 @@
     {
       "id": "example.watch-stats",
       "github_spec": "iris-plugins/watch-stats",
-      "min_version": "0.2.0",
+      "min_version": "0.0.2",
       "feature": "观影统计工具",
       "feature_en": "Viewing statistics"
     }

@@ -1693,6 +1693,7 @@ mod state_machine_tests {
             repo: "repo".into(),
             auto_update: true,
             pinned_tag: None,
+            published_after_archive: None,
             release_tag: Some(format!("v{version}")),
             archive_sha256: Some("a".repeat(64)),
         };

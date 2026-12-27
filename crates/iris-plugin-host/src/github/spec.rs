@@ -64,9 +64,21 @@ pub struct GithubSourceRecord {
     pub archive_sha256: Option<String>,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// In-flight comparison against the installed archive. Never authorize a
+    /// second update from a stored record or after another install intervenes.
+    #[serde(skip)]
+    pub published_after_archive: Option<String>,
 }
 
 impl GithubSourceRecord {
+    pub(crate) fn is_update_for(&self, prior: &Self, candidate: &str, current: &str) -> bool {
+        is_strictly_newer_version(candidate, current)
+            || self.published_after_archive.as_ref().is_some_and(|sha| {
+                prior.archive_sha256.as_ref() == Some(sha)
+                    && self.archive_sha256.as_ref() != Some(sha)
+            })
+    }
+
     pub fn is_pinned(&self) -> bool {
         self.pinned_tag.is_some()
     }

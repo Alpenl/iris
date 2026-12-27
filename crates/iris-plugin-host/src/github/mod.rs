@@ -21,7 +21,6 @@ pub use updater::{
 };
 
 pub(crate) use registry::error_locale;
-pub(crate) use spec::is_strictly_newer_version;
 
 pub(super) enum TrustedUrlError {
     InvalidUrl,

@@ -601,6 +601,11 @@ class IrisPluginCliTests(unittest.TestCase):
                 iris_plugin.validate_manifest(manifest | {"dock_panels": [panel | {"speech": speech}]})
 
     def test_minimum_api_is_independent_of_app_and_sdk_patch_versions(self):
+        for required in ("0.0.3", "0.1.0", "0.1.8", "0.0.9"):
+            self.assertTrue(iris_plugin.compatible_api(required, "0.0.9"))
+        for required in ("0.0.4", "0.0.8", "0.1.9", "0.0.10"):
+            self.assertFalse(iris_plugin.compatible_api(required, "0.0.9"))
+        self.assertFalse(iris_plugin.compatible_api("0.0.9", "0.1.8"))
         for required in ("0.0.3", "0.1.0", "0.1.1"):
             self.assertTrue(iris_plugin.compatible_api(required, "0.1.1"))
         for required in ("0.0.2", "0.0.4", "0.1.2", "0.2.0", "0.01.0", None):
@@ -1538,7 +1543,7 @@ class IrisPluginCliTests(unittest.TestCase):
             sent_commands[0][0],
             f"plugin_reload vendor.watch-demo {dev_dir.resolve()}",
         )
-        self.assertTrue((out_dir / "vendor.watch-demo-v0.1.0.irisplugin").is_file())
+        self.assertTrue((out_dir / "vendor.watch-demo-v0.0.1.irisplugin").is_file())
         self.assertTrue((dev_dir / "assets/note.txt").is_file())
 
         # Watch loop recovers cleanly from a transient invalid edit and reloads on the next valid edit.

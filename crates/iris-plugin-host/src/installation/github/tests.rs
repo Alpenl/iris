@@ -57,6 +57,7 @@ fn source() -> GithubSourceRecord {
         repo: "Repo".into(),
         auto_update: true,
         pinned_tag: None,
+        published_after_archive: None,
         release_tag: Some("v3.0.0".into()),
         archive_sha256: Some("a".repeat(64)),
     }
@@ -562,4 +563,41 @@ fn private_release_requires_approval_and_never_creates_public_update_authority()
         rig.installer.record("test.github").unwrap(),
         Some(installed)
     );
+}
+
+#[test]
+fn lower_version_needs_a_later_publication_bound_to_this_installation() {
+    let mut rig = Rig::new();
+    rig.install(source());
+    let mut new = source();
+    new.archive_sha256 = Some("b".repeat(64));
+    new.release_tag = Some("v0.0.5".into());
+    for previous in [None, Some("c".repeat(64)), Some("a".repeat(64))] {
+        new.published_after_archive = previous.clone();
+        let result = rig
+            .installer
+            .apply_or_review_github_upgrade(
+                package("0.0.5", false),
+                new.clone(),
+                false,
+                &rig.resources,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        if previous == source().archive_sha256 {
+            let GithubUpgradeDecision::Applied { installed, .. } = result else {
+                panic!("missed newer release")
+            };
+            assert!(
+                installed
+                    .github
+                    .as_ref()
+                    .unwrap()
+                    .published_after_archive
+                    .is_none()
+            );
+        } else {
+            assert!(matches!(result, GithubUpgradeDecision::UpToDate));
+        }
+    }
 }

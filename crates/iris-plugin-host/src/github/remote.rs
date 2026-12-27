@@ -36,7 +36,7 @@ pub(crate) struct ResolvedPluginRelease {
     pub release_tag: Option<String>,
     pub download_url: String,
     pub sha256: String,
-    pub inferred_version: Option<String>,
+    pub published_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +59,7 @@ struct LatestPluginAsset {
 #[derive(Deserialize)]
 struct GithubReleaseDoc {
     tag_name: String,
+    published_at: Option<String>,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -256,7 +257,7 @@ fn try_resolve_via_cdn(
             release_tag,
             download_url: chosen.url,
             sha256: chosen.sha256,
-            inferred_version: inferred_ver,
+            published_at: None,
         }));
     }
 
@@ -297,14 +298,15 @@ fn try_resolve_via_cdn(
                         .or_else(|| infer_version_from_asset_name(&chosen.name).map(|(_, v)| v));
                     let release_tag = (!doc.tag.trim().is_empty())
                         .then(|| doc.tag.trim().to_owned())
-                        .or_else(|| known_tag.map(str::to_owned));
+                        .or_else(|| known_tag.map(str::to_owned))
+                        .or_else(|| inferred_version.map(|v| format!("v{v}")));
                     return Ok(Some(ResolvedPluginRelease {
                         owner: spec.owner.clone(),
                         repo: spec.repo.clone(),
                         release_tag,
                         download_url: chosen.url,
                         sha256: chosen.sha256,
-                        inferred_version,
+                        published_at: None,
                     }));
                 }
             }
@@ -430,17 +432,76 @@ fn try_resolve_via_github_api(
         &spec.owner,
         &spec.repo,
     )?;
-    let inferred_version = canonical_semver(&rel.tag_name)
-        .or_else(|| infer_version_from_asset_name(&chosen.name).map(|(_, v)| v));
-
     Ok(Some(ResolvedPluginRelease {
         owner: spec.owner.clone(),
         repo: spec.repo.clone(),
         release_tag: Some(rel.tag_name),
         download_url: chosen.url,
         sha256: chosen.sha256,
-        inferred_version,
+        published_at: rel.published_at.and_then(|s| s.parse().ok()),
     }))
+}
+
+/// Only GitHub release metadata tied to both verified archives can establish
+/// publication order. CDN timestamps and local installation dates cannot.
+pub(super) fn later_release_tag(
+    spec: &GithubPluginSpec,
+    target: &super::GithubCheckTarget,
+    candidate: &ResolvedPluginRelease,
+    config: &super::PluginUpdaterConfig,
+    cancel: &CancelToken,
+) -> Result<Option<String>, String> {
+    let (Some(tag), Some(sha)) = (
+        target.source.release_tag.as_deref(),
+        target.source.archive_sha256.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    if !super::spec::valid_release_tag(tag) {
+        return Ok(None);
+    }
+    let base = format!(
+        "{}/repos/{}/{}/releases",
+        config.github_api_base.trim_end_matches('/'),
+        spec.owner,
+        spec.repo
+    );
+    let resolve = |path: &str| {
+        try_resolve_via_github_api(
+            spec,
+            Some(&target.plugin_id),
+            &format!("{base}/{path}"),
+            true,
+            config.allow_loopback_http,
+            cancel,
+        )
+    };
+    let latest;
+    let new = if candidate.published_at.is_some() {
+        candidate
+    } else {
+        latest = resolve("latest")?;
+        let Some(ref release) = latest else {
+            return Ok(None);
+        };
+        release
+    };
+    if new.sha256 != candidate.sha256 || new.release_tag.as_deref() == Some(tag) {
+        return Ok(None);
+    }
+    let Some(published) = new.published_at else {
+        return Ok(None);
+    };
+    let Some(old) = resolve(&format!("tags/{tag}"))? else {
+        return Ok(None);
+    };
+    if old.release_tag.as_deref() == Some(tag)
+        && old.sha256 == sha
+        && old.published_at.is_some_and(|date| published > date)
+    {
+        return Ok(new.release_tag.clone());
+    }
+    Ok(None)
 }
 
 fn select_plugin_candidate(
