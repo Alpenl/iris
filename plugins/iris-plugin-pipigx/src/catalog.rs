@@ -376,14 +376,17 @@ mod tests {
     }
 
     #[test]
-    fn builds_android_compatible_anonymous_recommend_request() {
-        let initial = recommend_request("iris-window-7", None);
+    fn builds_android_home_recommend_request() {
+        let initial = recommend_request(None);
         let value: serde_json::Value = serde_json::from_str(&initial).unwrap();
         assert_eq!(value["filter"], "all");
         assert_eq!(value["direction"], "up");
         assert_eq!(value["tab"], "recommend");
-        assert_eq!(value["session_id"], "iris-window-7");
-        let next = recommend_request("iris-window-7", Some("down:opaque"));
+        assert_eq!(value["scenes_type"], 10);
+        assert_eq!(value["c_types"][0], 0);
+        assert_eq!(value["c_types"][1], 101);
+        assert_eq!(value["mode"], "youth");
+        let next = recommend_request(Some("opaque-cursor"));
         let value: serde_json::Value = serde_json::from_str(&next).unwrap();
         assert_eq!(value["direction"], "down");
     }
