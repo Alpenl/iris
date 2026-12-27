@@ -57,26 +57,20 @@ pub fn parse_search_page(raw: &Value, query: &str) -> Result<SourcePage, String>
     })
 }
 
-pub fn recommend_request(session_id: &str, cursor: Option<&str>) -> String {
-    // The Android client uses the same endpoint for the first page and subsequent
-    // scrolling. "up" refreshes the feed; "down" requests more items in the same session.
+pub fn recommend_request(cursor: Option<&str>) -> String {
+    // Mirrors the home-feed call in ui/recommend/flow: loadRecommend with
+    // c_types and scenes_type supplied through its option map.
     let direction = if cursor.is_some() { "down" } else { "up" };
-    let c_types = if session_id.is_empty() {
-        vec![211, 213, 1, 2, 111, 101, 103, 104, 105, 215, 401, 501, 220, 27]
-    } else {
-        vec![211, 213, 1, 2, 111, 101, 103, 104, 105, 215, 401, 501, 27]
-    };
     iris_plugin_sdk::serde_json::json!({
         "filter": "all",
         "auto": 0,
         "tab": "recommend",
         "direction": direction,
-        "c_types": c_types,
-        "session_id": session_id,
-        "mode": "youth",
+        "c_types": [0, 101, 103, 104, 211, 213, 111],
+        "scenes_type": 10,
         "audio": 0,
-        "buss_name": "global_rec",
-        "scenes_type": "recommend"
+        "mode": "youth",
+        "buss_name": "global_rec"
     }).to_string()
 }
 
