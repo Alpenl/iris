@@ -270,15 +270,14 @@ fn push_dynamic_binding(
     out: &mut Vec<KeyBinding>,
     key: &str,
     action: Box<dyn Action>,
-    ctx: &'static str,
+    ctx: &str,
     label: &str,
     cx: &App,
 ) {
     if key.trim().is_empty() {
         return;
     }
-    let predicate =
-        KeyBindingContextPredicate::parse(ctx).expect("valid static key context predicate");
+    let predicate = KeyBindingContextPredicate::parse(ctx).expect("valid key context predicate");
     match KeyBinding::load(key, action, Some(Rc::new(predicate)), false, None, cx) {
         Ok(binding) => out.push(binding),
         Err(_) => log::warn!("skipping invalid keystroke '{key}' for action '{label}'"),
@@ -290,7 +289,7 @@ fn push_action_binding(
     action_id: &str,
     canonical_key: &str,
     gpui_key: &str,
-    ctx: &'static str,
+    ctx: &str,
     cx: &App,
 ) {
     let Some(action) = action_for_id(action_id, canonical_key) else {
@@ -394,14 +393,10 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
                 continue;
             };
             for &ctx in entry.gpui_contexts(&key) {
-                push_action_binding(
-                    &mut bindings,
-                    entry.id,
-                    &key,
-                    &binding,
-                    with_navigation_firewall(ctx, &key),
-                    cx,
-                );
+                let guarded = with_navigation_firewall(ctx, &key);
+                if let Some(active) = keymap.binding_context(entry, &key, guarded) {
+                    push_action_binding(&mut bindings, entry.id, &key, &binding, &active, cx);
+                }
             }
         }
     }
@@ -483,9 +478,20 @@ impl WindowShell {
         } else {
             action_id
         };
+        use iris_core::library::Kind;
+        let scope = if self.document_viewer.is_open() {
+            keymap::SCOPE_DOCUMENT
+        } else {
+            match self.viewport_media_kind() {
+                Some(Kind::Video) => keymap::SCOPE_VIDEO,
+                Some(Kind::Audio) => keymap::SCOPE_AUDIO,
+                Some(Kind::Photo) => keymap::SCOPE_IMAGE,
+                None => keymap::SCOPE_IDLE,
+            }
+        };
         self.app
             .workbench()
-            .key_hint_string(action_id, platform::IS_MACOS)
+            .key_hint_string(action_id, scope, platform::IS_MACOS)
             .map(SharedString::from)
     }
 
@@ -839,6 +845,88 @@ mod tests {
                 assert!(expected.partial_eq(bindings[0].action()), "{id}");
             }
         });
+    }
+
+    // Exercise the actual host predicates and assert the entire set of matches.
+    // Checking only that the new action exists would miss a second dispatch.
+    #[track_caller]
+    fn assert_viewport_key(
+        bindings: &[KeyBinding],
+        key: &'static str,
+        kind: Option<iris_core::library::Kind>,
+        document: bool,
+        expected: &dyn Action,
+    ) {
+        use crate::ui::{build_root_key_context, viewport::build_viewport_key_context};
+        let stroke = gpui::Keystroke::parse(key).unwrap();
+        for (blocked, typing) in [(false, false), (true, false), (false, true)] {
+            let mut viewport = build_viewport_key_context(blocked, false, typing, kind, false);
+            if document {
+                viewport.add("Document");
+            }
+            let ctx = [build_root_key_context(false, blocked, typing), viewport];
+            let hits = bindings
+                .iter()
+                .filter(|b| {
+                    b.match_keystrokes(std::slice::from_ref(&stroke)) == Some(false)
+                        && b.predicate().is_none_or(|p| p.depth_of(&ctx).is_some())
+                })
+                .collect::<Vec<_>>();
+            let active = !blocked && !typing;
+            assert_eq!(
+                hits.len(),
+                usize::from(active),
+                "{key}: {kind:?}, document={document}, blocked={blocked}, typing={typing}"
+            );
+            if active {
+                assert!(expected.partial_eq(hits[0].action()), "{key}: {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn frame_forward_space_dispatches_by_media_and_respects_text_focus() {
+        use iris_core::library::Kind;
+        crate::with_test_app(|cx| {
+            let check = |km: &Keymap, video: &dyn Action| {
+                let bindings = runtime_bindings(km, cx);
+                assert_viewport_key(&bindings, "space", Some(Kind::Video), false, video);
+                assert_viewport_key(&bindings, "space", Some(Kind::Audio), false, &TogglePause);
+                assert_viewport_key(&bindings, "space", Some(Kind::Photo), false, &AdvancePhoto);
+                assert_viewport_key(&bindings, "space", None, true, &TogglePause);
+            };
+            let mut km = Keymap::default();
+            check(&km, &TogglePause);
+            assert!(km.force_set_binding(
+                "frame_forward",
+                "Viewport && media == video",
+                "space".into()
+            ));
+            check(&km, &FrameForward);
+            assert!(km.reset_binding("frame_forward"));
+            check(&km, &TogglePause);
+        });
+    }
+
+    #[test]
+    fn media_overrides_keep_workspace_default_in_idle_windows() {
+        use iris_core::library::Kind;
+        let mut km = Keymap::default();
+        let video = "Viewport && media == video";
+        assert!(km.force_add_binding("toggle_pause", video, "f".into()));
+        let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
+        assert_viewport_key(&bindings, "f", Some(Kind::Video), false, &TogglePause);
+        assert_viewport_key(&bindings, "f", Some(Kind::Photo), false, &ToggleFullscreen);
+        assert!(km.force_add_binding("photo_advance", "Viewport && media == image", "f".into()));
+        let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
+        assert_viewport_key(&bindings, "f", Some(Kind::Audio), false, &TogglePause);
+        assert_viewport_key(&bindings, "f", Some(Kind::Photo), false, &AdvancePhoto);
+        assert_viewport_key(&bindings, "f", None, true, &TogglePause);
+        assert_viewport_key(&bindings, "f", None, false, &ToggleFullscreen);
+        assert_eq!(
+            km.effective_key_in_scope("toggle_fullscreen", keymap::SCOPE_IDLE),
+            "f"
+        );
     }
 
     #[test]

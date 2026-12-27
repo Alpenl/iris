@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
+use iris_core::keymap::{
+    ConflictTarget, Keymap, KeymapScheme, SCOPE_ALL, SCOPE_AUDIO, SCOPE_IMAGE, SCOPE_VIDEO,
+};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_WINDOW_SIZE, DockStyle, MAX_DIRECTORY_WIDTH,
@@ -535,9 +537,12 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     );
 
     // 5. Scheme switch & reset update effective keys across macOS and Windows display formats.
-    assert_eq!(wb.key_hint_string("open_url", true).as_deref(), Some("⌘U"));
     assert_eq!(
-        wb.key_hint_string("open_url", false).as_deref(),
+        wb.key_hint_string("open_url", SCOPE_ALL, true).as_deref(),
+        Some("⌘U")
+    );
+    assert_eq!(
+        wb.key_hint_string("open_url", SCOPE_ALL, false).as_deref(),
         Some("Ctrl+U")
     );
     let scheme_changes = wb.set_keymap_scheme(KeymapScheme::MpvClassic);
@@ -692,6 +697,80 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
 }
 
 #[test]
+fn frame_forward_space_recorder_and_import_preserve_audio_through_reset() {
+    use super::ShortcutRecordMode;
+    let dir = TempWorkbenchDir::new("frame-forward-space");
+    let file = dir.join("keymap.json");
+    let open = || WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
+    let video = "Viewport && media == video";
+    let audio = "Viewport && media == audio";
+    let mode = ShortcutRecordMode::Replace(Some(".".into()));
+    let mut wb = open();
+    let result = wb.record_shortcut_keystroke(
+        "frame_forward",
+        video,
+        &mode,
+        " ",
+        false,
+        false,
+        false,
+        false,
+        cfg!(target_os = "macos"),
+    );
+    assert!(matches!(result, ShortcutRecordOutcome::Conflict {
+        target: ConflictTarget::Action("toggle_pause"), ref canonical, ..
+    } if canonical == "space"));
+    assert!(!file.exists());
+    assert_eq!(wb.keymap().effective_key("frame_forward"), ".");
+    assert!(
+        wb.force_override_shortcut("frame_forward", video, &mode, "space")
+            .unwrap()
+            .keymap_changed
+    );
+
+    for import in [false, true] {
+        if import {
+            wb.import_keymap_json(
+                r#"{"scheme":"iris_default","overrides":{"frame_forward":"space"}}"#,
+            )
+            .unwrap();
+        }
+        assert_eq!(wb.key_hint_string("toggle_pause", SCOPE_VIDEO, false), None);
+        assert_eq!(
+            wb.key_hint_string("toggle_pause", SCOPE_AUDIO, false)
+                .as_deref(),
+            Some("Space")
+        );
+        assert_eq!(
+            wb.key_hint_string("photo_advance", SCOPE_IMAGE, false)
+                .as_deref(),
+            Some("Space")
+        );
+        for km in [wb.keymap(), &Keymap::load_from(&file)] {
+            assert_eq!(km.effective_keys("frame_forward"), ["space"]);
+            assert_eq!(
+                km.find_conflict(audio, "space", ""),
+                Some(ConflictTarget::Action("toggle_pause"))
+            );
+            assert_eq!(km.effective_keys("photo_advance"), ["space"]);
+            assert!(!km.is_overridden("toggle_pause"));
+        }
+        assert!(
+            wb.reset_shortcut_binding("frame_forward")
+                .unwrap()
+                .keymap_changed
+        );
+        let restarted = open();
+        assert_eq!(restarted.keymap().effective_key("frame_forward"), ".");
+        assert_eq!(
+            restarted.keymap().find_conflict(video, "space", ""),
+            Some(ConflictTarget::Action("toggle_pause"))
+        );
+        assert!(!restarted.keymap().has_overrides());
+    }
+}
+
+#[test]
 fn custom_chord_wins_when_switching_schemes_without_masking_other_media() {
     use super::ShortcutRecordMode;
     let dir = TempWorkbenchDir::new("switch-shortcut-scheme");
@@ -717,8 +796,12 @@ fn custom_chord_wins_when_switching_schemes_without_masking_other_media() {
         ShortcutRecordOutcome::Bound { .. }
     ));
     wb.set_keymap_scheme(KeymapScheme::IrisDefault);
-    assert_eq!(wb.key_hint_string("photo_next", mac).as_deref(), Some("2"));
-    assert_eq!(wb.key_hint_string("rate_photo_2", mac), None);
+    assert_eq!(
+        wb.key_hint_string("photo_next", SCOPE_IMAGE, mac)
+            .as_deref(),
+        Some("2")
+    );
+    assert_eq!(wb.key_hint_string("rate_photo_2", SCOPE_IMAGE, mac), None);
     for km in [wb.keymap(), &Keymap::load_from(&file)] {
         assert_eq!(km.effective_key("photo_next"), "2");
         assert_eq!(km.effective_key("toggle_pause"), "2");
@@ -758,7 +841,8 @@ fn workbench_multi_binding_recording_conflict_override_and_sibling_sync() {
         vec!["right", "d"]
     );
     assert_eq!(
-        wb1.key_hint_string("seek_forward", false).as_deref(),
+        wb1.key_hint_string("seek_forward", SCOPE_VIDEO, false)
+            .as_deref(),
         Some("→")
     );
 

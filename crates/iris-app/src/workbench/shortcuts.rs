@@ -40,8 +40,8 @@ pub enum ShortcutRecordOutcome {
 
 impl WorkbenchController {
     /// Returns the formatted display label for `action_id` under the active `Keymap`, if bound.
-    pub fn key_hint_string(&self, action_id: &str, is_macos: bool) -> Option<String> {
-        let raw = self.keymap.effective_key(action_id);
+    pub fn key_hint_string(&self, action_id: &str, scope: u8, is_macos: bool) -> Option<String> {
+        let raw = self.keymap.effective_key_in_scope(action_id, scope);
         if raw.is_empty() {
             return None;
         }
