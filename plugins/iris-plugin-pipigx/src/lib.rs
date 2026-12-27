@@ -87,9 +87,6 @@ impl Plugin {
                         } else if let Some(query) = query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()) {
                             Self::begin_search_browse(host, state, request_id, query, page)
                         } else {
-                            if state.feed_session_id.is_empty() {
-                                state.feed_session_id = format!("iris-{}", window.0);
-                            }
                             Self::begin_recommend_browse(host, state, request_id, page)
                         }
                     }
@@ -236,7 +233,7 @@ impl Plugin {
         request_id: Id,
         cursor: Option<String>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let body = catalog::recommend_request(&state.feed_session_id, cursor.as_deref());
+        let body = catalog::recommend_request(cursor.as_deref());
         Self::begin_http(
             host,
             state,
