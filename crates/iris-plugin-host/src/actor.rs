@@ -17,13 +17,14 @@ use super::{
     ledger::{Ledger, Reservation, Resource},
     pool::IoPool,
 };
+use crate::scope::EventRequest;
 use iris_api::v2::{
     Capability, ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Reply, Role, task::Task,
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{Deadline, ThreadRole, spawn_thread_named};
-pub(crate) use mailbox::{EventRequest, WindowSendOpts, command_name, is_global_command};
 use mailbox::{Mailbox, Message};
+pub(crate) use mailbox::{WindowSendOpts, command_name, is_global_command};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -115,20 +116,28 @@ pub(crate) struct Update {
     pub generation: Generation,
     pub window: Option<Id>,
     pub user_initiated: bool,
-    request_cancel: Option<HttpCancel>,
+    request_scope: Option<EventRequest>,
     _memory: Reservation,
 }
 impl Update {
+    pub(crate) fn modal_submission(&self) -> Option<&std::sync::Weak<()>> {
+        match self.request_scope.as_ref()? {
+            EventRequest::Modal(submission) => Some(submission),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_scoped_to(&self, cancel: &HttpCancel) -> bool {
-        self.request_cancel
+        self.request_scope
             .as_ref()
+            .and_then(EventRequest::token)
             .is_some_and(|scope| scope.same_token(cancel))
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.request_cancel
+        self.request_scope
             .as_ref()
-            .is_some_and(HttpCancel::is_cancelled)
+            .is_some_and(EventRequest::is_cancelled)
     }
 }
 
@@ -208,7 +217,7 @@ impl Actor {
                     generation: config.generation,
                     read: None,
                     window: None,
-                    request_cancel: None,
+                    request_scope: None,
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut instance = match Instance::with_reservation(
@@ -479,7 +488,7 @@ fn run(
             Message::Sweep => unreachable!(),
         };
         let window = message.window();
-        let request_cancel = message.request_cancel();
+        let request_scope = message.request_scope();
         let user_initiated = message.is_user_initiated();
         let delivery_scope = message.delivery_scope();
         let is_closed = matches!(&message, Message::Closed { .. });
@@ -507,7 +516,7 @@ fn run(
             continue;
         }
         instance.select_context(window, generation);
-        instance.request_scope(request_cancel.clone());
+        instance.request_scope(request_scope.clone());
         if let Message::Event { attachment, .. } = &mut message
             && let Some((id, blob)) = attachment.take()
         {
@@ -782,9 +791,9 @@ fn run(
                     }
                 };
                 if !shared.is_update_deliverable(window, generation, &ok)
-                    || request_cancel
+                    || request_scope
                         .as_ref()
-                        .is_some_and(HttpCancel::is_cancelled)
+                        .is_some_and(EventRequest::is_cancelled)
                 {
                     continue;
                 }
@@ -801,7 +810,7 @@ fn run(
                     generation,
                     window,
                     user_initiated,
-                    request_cancel,
+                    request_scope,
                     _memory: memory,
                 };
                 if push_update(updates, shared, update, window, generation)? {

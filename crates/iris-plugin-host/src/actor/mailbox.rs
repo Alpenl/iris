@@ -4,7 +4,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::json_error;
-use crate::scope::{EventScope, GenerationExt};
+use crate::scope::{EventRequest, EventScope, GenerationExt};
 use iris_api::v2::{
     CHUNK_LIMIT, Capability, ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role,
     task::Task,
@@ -44,28 +44,6 @@ pub(super) fn is_context_scoped_task(role: Role, task: &Task) -> bool {
         ))
 }
 
-/// A window-scoped authorization receipt must reach the guest even if its
-/// source was cancelled in the mailbox. Its follow-up work still uses the
-/// original token, just like work started directly by the source event.
-pub(crate) enum EventRequest {
-    Work(HttpCancel),
-    Receipt(HttpCancel),
-}
-
-impl EventRequest {
-    pub(crate) fn new<T>(event: &iris_api::v2::HostEvent<T>, cancel: HttpCancel) -> Self {
-        if matches!(event, iris_api::v2::HostEvent::OriginGranted { .. }) {
-            Self::Receipt(cancel)
-        } else {
-            Self::Work(cancel)
-        }
-    }
-
-    fn blocks_delivery(&self) -> bool {
-        matches!(self, Self::Work(cancel) if cancel.is_cancelled())
-    }
-}
-
 pub(super) enum Message {
     Sweep,
     Closed {
@@ -80,7 +58,7 @@ pub(super) enum Message {
         initialization: bool,
         user_initiated: bool,
         scope: EventScope,
-        request_cancel: Option<EventRequest>,
+        request_scope: Option<EventRequest>,
         generation: Generation,
         window: Option<Id>,
         read: Option<Id>,
@@ -94,7 +72,7 @@ pub(super) enum Message {
         generation: Generation,
         window: Option<Id>,
         context_scoped: bool,
-        request_cancel: Option<HttpCancel>,
+        request_scope: Option<EventRequest>,
         read: Option<Id>,
         _lease: TaskLease,
     },
@@ -104,24 +82,22 @@ pub(super) enum Message {
     },
 }
 impl Message {
-    pub(crate) fn request_cancel(&self) -> Option<HttpCancel> {
+    pub(crate) fn request_scope(&self) -> Option<EventRequest> {
         match self {
-            Self::Event {
-                request_cancel: Some(EventRequest::Work(cancel) | EventRequest::Receipt(cancel)),
-                ..
-            } => Some(cancel.clone()),
-            Self::Completed { request_cancel, .. } => request_cancel.clone(),
+            Self::Event { request_scope, .. } | Self::Completed { request_scope, .. } => {
+                request_scope.clone()
+            }
             _ => None,
         }
     }
     pub(super) fn delivery_cancelled(&self) -> bool {
         match self {
-            Self::Event { request_cancel, .. } => request_cancel
+            Self::Event { request_scope, .. } => request_scope
                 .as_ref()
                 .is_some_and(EventRequest::blocks_delivery),
-            Self::Completed { request_cancel, .. } => request_cancel
+            Self::Completed { request_scope, .. } => request_scope
                 .as_ref()
-                .is_some_and(HttpCancel::is_cancelled),
+                .is_some_and(EventRequest::is_cancelled),
             _ => false,
         }
     }
@@ -399,7 +375,7 @@ impl Mailbox {
             initialization,
             user_initiated: false,
             scope: EventScope::Exact,
-            request_cancel: None,
+            request_scope: None,
             generation,
             window: None,
             read: None,
@@ -459,7 +435,7 @@ impl Mailbox {
             initialization: false,
             user_initiated: false,
             scope: EventScope::Exact,
-            request_cancel: None,
+            request_scope: None,
             generation,
             window: None,
             read: None,
@@ -661,7 +637,7 @@ impl Mailbox {
             initialization: false,
             user_initiated: false,
             scope: EventScope::Exact,
-            request_cancel: None,
+            request_scope: None,
             generation,
             read: Some(Id(request)),
             window: None,

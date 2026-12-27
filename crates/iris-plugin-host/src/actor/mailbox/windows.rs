@@ -15,7 +15,7 @@ pub(crate) struct WindowSendOpts {
     pub queue_revision: Option<u64>,
     pub component: Option<crate::actor::component::Turn>,
     pub preset_activation: bool,
-    pub request_cancel: Option<EventRequest>,
+    pub request_scope: Option<EventRequest>,
     pub user_initiated: bool,
     pub scope: EventScope,
 }
@@ -228,7 +228,7 @@ impl Mailbox {
             initialization: false,
             user_initiated: false,
             scope: EventScope::Exact,
-            request_cancel: None,
+            request_scope: None,
             generation,
             window: Some(window),
             read: None,
@@ -349,7 +349,7 @@ impl Mailbox {
         window: Id,
         generation: Generation,
         bytes: Vec<u8>,
-        request_cancel: Option<HttpCancel>,
+        cancel: Option<HttpCancel>,
         user_initiated: bool,
     ) -> Result<(), ErrorCode> {
         let body: iris_api::v2::HostEvent<serde::de::IgnoredAny> =
@@ -382,7 +382,13 @@ impl Mailbox {
                 queue_revision: None,
                 component: None,
                 preset_activation: false,
-                request_cancel: request_cancel.map(|token| EventRequest::new(&body, token)),
+                request_scope: cancel.map(|token| {
+                    if matches!(body, iris_api::v2::HostEvent::OriginGranted { .. }) {
+                        EventRequest::Receipt(token)
+                    } else {
+                        EventRequest::Work(token)
+                    }
+                }),
                 user_initiated,
                 scope,
             },
@@ -402,11 +408,11 @@ impl Mailbox {
             queue_revision,
             component,
             preset_activation,
-            request_cancel,
+            request_scope,
             user_initiated,
             scope,
         } = opts;
-        if request_cancel
+        if request_scope
             .as_ref()
             .is_some_and(EventRequest::blocks_delivery)
         {
@@ -438,7 +444,7 @@ impl Mailbox {
             initialization: false,
             user_initiated,
             scope,
-            request_cancel,
+            request_scope,
             generation,
             window: Some(window),
             read: None,

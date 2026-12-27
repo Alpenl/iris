@@ -127,6 +127,7 @@ pub struct WindowAction {
     owner: String,
     generation: Generation,
     window_scoped: bool,
+    modal_reply: bool,
     seek_tolerant: bool,
     binding: Arc<Binding>,
     pub rule_id: Option<String>,
@@ -134,6 +135,10 @@ pub struct WindowAction {
 }
 
 impl WindowAction {
+    pub fn is_modal_reply(&self) -> bool {
+        self.modal_reply
+    }
+
     pub fn binding(&self) -> &Arc<Binding> {
         &self.binding
     }
@@ -477,6 +482,7 @@ pub(super) fn classify_command(
         owner: binding.installed.installation_id.clone(),
         generation: update.generation,
         window_scoped: update.window.is_some(),
+        modal_reply: update.modal_submission().is_some(),
         seek_tolerant,
         rule_id,
         binding: binding.clone(),

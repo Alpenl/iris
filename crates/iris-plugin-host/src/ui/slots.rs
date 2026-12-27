@@ -8,6 +8,7 @@ use iris_api::{
     ToolbarButton, UiThemeSpec,
     v2::{Capability, HostCommand},
 };
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -146,6 +147,12 @@ impl<T: PartialEq> OverrideSlot<T> {
         };
     }
 }
+struct Modal {
+    form: Box<PluginModal>,
+    // Only the current form owns a strong reference. Guest tasks may outlive it.
+    submission: Cell<Option<Arc<()>>>,
+}
+
 pub(super) struct Slots {
     pub binding: Arc<Binding>,
     pub(super) content_owner: Option<u64>,
@@ -155,7 +162,7 @@ pub(super) struct Slots {
     status: Option<Slot>,
     toolbar: Option<Slot>,
     overlay: Option<Slot>,
-    modal: Option<Slot>,
+    modal: Option<Modal>,
     theme: OverrideSlot<UiThemeSpec>,
     preset: OverrideSlot<PresetSpec>,
     workbench_regions: BTreeMap<String, Vec<DecorNode>>,
@@ -231,9 +238,11 @@ impl Slots {
         has_opaque_cover_nodes(self.overlay())
     }
     pub(crate) fn modal(&self) -> Option<&PluginModal> {
-        match self.modal.as_ref()?.command() {
-            HostCommand::OpenModal { modal } => Some(modal),
-            _ => None,
+        self.modal.as_ref().map(|slot| slot.form.as_ref())
+    }
+    pub(super) fn begin_submission(&self, submission: Arc<()>) {
+        if let Some(modal) = &self.modal {
+            modal.submission.set(Some(submission));
         }
     }
     pub(crate) fn theme(&self) -> Option<&UiThemeSpec> {
@@ -311,7 +320,16 @@ impl Slots {
             HostCommand::OpenModal { modal } => {
                 if self.modal() != Some(modal) {
                     dirty.modal = true;
-                    self.modal = Some(slot());
+                    if let Some(current) = &mut self.modal
+                        && current.form.id == modal.id
+                    {
+                        current.form.clone_from(modal);
+                    } else {
+                        self.modal = Some(Modal {
+                            form: modal.clone(),
+                            submission: Cell::default(),
+                        });
+                    }
                     self.modal_order = order;
                 }
             }

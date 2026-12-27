@@ -929,6 +929,11 @@ mod tests;
 
 /// Host-only origin survives a wake and a deferred window attachment.
 pub(crate) enum EventOrigin {
+    Modal {
+        binding: std::sync::Weak<Binding>,
+        submission: std::sync::Weak<()>,
+        user_initiated: bool,
+    },
     Panel {
         installation: String,
         digest: [u8; 32],

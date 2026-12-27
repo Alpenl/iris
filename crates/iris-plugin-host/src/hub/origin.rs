@@ -10,6 +10,7 @@ use crate::network::{
     consent::{OriginReview, OriginStore, SavedOrigin},
     parse_consent_origin_url,
 };
+use crate::scope::EventRequest;
 use iris_api::v2::{ErrorCode, Generation, HostCommand, HostEvent, Id, task_result::OriginResult};
 use iris_base::net::http_client::HttpCancel;
 use std::{net::IpAddr, sync::Arc, time::Duration};
@@ -31,9 +32,8 @@ pub(super) struct OriginReviewMeta {
     pub binding: Arc<Binding>,
     pub generation: Generation,
     pub request: Id,
-    // The review may outlive the source ticket. Keep its token so cancellation
-    // before a decision has the same effect as cancellation after enqueue.
-    pub source_cancel: Option<HttpCancel>,
+    // A review can outlive its source request or the form that started it.
+    pub receipt_scope: Option<EventRequest>,
     pub origin: String,
     pub network: NetworkGrant,
     pub store: OriginStore,
@@ -80,7 +80,7 @@ impl Worker {
         binding: &Binding,
         request: Id,
         origin: String,
-        source_cancel: Option<HttpCancel>,
+        receipt_scope: Option<EventRequest>,
         result: Option<OriginResult>,
     ) -> Result<(), ErrorCode> {
         let Some(control) = self
@@ -98,7 +98,7 @@ impl Worker {
                 grant: result.as_ref().map(|r| r.origin_grant),
                 insecure_auth: result.is_some_and(|r| r.insecure_auth),
             },
-            source_cancel,
+            receipt_scope,
             false,
             None,
             None,
@@ -112,7 +112,7 @@ impl Worker {
         generation: Generation,
         request: Id,
         raw: &str,
-        source_cancel: Option<&HttpCancel>,
+        receipt_scope: Option<EventRequest>,
     ) -> Result<(), ErrorCode> {
         if self.origins.is_full()
             || self
@@ -156,7 +156,7 @@ impl Worker {
             window,
             ORIGIN_REVIEW_TTL,
             OriginReviewMeta {
-                source_cancel: source_cancel.cloned(),
+                receipt_scope,
                 binding,
                 generation,
                 request,
@@ -283,7 +283,7 @@ impl Worker {
         {
             // An independent review has its own host ID. Its guest ID
             // belongs only to OriginGranted, not to a source or modal.
-            let request = if meta.source_cancel.is_some() {
+            let request = if matches!(meta.receipt_scope, Some(EventRequest::Receipt(_))) {
                 meta.request
             } else {
                 id
@@ -295,7 +295,7 @@ impl Worker {
             &meta.binding,
             meta.request,
             meta.origin,
-            meta.source_cancel,
+            meta.receipt_scope,
             result.ok(),
         ) {
             self.fail_plugin(plugin, error);

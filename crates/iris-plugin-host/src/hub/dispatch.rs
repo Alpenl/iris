@@ -10,7 +10,7 @@ use crate::installation::UpdateCommitState;
 use crate::instance::Blob;
 use crate::ledger::Resource;
 use crate::requests::RequestTicket;
-use crate::scope::event_scope;
+use crate::scope::{EventRequest, event_scope};
 use crate::subtitle_transfer::{
     ExecutedSubtitleTransfer, ScopedTransferRequest, SubtitleBindingContext,
     execute_scoped_transfer_http,
@@ -689,7 +689,21 @@ impl Worker {
         let current_generation = state.generation;
         let plugin_entry = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
         let control = plugin_entry.control().ok_or(ErrorCode::Backpressure)?;
-        let (user_initiated, cancel, mut preset) = match origin {
+        let (user_initiated, request_scope, mut preset) = match origin {
+            crate::hub::EventOrigin::Modal {
+                binding,
+                submission,
+                user_initiated,
+            } => {
+                if !matches!(event, HostEvent::ModalSubmit { .. })
+                    || plugin_entry.binding().is_none_or(|live| {
+                        !live.is_live() || !binding.ptr_eq(&Arc::downgrade(live))
+                    })
+                {
+                    return Err(ErrorCode::StaleHandle);
+                }
+                (user_initiated, Some(EventRequest::Modal(submission)), None)
+            }
             crate::hub::EventOrigin::Component(turn) => {
                 let installed = control.installed();
                 if turn.session.owner != installed.installation_id
@@ -734,7 +748,7 @@ impl Worker {
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
-                (false, Some(cancel), preset)
+                (false, Some(EventRequest::Work(cancel)), preset)
             }
         };
         if let HostEvent::WorkbenchRegionRequest { duration, .. } = &event
@@ -763,7 +777,7 @@ impl Worker {
             control.send_with_blob(
                 window,
                 event,
-                Some(request.cancel.clone()),
+                Some(EventRequest::Work(request.cancel.clone())),
                 user_initiated,
                 Some(queue_revision),
                 attachment,
@@ -772,7 +786,7 @@ impl Worker {
             control.send_with_blob(
                 window,
                 event,
-                cancel,
+                request_scope,
                 user_initiated,
                 Some(queue_revision),
                 attachment,
@@ -918,6 +932,12 @@ impl Worker {
                     matches!(command, HostCommand::RequestOrigin { request_id, .. } if request_id == id)
                         .then_some(cancel)
                 });
+                let receipt_scope = || {
+                    source_cancel
+                        .cloned()
+                        .map(EventRequest::Receipt)
+                        .or_else(|| update.modal_submission().cloned().map(EventRequest::Modal))
+                };
                 let result = match command {
                     _ if (matches!(
                         command,
@@ -981,7 +1001,7 @@ impl Worker {
                             update.generation,
                             *request_id,
                             origin,
-                            source_cancel,
+                            receipt_scope(),
                         )
                     }
                     HostCommand::ProvideSourcePage { request_id, page } => self.source_page(
@@ -1088,7 +1108,7 @@ impl Worker {
                                     &binding,
                                     *request_id,
                                     origin.clone(),
-                                    source_cancel.cloned(),
+                                    receipt_scope(),
                                     None,
                                 );
                                 request

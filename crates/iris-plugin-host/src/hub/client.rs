@@ -517,7 +517,6 @@ impl Client {
             HostEvent::Command { .. }
                 | HostEvent::DockPanelAction { .. }
                 | HostEvent::Action { .. }
-                | HostEvent::ModalSubmit { .. }
                 | HostEvent::SourceEntryAction { .. }
         );
         self.send_with_options(plugin, event, user_initiated, true, None)
@@ -547,6 +546,7 @@ impl Client {
                 | HostEvent::ReceiveText { .. }
                 | HostEvent::DeliveryResult { .. }
                 | HostEvent::ContentAction { .. }
+                | HostEvent::ModalSubmit { .. }
                 | HostEvent::CollectionRead { .. }
                 | HostEvent::ComponentUse { .. }
                 | HostEvent::ComponentCommand { .. }
@@ -1091,7 +1091,6 @@ fn is_wake_event(event: &HostEvent<serde_json::Value>) -> bool {
             | HostEvent::DockPanelAction { .. }
             | HostEvent::Command { .. }
             | HostEvent::Action { .. }
-            | HostEvent::ModalSubmit { .. }
             | HostEvent::SourceEntryAction { .. }
             | HostEvent::SourceManage { .. }
             | HostEvent::PresetActivated

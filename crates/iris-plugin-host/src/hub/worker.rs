@@ -2426,7 +2426,7 @@ mod state_machine_tests {
                 binding: binding.clone(),
                 generation: Generation::default(),
                 request: Id(901),
-                source_cancel: None,
+                receipt_scope: None,
                 origin: "http://127.0.0.1:8080".into(),
                 network: grant,
                 store,

@@ -349,8 +349,8 @@ pub(super) fn receive(
             || outcome == Some(ComponentOutcome::Applied)
             || !surfaces.is_empty());
     let mut state = session.lock();
-    let request_cancel = message.and_then(super::Message::request_cancel);
-    if state.closed || request_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+    let request_scope = message.and_then(super::Message::request_scope);
+    if state.closed || request_scope.as_ref().is_some_and(|c| c.is_cancelled()) {
         *commands = rest;
         return Ok(());
     }
@@ -405,7 +405,7 @@ pub(super) fn receive(
                 generation,
                 window: Some(window),
                 user_initiated: false,
-                request_cancel,
+                request_scope,
                 _memory: memory,
             });
             for (index, c) in update.commands.iter().enumerate() {

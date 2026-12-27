@@ -5,10 +5,10 @@ use super::{
     json_error,
     ledger::{Ledger, Reservation, Resource},
 };
+use crate::scope::EventRequest;
 use iris_api::v2::{
     COMMAND_LIMIT, Capability, ErrorCode, HostCommand, Id, MESSAGE_LIMIT, Reply, Role, unpack,
 };
-use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{CancelToken, Deadline};
 use iris_core::bounded_json::decode_exact;
 use std::{
@@ -65,9 +65,9 @@ impl Instance {
         self.store.data_mut().component_call = active;
     }
 
-    pub(crate) fn request_scope(&mut self, cancel: Option<HttpCancel>) {
+    pub(crate) fn request_scope(&mut self, scope: Option<EventRequest>) {
         if let Some(services) = self.store.data_mut().services.as_mut() {
-            services.on_request(cancel);
+            services.on_request(scope);
         }
     }
     pub(crate) fn begin_event(

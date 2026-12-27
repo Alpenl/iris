@@ -284,7 +284,13 @@ impl PluginController {
         } else if dirty.theme {
             self.refresh_theme_summary();
         }
-        if dirty.modal {
+        if dirty.modal
+            || (active_modal_replied
+                && self
+                    .window
+                    .active_modal()
+                    .is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id)))
+        {
             self.modal.on_presentation(self.window.active_modal());
             out.domain.modal_changed = true;
         }
@@ -311,16 +317,6 @@ impl PluginController {
         if dirty.sources {
             out.merge(self.reconcile_playback_sources(ctx, now));
             out.merge(self.reconcile_active_source(ctx.active_source));
-        }
-        if !dirty.modal
-            && active_modal_replied
-            && self
-                .window
-                .active_modal()
-                .is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id))
-        {
-            self.modal.on_presentation(self.window.active_modal());
-            out.domain.modal_changed = true;
         }
         out
     }
@@ -354,6 +350,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let pid = action.plugin_id().to_owned();
+        let modal_reply = action.is_modal_reply();
         let binding = action.binding().clone();
         if matches!(action.kind, ActionKind::CycleAspect) {
             action.kind = ActionKind::Player(iris_core::player::Command::SetAspect(
@@ -577,10 +574,12 @@ impl PluginController {
                 }
             }
             ActionKind::ShowToast { message } => {
-                out.domain.modal_changed = true;
-                if !self.modal.fail_submission_for(&pid, Some(&message))
-                    || self.window.active_modal().is_none_or(|(p, _)| p != pid)
+                if modal_reply
+                    && self.window.active_modal().is_some_and(|(p, _)| p == pid)
+                    && self.modal.fail_submission_for(&pid, Some(&message))
                 {
+                    out.domain.modal_changed = true;
+                } else {
                     out.push_toast(message, false);
                 }
             }

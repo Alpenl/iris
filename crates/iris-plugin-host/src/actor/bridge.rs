@@ -2,6 +2,7 @@ use super::{
     PendingOperation, TaskContext, TaskLease,
     mailbox::{self, Mailbox, Message},
 };
+use crate::scope::EventRequest;
 use crate::{
     imports::HostCallbacks,
     instance::{Blob, next_id},
@@ -9,7 +10,6 @@ use crate::{
     pool::IoPool,
 };
 use iris_api::v2::{ErrorCode, Generation, Id, MESSAGE_LIMIT, task::Task};
-use iris_base::net::http_client::HttpCancel;
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::Ordering},
@@ -22,12 +22,12 @@ pub(crate) struct Bridge {
     pub(super) generation: Generation,
     pub(super) read: Option<Id>,
     pub(super) window: Option<Id>,
-    pub(super) request_cancel: Option<HttpCancel>,
+    pub(super) request_scope: Option<EventRequest>,
 }
 
 impl Bridge {
-    pub(crate) fn on_request(&mut self, cancel: Option<HttpCancel>) {
-        self.request_cancel = cancel;
+    pub(crate) fn on_request(&mut self, scope: Option<EventRequest>) {
+        self.request_scope = scope;
     }
 
     pub(crate) fn on_window(&mut self, window: Option<Id>) {
@@ -57,7 +57,7 @@ impl Bridge {
             cancel,
             read: read_lease,
         } = shared.io_context_scoped(self.read, self.window, context_scoped)?;
-        if let Some(parent) = &self.request_cancel {
+        if let Some(parent) = self.request_scope.as_ref().and_then(EventRequest::token) {
             parent.link(&cancel).map_err(|_| ErrorCode::Cancelled)?;
         }
         let stale = if context_scoped {
@@ -117,7 +117,7 @@ impl Bridge {
         let queue_revision = self.queue_revision;
         let read = self.read;
         let window = self.window;
-        let request_cancel = self.request_cancel.clone();
+        let request_scope = self.request_scope.clone();
         if cancel.is_cancelled() {
             // `TaskLease::drop` owns removing `id` from `operations`, releasing
             // reservations, and decrementing `shared.outstanding` exactly once.
@@ -145,7 +145,7 @@ impl Bridge {
                         read,
                         window,
                         context_scoped,
-                        request_cancel,
+                        request_scope,
                         _lease: lease,
                     });
                 }
@@ -189,8 +189,8 @@ impl Bridge {
 }
 
 impl HostCallbacks for Bridge {
-    fn on_request(&mut self, cancel: Option<HttpCancel>) {
-        Self::on_request(self, cancel);
+    fn on_request(&mut self, scope: Option<EventRequest>) {
+        Self::on_request(self, scope);
     }
 
     fn on_window(&mut self, window: Option<Id>) {

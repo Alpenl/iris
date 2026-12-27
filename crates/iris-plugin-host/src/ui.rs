@@ -872,8 +872,22 @@ impl WindowSession {
                 continue;
             }
             let is_selected_theme = self.selected_theme.as_deref() == Some(id.as_str());
+            // Judge the entire reply before CloseModal releases its own form.
+            // Other contributions in a late reply (status, sidebar, etc.) remain independent.
+            let submission = batch.update.modal_submission();
+            let stale_form = submission.is_some_and(|owner| owner.strong_count() == 0);
             for index in batch.indices {
                 let command = &batch.update.commands[index];
+                if stale_form
+                    && matches!(
+                        command,
+                        HostCommand::OpenModal { .. }
+                            | HostCommand::CloseModal { .. }
+                            | HostCommand::ShowToast { .. }
+                    )
+                {
+                    continue;
+                }
                 if self
                     .panels
                     .get_mut()
@@ -900,7 +914,8 @@ impl WindowSession {
                 if let HostCommand::OpenModal { .. } = command {
                     // OpenModal also acknowledges submission. Identical replies from the
                     // active slot count, without promoting a duplicate background modal.
-                    report.active_modal_replied |= prior_modal == Some(state.modal_order);
+                    report.active_modal_replied |=
+                        submission.is_some() && prior_modal == Some(state.modal_order);
                     self.modal_order = self.modal_order.saturating_add(1);
                 }
                 if !state.apply(
@@ -1051,12 +1066,18 @@ impl WindowSession {
     }
 
     pub fn send_to(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
+        if matches!(event, HostEvent::ModalSubmit { .. }) {
+            return Self::sent(Some(plugin), self.send_modal(plugin, event, false));
+        }
         Self::sent(Some(plugin), self.client.send(plugin, event))
     }
 
     /// Dispatches a user-initiated interactive event (`Command`, clicked `Action`,
     /// `ModalSubmit`, or `SourceEntryAction`) that permits `CopyToClipboard` / `ActivatePreset`.
     pub fn send_user_event(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
+        if matches!(event, HostEvent::ModalSubmit { .. }) {
+            return Self::sent(Some(plugin), self.send_modal(plugin, event, true));
+        }
         if let HostEvent::Command { id, .. } | HostEvent::Action { id, .. } = &event
             && self.component_command_busy(plugin, id)
         {
@@ -1583,6 +1604,40 @@ impl WindowSession {
             iris_api::v2::MESSAGE_LIMIT - 1024,
         )
     }
+    fn send_modal(
+        &self,
+        plugin: &str,
+        event: Event,
+        user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
+        let HostEvent::ModalSubmit { id, action, .. } = &event else {
+            return Err(ErrorCode::InvalidArgument);
+        };
+        super::validation::identifier(id)?;
+        if let Some(action) = action {
+            super::validation::identifier(action)?;
+        }
+        if self
+            .active_modal()
+            .is_none_or(|(pid, m)| pid != plugin || m.id != *id)
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let slot = self.slots.get(plugin).ok_or(ErrorCode::StaleHandle)?;
+        let submission = Arc::new(());
+        self.client.send_workbench(
+            plugin,
+            event,
+            crate::hub::EventOrigin::Modal {
+                binding: Arc::downgrade(&slot.binding),
+                submission: Arc::downgrade(&submission),
+                user_initiated,
+            },
+        )?;
+        slot.begin_submission(submission);
+        Ok(())
+    }
+
     pub fn submit_modal(
         &self,
         plugin: &str,
@@ -1590,13 +1645,6 @@ impl WindowSession {
         values: BTreeMap<String, String>,
         action: Option<String>,
     ) -> PollReport {
-        if super::validation::identifier(modal_id).is_err()
-            || action
-                .as_deref()
-                .is_some_and(|a| super::validation::identifier(a).is_err())
-        {
-            return Self::sent(Some(plugin), Err(ErrorCode::InvalidArgument));
-        }
         self.send_user_event(
             plugin,
             HostEvent::ModalSubmit {

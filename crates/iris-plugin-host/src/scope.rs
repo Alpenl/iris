@@ -53,6 +53,34 @@ impl GenerationExt for Generation {
     }
 }
 
+/// Host-only ownership of a guest turn and any tasks it starts. A form
+/// receipt can expire without cancelling independent work in the same turn.
+#[derive(Clone)]
+pub(crate) enum EventRequest {
+    Work(HttpCancel),
+    /// Deliver an origin decision even after its source was cancelled.
+    /// Follow-up tasks still respect the source's cancellation token.
+    Receipt(HttpCancel),
+    Modal(std::sync::Weak<()>),
+}
+
+impl EventRequest {
+    pub(crate) fn token(&self) -> Option<&HttpCancel> {
+        match self {
+            Self::Work(token) | Self::Receipt(token) => Some(token),
+            Self::Modal(_) => None,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.token().is_some_and(HttpCancel::is_cancelled)
+    }
+
+    pub(crate) fn blocks_delivery(&self) -> bool {
+        matches!(self, Self::Work(cancel) if cancel.is_cancelled())
+    }
+}
+
 /// Generation lifetime scope of a [`HostEvent`] or queued mailbox message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventScope {
