@@ -383,14 +383,14 @@ impl WindowShell {
             self.on_sidebar_hidden(window, cx);
         } else {
             if cancel_inline_if_docked {
-                self.cancel_inline_plugin_form(window, cx);
+                self.cancel_player_inline_form(window, cx);
             }
             self.clear_plugin_slider_drag();
         }
     }
 
     /// Unified sidebar-close teardown whenever a docked or floating sidebar hides:
-    /// cancels inline plugin forms, clears keyboard nav / source-tab dropdown / slider drag,
+    /// ends the player's inline form, clears keyboard nav / source-tab dropdown / slider drag,
     /// and updates sidebar view timers.
     pub(in crate::ui) fn on_sidebar_hidden(
         &mut self,
@@ -398,7 +398,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.cancel_edge_hover_dwell();
-        self.cancel_inline_plugin_form(window, cx);
+        self.cancel_player_inline_form(window, cx);
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.clear_plugin_slider_drag();

@@ -122,7 +122,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_inline_plugin_form(Some(window), cx);
+        self.cancel_player_inline_form(Some(window), cx);
         self.begin_overlay_focus(window, cx);
         let initial_field = match &dialog {
             BuiltinDialog::OpenUrl => {

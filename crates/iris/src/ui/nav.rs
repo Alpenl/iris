@@ -626,8 +626,9 @@ impl WindowShell {
     ) {
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
-        self.cancel_inline_plugin_form(Some(window), cx);
+        self.cancel_player_inline_form(Some(window), cx);
         if reset_browse_home_if_same
+            && !self.browse_panel_detached()
             && target_mode == SidebarMode::Browse
             && self.catalog().sidebar_mode() == target_mode
         {

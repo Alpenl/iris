@@ -903,7 +903,7 @@ impl WindowShell {
 
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         if mode != SidebarMode::Browse {
-            self.cancel_inline_plugin_form(None, cx);
+            self.cancel_player_inline_form(None, cx);
             self.clear_plugin_slider_drag();
         }
         self.cancel_edge_hover_dwell();
