@@ -1,41 +1,43 @@
 # 皮皮搞笑 Iris 插件
 
-独立的 Iris Protocol 2 / ABI 2 Wasm 插件，目标是把皮皮搞笑的公开内容浏览与播放能力整合进 Iris。
+面向 Iris 的皮皮搞笑匿名浏览与原生播放插件。目标是逐步移植 Android 客户端的公开内容浏览能力；当前处于早期开发阶段。
 
-## 当前阶段（0.1.0）
+## 当前已实现（0.2.0 开发版）
 
+- 原生 Iris MediaSource：注册「皮皮搞笑 · 推荐」内容源。
+- 调用 Android 客户端使用的 `POST https://api.ippzone.com/index/recommend` 获取匿名推荐流。
+- 从推荐响应的 `list` / `next_cb` 中提取帖子列表和分页标记。
+- 解析帖子 `id`、`content`、`member.name`、`imgs`、`videos`、点赞/评论/浏览数等字段。
+- 点击视频/图集条目时，通过分享内容接口读取资源，并把媒体交给 Iris 原生播放器。
+- 继续支持旧版 `/pp/post/{pid}` 与新版 `/spacey/post/{pid}` 分享链接。
 - 不登录、不保存 Cookie。
-- 识别皮皮搞笑分享链接（旧版 `/pp/post/{pid}` 与新版 `/spacey/post/{pid}`）。
-- 通过皮皮搞笑 H5 分享接口（`h5.pipigx.com/ppapi/share/fetch_content`）读取帖子数据；保留旧域名分享链接兼容。
-- 支持将公开视频交给 Iris / libmpv 原生播放；图片帖子先打开首张图片。
-- 不依赖第三方解析站点。
 
-## 正在研究、尚未实现
+## 尚未实现
 
-- 首页推荐 / 热门 / 最新内容流与分页。
-- 搜索、话题、作者主页。
-- 帖子详情的完整图集浏览。
-- 评论列表与楼中楼。
-- 点赞、收藏、关注、发布等需要账号的功能。
+- 推荐流的真实服务器联调和连续翻页验收（当前已实现客户端请求与本地分页状态接线）。
+- 帖子详情页面、完整多图浏览和评论分页。
+- 搜索帖子/话题/用户，话题页、用户主页。
+- 点赞、收藏、关注、发布和评论写入等账号功能。
 
-匿名模式下，关注、收藏、个人历史、发帖、评论互动等账号功能不会伪装成可用。即使目标是完整移植，也会按“公开浏览 → 登录能力（用户明确要求后）”分阶段实现。
+APK 分析确认了推荐接口位于 `api.ippzone.com`，分享资源解析接口为 `h5.pipigx.com/ppapi/share/fetch_content`。推荐接口请求字段和响应模型依据你上传的 Android APK 还原；由于当前开发环境不能直接访问皮皮搞笑服务器，尚未宣称线上请求已经验证成功。
 
 ## 技术
 
 - Rust + `iris-plugin-sdk 0.8`
 - Wasm / Iris protocol 2 / API 0.1.8
-- 网络权限仅覆盖皮皮搞笑相关域名及其媒体 CDN 子域名
-- 视频播放交给 Iris，不在插件内嵌浏览器或自建播放器
+- 原生 MediaSource + URL Resolver
+- 网络域名权限限制在皮皮搞笑 API、H5 和媒体 CDN 域名
 
-## 本地构建
+## 构建
 
-需要 Rust 1.100.0 与 wasm32 target：
+需要 Rust 1.100.0 与 `wasm32-unknown-unknown`：
 
 ```powershell
 rustup target add wasm32-unknown-unknown
+cargo test
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-构建产物位于 `target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm`，复制并命名为 `plugin.wasm` 放入本目录后，可在 Iris 开发者模式中侧载该目录。
+构建产物：`target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm`。把它复制并命名为 `plugin.wasm`，与 `plugin.json` 一起放入插件目录，即可在支持该 ABI 的 Iris 开发者模式中测试。
 
-> 当前源码是第一阶段的开发基线；尚未完成真实设备样本验证和 Wasm 构建验收。
+> 这是开发包，不是正式发布版。仍需使用真实皮皮搞笑帖子验证推荐流、分享解析和播放器兼容性。
