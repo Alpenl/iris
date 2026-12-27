@@ -211,7 +211,6 @@ fn shortcut_recording_needs_visible_settings_and_recorder_focus() {
     let mut overlay = OverlayState {
         recording_shortcut: Some(super::state::RecordingShortcut {
             target_id: "toggle_pause".into(),
-            context_pred: "Workspace".into(),
             mode: iris_app::ShortcutRecordMode::Replace(None),
         }),
         ..Default::default()
@@ -416,7 +415,6 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     assert!(ov.settings_open && ov.popover.is_none());
     ov.recording_shortcut = Some(super::state::RecordingShortcut {
         target_id: "open_file".into(),
-        context_pred: "Workspace".into(),
         mode: iris_app::ShortcutRecordMode::Replace(None),
     });
     ov.open_context_menu(ContextMenu {
@@ -461,7 +459,6 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     buf.active_form_key = Some("url".into());
     ov.recording_shortcut = Some(super::state::RecordingShortcut {
         target_id: "open_file".into(),
-        context_pred: "Workspace".into(),
         mode: iris_app::ShortcutRecordMode::Replace(None),
     });
     buf.search_open = true;
@@ -780,7 +777,6 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
         settings_open: true,
         recording_shortcut: Some(super::state::RecordingShortcut {
             target_id: "toggle_pause".into(),
-            context_pred: "Workspace".into(),
             mode: iris_app::ShortcutRecordMode::Replace(None),
         }),
         popover: Some(PopoverKind::Speed),

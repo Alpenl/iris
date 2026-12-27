@@ -910,11 +910,8 @@ mod tests {
             };
             let mut km = Keymap::default();
             check(&km, &TogglePause);
-            assert!(km.force_set_binding(
-                "frame_forward",
-                "Viewport && media == video",
-                "space".into()
-            ));
+            km.import_json(r#"{"scheme":"iris_default","overrides":{"frame_forward":"space"}}"#)
+                .unwrap();
             check(&km, &FrameForward);
             assert!(km.reset_binding("frame_forward"));
             check(&km, &TogglePause);
@@ -925,8 +922,14 @@ mod tests {
     fn player_nav_respects_media_claims_extras_and_reset() {
         use iris_core::library::Kind;
         let mut km = Keymap::default();
-        assert!(km.force_add_binding("open_prev", "Viewport", "alt-p".into()));
-        assert!(km.force_set_binding("photo_next", "Viewport && media == image", "pageup".into()));
+        km.import_json(
+            r#"{
+            "scheme":"iris_default",
+            "overrides":{"photo_next":"pageup"},
+            "extra_bindings":{"open_prev":["alt-p"]}
+        }"#,
+        )
+        .unwrap();
         let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
         assert_viewport_key(&bindings, "pageup", Some(Kind::Photo), false, &NextPhoto);
         assert_viewport_key(
@@ -955,15 +958,60 @@ mod tests {
     }
 
     #[test]
+    fn scoped_custom_primaries_and_dynamic_keys_do_not_double_dispatch() {
+        use iris_core::library::Kind;
+        let mut km = Keymap::default();
+        km.import_json(r#"{
+            "scheme":"iris_default",
+            "overrides":{"toggle_pause":"p","frame_forward":"p","preset:cinema":"alt-9","frame_back":"alt-9"},
+            "extra_bindings":{"plugin:iris.guides:thirds":["alt-7"],"photo_next":["alt-7"]}
+        }"#).unwrap();
+        let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
+        assert_viewport_key(&bindings, "p", Some(Kind::Video), false, &FrameForward);
+        assert_viewport_key(&bindings, "p", Some(Kind::Audio), false, &TogglePause);
+        assert_viewport_key(&bindings, "p", None, true, &TogglePause);
+        assert_viewport_key(&bindings, "alt-9", Some(Kind::Video), false, &FrameBack);
+        assert_viewport_key(
+            &bindings,
+            "alt-9",
+            Some(Kind::Photo),
+            false,
+            &ActivatePreset {
+                id: "cinema".into(),
+            },
+        );
+        assert_viewport_key(&bindings, "alt-7", Some(Kind::Photo), false, &NextPhoto);
+        assert_viewport_key(
+            &bindings,
+            "alt-7",
+            Some(Kind::Audio),
+            false,
+            &TriggerPluginCommand {
+                plugin_id: "iris.guides".into(),
+                command_id: "thirds".into(),
+            },
+        );
+    }
+
+    #[test]
     fn media_overrides_keep_workspace_default_in_idle_windows() {
         use iris_core::library::Kind;
         let mut km = Keymap::default();
-        let video = "Viewport && media == video";
-        assert!(km.force_add_binding("toggle_pause", video, "f".into()));
+        km.import_json(
+            r#"{"scheme":"iris_default","overrides":{},"extra_bindings":{"toggle_pause":["f"]}}"#,
+        )
+        .unwrap();
         let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
         assert_viewport_key(&bindings, "f", Some(Kind::Video), false, &TogglePause);
         assert_viewport_key(&bindings, "f", Some(Kind::Photo), false, &ToggleFullscreen);
-        assert!(km.force_add_binding("photo_advance", "Viewport && media == image", "f".into()));
+        km.import_json(
+            r#"{
+            "scheme":"iris_default",
+            "overrides":{},
+            "extra_bindings":{"toggle_pause":["f"],"photo_advance":["f"]}
+        }"#,
+        )
+        .unwrap();
         let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
         assert_viewport_key(&bindings, "f", Some(Kind::Audio), false, &TogglePause);
         assert_viewport_key(&bindings, "f", Some(Kind::Photo), false, &AdvancePhoto);
@@ -980,16 +1028,18 @@ mod tests {
         use gpui::Keystroke;
 
         let mut km = Keymap::default();
-        assert!(km.add_binding("seek_forward", "d".into()));
-        assert!(km.add_binding("seek_back", "a".into()));
-        assert!(km.add_binding("hold_speed_boost", "alt-d".into()));
-        assert!(km.add_binding("hold_speed_boost", "shift-d".into()));
-        assert!(km.add_binding("toggle_image_size", "1".into()));
-        assert!(km.add_binding("photo_peek", "v".into()));
-        assert!(km.add_binding("preset:cinema", "alt-1".into()));
-        assert!(km.add_binding("preset:cinema", "alt-2".into()));
-        assert!(km.add_binding("plugin:iris.guides:thirds", "alt-3".into()));
-        assert!(km.add_binding("plugin:iris.guides:thirds", "alt-4".into()));
+        km.import_json(
+            r#"{
+            "scheme":"iris_default",
+            "overrides":{},
+            "extra_bindings":{
+                "seek_forward":["d"],"seek_back":["a"],"hold_speed_boost":["alt-d","shift-d"],
+                "toggle_image_size":["1"],"photo_peek":["v"],"preset:cinema":["alt-1","alt-2"],
+                "plugin:iris.guides:thirds":["alt-3","alt-4"]
+            }
+        }"#,
+        )
+        .unwrap();
 
         crate::with_test_app(|cx| {
             let bindings = runtime_bindings(&km, cx);

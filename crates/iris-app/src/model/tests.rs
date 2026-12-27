@@ -3414,10 +3414,10 @@ fn serial_locale_and_shortcut_edits_reach_both_windows_and_a_new_sibling_in_eith
             } else {
                 let binding = b.workbench_mut().record_normalized_shortcut(
                     "toggle_mute",
-                    "Viewport",
                     &ShortcutRecordMode::Replace(None),
                     "alt-g",
                     cfg!(target_os = "macos"),
+                    &Default::default(),
                 );
                 assert!(
                     matches!(binding, ShortcutRecordOutcome::Bound { .. }),
