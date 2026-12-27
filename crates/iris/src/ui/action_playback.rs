@@ -155,7 +155,7 @@ impl WindowShell {
         !key.has_modifiers()
             && self
                 .keymap()
-                .effective_keys("seek_forward")
+                .effective_keys_in_scope("seek_forward", self.shortcut_scope())
                 .iter()
                 .any(|spec| {
                     iris_core::keymap::unmodified_single_key(spec)
@@ -171,7 +171,11 @@ impl WindowShell {
     ) {
         let hold_right_enabled = self.settings().hold_right_speed_boost;
         let hold_key = if action.key.is_empty() {
-            iris_core::keymap::unmodified_single_key(&self.keymap().effective_key("seek_forward"))
+            iris_core::keymap::unmodified_single_key(
+                &self
+                    .keymap()
+                    .effective_key_in_scope("seek_forward", self.shortcut_scope()),
+            )
         } else {
             iris_core::keymap::unmodified_single_key(&action.key)
         }
@@ -264,7 +268,8 @@ impl WindowShell {
         }
         let os = cx.platform_info().os;
         let spec = if action.key.is_empty() {
-            self.keymap().effective_key("hold_speed_boost")
+            self.keymap()
+                .effective_key_in_scope("hold_speed_boost", self.shortcut_scope())
         } else {
             action.key.clone()
         };

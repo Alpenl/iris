@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::fs_util;
-use crate::text::{contains_lowercased_needle, has_control_or_bidi, is_control_or_bidi};
+use crate::text::{has_control_or_bidi, is_control_or_bidi};
 use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
 
 pub(crate) const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
@@ -605,21 +605,27 @@ fn canonicalize_for_host<'a>(spec: &'a str, is_macos: bool) -> Option<CanonicalC
     })
 }
 
-pub(super) fn scope_mask_for_context(ctx: &str) -> u8 {
-    let has_v = contains_lowercased_needle(ctx, "video");
-    let has_a = contains_lowercased_needle(ctx, "audio");
-    let has_i =
-        contains_lowercased_needle(ctx, "image") || contains_lowercased_needle(ctx, "photo");
-    let has_d = contains_lowercased_needle(ctx, "document");
-    if !has_v && !has_a && !has_i && !has_d {
-        return 0b1111;
-    }
-    (u8::from(has_v)) | (u8::from(has_a) << 1) | (u8::from(has_i) << 2) | (u8::from(has_d) << 3)
-}
+/// Surface bits shared by action scopes, shortcut resolution and live hints.
+pub const SCOPE_VIDEO: u8 = 1;
+pub const SCOPE_AUDIO: u8 = 2;
+pub const SCOPE_IMAGE: u8 = 4;
+pub const SCOPE_DOCUMENT: u8 = 8;
+pub const SCOPE_IDLE: u8 = 16;
+pub const SCOPE_ALL: u8 = SCOPE_VIDEO | SCOPE_AUDIO | SCOPE_IMAGE | SCOPE_DOCUMENT | SCOPE_IDLE;
 
-#[inline]
-fn scope_mask_for_action(entry: &ActionEntry) -> u8 {
-    entry.scope_mask()
+pub(super) fn scope_mask_for_context(ctx: &str) -> u8 {
+    // Only positive viewport qualifiers restrict the media. In particular,
+    // `!PhotoGallery` is a navigation guard on a workspace key.
+    for term in ctx.split("&&").map(str::trim) {
+        match term {
+            "media == video" => return SCOPE_VIDEO,
+            "media == audio" => return SCOPE_AUDIO,
+            "media == image" => return SCOPE_IMAGE,
+            "Document" => return SCOPE_DOCUMENT,
+            _ => {}
+        }
+    }
+    SCOPE_ALL
 }
 
 fn preset_target(id: &str) -> Option<&str> {
@@ -640,8 +646,7 @@ fn override_scope(id: &str) -> Option<u8> {
     if let Some(action) = find_action(id) {
         return Some(action.scope_mask());
     }
-    (preset_target(id).is_some() || plugin_target(id).is_some())
-        .then(|| scope_mask_for_context("Workspace"))
+    (preset_target(id).is_some() || plugin_target(id).is_some()).then_some(SCOPE_ALL)
 }
 
 /// Pre-validated keymap payload returned by [`Keymap::validate_import_json`].
@@ -954,36 +959,47 @@ impl Keymap {
     /// omitting empty/reserved entries, deduplicated on the host OS, and capped at
     /// [`MAX_BINDINGS_PER_ACTION`].
     pub fn effective_keys(&self, target_id: &str) -> Vec<String> {
-        self.effective_keys_for_os(target_id, cfg!(target_os = "macos"))
+        self.effective_keys_in_scope(target_id, SCOPE_ALL)
     }
 
-    fn effective_keys_for_os(&self, target_id: &str, is_macos: bool) -> Vec<String> {
+    /// Resolve both the primary and extra bindings for a live input surface.
+    /// Editors and GPUI registration need the union across surfaces instead.
+    pub fn effective_keys_in_scope(&self, target_id: &str, scope: u8) -> Vec<String> {
+        self.effective_keys_for_os(target_id, scope, cfg!(target_os = "macos"))
+    }
+
+    fn effective_keys_for_os(&self, target_id: &str, scope: u8, is_macos: bool) -> Vec<String> {
         let mut keys = Vec::new();
-        push_unique_host_key(
-            &mut keys,
-            self.primary_key_raw(target_id, is_macos),
-            is_macos,
-            str::to_owned,
-        );
-        if let Some(extras) = self.extra_bindings.get(target_id) {
-            for spec in extras {
-                push_unique_host_key(&mut keys, spec, is_macos, str::to_owned);
-            }
+        for spec in self.key_specs_in_scope(target_id, scope, is_macos) {
+            push_unique_host_key(&mut keys, spec, is_macos, str::to_owned);
         }
         keys
     }
 
+    fn key_specs_in_scope(
+        &self,
+        id: &str,
+        scope: u8,
+        is_macos: bool,
+    ) -> impl Iterator<Item = &str> {
+        let active = scope == SCOPE_ALL || override_scope(id).is_none_or(|mask| mask & scope != 0);
+        let primary = active.then(|| self.primary_key_in_scope(id, scope, is_macos));
+        let extras = self.extra_bindings.get(id).filter(|_| active);
+        primary
+            .into_iter()
+            .chain(extras.into_iter().flatten().map(String::as_str))
+    }
+
     /// Returns the primary display key for `action_id` (first active binding, or `""`).
     pub fn effective_key(&self, action_id: &str) -> String {
+        self.effective_key_in_scope(action_id, SCOPE_ALL)
+    }
+
+    /// The first binding active on the requested surface, including secondary keys
+    /// when the scheme's primary is only available on a different surface.
+    pub fn effective_key_in_scope(&self, action_id: &str, scope: u8) -> String {
         let is_macos = cfg!(target_os = "macos");
-        std::iter::once(self.primary_key_raw(action_id, is_macos))
-            .chain(
-                self.extra_bindings
-                    .get(action_id)
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
-            )
+        self.key_specs_in_scope(action_id, scope, is_macos)
             .find(|spec| {
                 !spec.is_empty()
                     && canonicalize_for_host(spec, is_macos)
@@ -994,46 +1010,90 @@ impl Keymap {
     }
 
     fn primary_key_raw(&self, target_id: &str, is_macos: bool) -> &str {
-        match find_action(target_id) {
-            Some(entry) => self.action_key(entry, is_macos),
-            None => self.overrides.get(target_id).map_or("", String::as_str),
-        }
+        self.primary_key_in_scope(target_id, SCOPE_ALL, is_macos)
     }
 
-    fn is_chord_claimed_by_other_custom_binding(
-        &self,
-        entry: &ActionEntry,
-        chord: &CanonicalChord<'_>,
-        is_macos: bool,
-    ) -> bool {
-        self.overrides.iter().any(|(id, spec)| {
-            id != entry.id
-                && canonicalize_for_host(spec, is_macos).as_ref() == Some(chord)
-                && override_scope(id).is_some_and(|scope| scope & entry.scope_mask() != 0)
-        }) || self.extra_bindings.iter().any(|(id, specs)| {
-            id != entry.id
-                && override_scope(id).is_some_and(|scope| scope & entry.scope_mask() != 0)
-                && specs
-                    .iter()
-                    .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(chord))
-        })
-    }
-
-    // A scheme supplies defaults only where there is no explicit binding.
-    // Resolve on read so resetting a binding (or changing schemes again)
-    // restores its defaults without ever mutating the user's overrides.
-    fn action_key(&self, entry: &ActionEntry, is_macos: bool) -> &str {
-        if let Some(custom) = self.overrides.get(entry.id) {
+    fn primary_key_in_scope(&self, target_id: &str, scope: u8, is_macos: bool) -> &str {
+        if let Some(custom) = self.overrides.get(target_id) {
             return custom;
         }
+        let Some(entry) = find_action(target_id) else {
+            return "";
+        };
         let default = entry.key_for_scheme(self.scheme);
-        if (!self.overrides.is_empty() || !self.extra_bindings.is_empty())
-            && let Some(chord) = canonicalize_for_host(default, is_macos)
-            && self.is_chord_claimed_by_other_custom_binding(entry, &chord, is_macos)
-        {
+        if self.binding_scope_for_os(entry, default, is_macos) & scope == 0 {
             return "";
         }
         default
+    }
+
+    fn custom_claims<'a>(
+        &'a self,
+        owner: &str,
+        chord: &CanonicalChord<'_>,
+        is_macos: bool,
+    ) -> impl Iterator<Item = (&'a str, u8)> {
+        self.overrides
+            .iter()
+            .chain(
+                self.extra_bindings
+                    .iter()
+                    .flat_map(|(id, keys)| keys.iter().map(move |key| (id, key))),
+            )
+            .filter(move |(id, key)| {
+                id.as_str() != owner && canonicalize_for_host(key, is_macos).as_ref() == Some(chord)
+            })
+            .filter_map(|(id, _)| Some((id.as_str(), override_scope(id)?)))
+    }
+
+    // A custom chord only displaces the intersecting part of a scheme default.
+    // Never persist this shadow as a user-requested unbind: changing schemes or
+    // resetting the claimant must bring the original key back.
+    fn binding_scope_for_os(&self, entry: &ActionEntry, key: &str, is_macos: bool) -> u8 {
+        let mut scope = entry.scope_mask();
+        if (!self.overrides.is_empty() || !self.extra_bindings.is_empty())
+            && !self.overrides.contains_key(entry.id)
+            && key == entry.key_for_scheme(self.scheme)
+            && let Some(chord) = canonicalize_for_host(key, is_macos)
+        {
+            for (_, claimed) in self.custom_claims(entry.id, &chord, is_macos) {
+                scope &= !claimed;
+                if scope == 0 {
+                    break;
+                }
+            }
+        }
+        scope
+    }
+
+    /// Narrow an existing GPUI predicate, preserving its focus and navigation guards.
+    /// A broad Workspace/Viewport predicate must still work when no media is open.
+    pub fn binding_context(
+        &self,
+        entry: &ActionEntry,
+        key: &str,
+        context: &'static str,
+    ) -> Option<Cow<'static, str>> {
+        let active = self.binding_scope_for_os(entry, key, cfg!(target_os = "macos"));
+        if active == entry.scope_mask() {
+            return Some(Cow::Borrowed(context));
+        }
+        let mask = scope_mask_for_context(context);
+        if active & mask == 0 {
+            return None;
+        }
+        let mut predicate = Cow::Borrowed(context);
+        for (bit, guard) in [
+            (SCOPE_VIDEO, " && !(Viewport && media == video)"),
+            (SCOPE_AUDIO, " && !(Viewport && media == audio)"),
+            (SCOPE_IMAGE, " && !(Viewport && media == image)"),
+            (SCOPE_DOCUMENT, " && !(Viewport && Document)"),
+        ] {
+            if mask & !active & bit != 0 {
+                predicate.to_mut().push_str(guard);
+            }
+        }
+        Some(predicate)
     }
 
     fn remove_key_from_target(
@@ -1072,26 +1132,19 @@ impl Keymap {
         let Some(needle) = canonicalize_for_host(spec, is_macos) else {
             return false;
         };
-        let mut guard = 0usize;
-        while let Some(conflict) = self.find_conflict_for_os(context, spec, target, is_macos) {
-            guard += 1;
-            if guard > 64 {
-                return false;
-            }
-            let removed = match conflict {
-                ConflictTarget::Reserved(_) => return false,
-                ConflictTarget::Action(other_id) => {
-                    self.remove_key_from_target(other_id, &needle, is_macos)
-                }
-                ConflictTarget::Preset(pid) => {
-                    self.remove_key_from_target(&format!("preset:{pid}"), &needle, is_macos)
-                }
-                ConflictTarget::Plugin(pref) => {
-                    self.remove_key_from_target(&format!("plugin:{pref}"), &needle, is_macos)
-                }
-            };
-            if !removed {
-                return false;
+        let target_mask = override_scope(target).unwrap_or_else(|| scope_mask_for_context(context));
+        // Scheme defaults are resolved on read. Only explicit collisions need
+        // an edit; removing an extra must not also disable a matching default.
+        let conflicts: Vec<_> = self
+            .custom_claims(target, &needle, is_macos)
+            .filter(|(_, mask)| mask & target_mask != 0)
+            .map(|(id, _)| id.to_owned())
+            .collect();
+        for id in conflicts {
+            if self.overrides.contains_key(&id) {
+                self.remove_key_from_target(&id, &needle, is_macos);
+            } else {
+                strip_matching_extra(&mut self.extra_bindings, &id, &needle, is_macos);
             }
         }
         true
@@ -1126,7 +1179,7 @@ impl Keymap {
         is_macos: bool,
     ) -> Option<bool> {
         let needle = canonicalize_for_host(&clean, is_macos)?;
-        let existing = before.effective_keys_for_os(target, is_macos);
+        let existing = before.effective_keys_for_os(target, SCOPE_ALL, is_macos);
         if existing
             .iter()
             .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle))
@@ -1544,22 +1597,15 @@ impl Keymap {
         if let Some(id) = reserved_for_chord(&needle, is_macos) {
             return Some(ConflictTarget::Reserved(id));
         }
-        let target_mask = if let Some(entry) = find_action(ignore_id) {
-            if context.trim().is_empty() {
-                scope_mask_for_action(entry)
-            } else {
-                scope_mask_for_context(context) | scope_mask_for_action(entry)
-            }
-        } else {
-            scope_mask_for_context(context)
-        };
+        let target_mask =
+            override_scope(ignore_id).unwrap_or_else(|| scope_mask_for_context(context));
 
         for entry in ACTIONS {
-            if entry.id == ignore_id || (scope_mask_for_action(entry) & target_mask) == 0 {
+            if entry.id == ignore_id || (entry.scope_mask() & target_mask) == 0 {
                 continue;
             }
             if self
-                .effective_keys_for_os(entry.id, is_macos)
+                .effective_keys_for_os(entry.id, target_mask, is_macos)
                 .iter()
                 .any(|key| canonicalize_for_host(key, is_macos).as_ref() == Some(&needle))
             {
@@ -2007,6 +2053,57 @@ mod tests {
     }
 
     #[test]
+    fn frame_forward_space_only_takes_the_video_part_of_pause() {
+        let video = "Viewport && media == video";
+        let audio = "Viewport && media == audio";
+        let image = "Viewport && media == image";
+        let mut km = Keymap::default();
+        assert!(km.add_binding("toggle_pause", "alt-7".into()));
+        assert!(km.force_replace_binding("frame_forward", video, ".", "space".into()));
+        assert_eq!(
+            km.find_conflict(video, "space", ""),
+            Some(ConflictTarget::Action("frame_forward"))
+        );
+        assert_eq!(
+            km.find_conflict(audio, "space", ""),
+            Some(ConflictTarget::Action("toggle_pause"))
+        );
+        assert_eq!(
+            km.find_conflict(image, "space", ""),
+            Some(ConflictTarget::Action("photo_advance"))
+        );
+        assert_eq!(km.find_conflict(video, "space", "frame_forward"), None);
+        assert_eq!(
+            km.effective_keys_in_scope("toggle_pause", super::SCOPE_VIDEO),
+            ["alt-7"]
+        );
+        assert_eq!(
+            km.effective_keys_in_scope("toggle_pause", super::SCOPE_AUDIO),
+            ["space", "alt-7"]
+        );
+        assert!(
+            km.effective_keys_in_scope("toggle_pause", super::SCOPE_IMAGE)
+                .is_empty()
+        );
+        assert_eq!(km.effective_keys("toggle_pause"), ["space", "alt-7"]);
+        assert_eq!(
+            km.effective_key_in_scope("toggle_pause", super::SCOPE_VIDEO),
+            "alt-7"
+        );
+        assert_eq!(
+            km.effective_key_in_scope("toggle_pause", super::SCOPE_AUDIO),
+            "space"
+        );
+        assert!(km.reset_binding("frame_forward"));
+        assert_eq!(
+            km.find_conflict(video, "space", ""),
+            Some(ConflictTarget::Action("toggle_pause"))
+        );
+        assert_eq!(km.effective_keys("frame_forward"), ["."]);
+        assert_eq!(km.effective_keys("toggle_pause"), ["space", "alt-7"]);
+    }
+
+    #[test]
     fn unbind_force_override_and_json_import_export_roundtrip() {
         let dir = TestDir::new("keymap-ops");
         let file = dir.join("keymap.json");
@@ -2016,7 +2113,7 @@ mod tests {
         km.unbind("toggle_loop");
         assert_eq!(km.effective_key("toggle_loop"), "");
 
-        // Force-binding `m` (currently `toggle_mute`) to `toggle_loop` unbinds `toggle_mute`.
+        // The custom loop binding hides mute in both of its scopes.
         assert!(km.force_set_binding("toggle_loop", "Viewport && media == video", "m".into()));
         assert_eq!(km.effective_key("toggle_loop"), "m");
         assert_eq!(km.effective_key("toggle_mute"), "");
@@ -2030,9 +2127,15 @@ mod tests {
         let file2 = dir.join("keymap2.json");
         let mut km2 = Keymap::load_from(&file2);
         let count = km2.import_json(&exported).expect("import json");
-        assert_eq!(count, 2);
+        assert_eq!(count, 1);
         assert_eq!(km2.scheme, KeymapScheme::Iina);
         assert_eq!(km2.effective_key("toggle_loop"), "m");
+        assert_eq!(km2.effective_key("toggle_mute"), "");
+        assert!(km2.reset_binding("toggle_loop"));
+        assert_eq!(km2.effective_key("toggle_mute"), "m");
+        assert!(km2.unbind("toggle_mute"));
+        assert!(km2.force_set_binding("toggle_loop", "Viewport", "m".into()));
+        assert!(km2.reset_binding("toggle_loop"));
         assert_eq!(km2.effective_key("toggle_mute"), "");
 
         // Structured KeymapImportError variants for oversize, invalid JSON, and write-blocked files.
@@ -2268,7 +2371,7 @@ mod tests {
         let entry = find_action("toggle_stats_hud").expect("toggle_stats_hud action registered");
         assert_eq!(entry.category, super::ActionCategory::Window);
         assert_eq!(entry.context, "Viewport");
-        assert_eq!(entry.scope_mask(), 0b1111);
+        assert_eq!(entry.scope_mask(), super::SCOPE_ALL);
         for &scheme in KeymapScheme::ALL {
             assert_eq!(entry.key_for_scheme(scheme), "shift-i");
             let km = Keymap {
@@ -2518,7 +2621,7 @@ mod tests {
             km.effective_keys("plugin:iris.guides:thirds"),
             vec!["alt-4"]
         );
-        // Steal `m` (sole default) from `toggle_mute` -> unbinds `toggle_mute`!
+        // A custom extra can also shadow the sole scheme default of another action.
         assert!(km.force_add_binding("seek_forward", video, "m".into()));
         assert_eq!(
             km.effective_keys("seek_forward"),

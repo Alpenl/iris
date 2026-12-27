@@ -1,6 +1,6 @@
 //! Cross-controller workbench coordination on [`super::AppModel`]: single-source-of-truth
 //! `Theme × WindowFrame × DockStyle`, explicit `UiTheme` permission enforcement, sidebar visibility
-//! contract, `ResetAppearance`, backup import/export, and settings synced to playback/updater.
+//! contract, `ResetAppearance`, backup import/export, and settings synced to playback.
 //! Single-controller workbench mutations live on [`crate::workbench::WorkbenchController`]
 //! via [`AppModel::workbench_mut`].
 
@@ -18,8 +18,8 @@ use iris_core::portable_import::{
     PortableImportCandidate, PortableImportError, PortableImportReport, PortableProfileFile,
 };
 use iris_core::settings::{
-    AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, Settings, SubLang,
-    TimelineVisibility, WindowFrame,
+    DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, Settings, SubLang, TimelineVisibility,
+    WindowFrame,
 };
 use iris_plugin_host::PluginStatus;
 
@@ -774,28 +774,6 @@ impl<S> AppModel<S> {
         self.catalog.apply_default_sidebar_mode_on_open(has_media)
     }
 
-    fn reconcile_auto_update_mode(
-        &mut self,
-        prev_mode: AutoUpdateMode,
-        mode: AutoUpdateMode,
-        now: Instant,
-    ) -> bool {
-        match mode {
-            AutoUpdateMode::Off => self.updater.cancel_and_reset(),
-            AutoUpdateMode::AutoDownload if prev_mode != AutoUpdateMode::AutoDownload => {
-                if !self.updater.download_available() {
-                    let _ = self.updater.check_for_updates(false, mode, now);
-                }
-                false
-            }
-            AutoUpdateMode::NotifyOnly if prev_mode != AutoUpdateMode::NotifyOnly => {
-                let _ = self.updater.check_for_updates(false, mode, now);
-                false
-            }
-            _ => false,
-        }
-    }
-
     pub fn telemetry_policy(&self) -> TelemetryPolicy {
         let settings = self.settings();
         if !settings.telemetry_enabled
@@ -810,19 +788,6 @@ impl<S> AppModel<S> {
         } else {
             TelemetryPolicy::Activity
         }
-    }
-
-    pub fn set_auto_update_mode(
-        &mut self,
-        mode: AutoUpdateMode,
-        now: Instant,
-    ) -> Option<WorkbenchDomainChanges> {
-        let prev_mode = self.workbench.settings.auto_update;
-        let mut changes = self.workbench.set_auto_update_mode(mode);
-        if self.reconcile_auto_update_mode(prev_mode, mode, now) && changes.is_none() {
-            changes = Some(WorkbenchDomainChanges::changed());
-        }
-        changes
     }
 }
 
@@ -983,7 +948,7 @@ impl<S: SessionPort> AppModel<S> {
         plugin_outcome.merge(reset_out);
         let workbench = self
             .workbench
-            .finish_appearance_reset(Some(reverted_tr.clone()));
+            .finish_appearance_reset(Some(reverted_tr.clone()), &cleared_sidebar_plugins);
         for err in self.apply_preset_playback(&reverted_tr) {
             log::warn!("restoring preset playback settings failed: {err:#}");
         }
@@ -1011,7 +976,6 @@ impl<S: SessionPort> AppModel<S> {
         selection: BackupSelection,
         now: Instant,
     ) -> Result<(BackupImportOutcome, PluginBatchOutcome), BackupError> {
-        let prev_auto_update = self.workbench.settings.auto_update;
         let prev_active_preset = self.workbench.settings.active_preset.clone();
         let mut outcome = self.workbench.import_profile_bundle_bytes(
             bytes,
@@ -1019,7 +983,6 @@ impl<S: SessionPort> AppModel<S> {
             self.catalog.locations_mut(),
         )?;
         let plugin_outcome = self.reconcile_reloaded_workbench(
-            prev_auto_update,
             &prev_active_preset,
             outcome.settings_changed,
             outcome.presets_changed,
@@ -1062,7 +1025,6 @@ impl<S: SessionPort> AppModel<S> {
                     .block_profile_writes(self.catalog.locations_mut(), err.blocked_targets());
             })?;
 
-        let prev_auto_update = self.workbench.settings.auto_update;
         let prev_active_preset = self.workbench.settings.active_preset.clone();
         let (mut workbench, settings_changed, presets_changed) = self
             .workbench
@@ -1087,7 +1049,6 @@ impl<S: SessionPort> AppModel<S> {
         }
 
         let plugin_outcome = self.reconcile_reloaded_workbench(
-            prev_auto_update,
             &prev_active_preset,
             settings_changed,
             presets_changed,
@@ -1160,7 +1121,6 @@ impl<S: SessionPort> AppModel<S> {
 
     fn reconcile_reloaded_workbench(
         &mut self,
-        prev_auto_update: AutoUpdateMode,
         prev_active_preset: &str,
         settings_changed: bool,
         presets_changed: bool,
@@ -1209,10 +1169,6 @@ impl<S: SessionPort> AppModel<S> {
                     workbench.theme_changed = true;
                     workbench.layout_changed = true;
                 }
-            }
-            // Reconcile updater lifecycle against restored `settings.auto_update`.
-            if self.reconcile_auto_update_mode(prev_auto_update, active_settings.auto_update, now) {
-                workbench.changed = true;
             }
             if !self.is_safe_mode()
                 && (self.reconcile_missing_plugin_theme() || self.reconcile_selected_theme(false).1)

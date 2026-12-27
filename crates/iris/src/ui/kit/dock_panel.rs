@@ -50,6 +50,19 @@ impl PanelLayout {
             Top | Bottom => self.height = frame.height,
         }
     }
+    /// A docked splitter only controls its own axis. The other dimension is
+    /// the size of the whole row/column, never the panel's preferred size.
+    pub fn with_visible_size(mut self, width: f32, height: f32) -> Self {
+        match self.mode {
+            Placement::Docked => match self.edge {
+                Left | Right => self.width = width,
+                Top | Bottom => self.height = height,
+            },
+            Placement::Floating { .. } => (self.width, self.height) = (width, height),
+            Placement::Detached => {}
+        }
+        self
+    }
     pub fn resize(&mut self, dx: f32, dy: f32) {
         if !dx.is_finite() || !dy.is_finite() {
             return;

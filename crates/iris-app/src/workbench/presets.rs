@@ -230,12 +230,15 @@ impl WorkbenchController {
     pub(crate) fn finish_appearance_reset(
         &mut self,
         prior_transition: Option<PresetTransition>,
+        disabled_plugins: &[String],
     ) -> WorkbenchDomainChanges {
         self.pending_startup_preset = None;
         self.pending_startup_open_source = None;
-        let committed_tr = self
-            .preset_rt
-            .commit_appearance_reset(&mut self.settings, apply_appearance_reset_defaults);
+        let committed_tr = self.preset_rt.commit_appearance_reset(
+            &mut self.settings,
+            disabled_plugins,
+            apply_appearance_reset_defaults,
+        );
         let window_resize = prior_transition
             .and_then(|t| t.window_size)
             .or(committed_tr.window_size);

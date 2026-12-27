@@ -185,6 +185,9 @@ impl Render for SettingsWindow {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             m.chrome.probes.retry_settings.set(None);
+            for slot in &m.chrome.probes.settings_controls {
+                slot.set(None);
+            }
             for slot in &m.chrome.probes.account_controls {
                 slot.set(None);
             }

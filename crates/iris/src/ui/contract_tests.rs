@@ -863,8 +863,7 @@ fn stacked_consent_sheets_and_modal_error_clear_do_not_clobber_active_state() {
     consent_busy.remove(&Id(1));
     assert!(consent_busy.contains(&Id(2)));
 
-    // Unassociated plugin Notice::Error (`request.is_none()`) clears modal submitting state,
-    // while unrelated catalog/origin request errors (`request.is_some()`) leave modal intact.
+    // Once dispatch has matched a submission, only its owner can clear the busy state.
     let mut modal_state = iris_app::PluginModalState::default();
     let buf = TextInputBuffers::default();
     let modal = sample_plugin_modal();

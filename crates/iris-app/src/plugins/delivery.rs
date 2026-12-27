@@ -5,8 +5,7 @@ use super::{
 };
 use iris_api::v2::{DeliveryContract, DeliveryOutcome as Outcome, HostEvent, Id};
 use iris_base::rt::CancelToken;
-use iris_plugin_host::{Binding, Installed};
-use std::sync::Arc;
+use iris_plugin_host::{ActionOrigin, Binding, Installed};
 
 #[derive(PartialEq, Eq)]
 struct Grant {
@@ -41,7 +40,7 @@ impl Target {
 struct Pending {
     id: Id,
     request: Id,
-    sender: Arc<Binding>,
+    origin: ActionOrigin,
     target: Target,
     stage: Stage,
 }
@@ -58,7 +57,8 @@ fn identity(pkg: &Installed) -> (String, [u8; 32]) {
 }
 
 impl PluginController {
-    pub(super) fn check_dependency(&self, sender: &Binding, request_id: Id, dependency: &str) {
+    pub(super) fn check_dependency(&self, origin: &ActionOrigin, request_id: Id, dependency: &str) {
+        let sender = &origin.binding;
         let available = !self.safe_mode
             && sender.is_live()
             && sender
@@ -71,7 +71,7 @@ impl PluginController {
                         == DependencyStatus::Available
                 });
         let _ = self.window.send_delivery(
-            sender,
+            origin,
             &sender.installed,
             HostEvent::DependencyAvailability {
                 request_id,
@@ -80,11 +80,11 @@ impl PluginController {
         );
     }
 
-    fn reply_delivery(&self, sender: &Binding, request_id: Id, outcome: Outcome) {
-        if sender.is_live() {
+    fn reply_delivery(&self, origin: &ActionOrigin, request_id: Id, outcome: Outcome) {
+        if origin.binding.is_live() {
             let _ = self.window.send_delivery(
-                sender,
-                &sender.installed,
+                origin,
+                &origin.binding.installed,
                 HostEvent::DeliveryResult {
                     request_id,
                     outcome,
@@ -128,13 +128,14 @@ impl PluginController {
 
     pub(super) fn request_delivery(
         &mut self,
-        sender: Arc<Binding>,
+        origin: ActionOrigin,
         request: Id,
         dependency: &str,
         text: String,
         out: &mut PluginBatchOutcome,
     ) {
-        let Some(target) = self.delivery_target(&sender, dependency) else {
+        let sender = &origin.binding;
+        let Some(target) = self.delivery_target(sender, dependency) else {
             if !self.safe_mode
                 && sender.is_live()
                 && self.deliveries.pending.is_none()
@@ -155,11 +156,11 @@ impl PluginController {
                     dep: Box::new(dep.clone()),
                 });
             }
-            self.reply_delivery(&sender, request, Outcome::Failed);
+            self.reply_delivery(&origin, request, Outcome::Failed);
             return;
         };
         if self.deliveries.pending.is_some() {
-            self.reply_delivery(&sender, request, Outcome::Rejected);
+            self.reply_delivery(&origin, request, Outcome::Rejected);
             return;
         }
         self.deliveries.next += 1;
@@ -183,7 +184,7 @@ impl PluginController {
         self.deliveries.pending = Some(Pending {
             id,
             request,
-            sender,
+            origin,
             target,
             stage: Stage::Awaiting(text),
         });
@@ -211,12 +212,12 @@ impl PluginController {
         {
             let result = if !approved {
                 Outcome::Rejected
-            } else if self.delivery_target(&p.sender, NOTES) == Some(p.target) {
+            } else if self.delivery_target(&p.origin.binding, NOTES) == Some(p.target) {
                 append(&text)
             } else {
                 Outcome::Failed
             };
-            self.reply_delivery(&p.sender, p.request, result);
+            self.reply_delivery(&p.origin, p.request, result);
         }
         PluginBatchOutcome::default()
     }
@@ -234,14 +235,14 @@ impl PluginController {
             unreachable!()
         };
         if let Some(Target::Plugin { recipient, grant }) =
-            self.delivery_target(&p.sender, p.target.id())
+            self.delivery_target(&p.origin.binding, p.target.id())
             && matches!(&p.target, Target::Plugin { grant: original, .. } if *original == grant)
             && let Ok(cancel) = self.window.send_delivery(
-                &p.sender,
+                &p.origin,
                 &recipient,
                 HostEvent::ReceiveText {
                     delivery_id: id,
-                    sender: p.sender.installed.plugin_id.clone(),
+                    sender: p.origin.binding.installed.plugin_id.clone(),
                     contract: grant.contract.clone(),
                     text,
                 },
@@ -257,7 +258,7 @@ impl PluginController {
             self.deliveries.pending = Some(p);
             out.effects.push(PluginSideEffect::DeliveryTimeout(id));
         } else {
-            self.reply_delivery(&p.sender, p.request, Outcome::Failed);
+            self.reply_delivery(&p.origin, p.request, Outcome::Failed);
         }
         out
     }
@@ -270,14 +271,17 @@ impl PluginController {
                     if recipient.plugin_id == receiver.installed.plugin_id && identity(&receiver.installed) == grant.to)
                 && matches!(&p.stage,Stage::Sent(cancel) if !cancel.is_cancelled())
         }) {
-            self.reply_delivery(&p.sender, p.request, outcome);
+            self.reply_delivery(&p.origin, p.request, outcome);
         }
     }
 
     pub(super) fn reconcile_delivery(&mut self) {
         if let Some(p) = &self.deliveries.pending
             && (matches!(&p.stage,Stage::Sent(cancel) if cancel.is_cancelled())
-                || self.delivery_target(&p.sender, p.target.id()).as_ref() != Some(&p.target))
+                || self
+                    .delivery_target(&p.origin.binding, p.target.id())
+                    .as_ref()
+                    != Some(&p.target))
         {
             self.expire_delivery(p.id);
         }
@@ -292,7 +296,7 @@ impl PluginController {
                     Outcome::Unknown
                 }
             };
-            self.reply_delivery(&p.sender, p.request, outcome);
+            self.reply_delivery(&p.origin, p.request, outcome);
         }
     }
 }

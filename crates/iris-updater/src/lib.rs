@@ -310,6 +310,24 @@ pub enum UpdaterState {
     },
 }
 
+impl UpdaterState {
+    /// The controller can display the accepted download before its first worker event arrives.
+    pub fn downloading(info: ReleaseUpdateInfo) -> Self {
+        let is_delta = info.delta.is_some();
+        let total_bytes = info
+            .delta
+            .as_ref()
+            .map(|d| d.size)
+            .or_else(|| info.asset.as_ref().and_then(|a| a.size));
+        Self::Downloading {
+            info,
+            downloaded_bytes: 0,
+            total_bytes,
+            is_delta,
+        }
+    }
+}
+
 /// Asynchronous event emitted by the `iris-updater` background worker thread.
 #[derive(Clone, Debug)]
 pub enum UpdaterEvent {
@@ -353,6 +371,9 @@ impl UpdaterConfig {
 struct ActiveJob {
     id: u64,
     cancel: CancelToken,
+    // Taken once by the singleton worker. A cancelled job can be replaced
+    // while its worker is still finishing a non-interruptible staging step.
+    run: Option<Box<dyn FnOnce(JobEmitter) -> UpdaterState + Send>>,
 }
 
 /// Releases the `active` slot for `job_id` on normal completion or unwind so a
@@ -409,11 +430,13 @@ impl UpdaterHandle {
         &self.config
     }
 
+    /// A cancelled worker can still be finishing I/O, but its slot accepts a successor.
     pub fn is_busy(&self) -> bool {
         self.active
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+            .as_ref()
+            .is_some_and(|job| !job.cancel.is_cancelled())
     }
 
     fn start_job<F>(
@@ -451,60 +474,51 @@ impl UpdaterHandle {
         S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<Option<JoinHandle<()>>>,
     {
         let mut worker_slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_busy() {
-            return None;
+        let config = self.config.clone();
+        let panic_retry = spawn_err_retry.clone();
+        let job_id;
+        {
+            let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|job| !job.cancel.is_cancelled()) {
+                return None;
+            }
+            job_id = self.next_job_id.next()?;
+            let job = ActiveJob {
+                id: job_id,
+                cancel: CancelToken::new(),
+                run: Some(Box::new(move |emitter| {
+                    emitter.emit(initial_state);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(config, emitter.cancel.clone(), emitter)
+                    }));
+                    result.unwrap_or_else(|_| UpdaterState::Error {
+                        kind: if panic_retry.is_some() {
+                            UpdaterErrorKind::DownloadOrVerifyFailed
+                        } else {
+                            UpdaterErrorKind::CheckFailed
+                        },
+                        message: "update worker panicked".into(),
+                        retry_info: panic_retry,
+                        manual,
+                    })
+                })),
+            };
+            // Replacing a cancelled request and releasing the worker's slot
+            // use the same lock. Either this worker takes the new job, or the
+            // previous job has already finished and we can spawn a fresh one.
+            if slot.replace(job).is_some() {
+                return Some(job_id);
+            }
         }
-        // Reap any already-completed worker thread before acquiring the singleton
-        // `ThreadRole::AppUpdater` slot so its `ThreadLease` drop cannot race respawn.
+
+        // Only a completed worker can be here. Reap its ThreadLease before
+        // acquiring the singleton AppUpdater slot.
         if let Some(prev) = worker_slot.take() {
             let _ = prev.join();
         }
-        let job_id = self.next_job_id.next()?;
-        let cancel = CancelToken::new();
-        {
-            let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.is_some() {
-                return None;
-            }
-            *guard = Some(ActiveJob {
-                id: job_id,
-                cancel: cancel.clone(),
-            });
-        }
-        let config = self.config.clone();
         let tx = self.tx.clone();
-        let active_slot = self.active.clone();
-
-        // Spawn before emitting `initial_state` (emitted first by the worker to keep FIFO order)
-        // so `WouldBlock` never leaves the UI stuck in `Checking`/`Downloading`.
-        let spawned = spawner(Box::new(move || {
-            let slot_guard = ActiveJobGuard {
-                job_id,
-                active: active_slot.clone(),
-            };
-            let emitter = JobEmitter {
-                job_id,
-                active: active_slot,
-                cancel: cancel.clone(),
-                tx: tx.clone(),
-            };
-            emitter.emit(initial_state);
-            let outcome = if cancel.is_cancelled() {
-                None
-            } else {
-                Some(run(config, cancel.clone(), emitter))
-            };
-            let still_active = slot_guard.release_if_current();
-            if let Some(outcome) = outcome
-                && still_active
-                && !cancel.is_cancelled()
-            {
-                let _ = tx.unbounded_send(UpdaterEvent::StateChanged {
-                    job_id,
-                    state: outcome,
-                });
-            }
-        }));
+        let active = self.active.clone();
+        let spawned = spawner(Box::new(move || Self::run_jobs(active, tx)));
 
         match spawned {
             Ok(handle) => {
@@ -535,46 +549,87 @@ impl UpdaterHandle {
         }
     }
 
-    /// Starts a non-blocking release check (and optional background download + staging).
+    fn run_jobs(active: Arc<Mutex<Option<ActiveJob>>>, tx: UnboundedSender<UpdaterEvent>) {
+        loop {
+            let (job_id, cancel, run) = {
+                let mut slot = active.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(job) = slot.as_mut() else {
+                    return; // application shutdown
+                };
+                (
+                    job.id,
+                    job.cancel.clone(),
+                    job.run.take().expect("one worker per updater"),
+                )
+            };
+            let guard = ActiveJobGuard {
+                job_id,
+                active: active.clone(),
+            };
+            let outcome = (!cancel.is_cancelled()).then(|| {
+                run(JobEmitter {
+                    job_id,
+                    active: active.clone(),
+                    cancel: cancel.clone(),
+                    tx: tx.clone(),
+                })
+            });
+            if guard.release_if_current() {
+                if let Some(state) = outcome
+                    && !cancel.is_cancelled()
+                {
+                    let _ = tx.unbounded_send(UpdaterEvent::StateChanged { job_id, state });
+                }
+                return;
+            }
+            // The cancelled result has no recipient. Pick up its successor
+            // only after all staging work for this job has stopped.
+        }
+    }
+
+    /// Checks for a release. The controller decides whether to download after discovery.
     /// Returns the monotonic `job_id` assigned to events for this request, or `None` if an
     /// update check or download is already in flight (or the singleton worker slot returned
     /// `WouldBlock`, in which case no event is emitted).
-    pub fn start_check(&self, manual: bool, auto_download: bool) -> Option<u64> {
+    pub fn start_check(&self, manual: bool) -> Option<u64> {
         self.start_job(
             UpdaterState::Checking { manual },
             UpdaterErrorKind::SpawnCheckThread,
             None,
             manual,
-            move |config, cancel, emitter| {
-                run_check_and_optional_download(&config, auto_download, manual, &cancel, &emitter)
-            },
+            move |config, cancel, _| run_check(&config, manual, &cancel),
         )
     }
 
     /// Starts downloading & staging an already-discovered [`ReleaseUpdateInfo`].
     /// Returns the monotonic `job_id` assigned to events for this request, or `None` if another
     /// update job is already active (or the singleton worker slot returned `WouldBlock`).
-    pub fn start_download(&self, info: ReleaseUpdateInfo) -> Option<u64> {
-        let is_delta = info.delta.is_some();
-        let total_bytes = info
-            .delta
-            .as_ref()
-            .map(|d| d.size)
-            .or_else(|| info.asset.as_ref().and_then(|a| a.size));
-        let initial = UpdaterState::Downloading {
-            info: info.clone(),
-            downloaded_bytes: 0,
-            total_bytes,
-            is_delta,
-        };
+    pub fn start_download(&self, info: ReleaseUpdateInfo, manual: bool) -> Option<u64> {
+        let initial = UpdaterState::downloading(info.clone());
         let retry_info = Some(info.clone());
         self.start_job(
             initial,
             UpdaterErrorKind::SpawnDownloadThread,
             retry_info,
-            true,
-            move |config, cancel, emitter| run_download_job(&config, info, true, &cancel, &emitter),
+            manual,
+            move |config, cancel, emitter| {
+                run_download_job(&config, info, manual, &cancel, &emitter)
+            },
         )
+    }
+
+    /// Revoke a policy job without waiting for the worker. The next accepted
+    /// request may reuse the same thread, even before cancellation completes.
+    pub fn cancel(&self) {
+        let token = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|job| job.cancel.clone());
+        if let Some(token) = token {
+            token.cancel();
+        }
     }
 
     /// Cancels any active check/download worker and joins it so the singleton
@@ -624,13 +679,7 @@ impl Drop for UpdaterHandle {
     }
 }
 
-fn run_check_and_optional_download(
-    config: &UpdaterConfig,
-    auto_download: bool,
-    manual: bool,
-    cancel: &CancelToken,
-    emitter: &JobEmitter,
-) -> UpdaterState {
+fn run_check(config: &UpdaterConfig, manual: bool, cancel: &CancelToken) -> UpdaterState {
     let Some(current_ver) = parse_semver(&config.current_version) else {
         return UpdaterState::Error {
             kind: UpdaterErrorKind::InvalidCurrentVersion,
@@ -671,22 +720,6 @@ fn run_check_and_optional_download(
             replacement: replacement.require_manual(FallbackReason::UnsignedRelease),
         };
     }
-    if auto_download && replacement.can_replace_in_place() {
-        let is_delta = discovered.delta.is_some();
-        let total_bytes = discovered
-            .delta
-            .as_ref()
-            .map(|d| d.size)
-            .or_else(|| discovered.asset.as_ref().and_then(|a| a.size));
-        emitter.emit(UpdaterState::Downloading {
-            info: discovered.clone(),
-            downloaded_bytes: 0,
-            total_bytes,
-            is_delta,
-        });
-        return run_download_job(config, discovered, manual, cancel, emitter);
-    }
-
     UpdaterState::Available {
         info: discovered,
         replacement,

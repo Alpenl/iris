@@ -140,7 +140,7 @@ fn operation_cancellation_cannot_cross_window_scope() {
         generation: Generation::default(),
         read: None,
         window: Some(Id(2)),
-        request_cancel: None,
+        request_scope: None,
     };
     assert_eq!(bridge.close(10), Err(ErrorCode::StaleHandle));
     assert!(!cancel.is_cancelled());
@@ -722,7 +722,7 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
         generation: gen0,
         read: None,
         window: Some(Id(1)),
-        request_cancel: None,
+        request_scope: None,
     };
     let sync_op = bridge
         .submit(sample_http.clone(), &BTreeMap::new())
@@ -730,13 +730,13 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
     bridge.on_event(gen0, None, Some(42));
 
     let resolve_cancel = HttpCancel::default();
-    bridge.on_request(Some(resolve_cancel.clone()));
+    bridge.on_request(Some(EventRequest::Work(resolve_cancel.clone())));
     let _resolve_op = bridge
         .submit(sample_http.clone(), &BTreeMap::new())
         .unwrap();
     bridge.on_request(None);
 
-    // Media-only advance preserves non-request-cancelled Control HTTP; explicit request_cancel
+    // Media-only advance preserves non-request-cancelled Control HTTP; explicit request_scope
     // (such as SourceResolve cancellation on media switch) still cancels immediately.
     shared.advance_window(Id(1), gen_next_media).unwrap();
     let (sync_ctx, sync_done) = {
@@ -870,7 +870,7 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
         generation: gen0,
         read: None,
         window: Some(Id(1)),
-        request_cancel: None,
+        request_scope: None,
     };
     let op = bridge
         .submit(
@@ -1076,7 +1076,7 @@ fn context_and_media_scoped_events_survive_advances_per_unified_event_scope() {
         }
         let receipt = shared.next().unwrap();
         assert!(!receipt.delivery_cancelled());
-        assert!(receipt.request_cancel().unwrap().is_cancelled());
+        assert!(receipt.request_scope().unwrap().is_cancelled());
     }
 
     // Context advance drops ContextScoped events too.

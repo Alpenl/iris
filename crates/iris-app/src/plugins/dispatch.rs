@@ -284,9 +284,16 @@ impl PluginController {
         } else if dirty.theme {
             self.refresh_theme_summary();
         }
-        if dirty.modal {
-            self.modal.on_presentation(self.window.active_modal());
-            out.domain.modal_changed = true;
+        if dirty.modal || active_modal_replied {
+            let active = self.window.active_modal();
+            let pending =
+                active.is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id));
+            // A timer or independent action can refresh the draft while its
+            // submission is still running. Only its own reply may unlock it.
+            out.domain.modal_changed = dirty.modal || (active_modal_replied && pending);
+            if out.domain.modal_changed && (!pending || active_modal_replied) {
+                self.modal.on_presentation(active);
+            }
         }
         for action in actions {
             if action.is_live(self.window.generation()) {
@@ -311,16 +318,6 @@ impl PluginController {
         if dirty.sources {
             out.merge(self.reconcile_playback_sources(ctx, now));
             out.merge(self.reconcile_active_source(ctx.active_source));
-        }
-        if !dirty.modal
-            && active_modal_replied
-            && self
-                .window
-                .active_modal()
-                .is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id))
-        {
-            self.modal.on_presentation(self.window.active_modal());
-            out.domain.modal_changed = true;
         }
         out
     }
@@ -354,7 +351,6 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let pid = action.plugin_id().to_owned();
-        let binding = action.binding().clone();
         if matches!(action.kind, ActionKind::CycleAspect) {
             action.kind = ActionKind::Player(iris_core::player::Command::SetAspect(
                 ctx.player.state().aspect.next(),
@@ -379,6 +375,7 @@ impl PluginController {
             }
             _ => None,
         };
+        let origin = action.origin;
         match action.kind {
             ActionKind::Player(cmd) => {
                 if let Some((key, owner)) = automation {
@@ -549,7 +546,7 @@ impl PluginController {
                         items
                             .into_iter()
                             .map(|entry| {
-                                super::QueuedSourceEntry::from_command(self, &binding, entry)
+                                super::QueuedSourceEntry::from_command(self, &origin.binding, entry)
                             })
                             .collect::<Result<Vec<_>, _>>()
                     });
@@ -577,10 +574,12 @@ impl PluginController {
                 }
             }
             ActionKind::ShowToast { message } => {
-                out.domain.modal_changed = true;
-                if !self.modal.fail_submission_for(&pid, Some(&message))
-                    || self.window.active_modal().is_none_or(|(p, _)| p != pid)
+                if origin.is_modal_reply()
+                    && self.window.active_modal().is_some_and(|(p, _)| p == pid)
+                    && self.modal.fail_submission_for(&pid, Some(&message))
                 {
+                    out.domain.modal_changed = true;
+                } else {
                     out.push_toast(message, false);
                 }
             }
@@ -594,16 +593,16 @@ impl PluginController {
             ActionKind::CheckDependency {
                 request_id,
                 dependency,
-            } => self.check_dependency(&binding, request_id, &dependency),
+            } => self.check_dependency(&origin, request_id, &dependency),
             ActionKind::DeliverText {
                 request_id,
                 dependency,
                 text,
-            } => self.request_delivery(binding, request_id, &dependency, text, &mut out),
+            } => self.request_delivery(origin, request_id, &dependency, text, &mut out),
             ActionKind::ResolveDelivery {
                 delivery_id,
                 outcome,
-            } => self.resolve_delivery(&binding, delivery_id, outcome),
+            } => self.resolve_delivery(&origin.binding, delivery_id, outcome),
             ActionKind::CopyToClipboard { text } => {
                 out.effects.push(PluginSideEffect::CopyToClipboard { text });
             }
@@ -681,6 +680,20 @@ impl PluginController {
                 request,
                 error,
             } => self.handle_source_error_notice(ctx.active_source, &plugin, request, error),
+            Notice::ModalError {
+                plugin,
+                submission,
+                code,
+            } => {
+                if submission.strong_count() == 0 {
+                    return PluginBatchOutcome::default();
+                }
+                let changed = self.modal.fail_submission_for(&plugin, None);
+                let mut out =
+                    self.handle_error_notice(ctx.active_source, Some(plugin), None, code, None);
+                out.domain.modal_changed = changed;
+                out
+            }
             Notice::Error {
                 plugin,
                 request,
@@ -1424,11 +1437,7 @@ impl PluginController {
                 out.merge(err_out);
                 matched
             }
-            (Some(pid), None) => {
-                out.domain.modal_changed = self.modal.fail_submission_for(pid, None);
-                false
-            }
-            (None, None) => false,
+            (_, None) => false,
         };
         if should_fallback_error_toast(matched_source, code) {
             let fallback = self.locale.pick("插件", "Plugin");

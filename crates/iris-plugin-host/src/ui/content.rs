@@ -419,7 +419,7 @@ impl WindowSession {
                 installation: binding.installed.installation_id.clone(),
                 digest: binding.installed.digest,
                 preset: None,
-                cancel: cancel.clone(),
+                request_scope: crate::scope::EventRequest::Work(cancel.clone()),
             },
         ) {
             if let Some((id, _)) = selection {

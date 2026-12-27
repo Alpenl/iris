@@ -470,6 +470,14 @@ impl Viewport {
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn viewport_media_kind(&self) -> Option<Kind> {
+        if self.photo_open_failed() && !self.media_load_pending() {
+            Some(Kind::Photo)
+        } else {
+            self.playback_view().kind()
+        }
+    }
+
     /// The surface focus handle carries the same bindings with or without a video slot.
     pub(in crate::ui) fn surface_key_context(&self, window: &Window) -> KeyContext {
         let gallery = self.gallery_open();
@@ -481,11 +489,7 @@ impl WindowShell {
             sidebar,
             self.sidebar_grid_nav_active(),
             self.text_inputs.is_any_focused(window),
-            if self.photo_open_failed() && !self.media_load_pending() {
-                Some(Kind::Photo)
-            } else {
-                self.playback_view().kind()
-            },
+            self.viewport_media_kind(),
             self.active().image.zoomed(),
         );
         if document {

@@ -19,7 +19,7 @@ use iris_core::library::{Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackState, ScopedPlayback,
-    SessionEvent, Track, TrackKind,
+    Session, SessionEvent, Track, TrackKind,
 };
 use iris_core::settings::{
     DockStyle, Hwdec, OnEof, OsdAnchor, Settings, SubLang, UiSize, WindowFrame,
@@ -501,6 +501,209 @@ fn build_test_app_model(
     let mut app = AppModel::from_parts(playback, catalog, plugins, startup.workbench);
     app.apply_startup_session_settings();
     (app, settings_file, store_dir, media_file)
+}
+
+// A valid 16 × 10 RGB PNG.
+const PNG_16X10: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 10, 8, 2,
+    0, 0, 0, 50, 220, 73, 203, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 152, 146, 168, 74, 18,
+    98, 24, 213, 48, 52, 53, 0, 0, 254, 98, 176, 65, 217, 35, 84, 0, 0, 0, 0, 0, 73, 69, 78, 68,
+    174, 66, 96, 130,
+];
+
+fn build_headless_app(dir: &TempAppDir) -> AppModel<Session> {
+    let (parts, _, _, _) = build_test_app_model(dir, Rc::default());
+    let (player, _rx) =
+        PlaybackOrchestrator::open_window(Session::new_headless(true).unwrap(), Instant::now())
+            .unwrap();
+    let mut app = AppModel::from_parts(player, parts.catalog, parts.plugins, parts.workbench);
+    app.apply_startup_session_settings();
+    app
+}
+
+fn shared_test_window<S: SessionPort>(
+    dir: &TempAppDir,
+    wb: crate::workbench::WorkbenchController,
+    playback: PlaybackOrchestrator<S>,
+    host: &Arc<PluginHost>,
+    updater: &Arc<iris_plugin_host::PluginUpdaterHandle>,
+) -> AppModel<S> {
+    let (plugins, _wake) = PluginController::open_shared_window(
+        Arc::clone(host),
+        Arc::clone(updater),
+        &wb.settings().disabled_plugins,
+        &wb.settings().theme_id,
+        Instant::now(),
+    );
+    let catalog = CatalogController::with_stores(
+        LocationStore::load_from(&dir.join("locations.json")),
+        Store::load_from_dir(&dir.join("store")),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+    );
+    AppModel::from_parts(playback, catalog, plugins, wb)
+}
+
+#[test]
+fn updater_policy_from_settings_backup_or_portable_import_cancels_the_same_live_job_once() {
+    use std::io::{BufRead, BufReader, ErrorKind, Read};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use iris_core::backup::BackupSelection;
+    use iris_core::portable_import::probe_portable_import_in;
+    use iris_core::settings::AutoUpdateMode::{AutoDownload, Off};
+    use iris_updater::{UpdaterEvent, UpdaterState};
+
+    use crate::updater::{APP_UPDATER_TEST_LOCK, UpdaterController, UpdaterTransition};
+
+    let _serial = APP_UPDATER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let source = TempAppDir::new("updater-source");
+    let (mut template, _, _, _) = build_test_app_model(&source, Rc::default());
+    template.workbench_mut().set_auto_update_mode(Off).unwrap();
+    let selection = BackupSelection {
+        settings: true,
+        keymap: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let bundle = template
+        .export_profile_bundle_json("1.0.0", selection)
+        .unwrap();
+    let portable_source = TempAppDir::new("updater-portable");
+    template
+        .settings()
+        .save_to(&portable_source.join("settings.conf"))
+        .unwrap();
+
+    for entry in ["settings", "backup", "portable"] {
+        let target = TempAppDir::new(entry);
+        let (mut app, settings, _, _) = build_test_app_model(&target, Rc::default());
+        let peer_dir = TempAppDir::new("updater-peer");
+        let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+        peer.workbench = app.clone_workbench_for_secondary_window().workbench;
+        let now = Instant::now();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(app.settings().auto_update, AutoDownload);
+        let mut updater = UpdaterController::loopback(port, app.settings().auto_update);
+        let mut rx = updater.take_receiver().unwrap();
+        assert!(updater.check_for_updates(None, now));
+        assert!(!updater.check_for_updates(Some(1), now));
+        let mut connection = None;
+        wait_until_app("one local update check", || {
+            connection = listener.accept().ok().map(|(stream, _)| stream);
+            connection.is_some()
+        });
+        let stream = connection.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = BufReader::new(stream);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert!(line.starts_with("GET /latest.json "));
+        loop {
+            line.clear();
+            assert!(request.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let event = rx.try_recv().unwrap();
+        let UpdaterEvent::StateChanged { job_id, .. } = &event;
+        let job_id = *job_id;
+        assert!(updater.apply_event(event).state_changed);
+        for window in [&mut app, &mut peer] {
+            window.mirror_updater_state(updater.state().clone());
+            assert_eq!(
+                window.updater_state(),
+                &UpdaterState::Checking { manual: false }
+            );
+        }
+
+        // Invalid input must leave the old preference and its real request intact.
+        assert!(
+            app.import_profile_bundle_bytes(b"invalid", selection, now)
+                .is_err()
+        );
+        assert!(
+            !updater.set_mode(
+                app.export_workbench_sync_snapshot()
+                    .active_settings
+                    .auto_update,
+                now
+            )
+        );
+        assert!(updater.is_busy());
+        let change = match entry {
+            "settings" => app.workbench_mut().set_auto_update_mode(Off).unwrap(),
+            "backup" => {
+                app.import_profile_bundle_bytes(bundle.as_bytes(), selection, now)
+                    .unwrap()
+                    .0
+                    .workbench
+            }
+            "portable" => {
+                let candidate =
+                    probe_portable_import_in(&portable_source.path, &target.path).unwrap();
+                app.import_portable_profile_from(&candidate, now, |_| {})
+                    .unwrap()
+                    .0
+                    .workbench
+            }
+            _ => unreachable!(),
+        };
+        assert!(change.changed);
+        let snapshot = app.export_workbench_sync_snapshot();
+        let mode = snapshot.active_settings.auto_update;
+        assert_eq!(mode, Off);
+        assert!(updater.set_mode(mode, now));
+        peer.apply_workbench_sync_snapshot(&snapshot);
+        assert!(!updater.set_mode(peer.settings().auto_update, now));
+        assert!(!updater.is_busy());
+        assert_eq!(updater.state(), &UpdaterState::Idle);
+        match request.read(&mut [0]) {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) => {}
+            read => panic!("{entry} left updater request {job_id} open: {read:?}"),
+        }
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        eprintln!("updater {entry}: started=1, cancelled=1, job={job_id}");
+        let late = UpdaterEvent::StateChanged {
+            job_id,
+            state: UpdaterState::UpToDate {
+                current_version: "0.0.1".into(),
+                manual: true,
+            },
+        };
+        assert_eq!(updater.apply_event(late), UpdaterTransition::default());
+        for window in [&mut app, &mut peer] {
+            window.mirror_updater_state(updater.state().clone());
+            assert_eq!(window.updater_state(), &UpdaterState::Idle);
+            assert_eq!(
+                window
+                    .clone_workbench_for_secondary_window()
+                    .settings()
+                    .auto_update,
+                Off
+            );
+        }
+        let startup = StartupWorkbench::from_paths(settings, target.join("keymap.json"));
+        assert_eq!(startup.settings().auto_update, Off);
+        let mut restarted = UpdaterController::loopback(port, startup.settings().auto_update);
+        assert!(!restarted.check_for_updates(None, now));
+    }
 }
 
 #[test]
@@ -1633,7 +1836,6 @@ fn untitled_plugin_media_uses_display_locale_without_inventing_source_metadata()
 #[test]
 fn locale_preference_resolves_and_propagates_across_controllers() {
     use iris_core::locale::{AppLocale, UiLocale};
-    use iris_updater::{UpdaterEvent, UpdaterState};
 
     let dir = TempAppDir::new("locale");
     let trace = Rc::new(RefCell::new(Vec::new()));
@@ -1660,18 +1862,6 @@ fn locale_preference_resolves_and_propagates_across_controllers() {
         Some("Speed · 1.50×")
     );
     assert_eq!(app.catalog().sidebar_header_title(), "Local Folder");
-    app.updater.set_active_job_id_for_test(Some(1));
-    let tr = app.on_updater_event(UpdaterEvent::StateChanged {
-        job_id: 1,
-        state: UpdaterState::UpToDate {
-            current_version: "0.0.10".into(),
-            manual: true,
-        },
-    });
-    assert_eq!(
-        tr.toast.as_ref().map(|(msg, _)| msg.as_str()),
-        Some("Already up to date (v0.0.10)")
-    );
 
     // Explicit ZhHans overrides en-US system tag and marks locale_changed.
     let changes = app.set_locale(AppLocale::ZhHans).expect("locale changed");
@@ -3191,12 +3381,94 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
 }
 
 #[test]
+fn serial_locale_and_shortcut_edits_reach_both_windows_and_a_new_sibling_in_either_order() {
+    use crate::workbench::{ShortcutRecordMode, ShortcutRecordOutcome};
+    use iris_core::keymap::Keymap;
+    use iris_core::locale::{AppLocale, UiLocale};
+
+    // Complete each ordinary broadcast before the next user edit. Same-turn
+    // dispatch belongs to the window manager and is tested separately there.
+    for locale_first in [true, false] {
+        let dir = TempAppDir::new("locale-and-keymap");
+        let (mut a, settings, _, media) = build_test_app_model(&dir, Rc::default());
+        let sibling = |parent: &AppModel<MockAppSession>| {
+            let mut model = shared_test_window(
+                &dir,
+                parent.clone_workbench_for_secondary_window().workbench,
+                PlaybackOrchestrator::new(
+                    MockAppSession::new(media.clone(), Rc::default()),
+                    Instant::now(),
+                ),
+                &parent.plugins().shared_host(),
+                parent.plugins().github_updater_handle().unwrap(),
+            );
+            model.set_system_locale_tag(Some("en-US".into()));
+            model
+        };
+        let mut b = sibling(&a);
+        for locale_edit in [locale_first, !locale_first] {
+            if locale_edit {
+                assert!(a.set_locale(AppLocale::ZhHans).unwrap().locale_changed);
+                let change = b.apply_workbench_sync_snapshot(&a.export_workbench_sync_snapshot());
+                assert!(change.locale_changed && !change.keymap_changed);
+            } else {
+                let binding = b.workbench_mut().record_normalized_shortcut(
+                    "toggle_mute",
+                    "Viewport",
+                    &ShortcutRecordMode::Replace(None),
+                    "alt-g",
+                    cfg!(target_os = "macos"),
+                );
+                assert!(
+                    matches!(binding, ShortcutRecordOutcome::Bound { .. }),
+                    "{binding:?}"
+                );
+                let change = a.apply_workbench_sync_snapshot(&b.export_workbench_sync_snapshot());
+                assert!(change.keymap_changed && !change.locale_changed);
+            }
+        }
+        let mut c = sibling(&b);
+        for window in [&a, &b, &c] {
+            assert_eq!(window.active_ui_locale(), UiLocale::ZhHans);
+            assert_eq!(
+                window.workbench().baseline_settings().locale,
+                AppLocale::ZhHans
+            );
+            assert_eq!(
+                window.workbench().keymap().effective_key("toggle_mute"),
+                "alt-g"
+            );
+        }
+        assert_eq!(Settings::load_from(&settings).locale, AppLocale::ZhHans);
+
+        // A second explicit choice of the same field supersedes the first.
+        // An unrelated write from the original sender must retain that choice.
+        b.set_locale(AppLocale::En).unwrap();
+        for window in [&mut a, &mut c] {
+            let update = window.apply_workbench_sync_snapshot(&b.export_workbench_sync_snapshot());
+            assert!(update.locale_changed && !update.keymap_changed);
+            assert_eq!(window.active_ui_locale(), UiLocale::En);
+        }
+        a.set_on_eof(OnEof::Next);
+        let reloaded = Settings::load_from(&settings);
+        assert_eq!(reloaded.on_eof, OnEof::Next);
+        assert_eq!(reloaded.locale, AppLocale::En);
+        assert_eq!(
+            Keymap::load_from(&dir.join("keymap.json")).effective_key("toggle_mute"),
+            "alt-g"
+        );
+        c.shutdown_plugins();
+        b.shutdown_plugins();
+        a.shutdown_plugins();
+    }
+}
+
+#[test]
 fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag() {
     let dir = TempAppDir::new("multi-window-lifecycle");
     let settings_file = dir.join("settings.conf");
     let keymap_file = dir.join("keymap.json");
     let store_dir = dir.join("store");
-    let locations_file = dir.join("locations.json");
     let plugins_dir = dir.join("plugins-v2");
     let video_a = dir.join("clip_a.mp4");
     let video_b = dir.join("clip_b.mp4");
@@ -3216,25 +3488,14 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     );
     let gh_updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
 
-    let build_shared_model = |wb: crate::workbench::WorkbenchController,
-                              media: PathBuf,
-                              trace: Rc<RefCell<Vec<&'static str>>>| {
-        let (plugins, _wake) = PluginController::open_shared_window(
-            Arc::clone(&host),
-            Arc::clone(&gh_updater),
-            &wb.settings().disabled_plugins,
-            &wb.settings().theme_id,
-            now,
-        );
-        let catalog = CatalogController::with_stores(
-            LocationStore::load_from(&locations_file),
-            Store::load_from_dir(&store_dir),
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
-        );
-        let playback = PlaybackOrchestrator::new(MockAppSession::new(media, trace), now);
-        AppModel::from_parts(playback, catalog, plugins, wb)
+    let build_shared_model = |wb, media, trace| {
+        shared_test_window(
+            &dir,
+            wb,
+            PlaybackOrchestrator::new(MockAppSession::new(media, trace), now),
+            &host,
+            &gh_updater,
+        )
     };
 
     let startup_b = startup_a.workbench.clone_for_secondary_window();
@@ -3275,6 +3536,12 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     win_a.playback.session_mut().state.time_pos = 33.0;
     win_a.playback.session_mut().state.duration = 120.0;
     win_a.playback.session_mut().state.volume = 25.0;
+
+    // Even an accepted, unflushed edit only gets written by the MRU window.
+    assert!(win_a.set_volume(31.0, Instant::now()).0.error.is_none());
+    assert!(win_a.workbench().has_deferred_save());
+    win_b.apply_workbench_sync_snapshot(&win_a.export_workbench_sync_snapshot());
+    assert!(win_b.workbench().has_deferred_save());
 
     // 2. Shutting down background Window A with `persist_settings = false` flushes its Store
     //    progress and shuts down ONLY its Session + WindowSession (NOT settings.conf, and NOT
@@ -3844,69 +4111,164 @@ fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target()
 
 #[test]
 fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_queue() {
+    use crate::MediaOpenCommit;
     use iris_core::backup::BackupSelection;
+    use iris_core::keymap::KeymapScheme;
+    use iris_core::locale::AppLocale;
+    use iris_core::player::prepare;
+
     let dir = TempAppDir::new("privacy-import-sync");
-    let (mut source, settings, store, media) = build_test_app_model(&dir, Default::default());
-    let selection = BackupSelection::default();
+    let store = dir.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let damaged = b"bad\t1\tNaN\t10\n";
+    let records = store.join("records.tsv");
+    std::fs::write(&records, damaged).unwrap();
+    let mut source = build_headless_app(&dir);
+    let selection = BackupSelection::all();
     let public = source
         .export_profile_bundle_json("0.0.34", selection)
         .unwrap();
+    let original_scheme = source.workbench().keymap().scheme;
     source.set_privacy_mode(true);
+    source.set_locale(AppLocale::En).unwrap();
+    source
+        .workbench_mut()
+        .set_keymap_scheme(KeymapScheme::Iina)
+        .unwrap();
     let private = source
         .export_profile_bundle_json("0.0.34", selection)
         .unwrap();
-    source.set_privacy_mode(false);
-
-    let item = QueueItem::new(MediaUri::Local(media.clone()), "public", Kind::Video);
+    source
+        .import_profile_bundle_bytes(public.as_bytes(), selection, Instant::now())
+        .unwrap();
+    let item = QueueItem::new(
+        MediaUri::Local(dir.join("episode-01.mp4")),
+        "public",
+        Kind::Video,
+    );
     assert!(source.push_queue_item(item.clone()));
     let queue = store.join("queue.json");
     let original = std::fs::read(&queue).unwrap();
-    let now = Instant::now();
-    let wb = source.clone_workbench_for_secondary_window().workbench;
-    let (plugins, _wake) = PluginController::open_shared_window(
-        source.plugins().shared_host(),
-        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
-        &wb.settings().disabled_plugins,
-        &wb.settings().theme_id,
-        now,
+
+    let (player, _rx) =
+        PlaybackOrchestrator::open_window(Session::new_headless(true).unwrap(), Instant::now())
+            .unwrap();
+    let mut peer = shared_test_window(
+        &dir,
+        source.clone_workbench_for_secondary_window().workbench,
+        player,
+        &source.plugins().shared_host(),
+        source.plugins().github_updater_handle().unwrap(),
     );
-    let mut peer = AppModel::from_parts(
-        PlaybackOrchestrator::new(MockAppSession::new(media.clone(), Default::default()), now),
-        CatalogController::with_stores(
-            LocationStore::load_from(&dir.join("locations.json")),
-            Store::load_from_dir(&store),
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
-        ),
-        plugins,
-        wb,
-    );
+    peer.apply_startup_session_settings();
     peer.workbench.settings.window_width = Some(937.);
-    for (bundle, enabled) in [(private, true), (public, false)] {
-        let before = (source.privacy_epoch(), peer.privacy_epoch());
-        let stale = peer.begin_local_open(Some(media.clone()));
-        source
+    let prepare_photo = |window: &mut AppModel<Session>, name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, PNG_16X10).unwrap();
+        let generation = window.begin_local_open(Some(path.clone()));
+        let mut ready = prepare(&path, None).unwrap();
+        assert!(ready.select_native_photo((16, 10)));
+        assert_eq!(ready.target_uri(), Some(MediaUri::Local(path)));
+        assert!(window.has_media_load_pending());
+        (generation, ready)
+    };
+
+    // Both results are ready before the first privacy transition. Deliver
+    // one immediately after it and hold the other across the full round trip.
+    let (a, ready_a) = prepare_photo(&mut source, "old-a.png");
+    let (b, ready_b) = prepare_photo(&mut peer, "old-b.png");
+    let before = (source.privacy_epoch(), peer.privacy_epoch());
+    let import = |source: &mut AppModel<Session>,
+                  peer: &mut AppModel<Session>,
+                  bundle: &str,
+                  private: bool| {
+        let (result, _) = source
             .import_profile_bundle_bytes(bundle.as_bytes(), selection, Instant::now())
             .unwrap();
-        let written = std::fs::read(&settings).unwrap();
-        let snap = source.export_workbench_sync_snapshot();
-        peer.apply_workbench_sync_snapshot(&snap);
-        peer.apply_workbench_sync_snapshot(&snap);
-        assert_eq!(source.privacy_epoch(), before.0 + 1);
-        assert_eq!(peer.privacy_epoch(), before.1 + 1);
-        assert_eq!(peer.settings().privacy_mode, enabled);
-        assert_eq!(peer.settings().window_width, Some(937.));
-        assert!(!peer.playback.accept_prepared_load(stale));
-        assert_eq!(std::fs::read(&settings).unwrap(), written);
-        if enabled {
-            peer.clear_queue();
-            assert!(peer.catalog().queue_items_snapshot().is_empty());
+        assert!(result.settings_changed && result.bookmarks_changed && result.presets_changed);
+        let (locale, scheme) = if private {
+            (AppLocale::En, KeymapScheme::Iina)
         } else {
-            assert_eq!(peer.catalog().queue_items_snapshot(), vec![item.clone()]);
+            (AppLocale::System, original_scheme)
+        };
+        let written = std::fs::read(dir.join("settings.conf")).unwrap();
+        let snap = source.export_workbench_sync_snapshot();
+        let change = peer.apply_workbench_sync_snapshot(&snap);
+        assert!(change.keymap_changed && change.locale_changed);
+        assert_eq!(peer.settings().window_width, Some(937.));
+        for window in [&*source, &*peer] {
+            assert_eq!(window.settings().privacy_mode, private);
+            assert_eq!(window.settings().locale, locale);
+            assert_eq!(window.workbench().keymap().scheme, scheme);
+            assert!(window.catalog().store().is_records_write_blocked());
+            assert!(!window.has_media_load_pending());
         }
+        assert_eq!(std::fs::read(dir.join("settings.conf")).unwrap(), written);
         assert_eq!(std::fs::read(&queue).unwrap(), original);
-    }
+        snap
+    };
+    let private_snap = import(&mut source, &mut peer, &private, true);
+    assert!(matches!(
+        source.commit_prepared_local_open(a, Ok(ready_a), Instant::now()),
+        MediaOpenCommit::StaleGeneration
+    ));
+    assert!(source.playback.session().current().is_none());
+    peer.clear_queue();
+    let (private_gen, private_photo) = prepare_photo(&mut source, "private.png");
+    assert!(!peer.apply_workbench_sync_snapshot(&private_snap).changed);
+    assert!(!source.set_privacy_mode(true).changed);
+    assert_eq!(
+        (source.privacy_epoch(), peer.privacy_epoch()),
+        (before.0 + 1, before.1 + 1)
+    );
+    assert!(peer.catalog().queue_items_snapshot().is_empty());
+    assert!(matches!(
+        source.commit_prepared_local_open(private_gen, Ok(private_photo), Instant::now()),
+        MediaOpenCommit::Opened { .. }
+    ));
+    assert_eq!(
+        source.playback.session().current(),
+        Some(dir.join("private.png").as_path())
+    );
+    assert!(source.catalog().store().recent().is_empty());
+
+    let public_snap = import(&mut source, &mut peer, &public, false);
+    assert_eq!(peer.catalog().queue_items_snapshot(), vec![item]);
+    assert!(matches!(
+        peer.commit_prepared_local_open(b, Ok(ready_b), Instant::now()),
+        MediaOpenCommit::StaleGeneration
+    ));
+    // No other open superseded B's request. Only the privacy transitions
+    // could invalidate it, even though the final setting is public again.
+    assert!(peer.playback.session().current().is_none());
+    assert_eq!(
+        source.playback.session().current(),
+        Some(dir.join("private.png").as_path())
+    );
+    source.save_current_progress_sync();
+    peer.save_current_progress_sync();
+    assert!(peer.catalog().store().recent().is_empty());
+    assert!(Store::load_from_dir(&store).recent().is_empty());
+
+    let (fresh, ready) = prepare_photo(&mut peer, "public.png");
+    assert!(!peer.apply_workbench_sync_snapshot(&public_snap).changed);
+    assert!(!source.set_privacy_mode(false).changed);
+    assert_eq!(
+        (source.privacy_epoch(), peer.privacy_epoch()),
+        (before.0 + 2, before.1 + 2)
+    );
+    assert!(matches!(
+        peer.commit_prepared_local_open(fresh, Ok(ready), Instant::now()),
+        MediaOpenCommit::Opened { .. }
+    ));
+    peer.save_current_progress_sync();
+    let saved = Store::load_from_dir(&store);
+    assert_eq!(saved.recent(), &[MediaUri::Local(dir.join("public.png"))]);
+    assert!(saved.is_records_write_blocked());
+    assert_eq!(std::fs::read(records).unwrap(), damaged);
+    assert_eq!(std::fs::read(queue).unwrap(), original);
+    peer.playback.shutdown();
+    source.playback.shutdown();
     peer.shutdown_plugins();
     source.shutdown_plugins();
 }
@@ -5295,6 +5657,23 @@ fn toggle_volume_boost_persists_setting_raises_ceiling_to_200_and_clamps_on_disa
 }
 
 #[test]
+fn toggle_volume_boost_clamps_the_remembered_pair_independently_of_live_playback() {
+    let dir = TempAppDir::new("volume-boost-live");
+    let (mut app, path, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+    assert!(app.toggle_volume_boost().0.error.is_none());
+    assert!(app.set_volume(180.0, now).0.error.is_none());
+    assert!(app.toggle_mute().0.error.is_none());
+    assert!(app.playback_mut().set_volume(20.0, now).error.is_none());
+    assert!(app.toggle_volume_boost().0.error.is_none());
+
+    let saved = Settings::load_from(&path);
+    assert_eq!((saved.volume, saved.muted), (Some(100.0), true));
+    let live = app.playback().session().state();
+    assert_eq!((live.volume, live.muted), (20.0, false));
+}
+
+#[test]
 fn global_memory_persists_playback_subtitles_and_photo_prefs_across_restart() {
     use iris_core::photo::PhotoBackground;
     use iris_core::settings::SlideshowInterval;
@@ -5476,42 +5855,63 @@ fn global_memory_persists_playback_subtitles_and_photo_prefs_across_restart() {
 
 #[test]
 fn global_memory_multi_window_a3_syncs_baseline_without_mutating_open_sibling() {
+    for close_a_first in [true, false] {
+        check_global_memory_and_shutdown(close_a_first);
+    }
+}
+
+fn check_global_memory_and_shutdown(close_a_first: bool) {
     use iris_core::photo::PhotoBackground;
-    use iris_core::settings::SlideshowInterval;
+    use iris_core::settings::{AlwaysOnTopMode, SlideshowInterval};
 
     let dir = TempAppDir::new("global-memory-a3");
-    let (mut win_a, settings_file, store_dir, media_file) =
-        build_test_app_model(&dir, Rc::default());
-    let now = Instant::now();
-
-    // Open sibling Window B playing at 1.0x, volume 100%, unmuted, with plugin loop active.
-    let wb_b = win_a.clone_workbench_for_secondary_window().workbench;
-    let (plugins_b, _) = PluginController::open_shared_window(
-        win_a.plugins().shared_host(),
-        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
-        &wb_b.settings().disabled_plugins,
-        &wb_b.settings().theme_id,
-        now,
+    let settings_file = dir.join("settings.conf");
+    let startup = StartupWorkbench::from_paths(settings_file.clone(), dir.join("keymap.json"));
+    let host = Arc::new(
+        PluginHost::open_in(
+            &dir.join("plugins-v2"),
+            CredentialVault::in_memory(),
+            &[],
+            false,
+        )
+        .unwrap(),
     );
-    let mut sess_b = MockAppSession::new(media_file.clone(), Rc::default());
+    let updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
+    let now = Instant::now();
+    let make_window = |wb, name| {
+        let media = dir.join(name);
+        std::fs::write(&media, b"stub").unwrap();
+        let mut window = shared_test_window(
+            &dir,
+            wb,
+            PlaybackOrchestrator::new(MockAppSession::new(media, Rc::default()), now),
+            &host,
+            &updater,
+        );
+        window.apply_startup_session_settings();
+        window
+    };
+    let mut win_a = make_window(startup.workbench, "a.mp4");
+    let mut win_b = make_window(
+        win_a.clone_workbench_for_secondary_window().workbench,
+        "b.mp4",
+    );
+    let sess_b = win_b.playback_mut().session_mut();
     sess_b.state.speed = 1.0;
     sess_b.state.volume = 100.0;
     sess_b.state.muted = false;
     sess_b.state.subs_visible = true;
     sess_b.state.loop_file = true;
-    let mut win_b = AppModel::from_parts(
-        PlaybackOrchestrator::new(sess_b, now),
-        CatalogController::with_stores(
-            LocationStore::default(),
-            Store::load_from_dir(&store_dir),
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
-        ),
-        plugins_b,
-        wb_b,
-    );
-    win_b.playback_mut().session_mut().commands.clear();
+    sess_b.commands.clear();
+
+    let open = !win_b.settings().directory_open;
+    win_a
+        .workbench_mut()
+        .set_docked_directory_open(open)
+        .unwrap();
+    win_a
+        .workbench_mut()
+        .set_always_on_top_mode(AlwaysOnTopMode::Always);
 
     // Window A updates remembered playback & photo preferences (including a deferred volume edit).
     assert!(win_a.set_speed(1.75).0.error.is_none());
@@ -5547,42 +5947,60 @@ fn global_memory_multi_window_a3_syncs_baseline_without_mutating_open_sibling() 
     assert!(win_b.playback().session().state().subs_visible);
     assert!(win_b.playback().session().state().loop_file);
 
-    // Window C spawned from Window B immediately inherits all latest global memory!
-    let startup_c = win_b.clone_workbench_for_secondary_window();
-    assert_eq!(startup_c.settings().speed, Some(1.75));
-    assert_eq!(startup_c.settings().volume, Some(45.0));
-    assert!(!startup_c.settings().sub_visible);
-    assert_eq!(
-        startup_c.settings().photo_background,
-        PhotoBackground::Light
+    assert_eq!(win_b.settings().directory_open, !open);
+    assert_eq!(win_b.settings().always_on_top_mode, AlwaysOnTopMode::Never);
+    assert_eq!(win_a.settings().always_on_top_mode, AlwaysOnTopMode::Always);
+    // Apply the cloned baseline to C's actual playback session.
+    let win_c = make_window(
+        win_b.clone_workbench_for_secondary_window().workbench,
+        "c.mp4",
     );
-    assert!(startup_c.settings().photo_keep_view);
-    assert_eq!(
-        startup_c.settings().slideshow_interval,
-        SlideshowInterval::Sec3
-    );
-    assert!(startup_c.settings().slideshow_shuffle);
+    let state_c = win_c.playback().session().state();
+    assert_eq!(state_c.speed, 1.75);
+    assert_eq!(state_c.volume, 45.0);
+    assert!(!state_c.muted && !state_c.subs_visible);
+    assert_eq!(win_c.settings().photo_background, PhotoBackground::Light);
+    assert!(win_c.settings().photo_keep_view);
+    assert_eq!(win_c.settings().slideshow_interval, SlideshowInterval::Sec3);
+    assert!(win_c.settings().slideshow_shuffle);
+    win_c.shutdown_plugins();
 
-    // Window B shutting down flushes its geometry & pending deferred baseline without
-    // clobbering Window A's remembered 1.75x / 45% with Window B's live 1.0x / 100%!
-    win_b.persist_shutdown_state(Some(WindowStateSnapshot {
-        normal_origin: Some((50.0, 60.0)),
-        normal_size: Some((1100.0, 700.0)),
-        maximized: false,
-        fullscreen: false,
-    }));
+    // Both are individual closes. Each may save its own geometry, while
+    // neither may save the other window's live overrides as preferences.
+    let close = |window: &mut AppModel<MockAppSession>, width| {
+        assert!(window.shutdown_with_coordinator_and_persist(
+            &mut WindowShutdownCoordinator::default(),
+            Some(WindowStateSnapshot {
+                normal_size: Some((width, 700.0)),
+                ..Default::default()
+            }),
+            true,
+            || {},
+            || {},
+            || {},
+        ));
+        let saved = Settings::load_from(&settings_file);
+        assert_eq!(saved.window_width, Some(width));
+        assert_eq!(saved.directory_open, open);
+        assert_eq!(saved.always_on_top_mode, AlwaysOnTopMode::Always);
+        assert_eq!(saved.speed, Some(1.75));
+        assert_eq!(saved.volume, Some(45.0));
+        assert!(!saved.muted);
+    };
+    if close_a_first {
+        close(&mut win_a, 1230.0);
+        close(&mut win_b, 1100.0);
+    } else {
+        close(&mut win_b, 1100.0);
+        close(&mut win_a, 1230.0);
+    }
     let on_disk = Settings::load_from(&settings_file);
-    assert_eq!(on_disk.speed, Some(1.75));
-    assert_eq!(on_disk.volume, Some(45.0));
     assert!(!on_disk.sub_visible);
     assert_eq!(on_disk.photo_background, PhotoBackground::Light);
     assert!(on_disk.photo_keep_view);
     assert_eq!(on_disk.slideshow_interval, SlideshowInterval::Sec3);
     assert!(on_disk.slideshow_shuffle);
-    assert_eq!(on_disk.window_width, Some(1100.0));
-
-    win_b.shutdown_plugins();
-    win_a.shutdown_plugins();
+    host.shutdown();
 }
 
 #[test]
@@ -5872,24 +6290,30 @@ fn imported_profile_bundle_reconciles_session_baselines_and_clears_automation_sp
 
     let dir = TempAppDir::new("import-session-baseline");
     let (mut source, _, _, _) = build_test_app_model(&dir, Default::default());
-    source.workbench.settings.photo_background = PhotoBackground::Checker;
-    source.workbench.settings.audio_device = "wasapi/speakers".into();
-    source.workbench.settings.volume = Some(44.0);
-    source.workbench.settings.muted = true;
-    source.workbench.settings.sub_visible = false;
-    source.workbench.settings.speed = Some(1.75);
-    source.workbench.save_settings();
+    source
+        .workbench
+        .commit_settings_edit(crate::workbench::PersistMode::Immediate, |s| {
+            s.photo_background = PhotoBackground::Checker;
+            s.audio_device = "wasapi/speakers".into();
+            s.volume = Some(44.0);
+            s.muted = true;
+            s.sub_visible = false;
+            s.speed = Some(1.75);
+        });
     let custom_bundle = source
         .export_profile_bundle_json("0.0.39", BackupSelection::default())
         .unwrap();
 
-    source.workbench.settings.photo_background = PhotoBackground::Dark;
-    source.workbench.settings.audio_device = String::new();
-    source.workbench.settings.volume = None;
-    source.workbench.settings.muted = false;
-    source.workbench.settings.sub_visible = true;
-    source.workbench.settings.speed = None;
-    source.workbench.save_settings();
+    source
+        .workbench
+        .commit_settings_edit(crate::workbench::PersistMode::Immediate, |s| {
+            s.photo_background = PhotoBackground::Dark;
+            s.audio_device = String::new();
+            s.volume = None;
+            s.muted = false;
+            s.sub_visible = true;
+            s.speed = None;
+        });
     let default_bundle = source
         .export_profile_bundle_json("0.0.39", BackupSelection::default())
         .unwrap();

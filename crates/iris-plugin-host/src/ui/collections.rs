@@ -642,7 +642,7 @@ impl WindowSession {
                     preset: None,
                     installation: mount.binding.installed.installation_id.clone(),
                     digest: mount.binding.installed.digest,
-                    cancel: cancel.clone(),
+                    request_scope: crate::scope::EventRequest::Work(cancel.clone()),
                 },
             )?;
             Ok::<_, ErrorCode>(request_id)

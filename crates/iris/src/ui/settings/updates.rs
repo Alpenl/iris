@@ -1,8 +1,6 @@
 //! Software version & auto-update section of the About settings tab:
 //! one status row driven by [`UpdaterState`] plus the auto-update policy selector.
 
-use std::time::Instant;
-
 use gpui::{AnyElement, Entity, IntoElement, ParentElement, Styled};
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
@@ -188,6 +186,25 @@ pub(super) fn render_update_section(
         }
     };
 
+    let policy = segmented(
+        "set-auto-update",
+        &s_str::auto_update_options(loc),
+        auto_update_mode,
+        t,
+        model,
+        |this, next_mode, _, cx| {
+            if let Some(wb) = this.app.workbench_mut().set_auto_update_mode(next_mode) {
+                this.apply_workbench_changes(wb, None, cx);
+            }
+        },
+    );
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let policy = policy.relative().child(super::settings_probe(model, 2));
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let action_btn = gpui::div()
+        .relative()
+        .child(action_btn)
+        .child(super::settings_probe(model, 3));
     vstack(10.)
         .w_full()
         .child(section_label(s_str::update_section_label(loc), t))
@@ -195,29 +212,7 @@ pub(super) fn render_update_section(
         .child(setting_row(
             s_str::auto_update_policy_title(loc),
             s_str::auto_update_policy_hint(loc, IS_MACOS),
-            segmented(
-                "set-auto-update",
-                &s_str::auto_update_options(loc),
-                auto_update_mode,
-                t,
-                model,
-                |this, next_mode, _, cx| {
-                    let changed = this
-                        .app
-                        .set_auto_update_mode(next_mode, Instant::now());
-                    let should_sync_updater = changed.is_some() || next_mode == AutoUpdateMode::Off;
-                    if let Some(wb) = changed {
-                        this.apply_workbench_changes(wb, None, cx);
-                    }
-                    if should_sync_updater {
-                        cx.defer(move |cx| {
-                            super::super::window_manager::WindowManager::on_auto_update_mode_changed(
-                                next_mode, cx,
-                            );
-                        });
-                    }
-                },
-            ),
+            policy,
             t,
         ))
         .into_any_element()

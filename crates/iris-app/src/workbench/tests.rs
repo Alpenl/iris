@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
+use iris_core::keymap::{
+    ConflictTarget, Keymap, KeymapScheme, SCOPE_ALL, SCOPE_AUDIO, SCOPE_IMAGE, SCOPE_VIDEO,
+};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_WINDOW_SIZE, DockStyle, MAX_DIRECTORY_WIDTH,
@@ -535,9 +537,12 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
     );
 
     // 5. Scheme switch & reset update effective keys across macOS and Windows display formats.
-    assert_eq!(wb.key_hint_string("open_url", true).as_deref(), Some("⌘U"));
     assert_eq!(
-        wb.key_hint_string("open_url", false).as_deref(),
+        wb.key_hint_string("open_url", SCOPE_ALL, true).as_deref(),
+        Some("⌘U")
+    );
+    assert_eq!(
+        wb.key_hint_string("open_url", SCOPE_ALL, false).as_deref(),
         Some("Ctrl+U")
     );
     let scheme_changes = wb.set_keymap_scheme(KeymapScheme::MpvClassic);
@@ -692,6 +697,80 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
 }
 
 #[test]
+fn frame_forward_space_recorder_and_import_preserve_audio_through_reset() {
+    use super::ShortcutRecordMode;
+    let dir = TempWorkbenchDir::new("frame-forward-space");
+    let file = dir.join("keymap.json");
+    let open = || WorkbenchController::new(Settings::default(), Keymap::load_from(&file));
+    let video = "Viewport && media == video";
+    let audio = "Viewport && media == audio";
+    let mode = ShortcutRecordMode::Replace(Some(".".into()));
+    let mut wb = open();
+    let result = wb.record_shortcut_keystroke(
+        "frame_forward",
+        video,
+        &mode,
+        " ",
+        false,
+        false,
+        false,
+        false,
+        cfg!(target_os = "macos"),
+    );
+    assert!(matches!(result, ShortcutRecordOutcome::Conflict {
+        target: ConflictTarget::Action("toggle_pause"), ref canonical, ..
+    } if canonical == "space"));
+    assert!(!file.exists());
+    assert_eq!(wb.keymap().effective_key("frame_forward"), ".");
+    assert!(
+        wb.force_override_shortcut("frame_forward", video, &mode, "space")
+            .unwrap()
+            .keymap_changed
+    );
+
+    for import in [false, true] {
+        if import {
+            wb.import_keymap_json(
+                r#"{"scheme":"iris_default","overrides":{"frame_forward":"space"}}"#,
+            )
+            .unwrap();
+        }
+        assert_eq!(wb.key_hint_string("toggle_pause", SCOPE_VIDEO, false), None);
+        assert_eq!(
+            wb.key_hint_string("toggle_pause", SCOPE_AUDIO, false)
+                .as_deref(),
+            Some("Space")
+        );
+        assert_eq!(
+            wb.key_hint_string("photo_advance", SCOPE_IMAGE, false)
+                .as_deref(),
+            Some("Space")
+        );
+        for km in [wb.keymap(), &Keymap::load_from(&file)] {
+            assert_eq!(km.effective_keys("frame_forward"), ["space"]);
+            assert_eq!(
+                km.find_conflict(audio, "space", ""),
+                Some(ConflictTarget::Action("toggle_pause"))
+            );
+            assert_eq!(km.effective_keys("photo_advance"), ["space"]);
+            assert!(!km.is_overridden("toggle_pause"));
+        }
+        assert!(
+            wb.reset_shortcut_binding("frame_forward")
+                .unwrap()
+                .keymap_changed
+        );
+        let restarted = open();
+        assert_eq!(restarted.keymap().effective_key("frame_forward"), ".");
+        assert_eq!(
+            restarted.keymap().find_conflict(video, "space", ""),
+            Some(ConflictTarget::Action("toggle_pause"))
+        );
+        assert!(!restarted.keymap().has_overrides());
+    }
+}
+
+#[test]
 fn custom_chord_wins_when_switching_schemes_without_masking_other_media() {
     use super::ShortcutRecordMode;
     let dir = TempWorkbenchDir::new("switch-shortcut-scheme");
@@ -717,8 +796,12 @@ fn custom_chord_wins_when_switching_schemes_without_masking_other_media() {
         ShortcutRecordOutcome::Bound { .. }
     ));
     wb.set_keymap_scheme(KeymapScheme::IrisDefault);
-    assert_eq!(wb.key_hint_string("photo_next", mac).as_deref(), Some("2"));
-    assert_eq!(wb.key_hint_string("rate_photo_2", mac), None);
+    assert_eq!(
+        wb.key_hint_string("photo_next", SCOPE_IMAGE, mac)
+            .as_deref(),
+        Some("2")
+    );
+    assert_eq!(wb.key_hint_string("rate_photo_2", SCOPE_IMAGE, mac), None);
     for km in [wb.keymap(), &Keymap::load_from(&file)] {
         assert_eq!(km.effective_key("photo_next"), "2");
         assert_eq!(km.effective_key("toggle_pause"), "2");
@@ -758,7 +841,8 @@ fn workbench_multi_binding_recording_conflict_override_and_sibling_sync() {
         vec!["right", "d"]
     );
     assert_eq!(
-        wb1.key_hint_string("seek_forward", false).as_deref(),
+        wb1.key_hint_string("seek_forward", SCOPE_VIDEO, false)
+            .as_deref(),
         Some("→")
     );
 
@@ -1097,6 +1181,423 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
     let _ = wb.reset_directory_width();
     assert_eq!(wb.settings().directory_width, DEFAULT_DIRECTORY_WIDTH);
     assert!(wb.settings().directory_width_auto);
+}
+
+#[test]
+fn secondary_edits_keep_the_personal_pin_in_backups_and_across_restart() {
+    use iris_core::backup::{BackupSelection, inspect_backup_bundle};
+    use iris_core::locale::AppLocale;
+    use iris_core::preset::PresetLayout;
+    use iris_core::settings::AlwaysOnTopMode::{Always, Never};
+
+    for preset in ["default", "cinema"] {
+        let dir = TempWorkbenchDir::new("secondary-locale");
+        let path = dir.join("settings.conf");
+        let open = || StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+        let mut a = open();
+        a.set_always_on_top(true).unwrap();
+        if preset != "default" {
+            let target = a.presets().get(preset).cloned().unwrap();
+            a.switch_to_resolved_preset(preset, Some(&target), PresetLayout::default());
+        }
+        let mut expected = a.baseline_settings().clone();
+        let mut b = a.clone_for_secondary_window().workbench;
+        assert_eq!(b.settings().always_on_top_mode, Never);
+        assert!(b.set_locale(AppLocale::En).unwrap().locale_changed);
+        expected.locale = AppLocale::En;
+        assert!(
+            a.apply_sync_snapshot(&b.export_sync_snapshot())
+                .locale_changed
+        );
+        assert_eq!(a.settings().always_on_top_mode, Always);
+        assert_eq!(b.settings().always_on_top_mode, Never);
+        for window in [&a, &b] {
+            assert_eq!(window.baseline_settings(), &expected);
+            let json = window
+                .export_profile_bundle_json("0.0.1", BackupSelection::default(), &[])
+                .unwrap();
+            let backup = inspect_backup_bundle(json.as_bytes()).unwrap();
+            assert_eq!(backup.settings.as_ref(), Some(&expected));
+        }
+        assert_eq!(Settings::load_from(&path), expected);
+        let restarted = open();
+        assert_eq!(restarted.baseline_settings(), &expected);
+        assert_eq!(restarted.settings().always_on_top_mode, Always);
+        assert_eq!(restarted.settings().active_preset, preset);
+        if preset == "cinema" {
+            assert_eq!(restarted.settings().theme_id, "oled");
+            assert_eq!(restarted.baseline_settings().theme_id, "graphite");
+        }
+    }
+}
+
+#[test]
+fn secondary_edits_retry_only_the_remembered_pair_and_preserve_unknown_keys() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("secondary-retry");
+    let path = dir.join("settings.conf");
+    let mut a = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    a.set_always_on_top(true).unwrap();
+    let study = a.presets().get("study").cloned().unwrap();
+    a.switch_to_resolved_preset("study", Some(&study), PresetLayout::default());
+    let mut expected = a.baseline_settings().clone();
+    let mut b = a.clone_for_secondary_window().workbench;
+    let edit = b.commit_settings_edit(super::PersistMode::Deferred, |s| {
+        s.volume = Some(53.0);
+        s.muted = true;
+    });
+    assert!(edit.deferred_save);
+    expected.volume = Some(53.0);
+    expected.muted = true;
+    assert_ne!(b.settings().seek_step, expected.seek_step);
+    assert_eq!(b.baseline_settings(), &expected);
+    assert_eq!(
+        b.clone_for_secondary_window().workbench.baseline_settings(),
+        &expected
+    );
+    assert_ne!(Settings::load_from(&path).volume, expected.volume);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    b.flush_deferred_save();
+    assert!(b.settings_save_pending());
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "future_key = untouched\n").unwrap();
+    assert!(a.retry_settings_save());
+    assert_eq!(Settings::load_from(&path), expected);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("future_key = untouched")
+    );
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    assert!(!b.settings_save_pending());
+    assert!(b.set_seek_step(7.0).changed);
+    expected.seek_step = 7.0;
+    assert_eq!(b.baseline_settings(), &expected);
+    b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    expected.active_preset = "default".into();
+    assert_eq!(Settings::load_from(&path), expected);
+}
+
+#[test]
+fn failed_portable_settings_reload_keeps_policy_and_fences_siblings() {
+    use iris_core::portable_import::PortableProfileFile;
+    use iris_core::settings::AutoUpdateMode;
+
+    let dir = TempWorkbenchDir::new("portable-settings-reload");
+    let path = dir.join("settings.conf");
+    let mut a = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    a.set_auto_update_mode(AutoUpdateMode::Off).unwrap();
+    a.set_privacy_mode(true);
+    let mut b = a.clone_for_secondary_window().workbench;
+    let before = a.baseline_settings().clone();
+    let corrupt = "corrupt line without equals\n";
+    std::fs::write(&path, corrupt).unwrap();
+    let (changes, settings_changed, _) =
+        a.reload_imported_files(&dir.path, &[PortableProfileFile::Settings]);
+    assert!(changes.changed && !settings_changed);
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    for window in [&a, &b] {
+        assert!(window.is_settings_write_blocked());
+        assert_eq!(window.settings().auto_update, AutoUpdateMode::Off);
+        assert!(window.settings().privacy_mode);
+        assert_eq!(window.baseline_settings(), &before);
+    }
+    b.set_privacy_mode(false);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), corrupt);
+}
+
+#[test]
+fn secondary_edits_release_only_changed_preset_fields_and_selected_plugin_ids() {
+    use iris_core::preset::{PluginPatch, PresetLayout};
+
+    let dir = TempWorkbenchDir::new("secondary-ownership");
+    let path = dir.join("settings.conf");
+    let mut a = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    let mut b = a.clone_for_secondary_window().workbench;
+    a.set_docked_directory_open(true).unwrap();
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    assert!(!b.settings().directory_open);
+    let mut cinema = b.presets().get("cinema").cloned().unwrap();
+    cinema.plugins = Some(PluginPatch {
+        disable_plugins: vec!["vendor.temporary".into()],
+        ..PluginPatch::default()
+    });
+    b.switch_to_resolved_preset("cinema", Some(&cinema), PresetLayout::default());
+    b.set_window_layout(WindowFrame::Standard, DockStyle::Floating);
+    assert!(b.is_preset_modified());
+    b.set_plugin_enabled_preference("vendor.selected", false);
+    assert_eq!(b.settings().dock_style, DockStyle::Floating);
+    assert_eq!(b.baseline_settings().dock_style, DockStyle::Standard);
+    assert_eq!(b.baseline_settings().disabled_plugins, ["vendor.selected"]);
+    assert_eq!(b.baseline_settings().active_preset, "cinema");
+    assert_eq!(&Settings::load_from(&path), b.baseline_settings());
+
+    b.finish_appearance_reset(None, &["vendor.theme".into()]);
+    assert!(!b.settings().directory_open);
+    assert!(b.baseline_settings().directory_open);
+    assert_eq!(b.baseline_settings().active_preset, "default");
+    assert_eq!(
+        b.baseline_settings().disabled_plugins,
+        ["vendor.selected", "vendor.theme"]
+    );
+    assert_eq!(&Settings::load_from(&path), b.baseline_settings());
+}
+
+#[test]
+fn preset_revert_restores_the_local_directory_and_pin() {
+    use iris_core::preset::PresetLayout;
+    use iris_core::settings::AlwaysOnTopMode::{Always, Never};
+
+    let dir = TempWorkbenchDir::new("local-preset-revert");
+    let path = dir.join("settings.conf");
+    let mut a = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+    a.set_always_on_top(true).unwrap();
+    let mut b = a.clone_for_secondary_window().workbench;
+    a.set_docked_directory_open(true).unwrap();
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    let mut expected = a.baseline_settings().clone();
+    assert!(!b.settings().directory_open);
+    assert_eq!(b.settings().always_on_top_mode, Never);
+
+    let compact = b.presets().get("compact").cloned().unwrap();
+    b.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
+    assert_eq!(b.settings().always_on_top_mode, Always);
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    a.set_seek_step(7.0);
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    let revert = b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert_eq!(revert.changes.always_on_top_changed, Some(false));
+    assert_eq!(b.settings().always_on_top_mode, Never);
+    assert!(!b.settings().directory_open);
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    assert_eq!(a.settings().always_on_top_mode, Always);
+    assert!(a.settings().directory_open);
+    expected.seek_step = 7.0;
+    assert_eq!(b.baseline_settings(), &expected);
+    assert_eq!(Settings::load_from(&path), expected);
+}
+
+#[test]
+fn sibling_reverting_compact_does_not_make_its_size_a_personal_preference() {
+    use iris_core::backup::{BackupSelection, inspect_backup_bundle};
+    use iris_core::preset::PresetLayout;
+
+    for (actual, expected) in [
+        ((640.0, 360.0), (1280.0, 720.0)),
+        ((960.0, 540.0), (960.0, 540.0)),
+    ] {
+        let dir = TempWorkbenchDir::new("compact-peer-exit");
+        let path = dir.join("settings.conf");
+        let open = || StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json"));
+        Settings {
+            window_width: Some(1280.0),
+            window_height: Some(720.0),
+            ..Settings::default()
+        }
+        .save_to(&path)
+        .unwrap();
+        let mut a = open().workbench;
+        let mut b = a.clone_for_secondary_window().workbench;
+        let compact = a.presets().get("compact").cloned().unwrap();
+        let layout = PresetLayout {
+            window_size: Some((1280.0, 720.0)),
+            ..PresetLayout::default()
+        };
+        a.switch_to_resolved_preset("compact", Some(&compact), layout);
+        b.apply_sync_snapshot(&a.export_sync_snapshot());
+        assert!(a.preset_owns_window_size());
+        assert!(!b.preset_owns_window_size());
+        b.switch_to_resolved_preset("default", None, PresetLayout::default());
+        a.apply_sync_snapshot(&b.export_sync_snapshot());
+        b.set_seek_step(7.0);
+        a.apply_sync_snapshot(&b.export_sync_snapshot());
+        assert_eq!(a.settings().active_preset, "default");
+        assert!(!a.is_preset_modified());
+        assert!(!a.preset_owns_window_size());
+        assert_eq!(
+            a.settings().window_width.zip(a.settings().window_height),
+            Some((640.0, 360.0))
+        );
+
+        let mut c = a.clone_for_secondary_window().workbench;
+        assert!(!c.preset_owns_window_size());
+        c.persist_shutdown_baseline(Some(WindowStateSnapshot {
+            normal_size: Some((640.0, 360.0)),
+            ..WindowStateSnapshot::default()
+        }));
+        assert_eq!(c.baseline_settings(), b.baseline_settings());
+        a.apply_sync_snapshot(&c.export_sync_snapshot());
+        a.persist_shutdown_baseline(Some(WindowStateSnapshot {
+            normal_size: Some(actual),
+            ..WindowStateSnapshot::default()
+        }));
+        let baseline = a.baseline_settings();
+        assert_eq!(
+            baseline.window_width.zip(baseline.window_height),
+            Some(expected)
+        );
+        assert_eq!(baseline.active_preset, "default");
+        assert_eq!(baseline.seek_step, 7.0);
+        let json = a
+            .export_profile_bundle_json("0.0.1", BackupSelection::default(), &[])
+            .unwrap();
+        assert_eq!(
+            inspect_backup_bundle(json.as_bytes())
+                .unwrap()
+                .settings
+                .as_ref(),
+            Some(baseline)
+        );
+        assert_eq!(&Settings::load_from(&path), baseline);
+        assert_eq!(open().initial_window_state().size, expected);
+    }
+}
+
+#[test]
+fn peer_edit_keeps_local_preset_modification_until_reapplied() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("local-modified");
+    let mut a =
+        StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json")).workbench;
+    let mut b = a.clone_for_secondary_window().workbench;
+    let compact = a.presets().get("compact").cloned().unwrap();
+    a.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    a.set_always_on_top(false).unwrap();
+    assert!(a.is_preset_modified());
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    assert!(!b.is_preset_modified());
+    b.set_seek_step(7.0);
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    assert!(!a.settings().always_on_top_mode.should_pin(false));
+    assert!(a.is_preset_modified());
+    assert!(
+        !a.clone_for_secondary_window()
+            .workbench
+            .is_preset_modified()
+    );
+    a.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
+    assert!(a.settings().always_on_top_mode.should_pin(false));
+    assert_eq!(a.settings().seek_step, 7.0);
+    assert!(!a.is_preset_modified());
+}
+
+#[test]
+fn peer_preset_switch_cannot_reclaim_a_previous_window_size() {
+    use iris_core::preset::PresetLayout;
+
+    let original = (1280., 720.);
+    let compact_size = (640., 360.);
+    let resized = (960., 540.);
+    let layout = |size| PresetLayout {
+        window_size: Some(size),
+        ..PresetLayout::default()
+    };
+    for via_default in [true, false] {
+        let setup = || {
+            let dir = TempWorkbenchDir::new("peer-study");
+            let path = dir.join("settings.conf");
+            Settings {
+                window_width: Some(original.0),
+                window_height: Some(original.1),
+                ..Settings::default()
+            }
+            .save_to(&path)
+            .unwrap();
+            let mut a =
+                StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+            let mut b = a.clone_for_secondary_window().workbench;
+            let compact = a.presets().get("compact").cloned().unwrap();
+            let study = b.presets().get("study").cloned().unwrap();
+            a.switch_to_resolved_preset("compact", Some(&compact), layout(original));
+            b.apply_sync_snapshot(&a.export_sync_snapshot());
+            if via_default {
+                b.switch_to_resolved_preset("default", None, PresetLayout::default());
+                a.apply_sync_snapshot(&b.export_sync_snapshot());
+            }
+            b.switch_to_resolved_preset("study", Some(&study), PresetLayout::default());
+            a.apply_sync_snapshot(&b.export_sync_snapshot());
+            assert!(!a.preset_owns_window_size());
+            assert!(!a.is_preset_modified());
+            (dir, a)
+        };
+        // A closing window must exclude the old temporary size but accept a real resize.
+        for (actual, expected) in [(compact_size, original), (resized, resized)] {
+            let (dir, mut a) = setup();
+            a.persist_shutdown_baseline(Some(WindowStateSnapshot {
+                normal_size: Some(actual),
+                ..WindowStateSnapshot::default()
+            }));
+            let disk = Settings::load_from(&dir.join("settings.conf"));
+            assert_eq!(disk.window_width.zip(disk.window_height), Some(expected));
+        }
+        let (_dir, mut a) = setup();
+        let next = a.switch_to_resolved_preset("default", None, layout(resized));
+        assert_eq!(next.changes.window_resize, None);
+        assert_eq!(
+            a.settings().window_width.zip(a.settings().window_height),
+            Some(resized)
+        );
+    }
+}
+
+#[test]
+fn local_resize_after_a_peer_revert_survives_the_next_preset_switch() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("compact-peer-resize");
+    let mut a =
+        StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json")).workbench;
+    let mut b = a.clone_for_secondary_window().workbench;
+    let compact = a.presets().get("compact").cloned().unwrap();
+    let layout = |size| PresetLayout {
+        window_size: Some(size),
+        ..PresetLayout::default()
+    };
+    a.switch_to_resolved_preset("compact", Some(&compact), layout((1280.0, 720.0)));
+    b.apply_sync_snapshot(&a.export_sync_snapshot());
+    b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    a.apply_sync_snapshot(&b.export_sync_snapshot());
+    let study = a.presets().get("study").cloned().unwrap();
+    let resized = (960.0, 540.0);
+    let next = a.switch_to_resolved_preset("study", Some(&study), layout(resized));
+    assert_eq!(next.changes.window_resize, None);
+    assert_eq!(
+        a.settings().window_width.zip(a.settings().window_height),
+        Some(resized)
+    );
+    assert_eq!(a.baseline_settings().window_width, None);
+    assert!(!a.preset_owns_window_size());
+}
+
+#[test]
+fn secondary_edits_do_not_inherit_the_donors_pre_preset_layout_or_source() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("secondary-preset-layout");
+    let mut a =
+        StartupWorkbench::from_paths(dir.join("settings.conf"), dir.join("keymap.json")).workbench;
+    let mut compact = a.presets().get("compact").cloned().unwrap();
+    compact.open_source = Some(("vendor.one".into(), "feed".into()));
+    let previous = PresetLayout {
+        window_size: Some((1280.0, 720.0)),
+        active_source: Some(("vendor.two".into(), "library".into())),
+        ..PresetLayout::default()
+    };
+    a.switch_to_resolved_preset("compact", Some(&compact), previous.clone());
+    let mut b = a.clone_for_secondary_window().workbench;
+    let revert = b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert_eq!(revert.transition.open_source, None);
+    assert!(!revert.transition.restore_local_source);
+    assert_ne!(revert.transition.window_size, previous.window_size);
+    let revert = a.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert_eq!(revert.transition.open_source, previous.active_source);
+    assert_eq!(revert.transition.window_size, previous.window_size);
 }
 
 #[test]

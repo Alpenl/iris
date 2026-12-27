@@ -282,6 +282,7 @@ class IrisHarnessSession:
         log_path: Path | None = None,
         profile: tempfile.TemporaryDirectory[str] | None = None,
         safe_mode: bool = False,
+        updater_port: int | None = None,
     ) -> None:
         # Path.name drops all parent directories. Reject that mistake before
         # launching Iris with a profile relative to the caller's checkout.
@@ -335,6 +336,10 @@ class IrisHarnessSession:
                 "GPUI_DISABLE_DIRECT_COMPOSITION",
             ):
                 env.pop(stale_var, None)
+            if updater_port is not None:
+                if profile is None or not 0 < updater_port <= 65535:
+                    raise ValueError("local updater requires a disposable profile and a valid port")
+                env["IRIS_TEST_UPDATER_PORT"] = str(updater_port)
             self.launch_started_ns = time.perf_counter_ns()
             self.proc = subprocess.Popen(
                 [str(self.binary), "--safe-mode"] if safe_mode else [str(self.binary)],

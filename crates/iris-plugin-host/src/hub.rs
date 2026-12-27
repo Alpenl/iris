@@ -282,6 +282,11 @@ pub enum Notice {
         request: Id,
         error: SourceError,
     },
+    ModalError {
+        plugin: String,
+        submission: std::sync::Weak<()>,
+        code: ErrorCode,
+    },
     Error {
         plugin: Option<String>,
         request: Option<Id>,
@@ -377,6 +382,7 @@ impl Notice {
             | Self::GithubEscalated { .. }
             | Self::GithubPolicyUpdated(_)
             | Self::SourceError { .. }
+            | Self::ModalError { .. }
             | Self::Error { .. } => true,
             Self::Commands(_)
             | Self::Page { .. }
@@ -929,6 +935,11 @@ mod tests;
 
 /// Host-only origin survives a wake and a deferred window attachment.
 pub(crate) enum EventOrigin {
+    Modal {
+        binding: std::sync::Weak<Binding>,
+        submission: std::sync::Weak<()>,
+        user_initiated: bool,
+    },
     Panel {
         installation: String,
         digest: [u8; 32],
@@ -942,6 +953,16 @@ pub(crate) enum EventOrigin {
         preset: Option<crate::actor::component::PresetDispatch>,
         installation: String,
         digest: [u8; 32],
-        cancel: iris_base::net::http_client::HttpCancel,
+        request_scope: crate::scope::EventRequest,
     },
+}
+
+impl EventOrigin {
+    fn modal_submission(&self) -> Option<std::sync::Weak<()>> {
+        match self {
+            Self::Modal { submission, .. } => Some(submission.clone()),
+            Self::Bound { request_scope, .. } => request_scope.modal_submission().cloned(),
+            _ => None,
+        }
+    }
 }

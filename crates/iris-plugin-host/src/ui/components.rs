@@ -284,7 +284,7 @@ impl WindowSession {
                 preset: Some(PresetDispatch::new(&usage.session, active)),
                 installation: usage.session.owner.clone(),
                 digest: usage.session.digest,
-                cancel: usage.preset_cancel.clone(),
+                request_scope: crate::scope::EventRequest::Work(usage.preset_cancel.clone()),
             },
         );
         usage.preset = active && result.is_ok();

@@ -1,8 +1,8 @@
 //! Store-level host state, accounted `Blob` buffers, and narrow host-service
 //! callback interface shared by `imports`, `engine`, `instance`, and `actor`.
 use crate::ledger::{Ledger, Reservation, Resource};
+use crate::scope::EventRequest;
 use iris_api::v2::{CHUNK_LIMIT, Capability, ErrorCode, Generation, Id, Role, task::Task};
-use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{CancelToken, Deadline, WaitError};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -64,7 +64,7 @@ impl DetachedBlob {
 }
 
 pub(crate) trait HostCallbacks: Send {
-    fn on_request(&mut self, cancel: Option<HttpCancel>);
+    fn on_request(&mut self, scope: Option<EventRequest>);
     fn on_window(&mut self, window: Option<Id>);
     fn on_event(&mut self, generation: Generation, read: Option<Id>, queue_revision: Option<u64>);
     fn submit(&mut self, task: Task, blobs: &BTreeMap<u64, Arc<Blob>>) -> Result<u64, ErrorCode>;

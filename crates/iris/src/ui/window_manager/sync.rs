@@ -5,9 +5,8 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use gpui::App;
-use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent, WorkbenchSyncSnapshot};
-use iris_core::locale::UiLocale;
-use iris_core::settings::AutoUpdateMode;
+use iris_app::updater::UpdaterToast;
+use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent};
 
 use super::placement::{resolve_playback_claim_winner, select_macos_now_playing_owner};
 use super::{STARTUP_UPDATE_CHECK_DELAY, WindowManager};
@@ -39,86 +38,43 @@ pub(in crate::ui) enum PluginLifecycleBroadcast {
 }
 
 impl WindowManager {
-    /// Snapshot each edit before deferring. The source may close, or switch privacy
-    /// twice in one turn, before GPUI runs the broadcast.
-    pub(in crate::ui) fn defer_workbench_sync(source: &WindowShell, cx: &mut App) {
+    /// Commit the shared preferences before the next edit can read a sibling.
+    /// A queued snapshot could skip a privacy edge or undo an unrelated edit
+    /// made in the same GPUI update. Only the window presentation may wait.
+    pub(in crate::ui) fn sync_workbench(source: &WindowShell, cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
-        let source_id = source.window_id;
         let mgr = cx.global_mut::<Self>();
         if mgr.shutting_down_app {
             return;
         }
-        // Apply opt-out immediately, before queued cross-window updates or a timer tick.
         if let Some((telemetry, _)) = &mgr.telemetry {
             telemetry.configure(source.app.telemetry_policy());
         }
-        if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
-            win.pending_workbench_edits += 1;
+        mgr.updater.set_locale(source.ui_locale());
+        let mode_changed = mgr
+            .updater
+            .set_mode(source.settings().auto_update, Instant::now());
+        let siblings: Vec<_> = mgr
+            .windows
+            .iter()
+            .filter(|win| win.id != source.window_id && win.is_live())
+            .filter_map(|win| win.shell.upgrade())
+            .collect();
+        // Commit policy even in a single window. Mirroring reads the current
+        // state after the initiating shell is released.
+        if mode_changed {
+            cx.defer(|cx| Self::mirror_app_updater_state(None, cx));
         }
-        let snap = source.app.export_workbench_sync_snapshot();
-        let loc = source.ui_locale();
-        cx.defer(move |cx| Self::broadcast_workbench_sync(source_id, &snap, loc, cx));
-    }
-
-    fn broadcast_workbench_sync(
-        source_id: u64,
-        snap: &WorkbenchSyncSnapshot,
-        loc: UiLocale,
-        cx: &mut App,
-    ) {
-        if !cx.has_global::<Self>() {
+        if siblings.is_empty() {
             return;
         }
-        {
-            let mgr = cx.global_mut::<Self>();
-            if let Some(win) = mgr.windows.iter_mut().find(|w| w.id == source_id) {
-                win.pending_workbench_edits = win.pending_workbench_edits.saturating_sub(1);
-            }
-            if mgr.syncing_workbench || mgr.shutting_down_app {
-                return;
-            }
-            mgr.syncing_workbench = true;
-            mgr.updater.set_locale(loc);
-        }
-        for win in Self::live_windows(cx) {
-            if win.id == source_id {
-                continue;
-            }
-            // A sibling with its own later edit queued must not be rolled back.
-            // It still needs write guards and preview invalidation.
-            if win.pending_workbench_edits > 0 {
-                if let Some(shell) = win.shell.upgrade() {
-                    shell.update(cx, |shell, cx| {
-                        let blocked = shell.app.inherit_workbench_write_blocks(snap);
-                        let privacy_changed =
-                            shell.settings().privacy_mode != snap.active_settings.privacy_mode;
-                        if privacy_changed {
-                            shell.clear_history_previews(cx);
-                        }
-                        if blocked || privacy_changed {
-                            shell.notify_ui(cx);
-                        }
-                    });
-                }
-                continue;
-            }
-            let updated = win.handle.update(cx, |iris, window, cx| {
-                iris.shell_entity().update(cx, |shell, cx| {
-                    shell.apply_synced_workbench_snapshot(snap, Some(window), cx);
-                });
+        let snap = source.app.export_workbench_sync_snapshot();
+        for sibling in siblings {
+            sibling.update(cx, |shell, cx| {
+                shell.apply_synced_workbench_snapshot(&snap, cx)
             });
-            if updated.is_err()
-                && let Some(shell) = win.shell.upgrade()
-            {
-                shell.update(cx, |shell, cx| {
-                    shell.apply_synced_workbench_snapshot(snap, None, cx);
-                });
-            }
-        }
-        if cx.has_global::<Self>() {
-            cx.global_mut::<Self>().syncing_workbench = false;
         }
     }
 
@@ -363,17 +319,8 @@ impl WindowManager {
             let mgr = cx.global::<Self>();
             return periodic_check_when_empty(mgr.shutting_down_app, mgr.pending_opens);
         }
-        let (mode, now) = match windows.first().and_then(|w| w.shell.upgrade()) {
-            Some(shell) => (shell.read(cx).settings().auto_update, Instant::now()),
-            None => {
-                let mgr = cx.global::<Self>();
-                return periodic_check_when_empty(mgr.shutting_down_app, mgr.pending_opens);
-            }
-        };
-        let _ = cx
-            .global_mut::<Self>()
-            .updater
-            .check_for_updates(false, mode, now);
+        let now = Instant::now();
+        cx.global_mut::<Self>().updater.check_for_updates(None, now);
         if cx.global::<Self>().plugin_updater.is_none() {
             return PeriodicCheckOutcome::Next(AUTO_CHECK_INTERVAL);
         }
@@ -400,14 +347,21 @@ impl WindowManager {
             return;
         }
         let delta = cx.global_mut::<Self>().updater.apply_event(event);
-        Self::mirror_app_updater_state(delta.toast, cx);
+        if delta.state_changed || delta.toast.is_some() {
+            Self::mirror_app_updater_state(delta.toast, cx);
+        }
     }
 
-    fn mirror_app_updater_state(toast: Option<(String, bool)>, cx: &mut App) {
-        let next_state = cx.global::<Self>().updater.state().clone();
+    fn mirror_app_updater_state(toast: Option<UpdaterToast>, cx: &mut App) {
+        let Some(mgr) = cx.try_global::<Self>().filter(|mgr| !mgr.shutting_down_app) else {
+            return;
+        };
+        let next_state = mgr.updater.state().clone();
         let windows = Self::live_windows(cx);
         for (ix, win) in windows.into_iter().enumerate() {
-            let toast = if ix == 0 { toast.clone() } else { None };
+            let toast = toast
+                .as_ref()
+                .and_then(|toast| toast.for_window(win.id, ix == 0));
             let state = next_state.clone();
             if let Some(shell) = win.shell.upgrade() {
                 shell.update(cx, |shell, cx| {
@@ -418,20 +372,14 @@ impl WindowManager {
     }
 
     pub(in crate::ui) fn trigger_manual_update_check(source_id: u64, cx: &mut App) {
-        if !cx.has_global::<Self>() {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let windows = Self::live_windows(cx);
-        let mode = windows
-            .iter()
-            .find(|w| w.id == source_id)
-            .and_then(|w| w.shell.upgrade())
-            .map(|e| e.read(cx).settings().auto_update)
-            .unwrap_or_default();
         let started = cx
             .global_mut::<Self>()
             .updater
-            .check_for_updates(true, mode, Instant::now());
+            .check_for_updates(Some(source_id), Instant::now());
+        let windows = Self::live_windows(cx);
         if let Some(shell) = windows
             .iter()
             .find(|w| w.id == source_id)
@@ -452,27 +400,16 @@ impl WindowManager {
     }
 
     pub(in crate::ui) fn trigger_update_download(source_id: u64, cx: &mut App) {
-        if !cx.has_global::<Self>() {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
-        let (started, fallback_url) = {
-            let mgr = cx.global_mut::<Self>();
-            if mgr.updater.download_available() {
-                (true, None)
-            } else {
-                let url = match mgr.updater.state() {
-                    iris_app::UpdaterState::Available { info, .. } => Some(info.html_url.clone()),
-                    iris_app::UpdaterState::Error {
-                        retry_info: Some(info),
-                        ..
-                    } => Some(info.html_url.clone()),
-                    _ => None,
-                };
-                (false, url)
-            }
-        };
+        let started = cx
+            .global_mut::<Self>()
+            .updater
+            .download_available(source_id);
         let windows = Self::live_windows(cx);
         if started {
+            Self::mirror_app_updater_state(None, cx);
             if let Some(shell) = windows
                 .iter()
                 .find(|w| w.id == source_id)
@@ -490,8 +427,6 @@ impl WindowManager {
                     shell.notify_ui(cx);
                 });
             }
-        } else if let Some(url) = fallback_url {
-            cx.open_url(&url);
         }
     }
 
@@ -571,29 +506,6 @@ impl WindowManager {
                 }
             }
         }
-    }
-
-    pub(in crate::ui) fn on_auto_update_mode_changed(mode: AutoUpdateMode, cx: &mut App) {
-        if !cx.has_global::<Self>() {
-            return;
-        }
-        {
-            let mgr = cx.global_mut::<Self>();
-            match mode {
-                AutoUpdateMode::AutoDownload => {
-                    if !mgr.updater.download_available() {
-                        let _ = mgr.updater.check_for_updates(false, mode, Instant::now());
-                    }
-                }
-                AutoUpdateMode::NotifyOnly => {
-                    let _ = mgr.updater.check_for_updates(false, mode, Instant::now());
-                }
-                AutoUpdateMode::Off => {
-                    let _ = mgr.updater.cancel_and_reset();
-                }
-            }
-        }
-        Self::mirror_app_updater_state(None, cx);
     }
 
     // ---- Process-wide exclusive active playback & macOS Now Playing arbitration ----

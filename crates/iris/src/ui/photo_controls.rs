@@ -215,7 +215,8 @@ impl WindowShell {
         }
         let os = cx.platform_info().os;
         let spec = if bound_key.is_empty() {
-            self.keymap().effective_key("photo_peek")
+            self.keymap()
+                .effective_key_in_scope("photo_peek", self.shortcut_scope())
         } else {
             bound_key.to_owned()
         };

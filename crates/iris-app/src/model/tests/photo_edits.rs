@@ -209,6 +209,39 @@ fn photo_auto_advance_requires_success_and_the_same_selection_generation() {
 }
 
 #[test]
+fn rating_receipt_after_opening_another_photo_saves_and_undoes_only_the_original() {
+    let dir = TempAppDir::new("rating-after-open");
+    let mut app = album(&dir);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| MediaUri::Local(dir.join(name)));
+    app.set_photo_auto_advance(true);
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    let load = app.begin_local_open(Some(dir.join("c.jpg")));
+    assert!(app.playback.accept_prepared_load(load));
+    show(&mut app, &dir.join("c.jpg"));
+    app.finish_media_open();
+
+    let (id, result) = run(job);
+    let receipt = app.finish_host_annotation(id, true, Ok(result.unwrap()));
+    assert!(receipt.shared.is_some() && receipt.advance.is_none());
+    let disk = Store::load_from_dir(&dir.join("store"));
+    assert_eq!(disk.annotations(&a).unwrap().rating, 4);
+    assert!(disk.annotations(&b).is_none() && disk.annotations(&c).is_none());
+    replay(&mut app, Undo);
+    assert!(
+        Store::load_from_dir(&dir.join("store"))
+            .annotations(&a)
+            .is_none()
+    );
+    assert_eq!(app.playback.session().current_media_uri(), Some(c));
+
+    show(&mut app, &dir.join("a.jpg"));
+    assert_eq!(destination(rate(&mut app, 5).advance), Some(b));
+}
+
+#[test]
 fn annotation_io_failure_blocks_until_disk_refresh_repairs_the_file() {
     let dir = TempAppDir::new("annotation-io-failure");
     let mut app = album(&dir);

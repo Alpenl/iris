@@ -10,7 +10,7 @@ use crate::installation::UpdateCommitState;
 use crate::instance::Blob;
 use crate::ledger::Resource;
 use crate::requests::RequestTicket;
-use crate::scope::event_scope;
+use crate::scope::{EventRequest, event_scope};
 use crate::subtitle_transfer::{
     ExecutedSubtitleTransfer, ScopedTransferRequest, SubtitleBindingContext,
     execute_scoped_transfer_http,
@@ -169,6 +169,7 @@ impl Worker {
                 wake_if_dormant,
                 attachment,
             } => {
+                let submission = origin.modal_submission();
                 let result = self.send(
                     &plugin,
                     WindowSend {
@@ -185,7 +186,7 @@ impl Worker {
                 if let Err((error, req_back)) = result {
                     // Stale/cancelled non-request events (e.g. a Tick or StateChanged
                     // racing with Advance) are expected and should not toast errors.
-                    self.fail_pending_request(window, &plugin, req_back, error, true);
+                    self.fail_pending_request(window, &plugin, req_back, submission, error, true);
                 }
             }
             Command::Activate {
@@ -280,6 +281,7 @@ impl Worker {
                         send.window,
                         &plugin,
                         send.request,
+                        send.origin.modal_submission(),
                         ErrorCode::Cancelled,
                         false,
                     );
@@ -515,7 +517,7 @@ impl Worker {
             t.checkpoint(crate::actor::component::Checkpoint::Dispatch, window);
         }
         if matches!(&origin,crate::hub::EventOrigin::Component(t) if !t.eligible())
-            || matches!(&origin,crate::hub::EventOrigin::Bound{cancel,..} if cancel.is_cancelled())
+            || matches!(&origin,crate::hub::EventOrigin::Bound{request_scope,..} if request_scope.is_cancelled())
         {
             return Err((ErrorCode::Cancelled, request));
         }
@@ -689,7 +691,28 @@ impl Worker {
         let current_generation = state.generation;
         let plugin_entry = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
         let control = plugin_entry.control().ok_or(ErrorCode::Backpressure)?;
-        let (user_initiated, cancel, mut preset) = match origin {
+        let (user_initiated, request_scope, mut preset) = match origin {
+            crate::hub::EventOrigin::Modal {
+                binding,
+                submission,
+                user_initiated,
+            } => {
+                if !matches!(event, HostEvent::ModalSubmit { .. })
+                    || plugin_entry.binding().is_none_or(|live| {
+                        !live.is_live() || !binding.ptr_eq(&Arc::downgrade(live))
+                    })
+                {
+                    return Err(ErrorCode::StaleHandle);
+                }
+                (
+                    user_initiated,
+                    Some(EventRequest::Modal {
+                        submission,
+                        cancel: None,
+                    }),
+                    None,
+                )
+            }
             crate::hub::EventOrigin::Component(turn) => {
                 let installed = control.installed();
                 if turn.session.owner != installed.installation_id
@@ -726,15 +749,15 @@ impl Worker {
                 preset,
                 installation,
                 digest,
-                cancel,
+                request_scope,
             } => {
-                if cancel.is_cancelled()
+                if request_scope.is_cancelled()
                     || installation != control.installed().installation_id
                     || digest != control.installed().digest
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
-                (false, Some(cancel), preset)
+                (false, Some(request_scope), preset)
             }
         };
         if let HostEvent::WorkbenchRegionRequest { duration, .. } = &event
@@ -763,7 +786,7 @@ impl Worker {
             control.send_with_blob(
                 window,
                 event,
-                Some(request.cancel.clone()),
+                Some(EventRequest::Work(request.cancel.clone())),
                 user_initiated,
                 Some(queue_revision),
                 attachment,
@@ -772,7 +795,7 @@ impl Worker {
             control.send_with_blob(
                 window,
                 event,
-                cancel,
+                request_scope,
                 user_initiated,
                 Some(queue_revision),
                 attachment,
@@ -918,6 +941,12 @@ impl Worker {
                     matches!(command, HostCommand::RequestOrigin { request_id, .. } if request_id == id)
                         .then_some(cancel)
                 });
+                let receipt_scope = || {
+                    source_cancel
+                        .cloned()
+                        .map(EventRequest::Receipt)
+                        .or_else(|| update.modal_scope())
+                };
                 let result = match command {
                     _ if (matches!(
                         command,
@@ -993,7 +1022,7 @@ impl Worker {
                             update.generation,
                             *request_id,
                             origin,
-                            source_cancel,
+                            receipt_scope(),
                         )
                     }
                     HostCommand::ProvideSourcePage { request_id, page } => self.source_page(
@@ -1100,14 +1129,27 @@ impl Worker {
                                     &binding,
                                     *request_id,
                                     origin.clone(),
-                                    source_cancel.cloned(),
+                                    receipt_scope(),
                                     None,
                                 );
                                 request
                             } else {
                                 request
                             };
-                        self.error(window, Some(plugin.into()), request, error, None);
+                        if request.is_none()
+                            && let Some(owner) = update.modal_submission()
+                        {
+                            self.fail_pending_request(
+                                window,
+                                plugin,
+                                None,
+                                Some(owner.clone()),
+                                error,
+                                false,
+                            );
+                        } else {
+                            self.error(window, Some(plugin.into()), request, error, None);
+                        }
                     }
                 }
             }

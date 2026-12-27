@@ -607,7 +607,7 @@ impl WindowShell {
                             });
                         }
                         if !err.blocked_targets().is_empty() {
-                            WindowManager::defer_workbench_sync(self, cx);
+                            WindowManager::sync_workbench(self, cx);
                         }
                         log::warn!("portable config import failed: {err}");
                         self.overlays.dialog_error =
@@ -1391,26 +1391,24 @@ pub(super) fn render_builtin_dialog(
         }
     };
 
-    Some(modal_shell(
-        model,
-        ModalShellSpec::dialog(
-            "builtin-dialog",
-            title,
-            scrim_top_px,
-            modal_w,
-            max_h,
-            cancel_label,
-            submit_label,
-            body,
-            cancel_cb,
-            submit_cb,
-        )
-        .with_body_scroll_key(scroll_key)
-        .with_submit_danger(is_danger)
-        .with_error(dialog_error),
-        t,
-        cx,
-    ))
+    let spec = ModalShellSpec::dialog(
+        "builtin-dialog",
+        title,
+        scrim_top_px,
+        modal_w,
+        max_h,
+        cancel_label,
+        submit_label,
+        body,
+        cancel_cb,
+        submit_cb,
+    )
+    .with_body_scroll_key(scroll_key)
+    .with_submit_danger(is_danger)
+    .with_error(dialog_error);
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let spec = spec.with_footer_probes(Default::default(), m.chrome.probes.dialog_submit.clone());
+    Some(modal_shell(model, spec, t, cx))
 }
 
 #[cfg(test)]

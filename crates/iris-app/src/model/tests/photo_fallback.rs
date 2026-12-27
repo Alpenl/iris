@@ -2,26 +2,15 @@
 
 use super::*;
 use crate::{LocalOpenIntent, MediaOpenCommit};
-use iris_core::player::{Session, prepare};
+use iris_core::player::prepare;
 
 fn check_photo_fallback(private: bool) {
-    // A 16 × 10 RGB PNG. Both presenters receive the same real file.
-    const PNG: &[u8] = &[
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 10, 8,
-        2, 0, 0, 0, 50, 220, 73, 203, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 152, 146, 168, 74,
-        18, 98, 24, 213, 48, 52, 53, 0, 0, 254, 98, 176, 65, 217, 35, 84, 0, 0, 0, 0, 0, 73, 69,
-        78, 68, 174, 66, 96, 130,
-    ];
     let dir = TempAppDir::new("photo-fallback");
     let path = dir.join("image.png");
-    std::fs::write(&path, PNG).unwrap();
+    std::fs::write(&path, PNG_16X10).unwrap();
     let uri = MediaUri::from(path.clone());
-    let (parts, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
-    let (player, _rx) =
-        PlaybackOrchestrator::open_window(Session::new_headless(true).unwrap(), Instant::now())
-            .unwrap();
-    let mut app = AppModel::from_parts(player, parts.catalog, parts.plugins, parts.workbench);
-    app.apply_startup_session_settings();
+    let store_dir = dir.join("store");
+    let mut app = build_headless_app(&dir);
     if private {
         app.set_privacy_mode(true);
     }

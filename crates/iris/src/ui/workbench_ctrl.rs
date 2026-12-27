@@ -226,7 +226,6 @@ impl WindowShell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.reconcile_shortcut_edits(changes.keymap_changed, cx);
         if !changes.theme_changed && !changes.layout_changed {
             if let Some(size) = changes.window_resize {
                 self.apply_preset_window_resize(size, window, cx);
@@ -417,6 +416,10 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if changes.changed {
+            WindowManager::sync_workbench(self, cx);
+        }
+        self.reconcile_shortcut_edits(changes.keymap_changed, cx);
         // Settings and detached panels edit the owning player's native shell.
         let mut window = window.filter(|w| self.is_player_window(w));
         if changes.keymap_changed {
@@ -452,7 +455,6 @@ impl WindowShell {
         }
         if changes.changed {
             self.sync_secondary_subtitle_titlebar_clearance(cx);
-            WindowManager::defer_workbench_sync(self, cx);
             self.notify_ui(cx);
         }
     }
@@ -479,7 +481,7 @@ impl WindowShell {
         let prev_pending = self.app.workbench().settings_save_pending();
         let prev_blocked = self.app.workbench().is_settings_write_blocked();
         let _ = self.app.workbench_mut().flush_deferred_save();
-        WindowManager::defer_workbench_sync(self, cx);
+        WindowManager::sync_workbench(self, cx);
         if prev_pending != self.app.workbench().settings_save_pending()
             || prev_blocked != self.app.workbench().is_settings_write_blocked()
         {
@@ -493,18 +495,28 @@ impl WindowShell {
     pub(super) fn apply_synced_workbench_snapshot(
         &mut self,
         snap: &WorkbenchSyncSnapshot,
-        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let was_private = self.settings().privacy_mode;
         let changes = self.app.apply_workbench_sync_snapshot(snap);
-        self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
         self.apply_privacy_transition(was_private, cx);
-        self.apply_shell_changes(&changes, window.as_deref_mut(), cx);
-        if changes.locale_changed || changes.theme_changed || changes.layout_changed {
-            self.broadcast_workspace_changed_now(window, cx);
+        self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
+        self.reconcile_shortcut_edits(changes.keymap_changed, cx);
+        if !self.app.workbench().has_deferred_save() {
+            self.memory_flush_task = None;
         }
-        if changes.changed {
+        if changes.locale_changed || changes.theme_changed || changes.layout_changed {
+            // Native callbacks and plugins can trigger another edit. Run them
+            // after the sender is released, using this window's latest settings.
+            self.defer_on_player_window(cx, move |this, window, cx| {
+                if !this.shutdown.is_done() {
+                    this.apply_shell_changes(&changes, Some(window), cx);
+                    this.broadcast_workspace_changed_now(Some(window), cx);
+                    this.sync_secondary_subtitle_titlebar_clearance(cx);
+                    this.notify_ui(cx);
+                }
+            });
+        } else if changes.changed {
             self.sync_secondary_subtitle_titlebar_clearance(cx);
             self.notify_ui(cx);
         }
@@ -801,7 +813,7 @@ impl WindowShell {
                 }
                 self.sync_custom_workbench_assets(cx);
                 // Window-local shell refresh only: NEVER mutate settings.window_frame
-                // and NEVER call `WindowManager::defer_workbench_sync`.
+                // and NEVER call `WindowManager::sync_workbench`.
                 self.refresh_cached_shell_config();
                 self.reconcile_app_menu();
                 if platform::IS_MACOS {

@@ -288,7 +288,7 @@ fn operation_cancel_preserves_slots_and_discards_undelivered_handles() {
         generation: Generation::default(),
         read: None,
         window: None,
-        request_cancel: None,
+        request_scope: None,
     };
     let operation = bridge
         .submit(
@@ -355,8 +355,8 @@ fn cancelled_submission_rolls_back_task_slot_and_operation_handle() {
         )
         .unwrap(),
     );
-    let request_cancel = HttpCancel::default();
-    request_cancel.cancel();
+    let request_scope = HttpCancel::default();
+    request_scope.cancel();
     let mut bridge = Bridge {
         queue_revision: None,
         shared: shared.clone(),
@@ -364,7 +364,7 @@ fn cancelled_submission_rolls_back_task_slot_and_operation_handle() {
         generation: Generation::default(),
         read: None,
         window: None,
-        request_cancel: Some(request_cancel),
+        request_scope: Some(EventRequest::Work(request_scope)),
     };
 
     assert_eq!(
@@ -434,7 +434,7 @@ fn cancelled_during_prepare_and_failed_dispatch_never_underflow_outstanding() {
         generation: Generation::default(),
         read: None,
         window: None,
-        request_cancel: None,
+        request_scope: None,
     };
     assert_eq!(
         bridge1.submit(Task::StateRead { key: "k".into() }, &BTreeMap::new()),
@@ -466,7 +466,7 @@ fn cancelled_during_prepare_and_failed_dispatch_never_underflow_outstanding() {
         generation: Generation::default(),
         read: None,
         window: None,
-        request_cancel: None,
+        request_scope: None,
     };
     assert_eq!(
         bridge2.submit(Task::StateRead { key: "k".into() }, &BTreeMap::new()),
@@ -545,7 +545,7 @@ fn revoked_request_cannot_overwrite_a_component_projection_before_or_after_queue
             initialization: false,
             user_initiated: false,
             scope: crate::scope::EventScope::ContextScoped,
-            request_cancel: Some(EventRequest::Work(cancel.clone())),
+            request_scope: Some(EventRequest::Work(cancel.clone())),
             generation: Generation::default(),
             window: Some(Id(2)),
             read: None,

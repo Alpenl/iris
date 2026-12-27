@@ -28,10 +28,11 @@ use super::{
     },
 };
 pub use effects::{
-    ActionKind, EnhancementOutcome, EnhancementRequest, OverlayStep, POLL_ACTION_LIMIT,
-    POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES,
-    ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut, ReadyOverlayUpdate,
-    ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, TimelineLease, WindowAction,
+    ActionKind, ActionOrigin, EnhancementOutcome, EnhancementRequest, OverlayStep,
+    POLL_ACTION_LIMIT, POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, REMOTE_THUMB_LEASE_BYTES,
+    REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut,
+    ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, TimelineLease,
+    WindowAction,
 };
 use iris_api::v2::{
     Capability, ComponentSlotSpec, ErrorCode, Generation, HostCommand, HostEvent, Id,
@@ -63,8 +64,8 @@ pub struct PollReport {
     pub effects: Vec<ReadyEffect>,
     pub notices: Vec<Notice>,
     pub dirty: DirtySlots,
-    /// The active slot presented its form again. Identical content can complete
-    /// a submission without invalidating the view or changing modal ordering.
+    /// The active submission was acknowledged or its form was replaced.
+    /// Identical content can acknowledge a submission without changing the view.
     pub active_modal_replied: bool,
     pub status_changed: bool,
 }
@@ -474,7 +475,7 @@ impl WindowSession {
                 preset: None,
                 installation: installed.installation_id.clone(),
                 digest: installed.digest,
-                cancel: usage.cancel.clone(),
+                request_scope: crate::scope::EventRequest::Work(usage.cancel.clone()),
             },
         )?;
         // Replace only on admission. Dropping the old use also fences a reply
@@ -864,6 +865,8 @@ impl WindowSession {
                 continue;
             }
             let id = &batch.binding.installed.plugin_id;
+            let submission = batch.update.modal_submission();
+            let foreground = submission.and_then(|_| self.modal_order_in_slots());
             let state = self
                 .slots
                 .entry(id.clone())
@@ -872,8 +875,21 @@ impl WindowSession {
                 continue;
             }
             let is_selected_theme = self.selected_theme.as_deref() == Some(id.as_str());
+            // Judge the entire reply before CloseModal releases its own form.
+            // Other contributions in a late reply (status, sidebar, etc.) remain independent.
+            let stale_form = submission.is_some_and(|owner| owner.strong_count() == 0);
             for index in batch.indices {
                 let command = &batch.update.commands[index];
+                if stale_form
+                    && matches!(
+                        command,
+                        HostCommand::OpenModal { .. }
+                            | HostCommand::CloseModal { .. }
+                            | HostCommand::ShowToast { .. }
+                    )
+                {
+                    continue;
+                }
                 if self
                     .panels
                     .get_mut()
@@ -897,16 +913,25 @@ impl WindowSession {
                 if state.receive_collection(current_generation, command, &mut report.dirty) {
                     continue;
                 }
-                if let HostCommand::OpenModal { .. } = command {
-                    // OpenModal also acknowledges submission. Identical replies from the
-                    // active slot count, without promoting a duplicate background modal.
-                    report.active_modal_replied |= prior_modal == Some(state.modal_order);
-                    self.modal_order = self.modal_order.saturating_add(1);
+                let mut order = self.modal_order;
+                if let HostCommand::OpenModal { modal } = command {
+                    if submission.is_some() && foreground != Some(state.modal_order) {
+                        // A different form opened while this one was submitting.
+                        // Update the covered form in place, without taking focus.
+                        order = state.modal_order;
+                    } else {
+                        // A close and reopen can both arrive in this poll.
+                        report.active_modal_replied |= submission.is_some()
+                            || (prior_modal == Some(state.modal_order)
+                                && state.modal().is_none_or(|previous| previous.id != modal.id));
+                        self.modal_order = self.modal_order.saturating_add(1);
+                        order = self.modal_order;
+                    }
                 }
                 if !state.apply(
                     &batch.update,
                     index,
-                    self.modal_order,
+                    order,
                     is_selected_theme,
                     &mut report.dirty,
                     |region_id, media_gen| {
@@ -1020,20 +1045,29 @@ impl WindowSession {
     /// Neither text nor a receipt carries click authority. Bind both ends before enqueueing.
     pub fn send_delivery(
         &self,
-        sender: &Binding,
+        sender: &ActionOrigin,
         recipient: &crate::Installed,
         event: HostEvent<serde_json::Value>,
     ) -> Result<iris_base::rt::CancelToken, ErrorCode> {
-        if !matches!(
-            event,
-            HostEvent::DependencyAvailability { .. }
-                | HostEvent::ReceiveText { .. }
-                | HostEvent::DeliveryResult { .. }
-        ) {
-            return Err(ErrorCode::Denied);
-        }
+        use crate::scope::EventRequest;
         let cancel = iris_base::rt::CancelToken::default();
-        sender.link_request(&cancel)?;
+        let request_scope = match &event {
+            HostEvent::DependencyAvailability { .. } | HostEvent::DeliveryResult { .. }
+                if recipient == &sender.binding.installed =>
+            {
+                match &sender.submission {
+                    Some(submission) => EventRequest::Modal {
+                        submission: submission.clone(),
+                        cancel: Some(cancel.clone()),
+                    },
+                    None => EventRequest::Work(cancel.clone()),
+                }
+            }
+            // Only the sending plugin can acknowledge its own submission.
+            HostEvent::ReceiveText { .. } => EventRequest::Work(cancel.clone()),
+            _ => return Err(ErrorCode::Denied),
+        };
+        sender.binding.link_request(&cancel)?;
         if let Some(binding) = self.binding(&recipient.plugin_id) {
             binding.link_request(&cancel)?;
         }
@@ -1044,19 +1078,25 @@ impl WindowSession {
                 preset: None,
                 installation: recipient.installation_id.clone(),
                 digest: recipient.digest,
-                cancel: cancel.clone(),
+                request_scope,
             },
         )?;
         Ok(cancel)
     }
 
     pub fn send_to(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
+        if matches!(event, HostEvent::ModalSubmit { .. }) {
+            return Self::sent(Some(plugin), self.send_modal(plugin, event, false));
+        }
         Self::sent(Some(plugin), self.client.send(plugin, event))
     }
 
     /// Dispatches a user-initiated interactive event (`Command`, clicked `Action`,
     /// `ModalSubmit`, or `SourceEntryAction`) that permits `CopyToClipboard` / `ActivatePreset`.
     pub fn send_user_event(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
+        if matches!(event, HostEvent::ModalSubmit { .. }) {
+            return Self::sent(Some(plugin), self.send_modal(plugin, event, true));
+        }
         if let HostEvent::Command { id, .. } | HostEvent::Action { id, .. } = &event
             && self.component_command_busy(plugin, id)
         {
@@ -1583,6 +1623,40 @@ impl WindowSession {
             iris_api::v2::MESSAGE_LIMIT - 1024,
         )
     }
+    fn send_modal(
+        &self,
+        plugin: &str,
+        event: Event,
+        user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
+        let HostEvent::ModalSubmit { id, action, .. } = &event else {
+            return Err(ErrorCode::InvalidArgument);
+        };
+        super::validation::identifier(id)?;
+        if let Some(action) = action {
+            super::validation::identifier(action)?;
+        }
+        if self
+            .active_modal()
+            .is_none_or(|(pid, m)| pid != plugin || m.id != *id)
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let slot = self.slots.get(plugin).ok_or(ErrorCode::StaleHandle)?;
+        let submission = Arc::new(());
+        self.client.send_workbench(
+            plugin,
+            event,
+            crate::hub::EventOrigin::Modal {
+                binding: Arc::downgrade(&slot.binding),
+                submission: Arc::downgrade(&submission),
+                user_initiated,
+            },
+        )?;
+        slot.begin_submission(submission);
+        Ok(())
+    }
+
     pub fn submit_modal(
         &self,
         plugin: &str,
@@ -1590,13 +1664,6 @@ impl WindowSession {
         values: BTreeMap<String, String>,
         action: Option<String>,
     ) -> PollReport {
-        if super::validation::identifier(modal_id).is_err()
-            || action
-                .as_deref()
-                .is_some_and(|a| super::validation::identifier(a).is_err())
-        {
-            return Self::sent(Some(plugin), Err(ErrorCode::InvalidArgument));
-        }
         self.send_user_event(
             plugin,
             HostEvent::ModalSubmit {

@@ -318,6 +318,7 @@ impl SessionPort for FakePlayer {
 /// - `{{REQ}}`: echoes `"request_id":"<digits>"` from the incoming `HostEvent` JSON
 /// - `{{SAVE_REQ}}`: records the incoming `"request_id":"<digits>"` and emits nothing
 /// - `{{SAVED_REQ}}`: replays the previously recorded `"request_id"`
+/// - Prefix a task template with `{{SUBMIT}}` to submit it and return the fallback reply.
 /// - `{{GRANT}}`: replays `"grant":"<digits>"` captured from `HostEvent::OriginGranted`
 pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) -> String {
     enum Seg {
@@ -385,8 +386,12 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
         segs
     };
 
+    let (fb_off, fb_len) = add_lit(fallback_json);
+    let fb_ptr_len = (u64::from(fb_off) << 32) | u64::from(fb_len);
+    let mut imports = "";
     for (i, (needle, tpl)) in rules.iter().enumerate() {
-        let segs = parse_template(tpl, &mut add_lit);
+        let task = tpl.strip_prefix("{{SUBMIT}}");
+        let segs = parse_template(task.unwrap_or(tpl), &mut add_lit);
         let pat = u64::from_le_bytes(**needle);
         let mut build_body = String::from("(local.set $cur (i32.const 16384))\n");
         for seg in segs {
@@ -432,6 +437,13 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
             guard = format!("global.get $used{i} i32.eqz i32.and");
             build_body.push_str(&format!("i32.const 1 global.set $used{i}\n"));
         }
+        if task.is_some() {
+            imports =
+                r#"(import "iris_v2" "host_submit" (func $submit (param i32 i32) (result i64)))"#;
+            build_body.push_str(&format!(
+                "i32.const 16384 local.get $cur i32.const 16384 i32.sub call $submit drop i64.const {fb_ptr_len} return"
+            ));
+        }
         match_arms.push_str(&format!(
             r#"
             local.get $ptr local.get $len i64.const {pat} call $has8 i32.const 0 i32.ge_s {guard}
@@ -448,13 +460,12 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
         r#"{"ok":[{"command":"open_modal","modal":{"id":"origin_ack","title":"ack","widgets":[]}}]}"#,
     );
     let ack_ptr_len = (u64::from(ack_off) << 32) | u64::from(ack_len);
-    let (fb_off, fb_len) = add_lit(fallback_json);
-    let fb_ptr_len = (u64::from(fb_off) << 32) | u64::from(fb_len);
     let pat_grant = u64::from_le_bytes(*b"grant\":\"");
     let pat_req = u64::from_le_bytes(*b"st_id\":\"");
 
     format!(
         r#"(module
+            {imports}
             (memory (export "memory") 4 8)
             (global $grant_len (mut i32) (i32.const 0))
             (global $saved_req_len (mut i32) (i32.const 0))

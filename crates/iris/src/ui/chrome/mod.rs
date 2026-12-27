@@ -723,6 +723,10 @@ pub(super) struct LayoutProbes {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) account_controls: [Rc<Cell<Option<Bounds<Pixels>>>>; 4],
     #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) settings_controls: [Cell<Option<Bounds<Pixels>>>; 4],
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) dialog_submit: super::kit::modal::ModalSubmitProbe,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) add_source: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) photo_sort: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -763,6 +767,7 @@ impl LayoutProbes {
             self.photo_buttons.borrow_mut().clear();
             self.add_source.set(None);
             self.photo_sort.set(None);
+            self.dialog_submit.set(None);
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();
             self.status_buttons.borrow_mut().clear();

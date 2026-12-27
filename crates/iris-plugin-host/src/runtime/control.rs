@@ -1,14 +1,13 @@
 use super::{Control, LogDecision, events};
 use crate::{
-    actor::{Actor, EventRequest, Executor, Status, Update, WindowSendOpts},
+    actor::{Actor, Executor, Status, Update, WindowSendOpts},
     diagnostics::DiagnosticSource,
     enhancement::AttachmentRegistry,
     instance::Blob,
     json_error,
-    scope::{GenerationExt, event_scope},
+    scope::{EventRequest, GenerationExt, event_scope},
 };
 use iris_api::v2::{ErrorCode, Generation, HostCommand, HostEvent, Id, LogLevel};
-use iris_base::net::http_client::HttpCancel;
 use iris_core::logging::{self, EventLevel};
 use std::sync::Arc;
 impl Control {
@@ -75,7 +74,7 @@ impl Control {
         &self,
         window: Id,
         event: HostEvent<serde_json::Value>,
-        cancel: Option<HttpCancel>,
+        request_scope: Option<EventRequest>,
         user_initiated: bool,
         queue_revision: Option<u64>,
         attachment: Option<(Id, Arc<Blob>)>,
@@ -83,7 +82,7 @@ impl Control {
         let opts = WindowSendOpts {
             component: None,
             preset_activation: matches!(event, HostEvent::PresetActivated),
-            request_cancel: cancel.map(|token| EventRequest::new(&event, token)),
+            request_scope,
             user_initiated,
             queue_revision,
             scope: event_scope(&event),
@@ -100,7 +99,7 @@ impl Control {
         let opts = WindowSendOpts {
             component: Some(turn),
             preset_activation: false,
-            request_cancel: None,
+            request_scope: None,
             user_initiated: false,
             queue_revision: Some(queue_revision),
             scope: event_scope(&event),

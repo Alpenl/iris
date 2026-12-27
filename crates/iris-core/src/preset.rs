@@ -26,7 +26,7 @@ use crate::settings::{
 };
 use crate::write_guard::{WriteGuard, save_fail_closed_json};
 
-pub use runtime::PresetRuntime;
+pub use runtime::{PersistMode, PresetRuntime};
 
 /// Maximum persisted custom presets in `presets.json` or portable backup bundles.
 pub const MAX_CUSTOM_PRESETS: usize = 64;
@@ -997,8 +997,8 @@ fn read_custom_presets(bytes: &[u8], out: &mut Vec<WorkspacePreset>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::{
-        LayoutPatch, PlaybackPatch, PresetCaptureScope, PresetLayout, PresetManager, PresetOrigin,
-        PresetRuntime, WorkspacePreset, is_plugin_preset_id, parse_plugin_preset_id,
+        LayoutPatch, PersistMode, PlaybackPatch, PresetCaptureScope, PresetLayout, PresetManager,
+        PresetOrigin, PresetRuntime, WorkspacePreset, is_plugin_preset_id, parse_plugin_preset_id,
         plugin_preset_id,
     };
     use crate::catalog::SidebarMode;
@@ -1137,8 +1137,7 @@ mod tests {
         assert!(!persisted.volume_boost);
 
         // 2. User tweaks `seek_step` while in B站模式 -> baseline updates and preset becomes modified.
-        settings.seek_step = 7.0;
-        rt.record_user_edit(&settings);
+        rt.record_user_edit(&mut settings, PersistMode::Immediate, |s| s.seek_step = 7.0);
         assert!(rt.is_modified(&settings));
         assert_eq!(Settings::load_from(&settings_path).seek_step, 7.0);
 
@@ -1398,8 +1397,7 @@ mod tests {
         assert!(!rt.is_modified(&settings));
 
         // User changes an unrelated field; baseline.theme_id must remain intact on disk.
-        settings.seek_step = 5.0;
-        rt.record_user_edit(&settings);
+        rt.record_user_edit(&mut settings, PersistMode::Immediate, |s| s.seek_step = 5.0);
         assert_eq!(rt.baseline().theme_id, "plugin:my-daily-theme");
         assert_eq!(
             Settings::load_from(&settings_path).theme_id,
@@ -1630,11 +1628,10 @@ mod tests {
             Some(settings_path.clone()),
             WriteBlock::None,
         );
-        let active = Settings {
-            volume: Some(45.0),
-            ..Settings::default()
-        };
-        rt.record_user_edit(&active);
+        let mut active = Settings::default();
+        rt.record_user_edit(&mut active, PersistMode::Immediate, |s| {
+            s.volume = Some(45.0)
+        });
         assert!(rt.is_settings_write_blocked());
         assert!(rt.has_restore_conflict());
         assert!(!rt.settings_save_pending());
@@ -1665,12 +1662,11 @@ mod tests {
         );
 
         // Deferred edit updates baseline in memory without touching disk or arming error banner.
-        let edited = Settings {
-            volume: Some(42.0),
-            speed: Some(1.35),
-            ..Settings::default()
+        let edit = |s: &mut Settings| {
+            s.volume = Some(42.0);
+            s.speed = Some(1.35);
         };
-        assert!(rt.record_user_edit_deferred(&edited));
+        assert!(rt.record_user_edit(&mut Settings::default(), PersistMode::Deferred, edit));
         assert!(rt.has_deferred_save());
         assert!(!rt.settings_save_pending());
         assert_eq!(rt.baseline().volume, Some(42.0));
@@ -1693,7 +1689,7 @@ mod tests {
             Some(dir_blocker.clone()),
             WriteBlock::None,
         );
-        assert!(failing_rt.record_user_edit_deferred(&edited));
+        assert!(failing_rt.record_user_edit(&mut Settings::default(), PersistMode::Deferred, edit));
         assert!(!failing_rt.settings_save_pending());
         assert!(!failing_rt.flush_deferred_save());
         assert!(!failing_rt.has_deferred_save());
@@ -1708,7 +1704,7 @@ mod tests {
             Some(corrupt_path.clone()),
             WriteBlock::LoadError,
         );
-        assert!(!blocked_rt.record_user_edit_deferred(&edited));
+        assert!(blocked_rt.record_user_edit(&mut Settings::default(), PersistMode::Deferred, edit));
         assert!(!blocked_rt.has_deferred_save());
         assert!(!blocked_rt.flush_deferred_save());
         assert_eq!(std::fs::read_to_string(&corrupt_path).unwrap(), corrupt);
@@ -1743,8 +1739,9 @@ mod tests {
         assert!(!rt.is_modified(&settings));
 
         // Changing `on_eof` while `"cinema"` is active persists cleanly and survives cold restart.
-        settings.on_eof = OnEof::RepeatAll;
-        rt.record_user_edit(&settings);
+        rt.record_user_edit(&mut settings, PersistMode::Immediate, |s| {
+            s.on_eof = OnEof::RepeatAll
+        });
         assert!(!rt.is_modified(&settings));
 
         let mut reloaded = Settings::load_from(&settings_path);

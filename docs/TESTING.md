@@ -1,5 +1,44 @@
 # 测试与实测记录
 
+## 2026-12-27 从用户操作定位跨模块回归（#473 第一、二阶段）
+
+先找要改变的对象，再检查必须保持的状态和下一次操作。以「视频下一帧改为空格」为例，搜 `frame_forward` 找到[动作定义](../crates/iris-core/src/keymap/catalog.rs)，沿[录制和重置](../crates/iris-app/src/workbench/shortcuts.rs)、[生效范围](../crates/iris-core/src/keymap/mod.rs)、[GPUI 绑定](../crates/iris/src/ui/actions.rs)检查输入。下面第一条命令会执行同名开头的三项测试。其他主题可按第二列选择过滤词，确认执行数大于零。
+
+| 操作和入口 | Rust 测试过滤词 | 观察值与对照 |
+|---|---|---|
+| 视频改键，切音频、图片，再重置 | `frame_forward_space` | 录制确认和导入后，视频逐帧，音频仍暂停，图片仍翻页。重置后重读磁盘，视频空格恢复暂停。另验文本输入焦点。 |
+| 主窗口与[投屏控制台](../crates/iris/src/ui/presenter_control.rs)的导航 | `nav_respects_media_claims` | 图片下一张改绑 PageUp 后，图片前进、视频后退。附加的 Alt+P 仍可后退，重置后图片 PageUp 也恢复后退。 |
+| [受限面板](../crates/iris/src/ui/plugin_ui/panels.rs)拖小、取消、放大 | `constrained_panel_shrink`、`panel_resize_`、`floating_resize_` | 两种分配顺序都检查单侧宽度、画面宽度、落盘和目标丢失。有效拖动释放后采用可见尺寸还是偏好差量仍待产品确认。 |
+| 同名[插件表单](../crates/iris-app/src/plugins/tests/modal.rs)重开并再次提交 | `late_submission_cannot`、`dependency_modal_` | Wasm 返回的独立状态标记证明旧结果已送达。新表单仍等自己的响应，有效响应可完成。接收文本的插件独立维护自己的表单。 |
+| [同值倍速接管](../crates/iris-app/src/model/tests/wave3.rs)和[照片评分](../crates/iris-app/src/model/tests/photo_edits.rs) | `ownership_manual_same_value`、`failed_manual_takeover`、`on_media_changed_resets`、`rating_receipt_after_opening` | 1.5 倍手动接管后拒绝自动改为 1.75 倍，另验失败和换媒体。A 评分，切到 C 后收到成功，只保存 A，撤销仍停在 C。留在 A 则只前进到 B。 |
+| [偏好写入](../crates/iris-core/src/preset/runtime.rs)与[跨窗接收](../crates/iris/src/ui/window_manager/sync.rs) | `secondary_edits_`、`global_memory_multi_window_a3`、`serial_locale_`、`importing_privacy_settings`、`sibling_reverting_compact` | 核对本窗值、个人基线、备份、重试、重启和两种关窗顺序。已准备好的旧图片在切换隐私及往返后送达均无效，之后新的打开可完成。 |
+| 另一窗口切换预设或修改快进步长 | `peer_preset_switch_cannot`、`peer_edit_keeps_local` | A 开小窗置顶，B 直接或经默认切到精听学习。未手调的 640×360 不落盘，手调的 960×540 能保留。B 只改步长时，A 手动取消置顶的修改标记仍在。 |
+| [更新线程](../crates/iris-updater/src/tests.rs)取消后立即手动检查 | `cancelled_worker_accepts_one_successor` | 用通道暂缓旧任务返回，确认取消和下一次请求已经返回。重复点击只接收一次，撤销排队的检查后只发出最后一次请求的事件。 |
+| [更新策略](../crates/iris-app/src/updater.rs)与[原生窗口](../crates/iris/src/ui/settings/updates.rs) | `updater_policy_from_settings_backup`、`updater_uses_current_policy`、`switching_off_revokes`、`manual_updater_results` | 仅一次启动和取消，迟到进度及结束事件均不能恢复任务。保留显式检查、下载与策略任务的区别，手动提示只给发起窗。 |
+
+```sh
+cargo test --locked -p iris-core -p iris-app -p iris -- frame_forward_space
+cargo test --locked -p iris-app --lib -- --nocapture updater_policy_from_settings_backup
+cargo build --locked -p iris --features devtools
+python3 -B scripts/test-panel-windows.py --bin target/debug/iris --constrained
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --shortcut-scope --output-report target/shortcut-scope.json
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --inline-focus --output-report target/inline-focus.json
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --shared-preferences --output-report target/shared-preferences.json
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --update-policy --output-report target/update-policy.json
+```
+
+使用 Python 3.11+、FFmpeg、已配置 mpv 的本机桌面。Windows 使用对应的 `iris.exe` 和 DLL。实窗脚本按顺序运行，使用独立临时配置和生成的媒体。面板结果输出到终端，窗口脚本保存 JSON 和同名日志。各窗口使用合成指针、GPUI 按键和实际绘制位置。只有同轮交错由控制通道直接安排两笔模型编辑。更新检查仅连接 127.0.0.1 的临时服务，不提供可安装包。
+
+### 本次验收
+
+- 基线 `c4b2c2e1`，整合版本 `76988926`，macOS 27.3.1 Apple 芯片。全工作区 2,552 项通过，24 项按现有配置跳过。项目检查、格式和严格 Clippy 通过。macOS Intel 与 Windows x64 未在本轮验证。模型中的播放器替身、真实 Wasm 回执与原生窗口分开验收，未覆盖物理键鼠或真实安装升级。
+- 历史反向对照在隔离副本中只撤去 `1799e426` 对保存前后目标一致性的检查，队列选中项变化后，`photo_auto_advance_cannot_retarget_a_slow_save_to_a_new_selection` 因错误前进失败。恢复检查后通过。基线的旧表单回执能错误完成重开后的提交，修复后该测试和间接投递测试均通过。
+- 基线实窗中，视频逐帧改为空格后音频没有收到暂停。键位与受限面板实窗在 `38d957bb` 验证。实窗读入保存的改键配置，4 fps 视频暂停前进 0.25 秒，音频两次按键分别播放和暂停，图片切到第 2 张。录制、导入、重置和重读由工作台测试覆盖。整合后在侧栏内 WebDAV 第二字段输入，移至视口右击打开菜单，Esc 关闭再按空格，原字段草稿增加一个字符，暂停指令数不变。
+- 窗宽 900 时左、中、右原为 258、300、342。基线向左拖 1 后变成 341、300、259。修复后为 257、301、342。另一窗口获得焦点取消手势后恢复原布局。放宽到 1200 后为 342、516、342，布局文件不变。左右镜像也通过。
+- A 按 T 置顶，B 只点选 English，基线磁盘从 `always` 变为 `never`。在 `ec559e34` 加实窗探针后，B 保持不置顶，备份和重启均为 `always`。交换语言与快捷键方案的点击顺序、交换 A/B 关窗顺序后，新窗仍继承两项选择。整合后串行按键切入、退出隐私，两窗各处理两次，写入失败后可重试，音量和暂停状态保持各自的值。
+- **受控交错**在 `1b81fafd` 的传播逻辑上用同轮输入复现。A 打开隐私，B 换键位，两个窗口都变回关闭，文件仍为开启。交换语言和键位的先后顺序也会丢第一项。修复后三种组合与隐私切回均保持一致。普通串行输入未复现隐私回滚，不推断系统会把两次自然输入合为一轮。
+- 手动设置、备份恢复和便携导入三条路径分别从同一状态开始。正在检查时切换自动下载、仅提醒、重选和导入损坏备份，原连接都保持。真正关闭后连接断开，两窗空闲。随后主动检查旧版本清单可完成，重选关闭不中断，重启仍关闭。检查与下载的任务编号及迟到进度由 Rust 用例覆盖。
+
 ## 2026-12-26 真实目录、连续筛选和系统辅助功能复查
 
 - #355。macOS 隔离配置安装线上 hongguo.drama 0.3.4。推荐页直接打开《高冷初雪的贴身高手第3季》（标注全 312 集），首次显示 51 条，连续滚动看到 102、306 条和第 250–256 集。未登录。这是已发布接口 0.0.3 的侧栏分页抽查，不覆盖最后一页、账号同步或新接口换季。工作台换季另用虚拟音频示例验证。

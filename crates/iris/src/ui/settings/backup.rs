@@ -37,6 +37,35 @@ fn read_bounded_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 }
 
 impl WindowShell {
+    /// Bypass only the system file picker in the disposable window harness.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn debug_profile_backup(
+        &mut self,
+        path: &std::path::Path,
+        restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let selection = BackupSelection {
+            settings: true,
+            keymap: false,
+            presets: false,
+            bookmarks: false,
+        };
+        if restore {
+            let Ok(bytes) = read_bounded_file(path) else {
+                return false;
+            };
+            self.restore_selected_backup(&bytes, selection, window, cx);
+            true
+        } else {
+            self.app
+                .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), selection)
+                .and_then(|json| write_backup_file(path, &json))
+                .is_ok()
+        }
+    }
+
     fn restore_selected_backup(
         &mut self,
         bytes: &[u8],
@@ -74,7 +103,7 @@ impl WindowShell {
                     BackupError::RollbackIncomplete(_) | BackupError::WriteBlocked(_)
                 ) {
                     // Propagate the write guards even though no imported values were applied.
-                    super::super::window_manager::WindowManager::defer_workbench_sync(self, cx);
+                    super::super::window_manager::WindowManager::sync_workbench(self, cx);
                     self.notify_ui(cx);
                 }
                 let loc = self.ui_locale();

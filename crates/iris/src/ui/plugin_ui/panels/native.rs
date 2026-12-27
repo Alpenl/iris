@@ -279,7 +279,7 @@ impl WindowShell {
         }
     }
     pub(super) fn available_panels(&self) -> PanelDeck<PanelKey> {
-        let mut deck = self.panels.deck.clone();
+        let mut deck = self.panels.projected_deck();
         if self.page_open() {
             // The page covers every docked and floating panel. Separate windows stay open.
             deck.entries.retain(|(key, p)| {
@@ -366,12 +366,6 @@ impl WindowShell {
         rects
     }
     pub(in crate::ui) fn cancel_panel_drag(&mut self) -> bool {
-        let Some(drag) = self.panels.drag.take() else {
-            return false;
-        };
-        if self.panels.deck.get(drag.id).is_some() {
-            self.panels.deck.put(drag.id, drag.initial);
-        }
-        true
+        self.panels.cancel_drag()
     }
 }

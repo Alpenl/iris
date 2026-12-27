@@ -23,6 +23,7 @@ use iris_core::settings::{AlwaysOnTopMode, DEFAULT_WINDOW_SIZE, Settings, Settin
 use iris_core::write_guard::WriteBlock;
 
 pub use backup::BackupImportOutcome;
+pub use iris_core::preset::PersistMode;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
 pub use settings_ops::{
     BOTTOM_DRAWER_HEIGHT_RATIO, BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE,
@@ -39,17 +40,6 @@ pub use window_fit::{
     aspect_within_deadband, compute_fitted_window_rect, constrain_aspect_resize_rect,
     effective_video_display_size, fit_video_viewport_size,
 };
-
-/// Persistence urgency for a global workbench/memory edit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PersistMode {
-    /// Commit to `baseline` and write `settings.conf` immediately.
-    Immediate,
-    /// Commit to `baseline` in memory immediately and arm a debounced disk flush
-    /// (`WorkbenchDomainChanges::deferred_save`) for high-frequency interactions
-    /// such as volume scrubbing, wheel adjustments, or speed key-repeat.
-    Deferred,
-}
 
 /// Domain change summary emitted by workbench settings and keymap commands.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -423,42 +413,20 @@ impl WorkbenchController {
         }
     }
 
-    pub(crate) fn save_settings(&mut self) {
-        self.preset_rt.record_user_edit(&self.settings);
-    }
-
-    pub(crate) fn save_settings_with_forced_plugin(&mut self, plugin_id: &str) {
-        self.preset_rt
-            .record_user_edit_with_forced(&self.settings, Some(plugin_id));
-    }
-
-    /// Applies a user-initiated edit to remembered global [`Settings`], updating
-    /// `PresetRuntime`'s clean baseline and either persisting immediately or arming
-    /// a debounced disk flush. Returns an empty change set when no field changed.
-    pub fn commit_settings_edit(
+    /// Assign precomputed values to the effective settings and the personal baseline.
+    /// In particular, compute toggles and relative adjustments once in the initiating window.
+    pub(crate) fn commit_settings_edit(
         &mut self,
         mode: PersistMode,
-        edit: impl FnOnce(&mut Settings),
+        assign: impl Fn(&mut Settings),
     ) -> WorkbenchDomainChanges {
-        let mut next = self.settings.clone();
-        edit(&mut next);
-        if next == self.settings {
-            return WorkbenchDomainChanges::empty();
-        }
-        self.settings = next;
-        match mode {
-            PersistMode::Immediate => {
-                self.preset_rt.record_user_edit(&self.settings);
-                WorkbenchDomainChanges::changed()
-            }
-            PersistMode::Deferred => {
-                let deferred_save = self.preset_rt.record_user_edit_deferred(&self.settings);
-                WorkbenchDomainChanges {
-                    changed: true,
-                    deferred_save,
-                    ..WorkbenchDomainChanges::empty()
-                }
-            }
+        let changed = self
+            .preset_rt
+            .record_user_edit(&mut self.settings, mode, assign);
+        WorkbenchDomainChanges {
+            changed,
+            deferred_save: changed && mode == PersistMode::Deferred && self.has_deferred_save(),
+            ..WorkbenchDomainChanges::empty()
         }
     }
 
@@ -509,16 +477,15 @@ impl WorkbenchController {
     }
 
     pub fn set_locale(&mut self, locale: AppLocale) -> Option<WorkbenchDomainChanges> {
-        if self.settings.locale == locale {
-            return None;
-        }
-        self.settings.locale = locale;
-        self.save_settings();
-        Some(WorkbenchDomainChanges {
-            changed: true,
-            locale_changed: true,
-            ..WorkbenchDomainChanges::empty()
-        })
+        self.commit_field_opt(
+            |s| &mut s.locale,
+            locale,
+            WorkbenchDomainChanges {
+                changed: true,
+                locale_changed: true,
+                ..WorkbenchDomainChanges::empty()
+            },
+        )
     }
 
     pub(crate) fn set_resolved_locale(&mut self, locale: UiLocale) {
@@ -586,8 +553,7 @@ impl WorkbenchController {
         settings.always_on_top_mode = AlwaysOnTopMode::Never;
         settings.window_fullscreen = false;
         settings.window_maximized = false;
-        let mut preset_rt = self.preset_rt.clone();
-        preset_rt.sync_external_runtime(&self.preset_rt, &settings);
+        let preset_rt = self.preset_rt.for_secondary_window(&settings);
         StartupWorkbench {
             locations: None,
             workbench: Self {
@@ -623,22 +589,25 @@ impl WorkbenchController {
                 .map(Path::to_owned)
                 .unwrap_or_else(|| dir.join(PortableProfileFile::Settings.file_name()));
             let loaded = Settings::load_from_checked(&path);
-            let write_block = loaded.write_block();
-            self.settings = loaded.settings;
-            self.preset_rt = PresetRuntime::new(self.settings.clone(), Some(path), write_block);
-            self.pending_startup_preset = None;
-            self.startup_preset_transition = None;
-            self.pending_startup_open_source = None;
-            settings_changed = true;
             changes.changed = true;
-            changes.theme_changed = true;
-            changes.layout_changed = true;
-            if self.settings.locale != prev_locale {
-                changes.locale_changed = true;
-            }
-            if self.settings.always_on_top_mode != prev_on_top {
-                changes.always_on_top_changed =
-                    Some(self.settings.always_on_top_mode.should_pin(false));
+            if loaded.is_write_blocked() {
+                self.preset_rt
+                    .merge_settings_write_guard(&loaded.write_guard);
+            } else {
+                self.settings = loaded.settings;
+                self.preset_rt =
+                    PresetRuntime::new(self.settings.clone(), Some(path), WriteBlock::None);
+                self.pending_startup_preset = None;
+                self.startup_preset_transition = None;
+                self.pending_startup_open_source = None;
+                settings_changed = true;
+                changes.theme_changed = true;
+                changes.layout_changed = true;
+                changes.locale_changed = self.settings.locale != prev_locale;
+                if self.settings.always_on_top_mode != prev_on_top {
+                    changes.always_on_top_changed =
+                        Some(self.settings.always_on_top_mode.should_pin(false));
+                }
             }
         }
 
@@ -765,15 +734,8 @@ impl WorkbenchController {
         }
         let prev_settings = self.settings.clone();
         let prev_rt = self.preset_rt.clone();
-        if !self
-            .settings
-            .disabled_plugins
-            .iter()
-            .any(|d| d == plugin_id)
-        {
-            self.settings.disabled_plugins.push(plugin_id.to_owned());
-        }
-        self.save_settings_with_forced_plugin(plugin_id);
+        self.preset_rt
+            .set_plugin_disabled(&mut self.settings, plugin_id, true);
         if self.settings_save_pending() {
             let _ = self.retry_settings_save();
         }
@@ -804,12 +766,13 @@ impl WorkbenchController {
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
         let remember_win = self.settings.remember_window_size;
-        let owns_win_size = self.preset_rt.owns_window_size();
+        let remembered_size = window_state_to_save
+            .and_then(|snap| snap.normal_size)
+            .filter(|&size| self.preset_rt.can_remember_window_size(size));
 
         let apply_fields = |s: &mut Settings| {
             if remember_win && let Some(snap) = window_state_to_save {
-                if !owns_win_size
-                    && let Some((w, h)) = snap.normal_size
+                if let Some((w, h)) = remembered_size
                     && w.is_finite()
                     && h.is_finite()
                     && w >= 480.

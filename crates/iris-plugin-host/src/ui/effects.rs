@@ -121,6 +121,28 @@ pub enum ActionKind {
     Enhancement(EnhancementRequest),
 }
 
+/// Identity carried back to the sender of a host-mediated action. A pending
+/// delivery must not keep a dismissed form alive or retain its input fields.
+pub struct ActionOrigin {
+    pub binding: Arc<Binding>,
+    pub(super) submission: Option<std::sync::Weak<()>>,
+}
+
+impl From<Arc<Binding>> for ActionOrigin {
+    fn from(binding: Arc<Binding>) -> Self {
+        Self {
+            binding,
+            submission: None,
+        }
+    }
+}
+
+impl ActionOrigin {
+    pub fn is_modal_reply(&self) -> bool {
+        self.submission.is_some()
+    }
+}
+
 /// Scoped action bound to a live plugin installation and window [`Generation`].
 pub struct WindowAction {
     plugin_id: String,
@@ -128,16 +150,12 @@ pub struct WindowAction {
     generation: Generation,
     window_scoped: bool,
     seek_tolerant: bool,
-    binding: Arc<Binding>,
+    pub origin: ActionOrigin,
     pub rule_id: Option<String>,
     pub kind: ActionKind,
 }
 
 impl WindowAction {
-    pub fn binding(&self) -> &Arc<Binding> {
-        &self.binding
-    }
-
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
     }
@@ -147,11 +165,11 @@ impl WindowAction {
     }
 
     pub fn content_digest(&self) -> [u8; 32] {
-        self.binding.installed.digest
+        self.origin.binding.installed.digest
     }
 
     pub fn auto_rules(&self) -> &[iris_api::v2::AutoRuleSpec] {
-        &self.binding.manifest.auto_rules
+        &self.origin.binding.manifest.auto_rules
     }
 
     pub fn generation(&self) -> Generation {
@@ -159,7 +177,7 @@ impl WindowAction {
     }
 
     pub fn is_live(&self, current: Generation) -> bool {
-        if !self.binding.is_live() {
+        if !self.origin.binding.is_live() {
             return false;
         }
         if !self.window_scoped {
@@ -479,7 +497,10 @@ pub(super) fn classify_command(
         window_scoped: update.window.is_some(),
         seek_tolerant,
         rule_id,
-        binding: binding.clone(),
+        origin: ActionOrigin {
+            binding: binding.clone(),
+            submission: update.modal_submission().cloned(),
+        },
         kind,
     })
 }

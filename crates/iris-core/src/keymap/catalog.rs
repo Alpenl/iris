@@ -2,7 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::effective_gpui_context_for_os;
+use super::{SCOPE_AUDIO, SCOPE_DOCUMENT, SCOPE_IMAGE, SCOPE_VIDEO, effective_gpui_context_for_os};
+
+const AV: u8 = SCOPE_VIDEO | SCOPE_AUDIO;
+const AV_DOCUMENT: u8 = AV | SCOPE_DOCUMENT;
+const VISUAL: u8 = SCOPE_VIDEO | SCOPE_IMAGE;
 
 /// Built-in keyboard shortcut scheme families.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -63,11 +67,11 @@ impl ActionEntry {
         self.gpui_contexts_for_os(keystroke, cfg!(target_os = "macos"))
     }
 
-    /// Bitmask of media scopes (`bit 0 = video`, `bit 1 = audio`, `bit 2 = image`, `bit 3 = document`, `0b1111 = all`)
-    /// matching [`Self::gpui_contexts`] without invoking keystroke canonicalization.
+    /// Surface bits matching [`Self::gpui_contexts`]. Workspace and general viewport
+    /// actions include the idle surface, independently of the four media scopes.
     pub fn scope_mask(&self) -> u8 {
         match self.id {
-            "toggle_pause" => 0b1011,
+            "toggle_pause" => AV_DOCUMENT,
             "seek_back"
             | "seek_forward"
             | "seek_back_large"
@@ -96,9 +100,9 @@ impl ActionEntry {
             | "jump_to_time"
             | "add_time_marker"
             | "prev_time_marker"
-            | "next_time_marker" => 0b0011,
+            | "next_time_marker" => AV,
             "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" | "fit_image"
-            | "zoom_in" | "zoom_out" => 0b0101,
+            | "zoom_in" | "zoom_out" => VISUAL,
             _ => super::scope_mask_for_context(self.context),
         }
     }
@@ -113,15 +117,15 @@ impl ActionEntry {
         }
         // Dispatch and conflict detection must agree about multi-surface actions.
         match self.scope_mask() {
-            0b1011 => {
+            AV_DOCUMENT => {
                 return &[
                     "Viewport && media == video",
                     "Viewport && media == audio",
                     "Viewport && Document",
                 ];
             }
-            0b0011 => return &["Viewport && media == video", "Viewport && media == audio"],
-            0b0101 => return &["Viewport && media == video", "Viewport && media == image"],
+            AV => return &["Viewport && media == video", "Viewport && media == audio"],
+            VISUAL => return &["Viewport && media == video", "Viewport && media == image"],
             _ => {}
         }
         match self.id {

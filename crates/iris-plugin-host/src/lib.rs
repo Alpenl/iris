@@ -89,8 +89,8 @@ pub use stream::prepare::{AttachmentView, Playback};
 pub use test_support::{StreamReadMemoryProbe, open_host_with_bundled_package};
 pub use ui::collections::CollectionView;
 pub use ui::{
-    ActionKind, ActivePluginTheme, ComponentKey, ComponentView, ContentReceipt, DirtySlots,
-    EnhancementOutcome, EnhancementRequest, Event, OverlayStep, POLL_ACTION_LIMIT,
+    ActionKind, ActionOrigin, ActivePluginTheme, ComponentKey, ComponentView, ContentReceipt,
+    DirtySlots, EnhancementOutcome, EnhancementRequest, Event, OverlayStep, POLL_ACTION_LIMIT,
     POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, PanelMount, PanelUpdate, PollReport,
     REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment,
     ReadyEffect, ReadyMonitorLut, ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail,
