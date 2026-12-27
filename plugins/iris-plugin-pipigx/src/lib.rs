@@ -221,14 +221,23 @@ impl Plugin {
         folder_id: String,
         cursor: Option<String>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let Some(rest) = folder_id.strip_prefix("comments:") else {
+        let (post_id, rids) = if let Some(rest) = folder_id.strip_prefix("comments:") {
+            (rest.split(':').next().unwrap_or(""), Vec::new())
+        } else if let Some(rest) = folder_id.strip_prefix("comment:") {
+            let mut parts = rest.splitn(2, ':');
+            let post_id = parts.next().unwrap_or("");
+            let rid = parts.next().unwrap_or("");
+            if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(vec![source_error(request_id, "评论 ID 无效", SourceErrorKind::Config, None)]);
+            }
+            (post_id, vec![rid.to_owned()])
+        } else {
             return Ok(vec![source_error(request_id, "无法识别评论目录", SourceErrorKind::Config, None)]);
         };
-        let post_id = rest.split(':').next().unwrap_or("");
         if post_id.is_empty() || !post_id.bytes().all(|b| b.is_ascii_digit()) {
             return Ok(vec![source_error(request_id, "评论对应的帖子 ID 无效", SourceErrorKind::Config, None)]);
         }
-        let body = comments::comments_request(post_id, cursor.as_deref());
+        let body = comments::comments_request(post_id, cursor.as_deref(), &rids);
         Self::begin_http(
             host,
             state,
