@@ -94,7 +94,7 @@ impl Plugin {
                             if folder_id.starts_with("comments:") || folder_id.starts_with("comment:") {
                                 Self::begin_comments_page(host, state, request_id, folder_id, page)
                             } else if folder_id == catalog::TOPICS_FOLDER_ID {
-                                Self::begin_topics_page(host, state, request_id, folder_id)
+                                Self::begin_topics_page(host, state, request_id, folder_id, page)
                             } else if folder_id.starts_with("topic:") {
                                 Self::begin_topic_posts_page(host, state, request_id, folder_id, page)
                             } else {
@@ -228,8 +228,9 @@ impl Plugin {
         state: &mut WindowState,
         request_id: Id,
         folder_id: String,
+        cursor: Option<String>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let body = catalog::topics_request(None);
+        let body = catalog::topics_request(cursor.as_deref());
         Self::begin_http(
             host,
             state,
