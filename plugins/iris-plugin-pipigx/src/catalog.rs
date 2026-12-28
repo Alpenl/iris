@@ -637,18 +637,16 @@ fn parse_post_card(card: &Value) -> Option<SourceEntry> {
     // and a separate comments folder, so the feed remains browsable without login.
     let kind = SourceEntryKind::Folder;
 
-    let thumbnail = imgs.and_then(|list| list.first()).and_then(|img| {
-        let image_id = first_id(img, &["id", "image_id", "img_id"])?;
-        let path = if is_video {
-            format!("https://file.ippzone.com/img/frame/id/{image_id}")
-        } else {
-            format!("https://file.ippzone.com/img/view/id/{image_id}")
-        };
-        Some(RemoteResource {
-            url: path,
-            headers: vec![("Referer".into(), "https://h5.ippzone.com/".into())],
-            origin_grant: None,
-        })
+    let video_thumb_id = videos.and_then(|items| {
+        items.values().find_map(|video| first_id(video, &["thumbId", "thumb_id"]))
+    });
+    let image_thumb_id = imgs.and_then(|list| {
+        list.first().and_then(|img| first_id(img, &["id", "image_id", "img_id"]))
+    });
+    let thumbnail = video_thumb_id.or(image_thumb_id).map(|image_id| RemoteResource {
+        url: format!("https://file.ippzone.com/img/view/id/{image_id}"),
+        headers: vec![("Referer".into(), "https://h5.ippzone.com/".into())],
+        origin_grant: None,
     });
 
     let likes = number_text(card.get("upCount")
@@ -810,7 +808,10 @@ mod tests {
                         "mp4Id": 9001
                     }],
                     "videoJsons": {
-                        "8001": { "url": "https://cdn.example/video.mp4" }
+                        "8001": {
+                            "url": "https://cdn.example/video.mp4",
+                            "thumbId": 8500
+                        }
                     },
                     "upCount": 23,
                     "reviewCount": 7,
@@ -828,7 +829,7 @@ mod tests {
         assert!(page.entries[0].subtitle.as_deref().unwrap().contains("456 浏览"));
         assert_eq!(
             page.entries[0].thumbnail.as_ref().map(|resource| resource.url.as_str()),
-            Some("https://file.ippzone.com/img/frame/id/8001")
+            Some("https://file.ippzone.com/img/view/id/8500")
         );
     }
 
