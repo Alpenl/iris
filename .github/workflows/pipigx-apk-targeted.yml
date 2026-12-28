@@ -1,0 +1,52 @@
+name: Targeted Pipi protocol class decompile
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-targeted.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  targeted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download APK artifact from previous run
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 \
+            https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile targeted classes
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          jadx/bin/jadx -r -j 8 --single-class com.izuiyou.network.NetCrypto \
+            --single-class-output review/NetCrypto.java pipigx.apk
+          jadx/bin/jadx -r -j 8 --single-class cn.xiaochuankeji.zuiyouLite.json.post.RecommendPostListJson \
+            --single-class-output review/RecommendPostListJson.java pipigx.apk
+          echo '--- NetCrypto ---'
+          sed -n '1,260p' review/NetCrypto.java
+          echo '--- RecommendPostListJson ---'
+          sed -n '1,320p' review/RecommendPostListJson.java
+          tar -czf pipigx-targeted-review.tar.gz review
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-targeted-review
+          path: pipigx-targeted-review.tar.gz
+          retention-days: 2
