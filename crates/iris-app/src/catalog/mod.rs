@@ -330,12 +330,25 @@ struct CatalogJobs {
     flush: StoreFlushState,
 }
 
-/// Only a confirmed item owns navigation. Playlist revisions identify a
-/// provider's list even when two lists start with the same target.
+/// A plain open identifies an activity but leaves queue membership free to
+/// change. A chosen row owns navigation even if the same URI is also queued.
+#[derive(Clone, Copy)]
+pub(crate) enum NativeOpen {
+    Source(SourceOrigin),
+    Queue(Option<crate::QueueReplay>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SourceOrigin {
+    Direct,
+    Catalog,
+    Playlist(u64),
+}
+
 struct SourceSelection {
     uri: MediaUri,
     row: Option<Box<MediaUri>>,
-    playlist_revision: Option<u64>,
+    origin: SourceOrigin,
 }
 
 /// Where playback returns once queued items that cut in (插队) have all played, or when

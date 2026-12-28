@@ -80,7 +80,11 @@ pub struct AppModel<S = Session> {
     /// overlay titlebar. Never persisted; the user setting stays untouched.
     pub(crate) secondary_sub_titlebar_clearance: i64,
     /// Native sources and queue rows both wait for their own Loaded event.
-    opening_native: Option<(u64, crate::plugins::ConfirmedStreamItem)>,
+    opening_native: Option<(
+        u64,
+        iris_core::media_uri::MediaUri,
+        crate::catalog::NativeOpen,
+    )>,
     privacy_epoch: u64,
     photo_edits: photo_edits::PhotoEdits,
 }

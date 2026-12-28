@@ -17,8 +17,8 @@ use iris_core::player::{Prepared, RemoteMediaRequest, Session, UnreadablePhoto};
 use super::AppModel;
 use crate::catalog::{
     BookmarkAction, CompletedCaptureSort, CompletedFavoriteScan, LocalRefreshOutcome,
-    LocalRefreshTicket, PlaylistImportOutcome, StepAction, StoreFlushIntent, TrashedPhotoOutcome,
-    default_playlist_export_dir,
+    LocalRefreshTicket, NativeOpen, PlaylistImportOutcome, StepAction, StoreFlushIntent,
+    TrashedPhotoOutcome, default_playlist_export_dir,
 };
 use crate::playback::{LocalOpenIntent, NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::{DialCancelReason, PluginBatchOutcome};
@@ -96,26 +96,33 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(crate) fn finish_native_open(&mut self, replay: Option<crate::QueueReplay>) {
-        use crate::plugins::{ConfirmedStreamItem, SelectedSource};
-
         let item = self.playback.session().current_media_uri().map(|uri| {
-            if replay.is_some() || self.catalog.reserve_native_queue_item(&uri) {
-                ConfirmedStreamItem::Queue {
-                    uri,
-                    replay,
-                    entry: None,
-                }
-            } else {
-                ConfirmedStreamItem::Source(SelectedSource { uri, row: None })
-            }
+            let item = self.catalog.reserve_native_item(&uri, replay);
+            (uri, item)
         });
         self.prepare_opened_media(replay);
         match item {
-            Some(item) if !self.playback.session().is_loaded() => {
-                self.opening_native = Some((self.playback.committed_generation(), item));
+            Some((uri, item)) if !self.playback.session().is_loaded() => {
+                self.opening_native = Some((self.playback.committed_generation(), uri, item));
             }
-            Some(item) => self.confirm_opened_item(item),
+            Some((uri, item)) => self.confirm_native_open(uri, item),
             None => self.record_opened_item(),
+        }
+    }
+
+    pub(super) fn confirm_native_open(&mut self, uri: MediaUri, item: NativeOpen) {
+        match item {
+            NativeOpen::Source(origin) => {
+                self.catalog.select_source(uri, origin);
+                self.record_opened_item();
+            }
+            NativeOpen::Queue(replay) => {
+                self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {
+                    uri,
+                    replay,
+                    entry: None,
+                })
+            }
         }
     }
 
@@ -286,14 +293,10 @@ impl<S: SessionPort> AppModel<S> {
                 self.plugins.opening_queue_replay(&uri)
             } else {
                 match &self.opening_native {
-                    Some((
-                        generation,
-                        crate::plugins::ConfirmedStreamItem::Queue {
-                            uri: target,
-                            replay,
-                            ..
-                        },
-                    )) if *generation == self.playback.committed_generation() && target == &uri => {
+                    Some((generation, target, NativeOpen::Queue(replay)))
+                        if *generation == self.playback.committed_generation()
+                            && target == &uri =>
+                    {
                         *replay
                     }
                     _ => None,
