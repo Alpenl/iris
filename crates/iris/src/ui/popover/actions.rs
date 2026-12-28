@@ -21,7 +21,7 @@ pub(in crate::ui) enum PopoverAction {
     ClearSubtitleSlot(SubtitleSlot),
     LoadExternalSubtitle(SubtitleSlot),
     ToggleVolumeBoost,
-    ToggleSecondaryFollow,
+    ToggleSecondaryFollow(i64),
     SelectAudioTrack(i64),
     SelectAudioDevice {
         name: String,
@@ -120,6 +120,7 @@ impl WindowShell {
         super::PopoverModel(super::menus::photo_zoom_nodes(self))
             .rows()
             .position(|(_, action, _)| matches!(action, PopoverAction::FitPhotoWidth))
+            .map(|index| index + usize::from(self.overlays.popover_view.from_more))
     }
 
     pub(in crate::ui) fn dismiss_popover(&mut self, cx: &mut Context<Self>) {
@@ -181,7 +182,13 @@ impl WindowShell {
             PopoverAction::ToggleVolumeBoost => {
                 self.set_volume_boost(!self.settings().volume_boost, cx);
             }
-            PopoverAction::ToggleSecondaryFollow => {
+            PopoverAction::ToggleSecondaryFollow(id) => {
+                let state = self.playback_view().state();
+                if !state.secondary_subs_visible
+                    || state.secondary_sub.parse::<i64>().ok() != Some(id)
+                {
+                    return;
+                }
                 let follow = !self.settings().secondary_sub_follow_primary;
                 let (out, wb) = self.app.set_secondary_sub_follow_primary(follow);
                 self.apply_remembered_playback_action(out, wb, cx);
@@ -249,7 +256,6 @@ impl WindowShell {
             PopoverAction::FitPhotoWidth => {
                 self.dismiss_popover(cx);
                 if let Some(view) = self.photo_view_at_width() {
-                    self.app.playback_mut().take_pending_photo_actual();
                     self.apply_photo_view(view, cx);
                 }
                 self.notify_ui(cx);
@@ -386,6 +392,9 @@ mod tests {
             "photo_shuffle",
             "rotate_cw",
             "jump_to_time",
+            "cycle_ab_loop",
+            "frame_back",
+            "frame_forward",
             "clear_ab_loop",
             "take_screenshot",
             "toggle_info",

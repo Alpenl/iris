@@ -16,6 +16,7 @@ use crate::ui::kit::form::{StepAvailability, reset_link, segmented, stepper_for,
 use crate::ui::kit::list_row::{sync_menu_rows, virtual_scroll_indicator, with_kb_focus_ring};
 use crate::ui::kit::{IconSize, ellipsis_text, hbetween, icon, vstack};
 use crate::ui::nav::ListCursor;
+use crate::ui::state::PopoverKind;
 use crate::ui::views::model_listener;
 
 pub(super) const PAD_X: f32 = 12.;
@@ -55,7 +56,7 @@ pub(super) enum RowTail {
     },
     Switch {
         on: bool,
-        note: Option<&'static str>,
+        note: Option<SharedString>,
     },
     Clear {
         value: SharedString,
@@ -172,7 +173,7 @@ impl MenuNode {
     pub(super) fn switch(
         id: &'static str,
         label: &'static str,
-        note: Option<&'static str>,
+        note: Option<SharedString>,
         on: bool,
         action: PopoverAction,
     ) -> Self {
@@ -564,7 +565,33 @@ fn render_row(
         RowTail::Choice { selected, .. } if !selected => t.text_muted,
         _ => t.text,
     };
-    let base = row_shell(row.id, height, row.indent, &state, model, t).text_color(text_color);
+    let base = row_shell(row.id, height, row.indent, &state, model, t)
+        .text_color(text_color)
+        // Preserve the control bar's secondary clicks inside More.
+        .when(
+            matches!(
+                state.action,
+                PopoverAction::OpenPopover(PopoverKind::Speed | PopoverKind::PhotoZoom)
+            ),
+            |row| {
+                let zoom = matches!(
+                    state.action,
+                    PopoverAction::OpenPopover(PopoverKind::PhotoZoom)
+                );
+                row.on_mouse_down(
+                    MouseButton::Right,
+                    model_listener(model, move |this, _, _, cx| {
+                        if zoom {
+                            this.fit_image(cx);
+                        } else {
+                            this.reset_speed(cx);
+                        }
+                        this.notify_ui(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+            },
+        );
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let base = if let PopoverAction::OpenPopover(kind) = state.action {
         // More is the only place to reach some submenus. Record the row that actually

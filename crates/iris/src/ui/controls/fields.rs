@@ -114,6 +114,7 @@ pub(super) fn step_button(
         (false, false) => loc.pick("没有下一项", "No next item"),
     };
     Button::icon(control.element_id(id), glyph, t)
+        .aria_label(control.step_label(loc))
         .disabled_with_tip(
             !control.enabled(),
             reason,
@@ -168,8 +169,7 @@ pub(super) fn speed_button(
                     this.overlays.close_popover();
                     this.touch_dock_if_visible(cx);
                 }
-                let (out, wb) = this.app.reset_speed();
-                this.apply_remembered_playback_action(out, wb, cx);
+                this.reset_speed(cx);
                 this.notify_ui(cx);
                 cx.stop_propagation();
             }),

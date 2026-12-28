@@ -1,8 +1,8 @@
 //! "More": what the control bar has no room for, then everything used now and then.
 
 use gpui::{
-    App, Context, IntoElement, ParentElement, SharedString, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    App, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::playback::deinterlace_label;
 use iris_app::{EqChannel, PlaybackActionOutcome, SlideshowInterval, UiLocale};
@@ -17,7 +17,7 @@ use super::{ICON_INDENT, MenuNode, PopoverAction, PopoverSection, menus};
 use crate::assets::Icon;
 use crate::ui::WindowShell;
 use crate::ui::actions::ContentIntent;
-use crate::ui::controls::{DockOverflowControl, speed_label};
+use crate::ui::controls::{DockOverflowControl, DockVisibility, speed_label};
 use crate::ui::kit::form::{StepAvailability, segmented, stepper_for};
 use crate::ui::kit::{Button, ButtonSize, ButtonVariant, IconSize, ellipsis_text, hbetween, icon};
 use crate::ui::state::{ChapterTarget, PopoverKind};
@@ -27,18 +27,17 @@ use crate::ui::views::model_listener;
 pub(super) fn more_nodes(m: &WindowShell, window: &Window, cx: &App) -> Vec<MenuNode> {
     let session = m.playback_view();
     let kind = session.kind();
+    let visibility = m.current_dock_visibility(window);
     let overflow = kind
-        .and_then(|kind| {
-            m.current_dock_visibility(window)
-                .map(|visible| visible.overflow_controls(kind))
-        })
+        .zip(visibility)
+        .map(|(kind, vis)| vis.overflow_controls(kind))
         .unwrap_or_default();
     // Groups are separated by a line only where both sides have something to show.
     let mut groups = vec![overflow_nodes(m, &overflow), plugin_line(m, window)];
     match kind {
         Some(Kind::Photo) => {
-            groups.push(photo_flip_nodes(m));
             groups.push(slideshow_nodes(m));
+            groups.push(photo_tools(m));
         }
         Some(Kind::Video) => {
             groups.push(quality_line(m));
@@ -46,7 +45,7 @@ pub(super) fn more_nodes(m: &WindowShell, window: &Window, cx: &App) -> Vec<Menu
         }
         _ => {}
     }
-    groups.push(tool_nodes(m, kind, cx));
+    groups.push(tool_nodes(m, kind, visibility, cx));
     let mut nodes = Vec::new();
     for group in groups.into_iter().filter(|group| !group.is_empty()) {
         if !nodes.is_empty() {
@@ -61,8 +60,7 @@ pub(super) fn more_nodes(m: &WindowShell, window: &Window, cx: &App) -> Vec<Menu
 }
 
 /// "More options" closes a panel: rarely touched settings, with a count of what was changed.
-pub(super) fn more_options_row(m: &WindowShell, changed: usize) -> [MenuNode; 2] {
-    let loc = m.ui_locale();
+pub(super) fn more_options_row(loc: UiLocale, changed: usize, open: bool) -> [MenuNode; 2] {
     let count: Option<SharedString> = (changed > 0).then(|| {
         match loc {
             UiLocale::ZhHans => format!("改过 {changed} 项"),
@@ -79,7 +77,7 @@ pub(super) fn more_options_row(m: &WindowShell, changed: usize) -> [MenuNode; 2]
                 indent: 0.,
                 tail: RowTail::More {
                     changed: count,
-                    open: m.overlays.popover_view.is_open(PopoverSection::MoreOptions),
+                    open,
                 },
             },
             loc.pick("更多选项", "More Options"),
@@ -114,24 +112,14 @@ fn overflow_nodes(m: &WindowShell, overflow: &[DockOverflowControl]) -> Vec<Menu
     overflow
         .iter()
         .filter_map(|control| match control {
-            // Audio reaches its lyrics here, but only when the file carries any.
-            DockOverflowControl::Subtitles if session.kind() == Some(Kind::Audio) => {
-                (!session.tracks_of(TrackKind::Sub).is_empty()).then(|| {
-                    panel(
-                        "more-lyrics",
-                        Icon::Subtitles,
-                        loc.pick("歌词轨道", "Lyrics Track"),
-                        current(TrackKind::Sub)
-                            .filter(|_| state.subs_visible)
-                            .unwrap_or_else(off),
-                        PopoverKind::Subtitles,
-                    )
-                })
-            }
             DockOverflowControl::Subtitles => Some(panel(
                 "more-subtitles",
                 Icon::Subtitles,
-                loc.pick("字幕", "Subtitles"),
+                if session.kind() == Some(Kind::Audio) {
+                    loc.pick("歌词轨道", "Lyrics Track")
+                } else {
+                    loc.pick("字幕", "Subtitles")
+                },
                 current(TrackKind::Sub)
                     .filter(|_| state.subs_visible)
                     .unwrap_or_else(off),
@@ -192,6 +180,13 @@ fn volume_node(loc: UiLocale, muted: bool, volume: f64) -> MenuNode {
         PopoverAction::stay("toggle_mute"),
         move |state, model, t, cx| {
             row_shell("more-volume".into(), 36., 0., &state, model, t)
+                .on_mouse_down(
+                    MouseButton::Right,
+                    model_listener(model, |this, _, _, cx| {
+                        this.reset_volume(cx);
+                        cx.stop_propagation();
+                    }),
+                )
                 .text_color(t.text)
                 .child(icon(
                     if silent {
@@ -322,20 +317,44 @@ fn transform_node(m: &WindowShell) -> MenuNode {
     ])
 }
 
-fn photo_flip_nodes(m: &WindowShell) -> Vec<MenuNode> {
-    if !m.photo_ready() {
-        return Vec::new();
-    }
+fn photo_tools(m: &WindowShell) -> Vec<MenuNode> {
     let loc = m.ui_locale();
+    let mut nodes = Vec::new();
+    if m.can_open_gallery() {
+        nodes.push(MenuNode::action(
+            "more-gallery",
+            Icon::Filmstrip,
+            loc.pick("照片图库", "Photo Gallery"),
+            m.key_hint("photo_gallery"),
+            PopoverAction::dismiss("photo_gallery"),
+        ));
+    }
+    if m.photos.comparing() || m.can_compare_photos() {
+        nodes.push(MenuNode::action(
+            "more-compare",
+            Icon::Photo,
+            if m.photos.comparing() {
+                loc.pick("结束比较", "Stop Comparing")
+            } else {
+                loc.pick("并排比较", "Compare Side by Side")
+            },
+            m.key_hint("photo_compare"),
+            PopoverAction::dismiss("photo_compare"),
+        ));
+    }
+    if !m.photo_ready() {
+        return nodes;
+    }
     let (hflip, vflip) = m.playback_view().display_flips();
-    vec![button_strip(vec![
+    nodes.push(button_strip(vec![
         (
             "toggle_hflip",
             loc.pick("水平翻转", "Flip Horizontal"),
             hflip,
         ),
         ("toggle_vflip", loc.pick("垂直翻转", "Flip Vertical"), vflip),
-    ])]
+    ]));
+    nodes
 }
 
 fn slideshow_nodes(m: &WindowShell) -> Vec<MenuNode> {
@@ -394,7 +413,12 @@ fn slideshow_nodes(m: &WindowShell) -> Vec<MenuNode> {
     nodes
 }
 
-fn tool_nodes(m: &WindowShell, kind: Option<Kind>, cx: &App) -> Vec<MenuNode> {
+fn tool_nodes(
+    m: &WindowShell,
+    kind: Option<Kind>,
+    visibility: Option<DockVisibility>,
+    cx: &App,
+) -> Vec<MenuNode> {
     let loc = m.ui_locale();
     let session = m.playback_view();
     let state = session.state();
@@ -419,21 +443,66 @@ fn tool_nodes(m: &WindowShell, kind: Option<Kind>, cx: &App) -> Vec<MenuNode> {
         ));
     }
     nodes.extend(chapter_nodes(m));
-    if let Some(start) = state.ab_start {
-        let end = state.ab_end.map(format_time).unwrap_or_default();
-        nodes.push(MenuNode::row(
-            MenuRow {
-                id: "more-ab-loop".into(),
-                icon: Some(Icon::Repeat),
-                indent: 0.,
-                tail: RowTail::Clear {
-                    value: format!("{}–{end}", format_time(start)).into(),
-                    verb: loc.pick("清除", "Clear"),
+    if timed
+        && !state.is_live
+        && let Some(vis) = visibility
+    {
+        if kind == Some(Kind::Video) && m.settings().dock_precision_controls && !vis.show_frame_step
+        {
+            for (action, icon, label) in [
+                (
+                    "frame_back",
+                    Icon::Prev,
+                    loc.pick("上一帧", "Previous Frame"),
+                ),
+                (
+                    "frame_forward",
+                    Icon::Next,
+                    loc.pick("下一帧", "Next Frame"),
+                ),
+            ] {
+                nodes.push(MenuNode::action(
+                    action,
+                    icon,
+                    label,
+                    m.key_hint(action),
+                    PopoverAction::stay(action),
+                ));
+            }
+        }
+        if !vis.show_ab_range && !vis.show_idle_ab_loop && state.ab_end.is_none() {
+            nodes.push(MenuNode::action(
+                "more-ab-set",
+                Icon::Repeat,
+                if state.ab_start.is_some() {
+                    loc.pick("设置 B 点", "Set Point B")
+                } else {
+                    loc.pick("A-B 循环 · 设置 A 点", "A-B Loop · Set Point A")
                 },
-            },
-            loc.pick("A-B 循环", "A-B Loop"),
-            PopoverAction::stay("clear_ab_loop"),
-        ));
+                m.key_hint("cycle_ab_loop"),
+                PopoverAction::dismiss("cycle_ab_loop"),
+            ));
+        }
+        if let Some(start) = state.ab_start {
+            let a = format_time(start);
+            let value = match state.ab_end {
+                Some(end) => format!("{a}–{}", format_time(end)),
+                None => format!("A {a}"),
+            };
+            nodes.push(MenuNode::row(
+                MenuRow {
+                    id: "more-ab-loop".into(),
+                    icon: Some(Icon::Repeat),
+                    indent: 0.,
+                    tail: RowTail::Clear {
+                        value: value.into(),
+                        verb: loc.pick("清除", "Clear"),
+                    },
+                },
+                loc.pick("A-B 循环", "A-B Loop"),
+                PopoverAction::stay("clear_ab_loop"),
+            ));
+        }
     }
     if timed {
         nodes.push(MenuNode::action(
@@ -517,9 +586,15 @@ fn picture_options(m: &WindowShell, photo: bool) -> Vec<MenuNode> {
     let deinterlace = m.settings().deinterlace;
     let channels = EqChannel::ALL.map(|channel| (channel, channel.value(state)));
     let adjusted = channels.iter().filter(|(_, value)| *value != 0).count();
-    let changed = adjusted + usize::from(!photo && deinterlace != DeinterlaceMode::default());
-    let mut nodes = Vec::from(more_options_row(m, changed));
-    if !m.overlays.popover_view.is_open(PopoverSection::MoreOptions) {
+    let changed = adjusted
+        + usize::from(if photo {
+            m.photo_ready() && m.playback_view().photo_background() != PhotoBackground::default()
+        } else {
+            deinterlace != DeinterlaceMode::default()
+        });
+    let open = m.overlays.popover_view.is_open(PopoverSection::MoreOptions);
+    let mut nodes = Vec::from(more_options_row(loc, changed, open));
+    if !open {
         return nodes;
     }
     if photo && m.photo_ready() {

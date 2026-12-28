@@ -123,7 +123,6 @@ pub(super) fn photo_zoom_nodes(m: &WindowShell) -> Vec<MenuNode> {
     let fit = m.photo_fits_window();
     let width = m.active().image.fits_width();
     let current = m.photo_pixel_scale(m.photo_backing_scale());
-    let actual = !fit && !width && current.is_some_and(|scale| (scale - 1.).abs() < 1e-9);
     let mut nodes = vec![MenuNode::choice(
         "zoom-fit",
         loc.pick("适应窗口", "Fit to Window"),
@@ -142,96 +141,42 @@ pub(super) fn photo_zoom_nodes(m: &WindowShell) -> Vec<MenuNode> {
             PopoverAction::FitPhotoWidth,
         ));
     }
-    if m.photo_view_at_scale(1.).is_some() {
+    for scale in PHOTO_ZOOM_STEPS {
+        if m.photo_view_at_scale(scale).is_none() {
+            continue;
+        }
+        let percent = (scale * 100.).round() as u32;
         nodes.push(MenuNode::choice(
-            "zoom-actual",
-            loc.pick("原始大小", "Actual Size"),
-            m.key_hint("toggle_image_size"),
-            actual,
-            0.,
-            PopoverAction::SetPhotoScale(1.),
-        ));
-    }
-    if let Some(scale) = current {
-        nodes.push(MenuNode::stepper(
-            "zoom-step",
-            loc.pick("缩放", "Zoom"),
-            format!("{:.0}%", scale * 100.),
-            (
-                scale,
-                m.photo_zoom_step(scale, -1).map_or(scale, |_| f64::MIN),
-                m.photo_zoom_step(scale, 1).map_or(scale, |_| f64::MAX),
-            ),
-            false,
-            loc,
-            move |this, direction, cx| {
-                if let Some(next) = this.photo_zoom_step(scale, direction)
-                    && let Some(view) = this.photo_view_at_scale(next)
-                {
-                    this.apply_photo_view(view, cx);
-                }
+            format!("zoom-{percent}"),
+            format!("{percent}%"),
+            if percent == 100 {
+                m.key_hint("toggle_image_size")
+            } else {
+                None
             },
-            |_, _| {},
+            !fit && !width && current.is_some_and(|value| (value - scale).abs() < 1e-6),
+            0.,
+            PopoverAction::SetPhotoScale(scale),
         ));
     }
-    if m.photo_filmstrip_available() {
-        nodes.push(MenuNode::divider());
-        nodes.push(MenuNode::switch(
-            "zoom-keep",
-            loc.pick("换照片时保持缩放", "Keep Zoom Between Photos"),
-            None,
-            m.photos.keep_view,
-            PopoverAction::stay("photo_keep_view"),
-        ));
-        if m.photos.comparing() || m.can_compare_photos() {
-            nodes.push(MenuNode::action(
-                "zoom-compare",
-                Icon::Photo,
-                if m.photos.comparing() {
-                    loc.pick("结束并排比较", "Stop Comparing")
-                } else {
-                    loc.pick("并排比较", "Compare Side by Side")
-                },
-                m.key_hint("photo_compare"),
-                PopoverAction::dismiss("photo_compare"),
-            ));
-        }
-        if m.can_open_gallery() {
-            nodes.push(MenuNode::action(
-                "zoom-gallery",
-                Icon::Filmstrip,
-                loc.pick("照片图库", "Photo Gallery"),
-                m.key_hint("photo_gallery"),
-                PopoverAction::dismiss("photo_gallery"),
-            ));
-        }
-    }
+    nodes.push(MenuNode::divider());
+    nodes.push(MenuNode::switch(
+        "zoom-keep",
+        loc.pick("翻页时保持缩放", "Keep Zoom Between Photos"),
+        m.key_hint("photo_keep_view"),
+        m.photos.keep_view,
+        PopoverAction::stay("photo_keep_view"),
+    ));
     nodes
 }
 
 impl WindowShell {
-    /// The next listed zoom in `direction` that this photo can actually be shown at.
-    fn photo_zoom_step(&self, scale: f64, direction: isize) -> Option<f64> {
-        let usable = |step: &f64| self.photo_view_at_scale(*step).is_some();
-        if direction > 0 {
-            PHOTO_ZOOM_STEPS
-                .into_iter()
-                .filter(|step| *step > scale + 1e-6)
-                .find(usable)
-        } else {
-            PHOTO_ZOOM_STEPS
-                .into_iter()
-                .rev()
-                .filter(|step| *step < scale - 1e-6)
-                .find(usable)
-        }
-    }
-
     pub(super) fn apply_photo_view(
         &mut self,
         view: iris_core::geometry::ImageView,
         cx: &mut Context<Self>,
     ) {
+        self.app.playback_mut().take_pending_photo_actual();
         let previous = self.active().image;
         self.active_mut().image = view;
         self.apply_image_change(previous, cx);
@@ -494,13 +439,19 @@ mod tests {
             id: id.into(),
             label: "Sync".into(),
             action_id: "sync".into(),
-            ..Default::default()
+            icon: None,
+            tooltip: None,
+            active: false,
+            accent: false,
+            color: None,
         };
         let badge = iris_api::StatusBadge {
             id: "a".into(),
             text: "Sync".into(),
             action_id: Some("sync".into()),
-            ..Default::default()
+            tooltip: None,
+            accent: false,
+            color: None,
         };
         let model = PopoverModel(vec![
             button_node("p", button("a")),

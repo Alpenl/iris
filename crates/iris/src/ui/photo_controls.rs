@@ -128,9 +128,9 @@ impl WindowShell {
         let loc = self.ui_locale();
         self.show_osd(
             if self.photos.keep_view {
-                loc.pick("翻页保持缩放和位置", "Keep zoom and position")
+                loc.pick("翻页时保持缩放", "Keep zoom between photos")
             } else {
-                loc.pick("翻页恢复默认缩放", "Reset zoom on page turns")
+                loc.pick("翻页时恢复适应窗口", "Fit each photo to the window")
             },
             cx,
         );

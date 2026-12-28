@@ -192,6 +192,7 @@ mod tests {
             (
                 "plugin:demo",
                 PresetOrigin::Plugin {
+                    plugin_id: "demo".into(),
                     plugin_name: "Demo".into(),
                     icon: None,
                 },
@@ -227,15 +228,16 @@ mod tests {
 
     #[test]
     fn keeping_and_dropping_changes_appear_only_when_there_are_any() {
+        let count = presets().len();
         let clean = actions("night-watch", false);
-        assert_eq!(clean.len(), 6 + 2);
+        assert_eq!(clean.len(), count + 2);
         assert_eq!(
-            clean[6..],
+            clean[count..],
             [PopoverAction::SaveNewPreset, PopoverAction::ManagePresets]
         );
         let own = actions("night-watch", true);
         assert_eq!(
-            own[6..],
+            own[count..],
             [
                 PopoverAction::UpdateActivePreset("night-watch".into()),
                 PopoverAction::ReapplyActivePreset,
@@ -245,14 +247,21 @@ mod tests {
         );
         // A plugin's preset can be put back, but not overwritten.
         let plugin = actions("plugin:demo", true);
-        assert_eq!(plugin[6], PopoverAction::ReapplyActivePreset);
-        assert_eq!(plugin.len(), 9);
+        assert_eq!(plugin[count], PopoverAction::ReapplyActivePreset);
+        assert_eq!(plugin.len(), count + 3);
     }
 
     #[test]
     fn same_named_presets_stay_separate() {
         let rows = actions("default", false);
-        assert_eq!(rows[4], PopoverAction::ActivatePreset("plugin:demo".into()));
-        assert_eq!(rows[5], PopoverAction::ActivatePreset("night-watch".into()));
+        let first = PresetsStore::builtin_presets().len();
+        assert_eq!(
+            rows[first],
+            PopoverAction::ActivatePreset("plugin:demo".into())
+        );
+        assert_eq!(
+            rows[first + 1],
+            PopoverAction::ActivatePreset("night-watch".into())
+        );
     }
 }

@@ -9,7 +9,7 @@ use iris_core::player::format_time;
 
 use super::super::super::WindowShell;
 use super::super::super::actions::ContentIntent;
-use super::super::super::kit::{Button, IconSize, hstack, icon, text_button, tip};
+use super::super::super::kit::{Button, IconSize, ellipsis_text, hstack, icon, text_button, tip};
 use super::super::super::state::PopoverKind;
 use super::super::super::views::model_listener;
 use super::super::fields::{render_plugin_toolbar_slot, speed_button, step_button};
@@ -68,14 +68,17 @@ fn av_row(
         Button::ghost(play.play_id("play", paused), t)
             .child(icon(glyph, IconSize::Lg, t.text, t))
             .disabled(!play.enabled())
+            .aria_label(label)
             .tooltip(m.act_tip(label, play.hint_id()))
             .on_click(model_listener(model, move |this, _, window, cx| {
                 this.activate_control(play, window, true, cx);
             })),
     );
     row.push(step_button(model, "next", 1, t, cx).into_any_element());
-    row.push(gap(8.));
-    row.push(render_volume(model, vis, t, cx).into_any_element());
+    if vis.volume_inline() {
+        row.push(gap(8.));
+        row.push(render_volume(model, vis, t, cx).into_any_element());
+    }
 
     if vis.show_frame_step && !state.is_live {
         for (id, text, tip_label, action, forward) in [
@@ -171,6 +174,8 @@ fn panel_button(
     t: ThemeTokens,
 ) -> AnyElement {
     let button = Button::icon(id, glyph, t)
+        .aria_label(label)
+        .aria_expanded(m.overlays.popover == Some(kind))
         .selected(m.overlays.popover == Some(kind))
         .tooltip(tip(label, None))
         .on_click(model_listener(model, move |this, _, w, cx| {
@@ -253,16 +258,15 @@ fn photo_row(
         ),
     };
     row.push(
-        div()
-            .flex_none()
+        ellipsis_text(format!("{pos} / {total}"))
             .px(px(6.))
-            .whitespace_nowrap()
             .font_family(ThemeFonts::of(cx).mono)
             .text_size(t.text_sm)
             .text_color(t.text_dim)
-            .child(format!("{pos} / {total}"))
             .into_any_element(),
     );
+    row.push(spacer());
+    row.extend(plugin_buttons(model, vis, t, cx));
     if m.catalog().photo_filter().active() {
         row.push(
             hstack(2.)
@@ -270,9 +274,12 @@ fn photo_row(
                 .whitespace_nowrap()
                 .text_size(t.text_sm)
                 .text_color(t.text_dim)
-                .child(loc.pick("已筛选", "Filtered"))
+                .when(vis.show_photo_labels, |d| {
+                    d.child(loc.pick("已筛选", "Filtered"))
+                })
                 .child(
                     Button::compact_icon("photo-filter-clear", Icon::Close, t)
+                        .aria_label(loc.pick("清除筛选", "Clear Filters"))
                         .tooltip(tip(loc.pick("清除筛选", "Clear Filters"), None))
                         .on_click(model_listener(model, |this, _, _, cx| {
                             this.change_photo_filter(Default::default(), cx);
@@ -282,10 +289,17 @@ fn photo_row(
         );
     }
 
-    let play = m.content_control(ContentIntent::Pause);
-    let paused = play.paused(m);
-    if play.plays_animation() || (play.enabled() && !paused) {
+    let animation = m.content_control(ContentIntent::Pause);
+    let slideshow = m.content_control(ContentIntent::Slideshow);
+    for play in [
+        animation.plays_animation().then_some(animation),
+        (slideshow.enabled() && !slideshow.paused(m)).then_some(slideshow),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let animation = play.plays_animation();
+        let paused = play.paused(m);
         let label = match (animation, paused) {
             (true, true) => loc.pick("播放动图", "Play Animation"),
             (true, false) => loc.pick("暂停动图", "Pause Animation"),
@@ -297,7 +311,7 @@ fn photo_row(
                 .whitespace_nowrap()
                 .text_size(t.text_sm)
                 .text_color(t.text_dim)
-                .when(!animation, |d| {
+                .when(!animation && vis.show_photo_labels, |d| {
                     d.child(format!(
                         "{} {}",
                         loc.pick("幻灯片", "Slideshow"),
@@ -306,10 +320,18 @@ fn photo_row(
                 })
                 .child(
                     Button::icon(
-                        play.play_id("photo-play", paused),
+                        play.play_id(
+                            if animation {
+                                "photo-play"
+                            } else {
+                                "slideshow-pause"
+                            },
+                            paused,
+                        ),
                         if paused { Icon::Play } else { Icon::Pause },
                         t,
                     )
+                    .aria_label(label)
                     .tooltip(m.act_tip(label, play.hint_id()))
                     .on_click(model_listener(
                         model,
@@ -321,9 +343,6 @@ fn photo_row(
                 .into_any_element(),
         );
     }
-
-    row.push(spacer());
-    row.extend(plugin_buttons(model, vis, t, cx));
 
     if vis.show_photo_zoom {
         let button = text_button(

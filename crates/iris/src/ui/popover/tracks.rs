@@ -57,7 +57,11 @@ pub(super) fn subtitle_nodes(m: &WindowShell) -> Vec<MenuNode> {
     };
     if tracks.is_empty() {
         return vec![
-            MenuNode::note(loc.pick("这个视频没有字幕", "This video has no subtitles")),
+            MenuNode::note(if session.kind() == Some(iris_core::library::Kind::Audio) {
+                loc.pick("没有歌词轨道", "No lyrics tracks")
+            } else {
+                loc.pick("这个视频没有字幕", "This video has no subtitles")
+            }),
             load(SubtitleSlot::Primary),
         ];
     }
@@ -155,7 +159,13 @@ pub(super) fn subtitle_nodes(m: &WindowShell) -> Vec<MenuNode> {
             this.apply_playback_action(out, cx);
         },
     ));
-    nodes.extend(subtitle_options(m, primary, second.is_some()));
+    nodes.extend(subtitle_options(
+        loc,
+        m.settings(),
+        primary,
+        second.map(|track| track.id),
+        m.overlays.popover_view.is_open(PopoverSection::MoreOptions),
+    ));
     nodes
 }
 
@@ -164,22 +174,29 @@ fn fixed_style_reason(
     loc: UiLocale,
     track: &Track,
     ass_override: AssOverride,
+    follow: bool,
 ) -> Option<&'static str> {
     if !track.is_text_codec {
         return Some(loc.pick("图片字幕不能调", "Picture subtitles have a fixed size"));
     }
     let styled = matches!(track.codec.to_ascii_lowercase().as_str(), "ass" | "ssa");
-    (styled && ass_override == AssOverride::No).then(|| {
+    // Stacking enables ASS scaling for the live session (AppModel::session_settings).
+    (styled && ass_override == AssOverride::No && !follow).then(|| {
         loc.pick(
             "自带样式的字幕，要先在设置里允许调整",
-            "These subtitles bring their own style; allow changes in Settings first",
+            "Allow changes to styled subtitles in Settings first",
         )
     })
 }
 
-fn subtitle_options(m: &WindowShell, primary: Option<&Track>, second: bool) -> Vec<MenuNode> {
-    let loc = m.ui_locale();
-    let s = m.settings();
+fn subtitle_options(
+    loc: UiLocale,
+    s: &iris_core::settings::Settings,
+    primary: Option<&Track>,
+    secondary_id: Option<i64>,
+    open: bool,
+) -> Vec<MenuNode> {
+    let second = secondary_id.is_some();
     let (size, position) = (s.sub_scale, s.sub_pos);
     let (follow, gap, second_position) = (
         s.secondary_sub_follow_primary,
@@ -189,16 +206,17 @@ fn subtitle_options(m: &WindowShell, primary: Option<&Track>, second: bool) -> V
     let changed = [
         size != DEFAULT_SUB_SCALE,
         position != DEFAULT_SUB_POS,
+        second && follow,
         second && follow && gap != DEFAULT_SECONDARY_SUB_GAP,
         second && !follow && second_position != DEFAULT_SECONDARY_SUB_POS,
     ];
     let changed = changed.into_iter().filter(|changed| *changed).count();
-    let mut nodes = Vec::from(more_options_row(m, changed));
-    if !m.overlays.popover_view.is_open(PopoverSection::MoreOptions) {
+    let mut nodes = Vec::from(more_options_row(loc, changed, open));
+    if !open {
         return nodes;
     }
     if let Some(reason) =
-        primary.and_then(|track| fixed_style_reason(loc, track, s.sub_ass_override))
+        primary.and_then(|track| fixed_style_reason(loc, track, s.sub_ass_override, follow))
     {
         nodes.push(MenuNode::note(reason));
     } else {
@@ -235,7 +253,7 @@ fn subtitle_options(m: &WindowShell, primary: Option<&Track>, second: bool) -> V
             },
         ));
     }
-    if second {
+    if let Some(id) = secondary_id {
         nodes.push(MenuNode::switch(
             "sub-second-follow",
             loc.pick(
@@ -244,7 +262,7 @@ fn subtitle_options(m: &WindowShell, primary: Option<&Track>, second: bool) -> V
             ),
             None,
             follow,
-            PopoverAction::ToggleSecondaryFollow,
+            PopoverAction::ToggleSecondaryFollow(id),
         ));
         nodes.push(if follow {
             MenuNode::stepper(
@@ -325,8 +343,9 @@ pub(super) fn audio_nodes(m: &WindowShell) -> Vec<MenuNode> {
         s.audio_eq_preset != AudioEqPreset::default(),
     ];
     let changed = changed.into_iter().filter(|changed| *changed).count();
-    nodes.extend(more_options_row(m, changed));
-    if !m.overlays.popover_view.is_open(PopoverSection::MoreOptions) {
+    let open = m.overlays.popover_view.is_open(PopoverSection::MoreOptions);
+    nodes.extend(more_options_row(loc, changed, open));
+    if !open {
         return nodes;
     }
     nodes.extend([
@@ -352,7 +371,7 @@ pub(super) fn audio_nodes(m: &WindowShell) -> Vec<MenuNode> {
         MenuNode::switch(
             "audio-boost",
             loc.pick("音量可调到 200%", "Allow Volume up to 200%"),
-            Some(loc.pick("声音可能失真", "Sound may distort")),
+            Some(loc.pick("声音可能失真", "Sound may distort").into()),
             s.volume_boost,
             PopoverAction::ToggleVolumeBoost,
         ),
@@ -413,6 +432,21 @@ fn device_nodes(
         PopoverAction::ToggleSection(PopoverSection::OutputDevice),
     )];
     if open {
+        // Automatic routing is a player setting, available even without a device list.
+        if !devices.iter().any(|device| device.name == "auto") {
+            let label = loc.pick("自动", "Auto");
+            nodes.push(MenuNode::choice(
+                "audio-output:auto",
+                label,
+                None,
+                current == "auto",
+                INDENT,
+                PopoverAction::SelectAudioDevice {
+                    name: "auto".into(),
+                    osd_label: label.into(),
+                },
+            ));
+        }
         nodes.extend(devices.iter().map(|device| {
             let label = audio_device_label(loc, device, false);
             MenuNode::choice(
@@ -450,26 +484,56 @@ mod tests {
         let nodes = |open| PopoverModel(device_nodes(UiLocale::En, &devices, "b", open));
         assert_eq!(nodes(false).entry_count(), 1);
         let open = nodes(true);
-        assert_eq!(open.entry_count(), 3);
-        let names: Vec<_> = (1..3)
+        assert_eq!(open.entry_count(), 4);
+        let names: Vec<_> = (1..4)
             .map(|ix| match open.entry_at(ix).unwrap().action {
                 PopoverAction::SelectAudioDevice { name, .. } => name,
                 other => panic!("unexpected {other:?}"),
             })
             .collect();
-        assert_eq!(names, ["a", "b"]);
+        assert_eq!(names, ["auto", "a", "b"]);
+    }
+
+    #[test]
+    fn secondary_lock_only_targets_the_visible_second_track_in_more_options() {
+        let settings = iris_core::settings::Settings::default();
+        let options = |track, open| {
+            PopoverModel(super::subtitle_options(
+                UiLocale::En,
+                &settings,
+                None,
+                track,
+                open,
+            ))
+        };
+        assert_eq!(options(None, true).entry_count(), 1);
+        assert_eq!(options(Some(3), false).entry_count(), 1);
+        assert_eq!(
+            options(Some(3), true).entry_at(1).unwrap().action,
+            PopoverAction::ToggleSecondaryFollow(3)
+        );
     }
 
     #[test]
     fn size_and_position_say_why_they_are_locked() {
-        let track = |codec: &str| Track {
-            codec: codec.into(),
-            ..Default::default()
+        let reason = |codec: &str, is_text_codec, mode, follow| {
+            let track = Track {
+                id: 1,
+                kind: iris_core::player::TrackKind::Sub,
+                title: String::new(),
+                lang: String::new(),
+                codec: codec.into(),
+                selected: true,
+                external: false,
+                external_path: None,
+                is_text_codec,
+            };
+            fixed_style_reason(UiLocale::En, &track, mode, follow)
         };
-        let reason = |codec: &str, mode| fixed_style_reason(UiLocale::En, &track(codec), mode);
-        assert!(reason("subrip", AssOverride::No).is_none());
-        assert!(reason("ass", AssOverride::No).is_some());
-        assert!(reason("ass", AssOverride::Force).is_none());
-        assert!(reason("hdmv_pgs_subtitle", AssOverride::Force).is_some());
+        assert!(reason("subrip", true, AssOverride::No, false).is_none());
+        assert!(reason("ASS", true, AssOverride::No, false).is_some());
+        assert!(reason("ASS", true, AssOverride::No, true).is_none());
+        assert!(reason("ass", true, AssOverride::Force, false).is_none());
+        assert!(reason("hdmv_pgs_subtitle", false, AssOverride::Force, false).is_some());
     }
 }

@@ -12,14 +12,22 @@ use iris_core::photo::ExifSummary;
 use iris_core::player::{MediaStats, PhotoFormat, format_photo_label};
 use iris_core::settings::{OsdAnchor, Side};
 
-use super::WindowShell;
+use super::kit::{Button, ellipsis_text, hstack, panel_header, tip, vstack};
 use super::kit::{
-    Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, panel_header, tip, vstack,
+    form::{chip_button, toggle},
+    list_row::with_hover_actions,
+    stable_element_id, text_label,
+};
+use super::plugin_runtime::annotations::{
+    COLOR_LABELS, color_label_opt_name, label_swatch, photo_button,
 };
 use super::views::model_listener;
+use super::{WindowShell, state::BuiltinDialog};
 use crate::assets::Icon;
 use crate::platform::prompt_for_save_path;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
+use iris_core::player::format_time;
+use iris_core::store::{AnnotationEdit, ColorLabel, TimeMarker};
 
 /// Details card over an expanded panel.
 const PAGE_CARD_W: f32 = 300.;
@@ -303,21 +311,66 @@ pub(super) fn feedback_placement(
 const INFO_PANEL_PAD: f32 = 10.;
 const INFO_STACKED_GAP: f32 = 1.;
 
+type Row = (&'static str, String);
+
+#[derive(Default)]
+struct MediaSummary {
+    resolution: Option<Row>,
+    codec: Option<Row>,
+    duration: Option<Row>,
+    size: Option<Row>,
+    bitrate: Option<Row>,
+    zoom: Option<Row>,
+}
+
+impl MediaSummary {
+    fn rows(&self) -> impl Iterator<Item = &Row> {
+        [
+            &self.resolution,
+            &self.codec,
+            &self.duration,
+            &self.size,
+            &self.bitrate,
+            &self.zoom,
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+#[derive(Default)]
 struct InfoPanelData {
-    rows: Vec<(&'static str, String)>,
-    exif_rows: Vec<(&'static str, String)>,
+    name: Option<Row>,
+    summary: MediaSummary,
+    exif_rows: Vec<Row>,
+    picture: Vec<Row>,
+    playback: Vec<Row>,
+    sound: Vec<Row>,
+    file: Vec<Row>,
     is_photo: bool,
-    video_hdr: bool,
-    has_cached: bool,
 }
 
 impl InfoPanelData {
+    fn technical(&self) -> impl Iterator<Item = &Row> {
+        self.picture
+            .iter()
+            .chain(&self.playback)
+            .chain(&self.sound)
+            .chain(&self.file)
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.name
+            .iter()
+            .chain(self.summary.rows())
+            .chain(&self.exif_rows)
+            .chain(self.technical())
+    }
+
     fn report(&self) -> Option<String> {
-        if self.rows.is_empty() {
-            return None;
-        }
+        self.rows().next()?;
         let mut text = String::from("Iris\n");
-        for (key, value) in self.rows.iter().chain(&self.exif_rows) {
+        for (key, value) in self.rows() {
             text.push_str(key);
             text.push('\t');
             text.push_str(&value.replace(char::is_control, " "));
@@ -394,86 +447,125 @@ impl WindowShell {
 }
 
 fn build_media_info_rows(
-    stats: &MediaStats,
+    stats: Option<&MediaStats>,
     kind: Option<Kind>,
     resolution: (i64, i64),
     chapters: usize,
     is_local: bool,
     loc: UiLocale,
-) -> Vec<(&'static str, String)> {
-    let is_photo = kind == Some(Kind::Photo);
-    let mut rows: Vec<(&'static str, String)> = Vec::new();
-
-    if !stats.file_name.is_empty() && (!is_photo || show_photo_filename(&stats.file_name, is_local))
-    {
-        rows.push((loc.pick("文件", "File"), stats.file_name.clone()));
-    }
-    if stats.file_size > 0 {
-        rows.push((loc.pick("大小", "Size"), format_size(stats.file_size)));
-    }
-    if is_photo {
-        if let Some((label, format)) = photo_format(loc, &stats.file_format, &stats.video_codec) {
-            rows.push((label, format.into()));
-        }
-    } else if let Some(container) = stats.container_label() {
-        rows.push((loc.pick("容器", "Container"), container));
-    }
+    duration: f64,
+) -> InfoPanelData {
+    let mut data = InfoPanelData {
+        is_photo: kind == Some(Kind::Photo),
+        ..Default::default()
+    };
     let (w, h) = resolution;
     if w > 0 && h > 0 && kind != Some(Kind::Audio) {
-        let res_label = if is_photo {
-            photo_resolution(w, h)
-        } else {
-            format!("{w} × {h}")
-        };
-        rows.push((loc.pick("分辨率", "Resolution"), res_label));
-    }
-
-    match kind {
-        Some(Kind::Video) => {
-            append_video_info_rows(
-                &mut rows,
-                stats,
-                chapters,
-                stats.video_color_summary_text(),
-                loc,
-            );
+        data.summary.resolution = Some((loc.pick("分辨率", "Resolution"), format!("{w} × {h}")));
+        if data.is_photo && w as f64 * h as f64 >= 1_000_000. {
+            data.picture
+                .push((loc.pick("像素数", "Pixels"), photo_resolution(w, h)));
         }
+    }
+    if !data.is_photo && duration.is_finite() && duration > 0. {
+        data.summary.duration = Some((loc.pick("时长", "Duration"), format_time(duration)));
+    }
+    let Some(stats) = stats else { return data };
+    if !stats.file_name.is_empty() && show_photo_filename(&stats.file_name, is_local) {
+        data.name = Some((loc.pick("文件", "File"), stats.file_name.clone()));
+    }
+    if data.is_photo {
+        if let Some((label, format)) = photo_format(loc, &stats.file_format, &stats.video_codec) {
+            data.summary.codec = Some((label, format.into()));
+        }
+    } else {
+        if let Some(container) = stats.container_label() {
+            data.file.push((loc.pick("容器", "Container"), container));
+        }
+        let codec = match kind {
+            Some(Kind::Video) => stats.video_codec_label(),
+            Some(Kind::Audio) => stats.audio_codec_label(),
+            _ => None,
+        };
+        if let Some(codec) = codec {
+            data.summary.codec = Some((loc.pick("编码", "Codec"), codec));
+        }
+    }
+    if stats.file_size > 0 {
+        data.summary.size = Some((loc.pick("大小", "Size"), format_size(stats.file_size)));
+    }
+    match kind {
+        Some(Kind::Video) => append_video_info_rows(
+            &mut data,
+            stats,
+            chapters,
+            stats.video_color_summary_text(),
+            loc,
+        ),
         Some(Kind::Audio) => {
-            append_audio_info_rows(&mut rows, stats, loc);
+            if let Some(br) = stats.audio_bitrate.filter(|v| v.is_finite() && *v > 0.) {
+                data.summary.bitrate = Some((
+                    loc.pick("码率", "Bitrate"),
+                    format!("{:.0} kbps", br / 1000.),
+                ));
+            }
+            append_audio_info_rows(&mut data.sound, stats, loc);
         }
         Some(Kind::Photo) | None => {}
     }
-    rows
+    data
 }
 
 fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
     let cached = m.playback().cached_stats();
-    let stats = cached.cloned().unwrap_or_default();
     let kind = m.playback_view().kind();
     let is_photo = kind == Some(Kind::Photo);
-    let mut exif_rows = Vec::new();
-    let video_hdr = kind == Some(Kind::Video) && stats.is_video_hdr();
     let photo_size = is_photo
         .then(|| m.playback_view().display_size())
         .filter(|&(w, h)| w > 0 && h > 0);
     let (w, h) = photo_size
-        .or(stats.resolution.filter(|&(w, h)| w > 0 && h > 0))
+        .or_else(|| {
+            cached
+                .and_then(|s| s.resolution)
+                .filter(|&(w, h)| w > 0 && h > 0)
+        })
         .unwrap_or_else(|| m.playback_view().display_size());
     let chapters = m.playback_view().state().chapters.len();
     let is_local = m.playback_view().current().is_some()
         || m.playback_view()
             .current_media_uri()
             .is_some_and(|u| u.is_archive());
-    let mut rows = build_media_info_rows(&stats, kind, (w, h), chapters, is_local, loc);
+    let mut data = build_media_info_rows(
+        cached,
+        kind,
+        (w, h),
+        chapters,
+        is_local,
+        loc,
+        m.playback_view().state().duration,
+    );
 
+    if data.name.is_none()
+        && is_local
+        && let Some(uri) = m.playback_view().current_media_uri()
+        && (uri.is_archive() || uri.as_local_path().is_some())
+    {
+        data.name = Some((loc.pick("文件", "File"), uri.display_name()));
+    }
     if is_photo {
+        if m.image_geometry_ready() {
+            data.summary.zoom = Some((
+                loc.pick("缩放", "Zoom"),
+                m.photo_zoom_control_label(m.photo_backing_scale()),
+            ));
+        }
         if reduced_photo_preview(
             (w, h),
             m.photos
                 .output_size()
                 .unwrap_or(m.playback_view().state().video_size),
         ) {
-            rows.push((
+            data.picture.push((
                 loc.pick("显示", "Display"),
                 loc.pick(
                     "缩小预览 · 按原图尺寸缩放",
@@ -482,39 +574,31 @@ fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
                 .into(),
             ));
         }
-        if cached.is_some() {
-            rows.push((
+        if let Some(stats) = cached {
+            data.picture.push((
                 loc.pick("色彩空间", "Color Space"),
                 stats
                     .photo_colour
                     .unwrap_or_else(|| loc.pick("sRGB (默认)", "sRGB (Default)"))
                     .into(),
             ));
-        }
-        if let Some(exif) = stats.photo_exif {
-            exif_rows = photo_exif_rows(loc, exif);
+            if let Some(exif) = stats.photo_exif.clone() {
+                data.exif_rows = photo_exif_rows(loc, exif);
+            }
         }
     }
 
-    InfoPanelData {
-        rows,
-        exif_rows,
-        is_photo,
-        video_hdr,
-        has_cached: cached.is_some(),
-    }
+    data
 }
 
 fn append_video_info_rows(
-    rows: &mut Vec<(&'static str, String)>,
+    data: &mut InfoPanelData,
     stats: &MediaStats,
     chapters: usize,
     video_color: Option<String>,
     loc: UiLocale,
 ) {
-    if let Some(codec) = stats.video_codec_label() {
-        rows.push((loc.pick("视频编码", "Video Codec"), codec));
-    }
+    let rows = &mut data.picture;
     if !stats.pixel_format.is_empty() {
         rows.push((
             loc.pick("像素格式", "Pixel Format"),
@@ -542,6 +626,7 @@ fn append_video_info_rows(
             format_video_bitrate(br),
         ));
     }
+    let rows = &mut data.playback;
     rows.push((
         loc.pick("解码器", "Decoder"),
         if stats.hwdec.is_empty() || stats.hwdec == "no" {
@@ -565,14 +650,14 @@ fn append_video_info_rows(
         if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
             audio.push_str(&format!(" · {:.1} kHz", sr as f64 / 1000.));
         }
-        rows.push((loc.pick("音频", "Audio"), audio));
+        data.sound.push((loc.pick("音频", "Audio"), audio));
     }
     if chapters > 0 {
         let ch_val = match loc {
             UiLocale::ZhHans => format!("{chapters} 个"),
             UiLocale::En => chapters.to_string(),
         };
-        rows.push((loc.pick("章节", "Chapters"), ch_val));
+        data.file.push((loc.pick("章节", "Chapters"), ch_val));
     }
 }
 
@@ -581,9 +666,6 @@ fn append_audio_info_rows(
     stats: &MediaStats,
     loc: UiLocale,
 ) {
-    if let Some(codec) = stats.audio_codec_label() {
-        rows.push((loc.pick("音频编码", "Audio Codec"), codec));
-    }
     if !stats.audio_channels.is_empty() {
         rows.push((loc.pick("声道", "Channels"), stats.audio_channels.clone()));
     }
@@ -591,12 +673,6 @@ fn append_audio_info_rows(
         rows.push((
             loc.pick("采样率", "Sample Rate"),
             format!("{:.1} kHz", sr as f64 / 1000.),
-        ));
-    }
-    if let Some(br) = stats.audio_bitrate.filter(|v| v.is_finite() && *v > 0.) {
-        rows.push((
-            loc.pick("码率", "Bitrate"),
-            format!("{:.0} kbps", br / 1000.),
         ));
     }
 }
@@ -838,223 +914,692 @@ fn render_info_detail_row(
         )
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum InfoMenu {
+    #[default]
+    Closed,
+    Report,
+    Markers,
+}
+
+#[derive(Clone, Copy, Default)]
+struct InfoState {
+    menu: InfoMenu,
+    technical: bool,
+    hide_exif: bool,
+}
+
+fn toggle_menu(
+    state: &Entity<InfoState>,
+    menu: InfoMenu,
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+    let state = state.clone();
+    move |_, _, cx| {
+        state.update(cx, |s, cx| {
+            s.menu = if s.menu == menu {
+                InfoMenu::Closed
+            } else {
+                menu
+            };
+            cx.notify();
+        })
+    }
+}
+
+pub(super) fn color_button(
+    id: impl Into<gpui::ElementId>,
+    color: Option<ColorLabel>,
+    selected: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> Button {
+    let label = color_label_opt_name(loc, color);
+    Button::ghost(id, t)
+        .min_w(t.control_h_sm)
+        .h(t.control_h_sm)
+        .aria_label(label)
+        .tooltip(tip(label, None))
+        .selected(selected)
+        .when(selected, |b| b.border_1().border_color(t.text))
+        .child(div().size(t.icon_sm).map(|d| match color {
+            Some(color) => d.bg(label_swatch(color)),
+            None => d.border_1().border_color(t.line_strong),
+        }))
+}
+
+fn rating_after_click(current: u8, stars: u8) -> u8 {
+    if current == stars { 0 } else { stars }
+}
+
+fn ordered_markers(value: &iris_core::store::Annotations) -> Vec<&TimeMarker> {
+    let mut markers: Vec<_> = value.markers.values().collect();
+    markers.sort_by(|a, b| {
+        a.position_ms
+            .cmp(&b.position_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    markers
+}
+
+fn current_marker(shell: &WindowShell, generation: u64, marker: &TimeMarker) -> bool {
+    shell.playback().load_generation() == generation
+        && shell
+            .app
+            .visible_annotation_uri()
+            .and_then(|uri| shell.catalog().store().annotations(&uri))
+            .and_then(|value| value.markers.get(&marker.id))
+            == Some(marker)
+}
+
+fn marker_row(
+    model: &Entity<WindowShell>,
+    generation: u64,
+    marker: &TimeMarker,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> gpui::AnyElement {
+    let id = |key| stable_element_id(key, (generation, &marker.id));
+    let time = marker.position_ms as f64 / 1000.;
+    let seek = marker.clone();
+    let edit = marker.clone();
+    let remove = marker.clone();
+    let row = hstack(6.)
+        .id(id("marker"))
+        .w_full()
+        .min_w_0()
+        .h(t.control_h_md)
+        .cursor_pointer()
+        .hover(|s| s.bg(t.hover))
+        .tooltip(tip(marker.label.clone(), None))
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            if current_marker(this, generation, &seek) {
+                let out = this.app.seek_absolute(time);
+                this.apply_playback_action(out, cx);
+            }
+        }))
+        .child(
+            div()
+                .size(px(7.))
+                .bg(marker.color.map_or(t.text_faint, label_swatch)),
+        )
+        .child(text_label(format_time(time), t.text_sm, t.text_dim));
+    let actions = hstack(3.)
+        .child(
+            Button::ghost(id("marker-edit"), t)
+                .child(loc.pick("编辑", "Edit"))
+                .on_click_in_row(model_listener(model, move |this, _, w, cx| {
+                    if current_marker(this, generation, &edit) {
+                        this.open_builtin_dialog(
+                            BuiltinDialog::EditTimeMarker {
+                                id: edit.id.clone(),
+                                position_ms: edit.position_ms,
+                                label: edit.label.clone(),
+                                color: edit.color,
+                            },
+                            w,
+                            cx,
+                        );
+                    }
+                })),
+        )
+        .child(
+            Button::ghost(id("marker-remove"), t)
+                .child(text_label(loc.pick("移除", "Remove"), t.text_sm, t.danger))
+                .on_click_in_row(model_listener(model, move |this, _, _, cx| {
+                    if current_marker(this, generation, &remove) {
+                        this.native_annotation(
+                            Some(AnnotationEdit::RemoveMarker {
+                                id: remove.id.clone(),
+                            }),
+                            cx,
+                        );
+                    }
+                })),
+        );
+    with_hover_actions(
+        row,
+        4.,
+        || {
+            ellipsis_text(marker.label.clone())
+                .text_color(t.text)
+                .text_size(t.text_sm)
+                .flex_1()
+        },
+        None,
+        actions,
+    )
+    .into_any_element()
+}
+
+fn annotation_controls(
+    model: &Entity<WindowShell>,
+    state: &Entity<InfoState>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<gpui::Div> {
+    let m = model.read(cx);
+    let uri = m.app.visible_annotation_uri()?;
+    let generation = m.playback().load_generation();
+    let loc = m.ui_locale();
+    let empty = iris_core::store::Annotations::default();
+    let value = m.catalog().store().annotations(&uri).unwrap_or(&empty);
+    let rating = value.rating;
+    let row = || hstack(3.).w_full().flex_wrap();
+    let ratings = (1..=5u8).map(|stars| {
+        let label = match loc {
+            UiLocale::ZhHans => format!("{stars} 星"),
+            UiLocale::En => format!("{stars} stars"),
+        };
+        let glyph = if stars <= rating {
+            Icon::StarFill
+        } else {
+            Icon::Star
+        };
+        let button = Button::icon(("rating", usize::from(stars)), glyph, t)
+            .selected(stars <= rating)
+            .accent_when_selected(true)
+            .aria_label(label.clone())
+            .tooltip(tip(label, None));
+        photo_button(m, "rating", usize::from(stars), button).on_click(model_listener(
+            model,
+            move |this, _, _, cx| {
+                if this.playback().load_generation() == generation
+                    && let Some(uri) = this.app.visible_annotation_uri()
+                {
+                    let current = this
+                        .catalog()
+                        .store()
+                        .annotations(&uri)
+                        .map_or(0, |v| v.rating);
+                    if current == rating {
+                        this.native_annotation(
+                            Some(AnnotationEdit::Rating {
+                                rating: rating_after_click(current, stars),
+                            }),
+                            cx,
+                        );
+                    }
+                }
+            },
+        ))
+    });
+    let colors = COLOR_LABELS.iter().copied().enumerate().map(|(i, color)| {
+        photo_button(
+            m,
+            "label",
+            i,
+            color_button(("color-label", i), color, value.color == color, loc, t),
+        )
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            if this.playback().load_generation() == generation
+                && this.app.visible_annotation_uri().is_some()
+            {
+                this.native_annotation(Some(AnnotationEdit::Color { color }), cx);
+            }
+        }))
+    });
+    let mut panel = vstack(5.)
+        .w_full()
+        .flex_none()
+        .border_t_1()
+        .border_color(t.line)
+        .p(px(INFO_PANEL_PAD))
+        .child(row().children(ratings))
+        .child(row().children(colors));
+    if m.playback_view().kind() == Some(Kind::Photo) {
+        if m.app.can_cull_photos() {
+            let rejected = value.rejected;
+            let label = if rejected {
+                loc.pick("取消淘汰", "Unreject")
+            } else {
+                loc.pick("淘汰", "Reject")
+            };
+            panel = panel
+                .child(
+                    row()
+                        .justify_between()
+                        .child(text_label(
+                            loc.pick("评分后翻到下一张", "Advance after rating"),
+                            t.text_sm,
+                            t.text,
+                        ))
+                        .child(photo_button(
+                            m,
+                            "auto",
+                            0,
+                            toggle(
+                                "photo-auto-advance",
+                                m.app.photo_auto_advance(),
+                                t,
+                                None,
+                                model_listener(model, move |this, &enabled, _, cx| {
+                                    if this.playback().load_generation() == generation
+                                        && this.app.can_cull_photos()
+                                    {
+                                        this.app.set_photo_auto_advance(enabled);
+                                        this.notify_ui(cx);
+                                    }
+                                }),
+                            ),
+                        )),
+                )
+                .child(
+                    row()
+                        .justify_between()
+                        .child(text_label(
+                            if rejected {
+                                loc.pick("已淘汰", "Rejected")
+                            } else {
+                                loc.pick("淘汰这张", "Reject this photo")
+                            },
+                            t.text_sm,
+                            t.text,
+                        ))
+                        .child(
+                            photo_button(
+                                m,
+                                "photo_reject",
+                                0,
+                                chip_button("photo_reject", label, rejected, t),
+                            )
+                            .tooltip(m.act_tip(label, "photo_reject"))
+                            .on_click(model_listener(
+                                model,
+                                move |this, _, _, cx| {
+                                    if this.playback().load_generation() == generation {
+                                        this.toggle_photo_rejection(Some(rejected), cx);
+                                    }
+                                },
+                            )),
+                        ),
+                );
+        }
+        return Some(panel);
+    }
+    let can_copy = !m.settings().privacy_mode
+        && (!value.markers.is_empty() || !m.playback_view().state().chapters.is_empty());
+    let open = state.read(cx).menu == InfoMenu::Markers && can_copy;
+    let markers = ordered_markers(value);
+    let copy_label = loc.pick("复制时间标记", "Copy markers");
+    let add_label = loc.pick("标记当前时间", "Add marker here");
+    Some(
+        panel
+            .child(
+                hstack(4.)
+                    .w_full()
+                    .child(
+                        text_label(loc.pick("时间标记", "Time markers"), t.text_sm, t.text_dim)
+                            .flex_1(),
+                    )
+                    .when(can_copy, |row| {
+                        row.child(
+                            Button::compact_icon("marker-copy", Icon::CopyImage, t)
+                                .aria_label(copy_label)
+                                .aria_expanded(open)
+                                .tooltip(tip(copy_label, None))
+                                .on_click(toggle_menu(state, InfoMenu::Markers)),
+                        )
+                    })
+                    .child(
+                        Button::compact_icon("marker-add", Icon::Plus, t)
+                            .disabled(
+                                !m.playback_view().is_loaded() || m.playback_view().state().is_live,
+                            )
+                            .aria_label(add_label)
+                            .tooltip(tip(add_label, None))
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                if this.playback().load_generation() == generation
+                                    && this.app.visible_annotation_uri().is_some()
+                                {
+                                    this.add_time_marker(cx);
+                                }
+                            })),
+                    ),
+            )
+            .when(open, |panel| {
+                panel.children(
+                    [
+                        (
+                            "marker-md",
+                            loc.pick("复制为 Markdown", "Copy as Markdown"),
+                            false,
+                        ),
+                        (
+                            "marker-ffmeta",
+                            loc.pick("复制为 FFmetadata", "Copy as FFmetadata"),
+                            true,
+                        ),
+                    ]
+                    .map(|(id, label, ffmeta)| {
+                        let state = state.clone();
+                        Button::ghost(id, t)
+                            .w_full()
+                            .justify_start()
+                            .child(label)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                state.update(cx, |s, cx| {
+                                    s.menu = InfoMenu::Closed;
+                                    cx.notify();
+                                });
+                                if !this.settings().privacy_mode
+                                    && this.playback().load_generation() == generation
+                                    && this.app.visible_annotation_uri().is_some()
+                                {
+                                    if ffmeta {
+                                        this.copy_markers_ffmetadata(cx);
+                                    } else {
+                                        this.copy_markers_markdown(cx);
+                                    }
+                                }
+                            }))
+                    }),
+                )
+            })
+            .children(
+                markers
+                    .into_iter()
+                    .map(|marker| marker_row(model, generation, marker, loc, t)),
+            ),
+    )
+}
+
+#[derive(IntoElement)]
+struct InfoOverlay {
+    model: Entity<WindowShell>,
+    geom: InfoPanelGeometry,
+}
+
 pub(super) fn render_info_overlay(
     model: &Entity<WindowShell>,
     fullscreen: bool,
     window: &Window,
     cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let t = ThemeTokens::of(cx);
-    let mono_font = ThemeFonts::of(cx).mono;
-    let data = collect_info_panel_data(m, loc);
-    let geom = compute_info_panel_geometry(m, fullscreen, window, t);
-    let stacked = data.is_photo && stack_photo_details(geom.panel_w, f32::from(t.text_sm));
-    let row_gap = if data.is_photo { 4. } else { 6. };
-    let info_slot = m.chrome.probes.info_bounds.clone();
-    let pinned = m.overlays.info_pinned;
-    let dragging = m.overlays.info_drag.is_some();
-    let cur_left = geom.left;
-    let cur_top = geom.top;
-    let pin_btn = Button::icon(
-        "info-pin",
-        if pinned { Icon::PinFill } else { Icon::Pin },
-        t,
-    )
-    .selected(pinned)
-    .accent_when_selected(true)
-    .tooltip(tip(
-        if pinned {
-            loc.pick(
-                "取消固定（按 Esc 可关闭）",
-                "Unpin Panel (Allow Esc to Close)",
-            )
-        } else {
-            loc.pick("固定面板（按 Esc 不关闭）", "Pin Panel (Keep Open on Esc)")
-        },
-        None,
-    ))
-    .on_click(model_listener(model, |this, _, _, cx| {
-        this.overlays.info_pinned = !this.overlays.info_pinned;
-        this.wake_cursor(cx);
-        this.notify_ui(cx);
-    }));
-    let close_btn = Button::icon("info-close", Icon::Close, t)
+) -> impl IntoElement + use<> {
+    InfoOverlay {
+        model: model.clone(),
+        geom: compute_info_panel_geometry(model.read(cx), fullscreen, window, ThemeTokens::of(cx)),
+    }
+}
+
+impl gpui::RenderOnce for InfoOverlay {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let model = &self.model;
+        let generation = model.read(cx).playback().load_generation();
+        let state = window.use_keyed_state(("media-info-view", generation), cx, |_, _| {
+            InfoState::default()
+        });
+        let view = *state.read(cx);
+        let m = model.read(cx);
+        let loc = m.ui_locale();
+        let t = ThemeTokens::of(cx);
+        let mono_font = ThemeFonts::of(cx).mono;
+        let data = collect_info_panel_data(m, loc);
+        let geom = self.geom;
+        let stacked = stack_photo_details(geom.panel_w, f32::from(t.text_sm));
+        let info_slot = m.chrome.probes.info_bounds.clone();
+        let pinned = m.overlays.info_pinned;
+        let dragging = m.overlays.info_drag.is_some();
+        let cur_left = geom.left;
+        let cur_top = geom.top;
+        let pin_btn = Button::icon(
+            "info-pin",
+            if pinned { Icon::PinFill } else { Icon::Pin },
+            t,
+        )
+        .stop_mouse_down(MouseButton::Left)
+        .selected(pinned)
+        .accent_when_selected(true)
         .tooltip(tip(
-            loc.pick("关闭详情", "Close Info"),
-            m.key_hint("toggle_info"),
+            if pinned {
+                loc.pick(
+                    "取消固定（按 Esc 可关闭）",
+                    "Unpin Panel (Allow Esc to Close)",
+                )
+            } else {
+                loc.pick("固定面板（按 Esc 不关闭）", "Pin Panel (Keep Open on Esc)")
+            },
+            None,
         ))
         .on_click(model_listener(model, |this, _, _, cx| {
-            this.overlays.info_open = false;
-            this.overlays.info_drag = None;
+            this.overlays.info_pinned = !this.overlays.info_pinned;
             this.wake_cursor(cx);
             this.notify_ui(cx);
         }));
-    let can_export = !m.settings().privacy_mode && !data.rows.is_empty();
-    let header_actions = hstack(2.)
-        .when(can_export, |d| {
-            d.child(super::kit::copy::CopyButton::new(
-                "info-copy",
-                loc.pick("复制", "Copy"),
-                loc,
-                t,
-                model,
-                |this, cx| {
-                    let Some(text) = this.info_report() else {
-                        return false;
-                    };
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                    true
-                },
-            ))
-        })
-        .child(pin_btn)
-        .child(close_btn)
-        .into_any_element();
-    let is_photo = data.is_photo;
-    let exif_rows = data.exif_rows;
-    let has_cached = data.has_cached;
-
-    let header = panel_header(
-        m.info_label(),
-        if is_photo && !stacked && m.image_geometry_ready() {
-            Some(m.photo_zoom_label(window.scale_factor() as f64).into())
-        } else {
-            data.video_hdr.then(|| SharedString::from("HDR"))
-        },
-        Some(header_actions),
-        t,
-        cx,
-    )
-    .id("media-info-header")
-    .cursor(if dragging {
-        CursorStyle::ClosedHand
-    } else {
-        CursorStyle::OpenHand
-    })
-    .on_mouse_down(
-        MouseButton::Left,
-        model_listener(model, move |this, ev: &gpui::MouseDownEvent, _, cx| {
-            cx.stop_propagation();
-            if ev.click_count >= 2 {
-                this.overlays.info_pos = None;
+        let close_btn = Button::icon("info-close", Icon::Close, t)
+            .stop_mouse_down(MouseButton::Left)
+            .tooltip(tip(loc.pick("关闭", "Close"), m.key_hint("toggle_info")))
+            .on_click(model_listener(model, |this, _, _, cx| {
+                this.overlays.info_open = false;
                 this.overlays.info_drag = None;
                 this.wake_cursor(cx);
                 this.notify_ui(cx);
-                return;
-            }
-            this.overlays.info_drag = Some((
-                f32::from(ev.position.x),
-                f32::from(ev.position.y),
-                cur_left,
-                cur_top,
-            ));
-            this.notify_ui(cx);
-        }),
-    );
-
-    div()
-        .id("media-info")
-        .absolute()
-        .left(px(geom.left))
-        .map(|d| match geom.bottom {
-            Some(bottom) => d.bottom(px(bottom)),
-            None => d.top(px(geom.top)),
-        })
-        .w(px(geom.panel_w))
-        .max_w(px(geom.panel_w))
-        .max_h(px(geom.max_h))
-        .flex()
-        .flex_col()
-        .rounded(t.radius_lg)
-        .overflow_hidden()
-        .bg(t.overlay)
-        .border_1()
-        .border_color(t.line_strong)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(header)
-        .child(
-            div()
-                .id("media-info-scroll")
-                .track_scroll(&m.overlays.info_scroll)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .child(
-                    vstack(row_gap)
-                        .w_full()
-                        .flex_none()
-                        .p(px(INFO_PANEL_PAD))
-                        .children(data.rows.into_iter().map(|r| {
-                            render_info_detail_row(r, is_photo, stacked, mono_font.clone(), t)
-                        })),
+            }));
+        let can_export = !m.settings().privacy_mode && data.rows().next().is_some();
+        let report_open = can_export && view.menu == InfoMenu::Report;
+        let label = loc.pick("复制和保存", "Copy and save");
+        let header_actions = hstack(2.)
+            .when(can_export, |d| {
+                d.child(
+                    Button::icon("info-more", Icon::More, t)
+                        .aria_label(label)
+                        .aria_expanded(report_open)
+                        .selected(report_open)
+                        .tooltip(tip(label, None))
+                        .stop_mouse_down(MouseButton::Left)
+                        .on_click(toggle_menu(&state, InfoMenu::Report)),
                 )
-                .when(is_photo, |d| {
-                    let heading = if !exif_rows.is_empty() {
-                        "EXIF"
-                    } else if !has_cached && !m.playback_view().is_failed() {
-                        loc.pick("正在读取照片信息…", "Reading photo info…")
-                    } else {
-                        loc.pick("没有可用的 EXIF 信息", "No EXIF details available")
-                    };
-                    d.child(
-                        vstack(row_gap)
+            })
+            .child(pin_btn)
+            .child(close_btn)
+            .into_any_element();
+        let header = panel_header(m.info_label(), None, Some(header_actions), t, cx)
+            .id("media-info-header")
+            .cursor(if dragging {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                model_listener(model, move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        this.overlays.info_pos = None;
+                        this.overlays.info_drag = None;
+                        this.wake_cursor(cx);
+                        this.notify_ui(cx);
+                        return;
+                    }
+                    this.overlays.info_drag = Some((
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        cur_left,
+                        cur_top,
+                    ));
+                    this.notify_ui(cx);
+                }),
+            );
+
+        div()
+            .id("media-info")
+            .absolute()
+            .left(px(geom.left))
+            .map(|d| match geom.bottom {
+                Some(bottom) => d.bottom(px(bottom)),
+                None => d.top(px(geom.top)),
+            })
+            .w(px(geom.panel_w))
+            .max_w(px(geom.panel_w))
+            .max_h(px(geom.max_h))
+            .flex()
+            .flex_col()
+            .rounded(t.radius_lg)
+            .overflow_hidden()
+            .bg(t.overlay)
+            .border_1()
+            .border_color(t.line_strong)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(header)
+            .when(report_open, |d| {
+                d.children(
+                    [
+                        (
+                            "info-copy",
+                            loc.pick("复制全部信息", "Copy all information"),
+                            false,
+                        ),
+                        (
+                            "info-save",
+                            loc.pick("存成文本文件", "Save as text file"),
+                            true,
+                        ),
+                    ]
+                    .map(|(id, label, save)| {
+                        let state = state.clone();
+                        Button::ghost(id, t)
+                            .w_full()
+                            .justify_start()
+                            .px(px(INFO_PANEL_PAD))
+                            .child(label)
+                            .on_click(model_listener(model, move |this, _, _, cx| {
+                                state.update(cx, |s, cx| {
+                                    s.menu = InfoMenu::Closed;
+                                    cx.notify();
+                                });
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
+                                if save {
+                                    this.save_info_report(cx);
+                                } else if let Some(text) = this.info_report() {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                    this.show_toast(
+                                        this.ui_locale()
+                                            .pick("已复制媒体信息", "Media information copied"),
+                                        cx,
+                                    );
+                                }
+                            }))
+                    }),
+                )
+            })
+            .child(
+                div()
+                    .id("media-info-scroll")
+                    .track_scroll(&m.overlays.info_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        vstack(10.)
                             .w_full()
                             .flex_none()
                             .p(px(INFO_PANEL_PAD))
-                            .border_t_1()
-                            .border_color(t.line)
-                            .child(
-                                div()
-                                    .text_color(t.text_dim)
-                                    .text_size(t.text_sm)
-                                    .child(heading),
-                            )
-                            .children(exif_rows.into_iter().map(|r| {
-                                render_info_detail_row(r, is_photo, stacked, mono_font.clone(), t)
-                            })),
-                    )
-                })
-                .when(can_export, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px(px(INFO_PANEL_PAD))
-                            .pb(px(INFO_PANEL_PAD))
-                            .child(
-                                Button::text(
-                                    "info-save",
-                                    loc.pick("保存详情…", "Save Details…"),
-                                    ButtonVariant::Secondary,
-                                    ButtonSize::Sm,
-                                    t,
+                            .when_some(data.name.as_ref(), |d, (_, name)| {
+                                d.child(
+                                    ellipsis_text(name.clone())
+                                        .text_size(t.text_md)
+                                        .text_color(t.text_muted),
                                 )
-                                .on_click(model_listener(model, |this, _, _, cx| {
-                                    this.save_info_report(cx)
-                                })),
+                            })
+                            .children(
+                                data.summary
+                                    .rows()
+                                    .collect::<Vec<_>>()
+                                    .chunks(if stacked { 1 } else { 2 })
+                                    .map(|pair| {
+                                        hstack(8.).w_full().children(pair.iter().map(
+                                            |(key, value)| {
+                                                vstack(3.)
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(text_label(*key, t.text_xs, t.text_dim))
+                                                    .child(text_label(
+                                                        value.clone(),
+                                                        t.text_lg,
+                                                        t.text,
+                                                    ))
+                                            },
+                                        ))
+                                    }),
                             ),
                     )
-                })
-                .when_some(
-                    super::plugin_runtime::annotations::render_personal_annotations(model, t, cx),
-                    |view, annotations| view.child(annotations),
-                ),
-        )
-        .child(super::kit::list_row::scroll_indicator(
-            m.overlays.info_scroll.clone(),
-            t,
-        ))
-        .child(
-            canvas(move |b, _, _| info_slot.set(Some(b)), |_, _, _, _| {})
-                .absolute()
-                .inset_0()
-                .size_full(),
-        )
+                    .children(annotation_controls(model, &state, t, cx))
+                    .children(
+                        [
+                            (
+                                "info-exif",
+                                loc.pick("拍摄参数", "Camera settings"),
+                                !view.hide_exif,
+                                &data.exif_rows,
+                                true,
+                            ),
+                            (
+                                "info-technical",
+                                loc.pick("技术详情", "Technical details"),
+                                view.technical,
+                                &data.technical().cloned().collect::<Vec<_>>(),
+                                false,
+                            ),
+                        ]
+                        .into_iter()
+                        .filter(|(_, _, _, rows, _)| !rows.is_empty())
+                        .map(|(id, label, open, rows, exif)| {
+                            let state = state.clone();
+                            vstack(4.)
+                                .flex_none()
+                                .w_full()
+                                .p(px(INFO_PANEL_PAD))
+                                .border_t_1()
+                                .border_color(t.line)
+                                .child(
+                                    Button::ghost(id, t)
+                                        .w_full()
+                                        .justify_between()
+                                        .aria_label(label)
+                                        .aria_expanded(open)
+                                        .child(label)
+                                        .child(if open { "⌄" } else { "›" })
+                                        .on_click(move |_, _, cx| {
+                                            state.update(cx, move |s, cx| {
+                                                if exif {
+                                                    s.hide_exif = !s.hide_exif;
+                                                } else {
+                                                    s.technical = !s.technical;
+                                                }
+                                                cx.notify();
+                                            })
+                                        }),
+                                )
+                                .when(open, |d| {
+                                    d.children(rows.iter().cloned().map(|r| {
+                                        render_info_detail_row(
+                                            r,
+                                            data.is_photo,
+                                            stacked,
+                                            mono_font.clone(),
+                                            t,
+                                        )
+                                    }))
+                                })
+                        }),
+                    ),
+            )
+            .child(super::kit::list_row::scroll_indicator(
+                m.overlays.info_scroll.clone(),
+                t,
+            ))
+            .child(
+                canvas(move |b, _, _| info_slot.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            )
+    }
 }
 
 /// Renders a lightweight, non-interactive, click-through top-left text-only stats HUD
@@ -1070,7 +1615,28 @@ pub(super) fn render_stats_hud_overlay(
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
     let data = collect_info_panel_data(m, loc);
-    if data.rows.is_empty() {
+    // Draw the same measured fields as the card, without filenames or EXIF.
+    let mut picture = Vec::from_iter(data.summary.resolution);
+    let mut sound = Vec::new();
+    if m.playback_view().kind() == Some(Kind::Audio) {
+        sound.extend(data.summary.codec);
+    } else {
+        picture.extend(data.summary.codec);
+    }
+    picture.extend(data.summary.zoom);
+    picture.extend(data.picture);
+    sound.extend(data.sound);
+    sound.extend(data.summary.bitrate);
+    let mut file = data.file;
+    file.extend(data.summary.duration);
+    file.extend(data.summary.size);
+    let groups = [
+        (loc.pick("画面", "Picture"), picture),
+        (loc.pick("播放", "Playback"), data.playback),
+        (loc.pick("声音", "Sound"), sound),
+        (loc.pick("文件", "File"), file),
+    ];
+    if groups.iter().all(|(_, rows)| rows.is_empty()) {
         return None;
     }
     let geom = compute_info_panel_geometry(m, fullscreen, window, t);
@@ -1095,22 +1661,30 @@ pub(super) fn render_stats_hud_overlay(
             .bg(rgba(STATS_HUD_SCRIM))
             .font_family(mono_font)
             .text_size(t.text_xs)
-            .children(data.rows.into_iter().map(move |(key, value)| {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_color(label_color)
-                            .child(key),
-                    )
-                    .child(ellipsis_text(value).text_color(value_color))
-            })),
+            .children(groups.into_iter().filter(|(_, rows)| !rows.is_empty()).map(
+                move |(title, rows)| {
+                    vstack(2.)
+                        .child(text_label(title, t.text_xs, label_color))
+                        .children(rows.into_iter().map(move |(key, value)| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .w(px(f32::from(t.text_xs)
+                                            * if loc == UiLocale::En { 13. } else { 7. }))
+                                        .text_color(label_color)
+                                        .child(key),
+                                )
+                                .child(ellipsis_text(value).text_color(value_color))
+                        }))
+                },
+            )),
     )
 }
 
@@ -1122,16 +1696,41 @@ mod tests {
     use iris_core::{locale::UiLocale, photo::ExifSummary};
 
     #[test]
+    fn marker_list_keeps_all_rows_in_time_order_and_breaks_ties_by_id() {
+        let mut annotations = iris_core::store::Annotations::default();
+        for index in 0..50 {
+            let id = format!("id-{index:02}");
+            annotations.markers.insert(
+                id.clone(),
+                super::TimeMarker {
+                    id,
+                    position_ms: (49 - index) / 2 * 1000,
+                    label: String::new(),
+                    color: None,
+                },
+            );
+        }
+        let rows = super::ordered_markers(&annotations);
+        assert_eq!(rows.len(), 50);
+        assert_eq!(rows[0].id, "id-48");
+        assert_eq!(rows[1].id, "id-49");
+        assert_eq!(rows[49].id, "id-01");
+    }
+
+    #[test]
+    fn rating_click_sets_or_clears_only_the_selected_star() {
+        for stars in 1..=5 {
+            assert_eq!(super::rating_after_click(0, stars), stars);
+            assert_eq!(super::rating_after_click(stars, stars), 0);
+        }
+        assert_eq!(super::rating_after_click(5, 2), 2);
+    }
+
+    #[test]
     fn report_preserves_row_order_and_keeps_metadata_in_one_field() {
-        let mut data = super::InfoPanelData {
-            rows: vec![],
-            exif_rows: vec![],
-            is_photo: true,
-            video_hdr: false,
-            has_cached: true,
-        };
+        let mut data = super::InfoPanelData::default();
         assert_eq!(data.report(), None);
-        data.rows.push(("文件", "花.jpg".into()));
+        data.name = Some(("文件", "花.jpg".into()));
         data.exif_rows.push(("Model", "A\nB\tC\rD".into()));
         assert_eq!(
             data.report().as_deref(),
@@ -1263,6 +1862,25 @@ mod tests {
     }
 
     #[test]
+    fn pending_stats_keep_duration_without_guessing_the_decoder() {
+        let rows = super::build_media_info_rows(
+            None,
+            Some(iris_core::library::Kind::Video),
+            (1280, 720),
+            0,
+            false,
+            UiLocale::En,
+            62.,
+        );
+        assert_eq!(rows.summary.rows().count(), 2);
+        assert_eq!(rows.technical().count(), 0);
+        assert_eq!(
+            rows.report().as_deref(),
+            Some("Iris\nResolution\t1280 × 720\nDuration\t01:02\n")
+        );
+    }
+
+    #[test]
     fn video_info_rows_normalize_container_codec_bitrate_split_and_drop_split() {
         use super::{build_media_info_rows, format_dropped_frames, format_video_bitrate};
         use iris_core::library::Kind;
@@ -1293,16 +1911,29 @@ mod tests {
         };
 
         for loc in [UiLocale::ZhHans, UiLocale::En] {
-            let rows =
-                build_media_info_rows(&mp4_stats, Some(Kind::Video), (1920, 1080), 0, true, loc);
+            let rows = build_media_info_rows(
+                Some(&mp4_stats),
+                Some(Kind::Video),
+                (1920, 1080),
+                0,
+                true,
+                loc,
+                60.,
+            );
             let get = |zh: &'static str, en: &'static str| {
                 let key = loc.pick(zh, en);
-                rows.iter()
+                rows.rows()
                     .find(|(k, _)| *k == key)
                     .map(|(_, v)| v.as_str())
             };
             assert_eq!(get("容器", "Container"), Some("MP4"));
-            assert_eq!(get("视频编码", "Video Codec"), Some("H.264"));
+            assert_eq!(get("时长", "Duration"), Some("01:00"));
+            let summary = rows.summary.rows().collect::<Vec<_>>();
+            assert_eq!(summary.len(), 4);
+            assert_eq!(summary[0].1, "1920 × 1080");
+            assert_eq!(summary[1].1, "H.264");
+            assert_eq!(summary[2].1, "01:00");
+            assert_eq!(get("编码", "Codec"), Some("H.264"));
             assert_eq!(get("视频码率", "Video Bitrate"), Some("47.60 Mbps"));
             assert_eq!(get("实时码率", "Live Bitrate"), Some("50.87 Mbps"));
             assert_eq!(
@@ -1328,16 +1959,24 @@ mod tests {
             ..Default::default()
         };
         for loc in [UiLocale::ZhHans, UiLocale::En] {
-            let rows =
-                build_media_info_rows(&mkv_stats, Some(Kind::Video), (3840, 2160), 2, true, loc);
+            let rows = build_media_info_rows(
+                Some(&mkv_stats),
+                Some(Kind::Video),
+                (3840, 2160),
+                2,
+                true,
+                loc,
+                f64::NAN,
+            );
             let get = |zh: &'static str, en: &'static str| {
                 let key = loc.pick(zh, en);
-                rows.iter()
+                rows.rows()
                     .find(|(k, _)| *k == key)
                     .map(|(_, v)| v.as_str())
             };
             assert_eq!(get("容器", "Container"), Some("MKV"));
-            assert_eq!(get("视频编码", "Video Codec"), Some("H.265 (HEVC)"));
+            assert_eq!(get("时长", "Duration"), None);
+            assert_eq!(get("编码", "Codec"), Some("H.265 (HEVC)"));
             assert_eq!(get("视频码率", "Video Bitrate"), None);
             assert_eq!(get("实时码率", "Live Bitrate"), Some("12.34 Mbps"));
             assert_eq!(

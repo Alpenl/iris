@@ -30,7 +30,7 @@ const EDGE_PAD: f32 = 16.;
 const CUE_GAP: f32 = 24.;
 const CUE_PAD: f32 = 8.;
 const COVER_CAPTION_GAP: f32 = 14.;
-const COVER_CAPTION_H: f32 = 58.;
+const COVER_CAPTION_H: f32 = 36.;
 /// Lines without a known height count as empty. Measure enough of them to center a line.
 const OVERDRAW: Pixels = px(1000.);
 /// The list eases to the current line with this time constant.
@@ -338,7 +338,17 @@ struct Cover {
 struct Info {
     title: SharedString,
     artist: Option<SharedString>,
-    album: Option<SharedString>,
+    credit: Option<SharedString>,
+}
+
+fn credit(artist: Option<&str>, album: Option<&str>, loc: UiLocale) -> Option<SharedString> {
+    let artist = artist.map(str::trim).filter(|s| !s.is_empty());
+    let album = album.map(str::trim).filter(|s| !s.is_empty());
+    match (artist, album) {
+        (Some(a), Some(b)) if a != b => Some(format!("{a}{}{b}", loc.pick("，", ", ")).into()),
+        (Some(value), _) | (_, Some(value)) => Some(value.to_owned().into()),
+        _ => None,
+    }
 }
 
 fn info(m: &WindowShell, loc: UiLocale) -> Info {
@@ -348,27 +358,42 @@ fn info(m: &WindowShell, loc: UiLocale) -> Info {
     let details = (!m.settings().privacy_mode)
         .then(|| m.plugins().active_stream_meta()?.details.as_ref())
         .flatten();
-    let file = view.current().filter(|path| path.is_absolute());
+    let file = view.current();
+    let title = tags.title.as_deref().filter(|text| !text.trim().is_empty());
+    let source = view.source_title().filter(|text| !text.trim().is_empty());
     let title = if file.is_some() {
-        tags.title.as_deref().or(view.source_title())
+        title
     } else {
-        view.source_title().or(tags.title.as_deref())
+        source.or(title)
     };
+    let artist = details
+        .and_then(|d| d.creator.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or(tags.artist.as_deref());
+    let album = details
+        .and_then(|d| d.collection.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or(tags.album.as_deref());
     Info {
         title: title
             .map(str::to_owned)
-            .or_else(|| Some(file?.file_stem()?.to_string_lossy().into_owned()))
-            .or_else(|| view.current_title().map(str::to_owned))
-            .unwrap_or_else(|| loc.pick("音频", "Audio").into())
+            .or_else(|| Some(file?.file_name()?.to_string_lossy().into_owned()))
+            .or_else(|| {
+                view.current_title()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                view.current_media_uri()
+                    .filter(|uri| uri.is_archive())
+                    .map(|uri| uri.display_name())
+            })
+            .unwrap_or_else(|| loc.pick("音频", "Audio").to_owned())
             .into(),
-        artist: details
-            .and_then(|details| details.creator.clone())
-            .or_else(|| tags.artist.clone())
-            .map(Into::into),
-        album: details
-            .and_then(|details| details.collection.clone())
-            .or_else(|| tags.album.clone())
-            .map(Into::into),
+        artist: artist
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_owned().into()),
+        credit: credit(artist, album, loc),
     }
 }
 
@@ -380,9 +405,7 @@ fn cover(m: &WindowShell) -> Cover {
             size: (w as f32, h as f32),
         };
     }
-    let image = m
-        .plugin_playback_cover(None)
-        .or_else(|| m.theme_illustration.clone());
+    let image = m.plugin_playback_cover(None);
     let size = image.as_ref().map_or((1., 1.), |image| {
         let size = image.size(0);
         (size.width.0 as f32, size.height.0 as f32)
@@ -440,16 +463,16 @@ impl Layout {
             1.
         };
         let scale = step * ui_scale;
-        // Three lines of text sit below a large cover.
-        let room = height - (36. * 2. + 86.) * scale;
+        // Reserve a title and one artist/album line below the cover.
+        let room = height - (36. * 2. + 66.) * scale;
         let side_by_side = lyrics && w >= 600. && room >= 120. * scale;
         let cover = if !lyrics {
-            room.min((width - 40. * scale).min(226. * scale))
+            room.min((width - 40. * scale).min(310. * scale))
                 .max(72. * scale)
         } else if side_by_side {
-            room.min(210. * scale)
+            room.min(280. * scale).min(width * 0.38)
         } else {
-            84. * scale
+            72. * scale
         };
         Self {
             scale,
@@ -512,12 +535,8 @@ fn info_lines(
             t.text,
         ))
         .children(
-            info.artist
-                .map(|text| line("audio-artist", text, 14., normal, t.text_muted)),
-        )
-        .children(
-            info.album
-                .map(|text| line("audio-album", text, 13., normal, t.text_dim)),
+            info.credit
+                .map(|text| line("audio-credit", text, 14., normal, t.text_dim)),
         )
 }
 
@@ -841,7 +860,7 @@ fn cover_caption(info: Info, bottom_clearance: f32, t: ThemeTokens) -> impl Into
         .right(px(EDGE_PAD))
         .bottom(px(bottom_clearance + COVER_CAPTION_GAP))
         .flex()
-        .justify_center()
+        .justify_start()
         .child(
             div()
                 .max_w(relative(0.94))
@@ -852,7 +871,7 @@ fn cover_caption(info: Info, bottom_clearance: f32, t: ThemeTokens) -> impl Into
                 .border_1()
                 .border_color(t.line)
                 .flex()
-                .flex_col()
+                .gap(px(8.))
                 .items_center()
                 .child(
                     ellipsis_text(info.title)
@@ -1033,22 +1052,39 @@ mod tests {
     }
 
     #[test]
+    fn credit_line_omits_missing_and_duplicate_tags() {
+        assert_eq!(credit(None, Some(" "), UiLocale::En), None);
+        assert_eq!(
+            credit(Some(" band "), Some("band"), UiLocale::En).as_deref(),
+            Some("band")
+        );
+        assert_eq!(
+            credit(Some(" A "), Some("B"), UiLocale::En).as_deref(),
+            Some("A, B")
+        );
+        assert_eq!(
+            credit(Some("甲"), Some("乙"), UiLocale::ZhHans).as_deref(),
+            Some("甲，乙")
+        );
+    }
+
+    #[test]
     fn layout_steps_with_the_area_and_never_outgrows_it() {
         let wide = Layout::new(860., 480., true, 1.);
         assert_eq!(
             (wide.scale, wide.side_by_side, wide.cover),
-            (1., true, 210.)
+            (1., true, 280.)
         );
         let narrow = Layout::new(400., 560., true, 1.);
-        assert_eq!((narrow.side_by_side, narrow.cover), (false, 84.));
-        assert_eq!(Layout::new(400., 560., false, 1.).cover, 226.);
+        assert_eq!((narrow.side_by_side, narrow.cover), (false, 72.));
+        assert_eq!(Layout::new(400., 560., false, 1.).cover, 310.);
         assert_eq!(Layout::new(1280., 720., true, 1.).scale, 1.3);
         assert_eq!(Layout::new(1728., 1000., true, 1.).scale, 1.6);
         for width in [320., 480., 640., 900., 1200., 1920.] {
             for height in [230., 300., 420., 700., 1080.] {
                 for scale in [0.85, 1., 1.5] {
                     let layout = Layout::new(width, height, false, scale);
-                    let text = 86. * layout.scale;
+                    let text = 66. * layout.scale;
                     assert!(
                         layout.cover + text <= height || layout.cover <= 72. * layout.scale,
                         "{width}x{height} at {scale}: {layout:?}"

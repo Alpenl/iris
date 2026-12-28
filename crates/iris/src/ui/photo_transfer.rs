@@ -405,8 +405,8 @@ impl WindowShell {
                 };
                 if board.publish(window, data) {
                     let message = match kind {
-                        CopyPhoto::Image => loc.pick("图片已复制", "Image copied"),
-                        CopyPhoto::File => loc.pick("文件已复制", "File copied"),
+                        CopyPhoto::Image => loc.pick("已复制图片", "Image copied"),
+                        CopyPhoto::File => loc.pick("已复制文件", "File copied"),
                     };
                     this.show_toast(message, cx);
                 } else {
@@ -655,7 +655,6 @@ impl WindowShell {
                 self.open_media_uri(&next_uri, None, cx);
                 self.refresh_gallery(cx);
             } else {
-                self.plugin_ui.reset_marker_page();
                 if self.reset_ui_for_media_stop_or_change(true, cx) {
                     self.reconcile_input_focus(window, cx);
                 }
@@ -992,7 +991,7 @@ impl WindowShell {
         let selection = cx
             .background_executor()
             .spawn(async move { Selection::capture(paths, current, &cancelled) });
-        self.show_toast(feedback::checking_originals(loc), cx);
+        self.show_toast(feedback::copying_photos(loc), cx);
         cx.spawn(async move |this, cx| {
             let selection = selection.await;
             let outcome = async {
@@ -1037,14 +1036,11 @@ impl WindowShell {
                     #[cfg(feature = "devtools")]
                     Target::Isolated { profile, .. } => profile.join("Export"),
                 };
-                if flag.load(Ordering::Acquire) {
-                    return ExportOutcome::Cancelled;
-                }
-                if this
-                    .update(cx, |this, cx| {
-                        this.show_toast(feedback::copying_photos(loc), cx)
-                    })
-                    .is_err()
+                if flag.load(Ordering::Acquire)
+                    || this
+                        .update(cx, |this, _| this.app.privacy_epoch() == epoch)
+                        .ok()
+                        != Some(true)
                 {
                     return ExportOutcome::Cancelled;
                 }
@@ -1129,20 +1125,28 @@ fn export_message(loc: UiLocale, report: &CopyReport, cancelled: bool) -> String
         renamed,
         failed,
     } = report;
-    let prefix = if cancelled {
-        loc.pick("已取消 · ", "Cancelled · ")
-    } else {
-        ""
-    };
-    match loc {
-        UiLocale::ZhHans => {
-            format!("{prefix}已复制 {copied} 张，同名改名 {renamed} 张，失败 {failed} 张")
-        }
+    let mut message = match loc {
+        UiLocale::ZhHans if cancelled => format!("已取消，复制了 {copied} 张"),
+        UiLocale::ZhHans => format!("已复制 {copied} 张"),
         UiLocale::En => {
             let noun = if *copied == 1 { "photo" } else { "photos" };
-            format!("{prefix}Copied {copied} {noun} · {renamed} renamed · {failed} failed")
+            let prefix = if cancelled { "Cancelled · " } else { "" };
+            format!("{prefix}Copied {copied} {noun}")
         }
+    };
+    if *renamed > 0 {
+        message.push_str(&match loc {
+            UiLocale::ZhHans => format!("，其中 {renamed} 张重名已改名"),
+            UiLocale::En => format!(" · {renamed} renamed"),
+        });
     }
+    if *failed > 0 {
+        message.push_str(&match loc {
+            UiLocale::ZhHans => format!("，{failed} 张失败"),
+            UiLocale::En => format!(" · {failed} failed"),
+        });
+    }
+    message
 }
 
 #[cfg(test)]
@@ -1252,6 +1256,26 @@ mod tests {
     }
 
     #[test]
+    fn successful_exports_omit_empty_exception_counts() {
+        let report = CopyReport {
+            copied: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            export_message(UiLocale::En, &report, false),
+            "Copied 1 photo"
+        );
+        assert_eq!(
+            export_message(UiLocale::ZhHans, &report, false),
+            "已复制 1 张"
+        );
+        assert_eq!(
+            export_message(UiLocale::ZhHans, &report, true),
+            "已取消，复制了 1 张"
+        );
+    }
+
+    #[test]
     fn photo_transfer_interrupted_export_reports_completed_and_failed_items() {
         let result = CopyReport {
             copied: 3,
@@ -1264,7 +1288,7 @@ mod tests {
         );
         assert_eq!(
             export_message(UiLocale::ZhHans, &result, false),
-            "已复制 3 张，同名改名 1 张，失败 2 张"
+            "已复制 3 张，其中 1 张重名已改名，2 张失败"
         );
     }
 
