@@ -1209,6 +1209,121 @@ mod tests {
     }
 
     #[test]
+    fn shared_data_outcomes_keep_independent_queue_edits_through_restart() {
+        let dir = TestDir::new("queue-interleavings");
+        // Each window edits a disjoint run. These are its successive visible
+        // rows, independent of how the two histories are interleaved on disk.
+        let renamed = QueueItem::new(item("B").uri, "E", Kind::Audio);
+        let left = [
+            rows("ABC"),
+            rows("CAB"),
+            vec![item("C"), item("A"), renamed.clone()],
+        ];
+        let right = [rows("DEF"), rows("EFD"), rows("ED")];
+
+        // A set bit is a save by the right window. Choose its two turns.
+        for turns in (0u8..16).filter(|bits| bits.count_ones() == 2) {
+            let path = dir.join(format!("{turns}.json"));
+            let mut initial = queue("ABCDEF");
+            initial.set_order(QueueOrder::RepeatAll);
+            QueueStore::load_from(&path)
+                .sync_from_queue(&initial)
+                .unwrap();
+            let open = || {
+                let store = QueueStore::load_from(&path);
+                let live = store.to_play_queue();
+                (store, live)
+            };
+            let mut windows = [open(), open()];
+            let mut done = [0; 2];
+            for step in 0..4 {
+                let writer = usize::from((turns >> step) & 1);
+                let (store, live) = &mut windows[writer];
+                assert!(match (writer, done[writer]) {
+                    (0, 0) => live.move_item(2, 0),
+                    (0, 1) => live.replace_occurrence(&renamed),
+                    (1, 0) => live.move_item(3, 5),
+                    (1, 1) => live.remove(&item("F").uri),
+                    _ => unreachable!(),
+                });
+                done[writer] += 1;
+                let expected = [left[done[0]].as_slice(), right[done[1]].as_slice()].concat();
+                assert_eq!(store.sync_from_queue(live), Ok(true));
+                let saved = QueueStore::load_from(&path);
+                assert!(!saved.is_write_blocked());
+                assert_eq!(saved.items(), expected, "turns {turns:04b}, step {step}");
+                assert_eq!(saved.order(), QueueOrder::RepeatAll);
+            }
+
+            // B and E now display the same title. Delete E by identity, then
+            // append a fresh occurrence of the previously deleted F.
+            let mut reopened = QueueStore::load_from(&path);
+            let mut next = reopened.to_play_queue();
+            assert!(next.remove(&item("E").uri));
+            assert!(next.push(item("F")));
+            assert_eq!(reopened.sync_from_queue(&next), Ok(true));
+            let saved = QueueStore::load_from(&path);
+            assert_eq!(saved.items(), [left[2].as_slice(), &rows("DF")].concat());
+            assert_eq!(saved.order(), QueueOrder::RepeatAll);
+        }
+    }
+
+    #[test]
+    fn shared_data_outcomes_detect_lost_appends_and_block_truncated_queues() {
+        let dir = TestDir::new("queue-interrupted-saves");
+        let path = dir.join("queue.json");
+        let mut first = QueueStore::load_from(&path);
+        first.sync_from_queue(&queue("AB")).unwrap();
+        let mut second = QueueStore::load_from(&path);
+        let mut a = first.to_play_queue();
+        let mut b = second.to_play_queue();
+        assert!(a.push(item("X")));
+        assert!(b.push(item("Y")));
+        assert_eq!(first.sync_from_queue(&a), Ok(true));
+        assert_eq!(QueueStore::load_from(&path).items(), rows("ABX"));
+        assert_eq!(second.sync_from_queue(&b), Ok(true));
+
+        // Two appends target the same gap. Both must survive, in either order.
+        let complete = |items: &[QueueItem]| items == rows("ABXY") || items == rows("ABYX");
+        assert!(complete(QueueStore::load_from(&path).items()));
+        let valid = std::fs::read(&path).unwrap();
+
+        // Negative control: a stale full replacement is readable but loses Y.
+        first.save_to(&path, &a).unwrap();
+        let stale = QueueStore::load_from(&path);
+        assert!(!stale.is_write_blocked());
+        assert_eq!(stale.items(), rows("ABX"));
+        assert!(!complete(stale.items()));
+
+        let partial = &valid[..valid.len() / 2];
+        std::fs::write(&path, partial).unwrap();
+        assert!(QueueStore::load_from(&path).is_write_blocked());
+        for (store, draft) in [(&mut first, &mut a), (&mut second, &mut b)] {
+            assert!(draft.push(item("Z")));
+            let error = store.sync_from_queue(draft).unwrap_err();
+            assert_eq!(error, QueueStoreError::InvalidSchema);
+            assert!(store.is_write_blocked());
+            assert_eq!(std::fs::read(&path).unwrap(), partial);
+        }
+
+        // Repair does not authorize either stale writer. Reopen to edit again.
+        std::fs::write(&path, &valid).unwrap();
+        for (store, draft) in [(&mut first, &a), (&mut second, &b)] {
+            let error = store.sync_from_queue(draft).unwrap_err();
+            assert_eq!(error, QueueStoreError::WriteBlocked);
+            assert_eq!(std::fs::read(&path).unwrap(), valid);
+        }
+        let mut reopened = QueueStore::load_from(&path);
+        let mut next = reopened.to_play_queue();
+        assert!(next.push(item("Z")));
+        assert_eq!(reopened.sync_from_queue(&next), Ok(true));
+        let saved = QueueStore::load_from(&path);
+        let (last, previous) = saved.items().split_last().unwrap();
+        assert_eq!(last, &item("Z"));
+        assert!(complete(previous));
+    }
+
+    #[test]
     fn window_edits_combine_independent_moves_insertions_and_deletions_by_uri() {
         for (a, b, expected) in [
             ("BACD", "ABDC", "BADC"),
