@@ -217,23 +217,25 @@ impl Plugin {
         let referer = match parser::normalize_share_url(&referer) {
             Ok(value) => value,
             Err(_) => {
-                return Ok(vec![source_error(
+                // This source does not require login, so Iris does not render auth_hint.
+                // Return the guidance in the visible breadcrumb instead of an empty/error page.
+                return Ok(vec![HostCommand::ProvideSourcePage {
                     request_id,
-                    "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
-                    SourceErrorKind::Config,
-                    None,
-                )]);
+                    page: Box::new(build_prompt_page_with_hint(
+                        "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
+                    )),
+                }]);
             }
         };
         let (post_id, mid) = match parser::extract_post_identity(&referer) {
             Ok(value) => value,
             Err(_) => {
-                return Ok(vec![source_error(
+                return Ok(vec![HostCommand::ProvideSourcePage {
                     request_id,
-                    "这不是有效的皮皮搞笑分享链接。请粘贴完整的分享链接，不支持关键词搜索。",
-                    SourceErrorKind::Config,
-                    None,
-                )]);
+                    page: Box::new(build_prompt_page_with_hint(
+                        "分享链接格式不正确。请粘贴完整的皮皮搞笑视频或图集分享链接。",
+                    )),
+                }]);
             }
         };
         let body = share_request_body(&post_id, &referer);
