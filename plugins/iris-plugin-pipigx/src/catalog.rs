@@ -485,7 +485,7 @@ mod tests {
     use super::{
         parse_post_detail_page, parse_recommend_page, parse_search_page, parse_topics_page,
         parse_topic_posts_page, recommend_request, search_request, topic_posts_request,
-        topics_request,
+        topics_request, TOPICS_FOLDER_ID,
     };
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
 
