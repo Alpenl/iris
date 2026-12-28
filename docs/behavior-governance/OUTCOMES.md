@@ -33,6 +33,7 @@
 |---|---|
 | 入口、加载与导航 | `cargo test --locked -p iris-app --lib` 覆盖目录、播放组和模型边界。工作区测试另含 UI 的动作与尺寸时序。 |
 | 设置与列表 | `cargo test --locked -p iris-core shared_data_outcomes` 交错两个写入者，重新打开文件核对，并验证损坏的原件保留。 |
+| 显示、读取与写回 | [设置组合与重启](../TESTING.md#设置组合与重启)检查独立选择的实际效果，记录未观察到的组合。缺少产品约定时保留事实，不能推断用户偏好。 |
 | 更新交接 | `cargo test --locked -p iris-updater outcome_handoff` 在支持的平台上以临时可执行文件验证安装、启动身份和再次检查。macOS 另验资源受损时保留原件。确认实际执行的测试数。正式包、系统注册和用户原机的结果仍需独立验证。 |
 | 双窗操作 | 按[双窗翻页与反向对照](../TESTING.md#双窗翻页与反向对照)运行，使用 `scripts/dev.py report --require-behavior` 核验原始画面采样和程序摘要。未要求此项的普通报告不代表它已通过。 |
 | 真实投屏 | [Windows 双屏验收](DISPLAY.md)要求本地扩展桌面并核对两块屏幕的实际画面。模拟只用于验证时序。 |

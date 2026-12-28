@@ -443,6 +443,18 @@ python3 -B scripts/dev.py report --require-pipeline --require-detail --require-c
 
 手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行基础三组、`--collection` 五组和下方双窗行为检查并严格复核。手动检查未启用 `--mixed-media`。Windows 还会用固定版本和 SHA-256 的 Pillow 生成可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。大目录响应与持续翻页的测量方法见[性能基准](PERFORMANCE.md#目录规模与同尺寸翻页)。
 
+### 设置组合与重启
+
+`--workbench-suite` 中的 `preference-outcomes` 在临时配置下交叉验证三个选择。分别选择整条进度条始终显示或隐藏、开启或关闭续播、开启或关闭隐私模式。单独验证可运行以下命令。可用 `--movie` 指向与工作台相同的 100 秒测试片，省略时用 FFmpeg 生成。
+
+```bash
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --preference-outcomes --output-report target/preference-outcomes.json
+```
+
+由播放器先生成一份 24 秒位置的记录。8 组各从这份原件启动，读取窗口、媒体代次、控制栏和进度条实际布局及起播位置，定位到 64 秒后退出。比较记录原件，再用相反的显示设置、开启续播的普通会话重启，确认真正能读回的位置。隐私模式下不查询文件路径。读到旧进度不能证明新进度已保存。布局观测只验证控件范围，细节颜色和实体屏幕仍需另验。
+
+整条进度条显隐和写回进度应能独立选择，四种结果必须都出现。任一设置错配、重复配置或缺证都会使本组失败。`unobserved_read_write` 依次记录本次没有观察到的「读取旧进度、保存新进度」组合。是否要求这些组合由产品约定决定，不能据此自动改变默认值或放开写入。
+
 ### 双窗翻页与反向对照
 
 在干净提交和可见的隔离桌面上运行。以下命令适用于 macOS。Windows 请将 `--binary` 改为 `target/debug/iris.exe`，并仅在允许采集桌面矩形时给第二条命令加 `--allow-desktop-capture`。使用 release 开发版时，构建和走查命令都加 `--release` 并改用对应程序路径。

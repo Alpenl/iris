@@ -151,6 +151,8 @@ class SubtitleFixturesTests(unittest.TestCase):
         ])
         self.assertEqual(suite.workbench_suite, Path("target/plugin-v2/examples"))
         self.assertEqual(suite.movie, Path("clip.mp4"))
+        prefs = parse_args(["--bin", "iris", "--preference-outcomes", "--movie", "clip.mp4"])
+        self.assertTrue(prefs.preference_outcomes)
 
         with self.assertRaises(SystemExit):
             parse_args(["--bin", "target/debug/iris", "--movie", "clip.mp4"])
@@ -178,6 +180,7 @@ class SubtitleFixturesTests(unittest.TestCase):
             "check_startup_recovery", "check_plugin_lifecycle", "check_workbench_components",
             "check_workbench_dial", "check_workbench_video", "check_workbench_subtitle",
             "check_workbench_windows", "check_playback_desk", "focus_test_window",
+            "check_preference_outcomes",
         )}
         with (tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()),
               patch.dict(suite.__globals__, others, IrisHarnessSession=fresh_session,
@@ -187,6 +190,8 @@ class SubtitleFixturesTests(unittest.TestCase):
             video.write_bytes(b"shared clip")
             result = suite(root / "iris", root / "examples", video)
             self.assertEqual(result["playlist-drop"], {"manual_eof": {"samples": 3}})
+            self.assertIs(result["preference-outcomes"], others["check_preference_outcomes"].return_value)
+            others["check_preference_outcomes"].assert_called_once()
 
     def test_workbench_suite_keeps_independent_results_but_rejects_partial_run(self):
         suite = INTERACTIONS["check_workbench_suite"]
@@ -209,7 +214,7 @@ class SubtitleFixturesTests(unittest.TestCase):
             self.assertEqual(receipt["lifecycle"], {"verified": True})
             self.assertCountEqual(receipt["failed"], (
                 "recovery", "components", "amber-dial", "amber-dial-marks", "deep-cinema",
-                "subtitle", "windows", "playback-desk", "playlist-drop",
+                "subtitle", "windows", "playback-desk", "playlist-drop", "preference-outcomes",
             ))
             self.assertNotIn("private marker", output.read_text(encoding="utf-8"))
 

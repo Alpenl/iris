@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 import json
 import math
 import os
@@ -3544,17 +3545,127 @@ def check_playback_desk(binary, examples):
                         queue_size=cut["queued"], auxiliary=True, retained=True)
 
 
+def unobserved_pairs(rows, left, right):
+    """Only report gaps in observed effects. Which combinations are promised is a separate decision."""
+    seen = [(row.get(left), row.get(right)) for row in rows]
+    check(seen and all(type(v) is bool for pair in seen for v in pair), "missing observation")
+    return [list(pair) for pair in product((False, True), repeat=2) if pair not in seen]
+
+
+def verify_preference_outcomes(rows):
+    cases = []
+    for row in rows:
+        check(all(type(row.get(key)) is bool for key in ("show", "resume", "privacy", "visible", "unchanged")), row)
+        for key in ("opening_s", "reopened_s"):
+            value = row.get(key)
+            check(type(value) in (int, float) and math.isfinite(value) and value >= 0, row)
+        previous = abs(row["opening_s"] - 24) < 3
+        saved = abs(row["reopened_s"] - 64) < 3
+        check(previous or row["opening_s"] < 3, row)
+        check(saved or abs(row["reopened_s"] - 24) < 3, row)
+        check(row["visible"] == row["show"], row)
+        # Privacy prevents new records. Do not infer permission to write from
+        # whether an earlier position could be read.
+        if not row["privacy"] or not row["resume"]:
+            check(previous == row["resume"], row)
+        check(saved == (row["resume"] and not row["privacy"]), row)
+        check(row["unchanged"] == (not saved), row)
+        cases.append(dict(row, read_previous=previous, saved_new=saved))
+    settings = [(c["show"], c["resume"], c["privacy"]) for c in cases]
+    check(sorted(settings) == list(product((False, True), repeat=3)), "incomplete or repeated profile")
+    check(not unobserved_pairs(cases, "visible", "saved_new"), "display and saving are coupled")
+    return dict(cases=cases, unobserved_read_write=unobserved_pairs(cases, "read_previous", "saved_new"))
+
+
+def check_preference_outcomes(binary, movie):
+    """Exercise display, playback and storage together. Never parse a private media identity."""
+    def launch(profile, *, show=True, resume=True, privacy=False, seek_to=None):
+        settings = Path(profile.name) / "settings.conf"
+        settings.write_text(
+            "locale=en\nauto_update=off\nmuted=true\naudio_device=null\n"
+            f"timeline_visibility={'always' if show else 'never'}\n"
+            f"resume_playback={str(resume).lower()}\nprivacy_mode={str(privacy).lower()}\n",
+            encoding="utf-8")
+        with IrisHarnessSession(binary, profile=profile) as session:
+            focus_test_window(session)
+            initial = interaction(session)
+            check(not initial["media_ready"] and initial["privacy"] == privacy, "unexpected startup")
+            before_open = session.query_ui_json()["renders"]
+            session.send(f"open {movie}")
+            loaded = wait(lambda: interaction(session), lambda st: (
+                st["media_ready"] and st["committed_generation"] > initial["committed_generation"]
+            ), "only film in profile")
+            if not privacy:
+                wait(lambda: at_path(session, movie), bool, "selected test movie")
+            wait(lambda: number(session, "duration"), lambda v: v == DURATION, "test movie duration")
+            check(session.pause_playback(), "pause failed")
+            wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
+            # A pinned dock can already be painted when pause is confirmed.
+            # Requiring one more repaint of an idle player would reject it.
+            dock = session.reveal_dock(after_render=before_open)["bounds"]["dock"]
+            wait(lambda: session.get_prop("seeking"), lambda v: v == "no", "initial seek settled")
+            opening = number(session, "time-pos")
+            if seek_to is not None:
+                check(reply(session, f"mpv seek {seek_to} absolute+exact").endswith(" ok"), "seek rejected")
+                wait(lambda: number(session, "time-pos"), lambda v: v is not None and abs(v - seek_to) < .5,
+                     "selected position")
+                wait(lambda: session.get_prop("seeking"), lambda v: v == "no", "seek completed")
+            state = interaction(session)
+            check(state["media_ready"] and state["privacy"] == privacy and
+                  state["window_id"] == loaded["window_id"] == initial["window_id"] and
+                  state["committed_generation"] == loaded["committed_generation"], "window or media changed")
+            check(session.get_prop("pause") == "yes", "unexpected playback during the observation")
+            if seek_to is not None:
+                landed = number(session, "time-pos")
+                check(landed is not None and abs(landed - seek_to) < .5, "seek did not hold")
+            rect = state["timeline"]
+            if rect is not None:
+                for axis, size in (("x", "w"), ("y", "h")):
+                    check(rect[size] > 1 and dock[axis] - 1 <= rect[axis]
+                          and rect[axis] + rect[size] <= dock[axis] + dock[size] + 1,
+                          "timeline is outside the rendered dock")
+            return opening, rect is not None
+
+    # Seed the record through the real player. Each writer receives exactly
+    # those bytes. A new process with ordinary preferences reads back the result.
+    seed = tempfile.TemporaryDirectory(prefix="iris-progress-")
+    with seed as root:
+        launch(seed, seek_to=24)
+        original = (Path(root) / "records.tsv").read_bytes()
+        check(original, "no saved progress")
+    rows = []
+    for show, resume, privacy in product((False, True), repeat=3):
+        profile = tempfile.TemporaryDirectory(prefix="iris-outcomes-")
+        with profile as root:
+            record = Path(root) / "records.tsv"
+            record.write_bytes(original)
+            opening, visible = launch(profile, show=show, resume=resume, privacy=privacy, seek_to=64)
+            unchanged = record.read_bytes() == original
+            reopened, control = launch(profile, show=not show)
+            check(control != visible, "opposite display setting had no effect")
+            rows.append(dict(show=show, resume=resume, privacy=privacy, visible=visible,
+                             opening_s=opening, reopened_s=reopened, unchanged=unchanged))
+    return verify_preference_outcomes(rows)
+
+
+def workbench_clip(folder, movie):
+    clip = Path(folder) / "clip.mp4"
+    if movie:
+        shutil.copyfile(movie, clip)
+    else:
+        make_movie(clip, "color=c=red:")
+    return clip
+
+
 def check_workbench_suite(binary, examples, movie, output=None):
     """Run the desktop contracts in fresh profiles. Preserve only structured observations."""
     results = {}
     with tempfile.TemporaryDirectory(prefix="iris-workbench-") as folder:
-        clip = Path(folder) / "clip.mp4"
-        if movie:
-            shutil.copyfile(movie, clip)
-        else:
-            make_movie(clip, "color=c=red:")
+        clip = workbench_clip(folder, movie)
 
         def exercise(case):
+            if case == "preference-outcomes":
+                return check_preference_outcomes(binary, clip)
             if case == "playback-desk":
                 return check_playback_desk(binary, examples)
             if case == "recovery":
@@ -3586,7 +3697,7 @@ def check_workbench_suite(binary, examples, movie, output=None):
 
         failures = []
         cases = ("recovery", "lifecycle", "components", "amber-dial", "amber-dial-marks",
-                 "deep-cinema", "subtitle", "windows", "playback-desk", "playlist-drop")
+                 "deep-cinema", "subtitle", "windows", "playback-desk", "playlist-drop", "preference-outcomes")
         for case in cases:
             print(f"Checking workbench {case}", flush=True)
             try:
@@ -3612,7 +3723,8 @@ def parse_args(argv=None):
     mode.add_argument("--workbench-suite", type=Path, metavar="EXAMPLES", help="Run all desktop workbench contracts")
     mode.add_argument("--workbench-components", type=Path, metavar="EXAMPLES", help="Check independent workbench components and HUD")
     mode.add_argument("--workbench-subtitle", type=Path, metavar="EXAMPLES", help="Run Contract 3 multi-plugin cinema + component slot + subtitle translation E2E")
-    parser.add_argument("--movie", type=Path, help="Use a prebuilt clip for --workbench-suite or --workbench-subtitle")
+    mode.add_argument("--preference-outcomes", action="store_true", help="Check independent settings across restarts")
+    parser.add_argument("--movie", type=Path, help="Use a prebuilt 100-second test video")
     mode.add_argument("--workbench-video", type=Path, metavar="PACKAGE", help="Check Deep Cinema native pixels on an unobstructed test desktop")
     mode.add_argument("--workbench-dial", type=Path, metavar="PACKAGE", help="Test the Amber Dial .irisplugin with real playback")
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
@@ -3634,8 +3746,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.sweep < 0 or args.covers < 0:
         parser.error("pass counts must be nonnegative")
-    if args.movie and not (args.workbench_suite or args.workbench_subtitle):
-        parser.error("--movie requires --workbench-suite or --workbench-subtitle")
+    if args.movie and not (args.workbench_suite or args.workbench_subtitle or args.preference_outcomes):
+        parser.error("--movie requires --workbench-suite, --workbench-subtitle or --preference-outcomes")
     return args
 
 
@@ -3661,14 +3773,17 @@ def main():
         return write_report(check_window_geometry(args.bin.resolve(), log), args.output_report)
     if args.account_settings:
         return write_report(check_account_settings(args.bin.resolve(), log), args.output_report)
+    if args.preference_outcomes:
+        with tempfile.TemporaryDirectory(prefix="iris-preferences-") as folder:
+            result = check_preference_outcomes(args.bin.resolve(), workbench_clip(folder, args.movie))
+            return write_report(result, args.output_report)
     if args.workbench_suite:
         report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie,
                                        args.output_report)
         return write_report(report, args.output_report)
     if args.workbench_components:
         with tempfile.TemporaryDirectory(prefix="iris-components-") as folder:
-            clip = Path(folder) / "clip.mp4"
-            make_movie(clip, "color=c=red:")
+            clip = workbench_clip(folder, None)
             with IrisHarnessSession(args.bin.resolve()) as session:
                 focus_test_window(session)
                 report = check_workbench_components(session, args.workbench_components.resolve(), clip)
@@ -3676,11 +3791,7 @@ def main():
         return write_report(report, args.output_report)
     if args.workbench_subtitle:
         with tempfile.TemporaryDirectory(prefix="iris-workbench-subtitle-") as folder:
-            clip = Path(folder) / "clip.mp4"
-            if args.movie:
-                shutil.copyfile(args.movie, clip)
-            else:
-                make_movie(clip, "color=c=red:")
+            clip = workbench_clip(folder, args.movie)
             with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:
                 report = check_workbench_subtitle(session, args.workbench_subtitle.resolve(), clip)
                 close_last_window(session, "workbench/subtitle")
