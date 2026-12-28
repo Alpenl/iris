@@ -3,13 +3,12 @@
 
 use std::rc::Rc;
 
-use super::kit::{IconSize, icon_px, text_label};
+use super::kit::{Button, ButtonSize, ButtonVariant, IconSize, icon_px};
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, ScrollEvent, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img,
-    prelude::FluentBuilder, px,
+    MouseButton, ObjectFit, ParentElement, ScrollEvent, Stateful, StatefulInteractiveElement,
+    Styled, StyledImage, Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
@@ -19,18 +18,29 @@ use iris_core::store::Annotations;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::WindowShell;
-use super::kit::{
-    badge_pill, bordered_button, ellipsis_text, hstack, icon, stable_element_id, tip,
-};
+use super::kit::{bordered_button, ellipsis_text, hstack, icon, stable_element_id, tip};
 use super::plugin_runtime::annotations::{color_label_opt_name, label_swatch};
 use super::state::BrowsePage;
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
-const MEDIA_ERROR_CARD_W: f32 = 420.;
-const CARD_PAD: f32 = 20.;
-const MEDIA_ERR_ACTIONS_PT: f32 = 2.;
+fn media_error_text(loc: UiLocale, uri: Option<&MediaUri>) -> (&'static str, &'static str) {
+    match uri {
+        Some(MediaUri::HttpUrl(_) | MediaUri::Plugin { .. }) => (
+            loc.pick("打不开这个媒体", "Cannot open this media"),
+            loc.pick("请检查网络和来源", "Check the connection and media source"),
+        ),
+        _ => (
+            loc.pick("打不开这个文件", "Cannot open this file"),
+            loc.pick(
+                "可能已被移动，或格式不能播放",
+                "The file may have moved or its format may be unsupported",
+            ),
+        ),
+    }
+}
+
 const FILMSTRIP_MARK_OFFSET: f32 = 1.;
 const FILMSTRIP_MARK_H: f32 = 13.;
 const FILMSTRIP_MARK_PAD_X: f32 = 3.;
@@ -63,13 +73,18 @@ pub(super) fn render_media_error_card(
     let session = m.playback_view();
     let retry_uri = session.current_media_uri();
     let generation = m.playback().load_generation();
-    let name = session
-        .current()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .or_else(|| session.current_title().map(str::to_string))
-        .or_else(|| retry_uri.as_ref().map(MediaUri::display_name))
-        .unwrap_or_else(|| loc.pick("当前媒体", "Current Media").into());
+    let (title, hint) = media_error_text(loc, retry_uri.as_ref());
+    let name = if session.may_share_current_identity() {
+        session
+            .current()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| session.current_title().map(str::to_owned))
+            .or_else(|| retry_uri.as_ref().map(MediaUri::display_name))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| loc.pick("当前媒体", "Current Media").into());
 
     div()
         .id("media-error-card")
@@ -83,88 +98,64 @@ pub(super) fn render_media_error_card(
         .justify_center()
         .child(
             div()
-                .w(px(MEDIA_ERROR_CARD_W))
                 .max_w(gpui::relative(0.88))
-                .p(px(CARD_PAD))
-                .rounded(t.radius_lg)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line_strong)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex()
                 .flex_col()
-                .items_center()
-                .gap(px(SPACE_MD))
+                .items_start()
+                .gap(px(SPACE_SM))
+                .child(div().text_size(t.text_lg).text_color(t.text).child(title))
                 .child(
-                    div()
-                        .size(px((44. * t.ui_scale).round()))
-                        .rounded(t.radius_md)
-                        .bg(t.window_bg)
-                        .border_1()
-                        .border_color(t.danger)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_px(Icon::Info, px((20. * t.ui_scale).round()), t.danger)),
+                    ellipsis_text(name)
+                        .max_w_full()
+                        .text_size(t.text_md)
+                        .text_color(t.text_muted),
                 )
                 .child(
                     div()
-                        .text_size(t.text_lg)
-                        .text_color(t.text)
-                        .text_center()
-                        .child(loc.pick("无法播放当前媒体", "Unable to play this media")),
-                )
-                .child(
-                    hstack(0.).w_full().child(
-                        ellipsis_text(name)
-                            .flex_1()
-                            .text_center()
-                            .text_size(t.text_md)
-                            .text_color(t.text_muted),
-                    ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_center()
                         .text_size(t.text_sm)
                         .text_color(t.text_dim)
-                        .child(loc.pick(
-                            "文件可能已移动、格式不受支持，或网络流连接失败。",
-                            "The file may have moved, use an unsupported format, or the stream failed.",
-                        )),
+                        .child(hint),
                 )
                 .child(
-                    hstack(SPACE_SM).pt(px(MEDIA_ERR_ACTIONS_PT)).flex_wrap().justify_center()
+                    hstack(SPACE_SM)
+                        .pt(px(SPACE_MD))
+                        .flex_wrap()
                         .when_some(retry_uri, |d, uri| {
                             d.child(
-                                bordered_button(
+                                Button::text(
                                     stable_element_id("media-err-retry", (generation, &uri)),
                                     loc.pick("重试", "Retry"),
-                                    true,
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Sm,
                                     t,
                                 )
-                                .on_click(model_listener(model, move |this, _, _, cx| {
-                                    let media = this.playback_view();
-                                    if this.playback().load_generation() == generation
-                                        && !this.media_load_pending()
-                                        && media.is_failed()
-                                        && media.current_media_uri().as_ref() == Some(&uri)
-                                    {
-                                        let title = media.source_title().map(str::to_owned);
-                                        this.open_media_uri(&uri, title, cx);
-                                    }
-                                })),
+                                .on_click(model_listener(
+                                    model,
+                                    move |this, _, _, cx| {
+                                        let media = this.playback_view();
+                                        if this.playback().load_generation() == generation
+                                            && !this.media_load_pending()
+                                            && media.is_failed()
+                                            && media.current_media_uri().as_ref() == Some(&uri)
+                                        {
+                                            let title = media.source_title().map(str::to_owned);
+                                            this.open_media_uri(&uri, title, cx);
+                                        }
+                                    },
+                                )),
                             )
                         })
                         .child(
                             bordered_button(
                                 "media-err-open",
-                                button_title(loc, "open_file"),
+                                loc.pick("打开其他文件", "Open Another File"),
                                 false,
                                 t,
                             )
-                            .on_click(model_listener(model, |this, _, w, cx| this.open_file(w, cx))),
+                            .on_click(model_listener(model, |this, _, w, cx| {
+                                this.open_file(w, cx)
+                            })),
                         ),
                 ),
         )
@@ -173,18 +164,9 @@ pub(super) fn render_media_error_card(
 const EMPTY_PAD_X: f32 = 24.;
 const EMPTY_PAD_Y: f32 = 20.;
 const EMPTY_STACK_GAP: f32 = 14.;
-const EMPTY_RECENTS_W: f32 = 560.;
-const EMPTY_LINK_PAD_Y: f32 = 3.;
-const EMPTY_LINK_GAP: f32 = 5.;
-const EMPTY_PILL_GAP: f32 = 6.;
-const EMPTY_PILL_PAD_X: f32 = 10.;
-const EMPTY_PILL_MT: f32 = 2.;
-
-const HOME_RECENTS: usize = 3;
-const HOME_GREETING: f32 = 46.;
+const HOME_RECENTS_W: f32 = 440.;
+const HOME_ROW_PAD: f32 = 10.;
 const HOME_TEXT_W: f32 = 340.;
-const HOME_LINK_GAP: f32 = 34.;
-const HOME_WASH_H: f32 = 7.;
 
 /// Side of the art square and inset of the text beside it. `None` when the
 /// media area is too small for both; the centered home is used instead.
@@ -196,199 +178,91 @@ fn home_split(width: f32, height: f32, scale: f32) -> Option<(f32, f32)> {
     Some((side, (width * 0.075).clamp(40., 96.).floor()))
 }
 
-fn greeting(hour: u32, loc: UiLocale) -> &'static str {
-    match hour {
-        5..=10 => loc.pick("早上好", "Good morning"),
-        11..=12 => loc.pick("中午好", "Good afternoon"),
-        13..=17 => loc.pick("午后好", "Good afternoon"),
-        18..=22 => loc.pick("晚上好", "Good evening"),
-        _ => loc.pick("夜深了", "Good evening"),
-    }
-}
-
-/// Both home layouts use the same platform picker and keymap actions.
-fn render_home_actions(
+fn render_home_content(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    illustrated: bool,
-    mono_font: &SharedString,
+    recents: &[MediaUri],
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
     let loc = m.ui_locale();
-    let button = |id: &'static str, action: &'static str, glyph, short: &'static str| {
-        let label = if illustrated {
-            short
+    let epoch = m.app.privacy_epoch();
+    let open = |id: &'static str, action: &'static str, primary: bool| {
+        let label = super::strings::actions::action_title(loc, action);
+        let button = if primary {
+            Button::text(id, label, ButtonVariant::Primary, ButtonSize::Md, t)
         } else {
-            button_title(loc, action)
-        };
-        let base = div()
-            .id(id)
-            .flex_none()
-            .whitespace_nowrap()
+            Button::surface(
+                id,
+                Some(gpui::StyleRefinement::default().bg(t.hover)),
+                None,
+                t,
+            )
+            .h(t.control_h_md)
+            .px(px(SPACE_MD))
             .flex()
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let base = if illustrated {
-            base.relative()
-                .pb(px(5.))
-                .items_baseline()
-                .gap(px(EMPTY_PILL_GAP))
-                .text_size(t.text_lg)
-                .text_color(t.text)
-                .hover(|s| s.text_color(t.accent))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(HOME_WASH_H))
-                        .bg(t.timeline_buffer),
-                )
-        } else {
-            base.h(t.control_h_md)
-                .px(px(SPACE_MD))
-                .items_center()
-                .gap(px(SPACE_SM))
-                .rounded(t.radius_md)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line_strong)
-                .text_size(t.text_md)
-                .hover(|s| s.bg(t.hover).border_color(t.accent))
-                .active(|s| s.bg(t.selected))
-                .child(icon(
-                    glyph,
-                    IconSize::Sm,
-                    if glyph == Icon::Globe {
-                        t.accent
-                    } else {
-                        t.text_dim
-                    },
-                    t,
-                ))
+            .items_center()
+            .text_size(t.text_md)
+            .text_color(t.text_muted)
+            .child(label)
         };
-        base.child(label)
-            .when_some(m.key_hint(action), |d, key| {
-                d.child(
-                    div()
-                        .font_family(mono_font.clone())
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(key),
-                )
-            })
+        button
+            .stop_mouse_down(MouseButton::Left)
+            .tooltip(tip(label, m.key_hint(action)))
             .on_click(model_listener(model, move |this, _, window, cx| {
-                this.dispatch_action_id(action, window, cx);
+                if home_is_current(this, epoch) {
+                    this.dispatch_action_id(action, window, cx);
+                }
             }))
     };
-    let row = if illustrated {
-        let gap = px((HOME_LINK_GAP * t.ui_scale).round());
-        div().mt(gap).flex().gap_x(gap).gap_y(px(SPACE_MD))
-    } else {
-        hstack(SPACE_SM).justify_center()
-    };
-    row.flex_wrap()
-        .child(button(
-            "open-file",
-            "open_file",
-            Icon::FolderOpen,
-            loc.pick("打开文件", "Open File"),
-        ))
-        .when(!cx.can_select_mixed_files_and_dirs(), |row| {
-            row.child(button(
-                "open-folder",
-                "open_folder",
-                Icon::Folder,
-                loc.pick("文件夹", "Folder"),
-            ))
-        })
-        .child(button(
-            "open-remote-stream",
-            "open_url",
-            Icon::Globe,
-            loc.pick("网络流", "Stream"),
-        ))
-}
-
-/// Home for themes that ship `assets/theme/home.png`: the art stands in the
-/// bottom right corner and the text runs down the left.
-fn render_illustrated_home(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    art: std::sync::Arc<gpui::RenderImage>,
-    (side, inset): (f32, f32),
-    recents: &[MediaUri],
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    let loc = m.ui_locale();
-    let mono = ThemeFonts::of(cx).mono;
-    let ([width, height], _) = m.image_geometry();
-    let (width, height) = (width as f32, height as f32);
-    let column = (HOME_TEXT_W * t.ui_scale).min(width - inset - side * 0.86);
     div()
-        .absolute()
-        .inset_0()
-        .overflow_hidden()
-        .bg(t.window_bg)
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(
-            img(art)
-                .absolute()
-                .right_0()
-                .bottom_0()
-                .size(px(side))
-                .object_fit(ObjectFit::Contain),
-        )
+        .max_w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px((20. * t.ui_scale).round()))
+        .when(!recents.is_empty(), |d| d.w_full())
         .child(
             div()
-                .id("illustrated-home")
-                .absolute()
-                .left(px(inset))
-                .top_0()
-                .bottom_0()
-                .w(px(column))
-                .pt(px((height * 0.2).floor()))
-                .pb(px((height * 0.085).floor()))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px((HOME_GREETING * t.ui_scale).round()))
-                                .font_weight(FontWeight::EXTRA_LIGHT)
-                                .text_color(t.text)
-                                .child(greeting(crate::platform::local_time().0, loc)),
-                        )
-                        .child(
-                            div()
-                                .mt(px(SPACE_SM))
-                                .text_size(t.text_lg)
-                                .text_color(t.text_dim)
-                                .child(loc.pick(
-                                    "把想看的拖进来就好。",
-                                    "Drop in whatever you'd like to watch.",
-                                )),
-                        )
-                        .child(render_home_actions(model, m, true, &mono, t, cx))
-                        .when(m.settings().privacy_mode, |d| {
-                            d.child(
-                                div()
-                                    .mt(px(SPACE_MD))
-                                    .flex()
-                                    .child(render_empty_privacy_pill(model, m, t)),
-                            )
-                        }),
-                )
-                .children(render_home_recents(model, m, recents, true, t, cx)),
+                .text_size(px((22. * t.ui_scale).round()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text)
+                .child(loc.pick("把想看的拖进来", "Drop media here")),
         )
-        .into_any_element()
+        .child(
+            hstack(SPACE_SM)
+                .flex_wrap()
+                .child(open("open-file", "open_file", true))
+                .child(open("open-remote-stream", "open_url", false)),
+        )
+        .when(m.settings().privacy_mode, |d| {
+            d.child(
+                hstack(SPACE_SM)
+                    .flex_wrap()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .child(loc.pick(
+                        "隐私模式开着，不记录播放",
+                        "Private mode is on. History is off.",
+                    ))
+                    .child(
+                        div()
+                            .id(("empty-privacy-off", epoch))
+                            .cursor_pointer()
+                            .text_color(t.text)
+                            .hover(|s| s.text_color(t.accent))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(loc.pick("关闭", "Turn Off"))
+                            .on_click(model_listener(model, move |this, _, w, cx| {
+                                if home_is_current(this, epoch) && this.settings().privacy_mode {
+                                    this.set_privacy_mode(false, Some(w), cx);
+                                }
+                            })),
+                    ),
+            )
+        })
+        .children(render_home_recents(model, m, recents, t, cx))
 }
 
 /// Leave room for the native actions and history before sizing decorative art.
@@ -446,83 +320,6 @@ fn empty_illustration(m: &WindowShell, t: ThemeTokens, recents: usize) -> Option
     )
 }
 
-fn render_empty_shortcut_link(
-    id: &'static str,
-    glyph: Icon,
-    label: &'static str,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(crate::theme::SPACE_SM))
-        .py(px(EMPTY_LINK_PAD_Y))
-        .rounded(t.radius_sm)
-        .flex()
-        .items_center()
-        .gap(px(EMPTY_LINK_GAP))
-        .cursor_pointer()
-        .text_size(t.text_sm)
-        .text_color(t.text_faint)
-        .hover(|s| s.bg(t.hover).text_color(t.text))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(icon(glyph, IconSize::Sm, t.text_faint, t))
-        .child(label)
-}
-
-fn render_empty_links_row(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    mono_font: &SharedString,
-    t: ThemeTokens,
-) -> Div {
-    let loc = m.ui_locale();
-    let palette_key = m.key_hint("open_palette");
-
-    div()
-        .flex()
-        .flex_wrap()
-        .justify_center()
-        .items_center()
-        .gap_x(px(EMPTY_STACK_GAP))
-        .gap_y(px(crate::theme::SPACE_XS))
-        .child(
-            render_empty_shortcut_link(
-                "browse-sources-link",
-                Icon::Bookmark,
-                loc.pick(
-                    "管理 WebDAV / 云盘 / 插件数据源 →",
-                    "Manage WebDAV / Cloud / Plugin Sources →",
-                ),
-                t,
-            )
-            .on_click(model_listener(model, |this, _, _, cx| {
-                this.catalog_ui.browse_page = BrowsePage::Home;
-                this.catalog_ui.browse_page_gen = this.catalog().dir_generation();
-                this.set_sidebar_mode(SidebarMode::Browse, cx);
-            })),
-        )
-        .child(
-            render_empty_shortcut_link(
-                "empty-open-palette",
-                Icon::Command,
-                button_title(loc, "open_palette"),
-                t,
-            )
-            .when_some(palette_key, |d, k| {
-                d.child(
-                    div()
-                        .font_family(mono_font.clone())
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(k),
-                )
-            })
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.open_command_palette(w, cx)
-            })),
-        )
-}
-
 /// A retained home button must not interrupt a subsequent load or act on
 /// history from a different privacy interval.
 fn home_is_current(m: &WindowShell, epoch: u64) -> bool {
@@ -532,48 +329,6 @@ fn home_is_current(m: &WindowShell, epoch: u64) -> bool {
         && media.current().is_none()
         && media.current_uri().is_none()
         && m.app.exclusive_sidebar_plugin().is_none()
-}
-
-fn render_empty_privacy_pill(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let loc = m.ui_locale();
-    let epoch = m.app.privacy_epoch();
-    div()
-        .id(("empty-privacy-pill", epoch))
-        .mt(px(EMPTY_PILL_MT))
-        .px(px(EMPTY_PILL_PAD_X))
-        .py(px(crate::theme::SPACE_XS))
-        .rounded_full()
-        .bg(t.panel)
-        .border_1()
-        .border_color(t.line)
-        .flex()
-        .items_center()
-        .gap(px(EMPTY_PILL_GAP))
-        .cursor_pointer()
-        .text_size(t.text_xs)
-        .text_color(t.text_dim)
-        .hover(|s| s.bg(t.hover).text_color(t.text))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .w(px(EMPTY_PILL_GAP))
-                .h(px(EMPTY_PILL_GAP))
-                .rounded_full()
-                .bg(t.accent),
-        )
-        .child(loc.pick(
-            "隐私模式已开启 · 不记录播放历史（点击关闭）",
-            "Privacy Mode On · Playback history paused (Click to turn off)",
-        ))
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            if home_is_current(this, epoch) && this.settings().privacy_mode {
-                this.set_privacy_mode(false, Some(w), cx);
-            }
-        }))
 }
 
 /// Use the same history for painting and delayed clicks. The docked
@@ -595,18 +350,15 @@ fn render_empty_recent_row(
     m: &WindowShell,
     index: usize,
     uri: &MediaUri,
-    plain: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> Stateful<Div> {
     let loc = m.ui_locale();
     let store = m.catalog().store();
     let label = store.recent_display_name(uri);
-    let disp = m.classify_media_uri(uri, loc.pick("网络流", "Stream"));
+    let disp = m.classify_media_uri(uri, "");
     let setup = disp.setup.is_some();
-    let position = plain
-        .then(|| store.resume(uri))
-        .filter(|position| *position > 0.);
+    let position = store.resume(uri);
     let epoch = m.app.privacy_epoch();
     let current = move |m: &WindowShell, uri: &MediaUri| {
         if !home_is_current(m, epoch) || home_recents(m).get(index) != Some(uri) {
@@ -620,69 +372,73 @@ fn render_empty_recent_row(
         }
     };
     let uri = uri.clone();
-    div()
+    let uri_remove = uri.clone();
+    let row = div()
         .id(stable_element_id("recent-item", (epoch, &uri, setup)))
-        .h(px((f32::from(t.row_h) + 4.).max(32.)))
-        .px(px(if plain { SPACE_SM } else { SPACE_MD }))
-        .when(plain, |row| row.rounded(t.radius_sm))
+        .h(px((40. * t.ui_scale).round()))
+        .px(px(HOME_ROW_PAD))
         .flex()
         .items_center()
-        .gap(px(EMPTY_PILL_PAD_X))
+        .gap(px(HOME_ROW_PAD))
         .cursor_pointer()
         .text_size(t.text_md)
-        .text_color(t.text_muted)
-        .hover(|s| s.bg(t.hover).text_color(t.text))
-        .when(!plain, |row| {
-            row.child(icon(
-                disp.glyph,
-                IconSize::Sm,
-                if disp.remote { t.accent } else { t.text_faint },
-                t,
-            ))
-        })
-        .child(ellipsis_text(label).flex_1())
-        .when_some(disp.badge, |r, b| r.child(badge_pill(b, false, t, cx)))
-        .when_some(position, |row, position| {
-            row.child(
-                div()
-                    .flex_none()
-                    .font_family(ThemeFonts::of(cx).mono)
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(iris_core::player::format_time(position)),
-            )
-        })
+        .text_color(t.text)
+        .hover(|s| s.bg(t.hover))
+        .child(icon(
+            if matches!(uri, MediaUri::HttpUrl(_)) {
+                Icon::Globe
+            } else {
+                disp.glyph
+            },
+            IconSize::Sm,
+            t.text_dim,
+            t,
+        ))
         .when(setup, |row| {
-            let uri_remove = uri.clone();
-            row.tooltip(super::kit::tip(
-                loc.pick("管理插件", "Manage plugins"),
-                None,
-            ))
-            .child(
-                super::kit::list_row::row_action_icon("recent-remove", Icon::Close, false, true, t)
-                    .tooltip(super::kit::tip(
-                        loc.pick("从最近播放移除", "Remove from Recent"),
-                        None,
-                    ))
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if current(this, &uri_remove) {
-                            this.remove_recent_row(index, &uri_remove, cx);
-                        }
-                    })),
-            )
-        })
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            if !current(this, &uri) {
-                return;
-            }
-            if setup && let MediaUri::Plugin { plugin_id, .. } = &uri {
-                this.open_recent_plugin_settings(plugin_id, w, cx);
-                return;
-            }
-            let title = this.catalog().store().recent_title(&uri).map(str::to_owned);
-            this.open_media_uri(&uri, title, cx);
-        }))
+            row.tooltip(tip(loc.pick("管理插件", "Manage Plugins"), None))
+        });
+    let remove =
+        super::kit::list_row::row_action_icon("recent-remove", Icon::Close, false, true, t)
+            .tooltip(tip(loc.pick("移除", "Remove"), None))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                cx.stop_propagation();
+                if current(this, &uri_remove) {
+                    this.remove_recent_row(index, &uri_remove, cx);
+                }
+            }));
+    super::kit::list_row::with_hover_actions(
+        row,
+        HOME_ROW_PAD,
+        || {
+            hstack(SPACE_SM)
+                .flex_1()
+                .min_w_0()
+                .child(ellipsis_text(label.clone()).flex_1())
+                .when(position > 0., |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .font_family(ThemeFonts::of(cx).mono)
+                            .text_size(t.text_sm)
+                            .text_color(t.text_dim)
+                            .child(iris_core::player::format_time(position)),
+                    )
+                })
+        },
+        None,
+        remove,
+    )
+    .on_click(model_listener(model, move |this, _, w, cx| {
+        if !current(this, &uri) {
+            return;
+        }
+        if setup && let MediaUri::Plugin { plugin_id, .. } = &uri {
+            this.open_recent_plugin_settings(plugin_id, w, cx);
+            return;
+        }
+        let title = this.catalog().store().recent_title(&uri).map(str::to_owned);
+        this.open_media_uri(&uri, title, cx);
+    }))
 }
 
 fn render_clear_recents(
@@ -695,8 +451,8 @@ fn render_clear_recents(
     let confirm_recent = m.is_confirming("clear-recent");
     div()
         .id(("clear-recent", epoch))
-        .px(px(EMPTY_PILL_GAP))
-        .py(px(EMPTY_LINK_PAD_Y))
+        .px(px(6.))
+        .py(px(3.))
         .rounded(t.radius_sm)
         .text_size(t.text_xs)
         .text_color(if confirm_recent {
@@ -711,7 +467,7 @@ fn render_clear_recents(
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(if confirm_recent {
-            loc.pick("再次点击确认清空", "Click again to clear")
+            loc.pick("再点一次清空", "Click again to clear")
         } else {
             loc.pick("清空", "Clear")
         })
@@ -729,7 +485,6 @@ fn render_home_recents(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     recents: &[MediaUri],
-    plain: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> Option<Div> {
@@ -737,38 +492,14 @@ fn render_home_recents(
         return None;
     }
     let loc = m.ui_locale();
-    let (list, header) = if plain {
-        let header = hstack(SPACE_SM)
-            .pl(px(SPACE_SM))
-            // The button pads its own label; line that label up with the times.
-            .pr(px(SPACE_SM - EMPTY_PILL_GAP))
-            .pb(px(SPACE_XS))
-            .text_size(t.text_sm)
-            .text_color(t.text_dim)
-            .child(loc.pick("上次看到", "Where you left off"));
-        (div().mx(px(-SPACE_SM)), header)
-    } else {
-        let list = div()
-            .mt(px(SPACE_XS))
-            .w(px(EMPTY_RECENTS_W))
-            .max_w(gpui::relative(0.88))
-            .rounded(t.radius_lg)
-            .overflow_hidden()
-            .bg(t.panel)
-            .border_1()
-            .border_color(t.line);
-        let header = hstack(EMPTY_PILL_PAD_X)
-            .min_h(px((f32::from(t.row_h) + 4.).max(32.)))
-            .px(px(SPACE_MD))
-            .border_b_1()
-            .border_color(t.line)
-            .child(text_label(
-                loc.pick("继续观看", "Continue Watching"),
-                t.text_sm,
-                t.text_dim,
-            ));
-        (list, header)
-    };
+    let header = hstack(SPACE_SM)
+        .pl(px(HOME_ROW_PAD))
+        .pr(px(HOME_ROW_PAD - 6.))
+        .pb(px(SPACE_XS))
+        .text_size(t.text_sm)
+        .text_color(t.text_dim)
+        .child(loc.pick("最近播放", "Recently Played"));
+    let list = div().mt(px(SPACE_MD)).mx(px(-HOME_ROW_PAD)).self_stretch();
     Some(
         list.flex()
             .flex_col()
@@ -782,7 +513,7 @@ fn render_home_recents(
                 recents
                     .iter()
                     .enumerate()
-                    .map(|(i, uri)| render_empty_recent_row(model, m, i, uri, plain, t, cx)),
+                    .map(|(i, uri)| render_empty_recent_row(model, m, i, uri, t, cx)),
             ),
     )
 }
@@ -808,78 +539,79 @@ pub(super) fn render_empty_state(
             .text_color(t.text_dim)
             .text_center()
             .child(loc.pick(
-                "从侧栏选一个开始播放",
+                "从侧栏选一个开始",
                 "Pick something in the sidebar to start playing",
             ))
             .into_any_element();
     }
-    let privacy_mode = m.settings().privacy_mode;
     let recents = home_recents(m);
-    if let Some(art) = &m.theme_home_art {
-        let ([width, height], _) = m.image_geometry();
-        if width <= 0. || height <= 0. {
-            // The first frame has no measured size yet. Do not flash the other layout.
-            return div()
-                .absolute()
-                .inset_0()
-                .bg(t.window_bg)
-                .into_any_element();
-        }
-        if let Some(split) = home_split(width as f32, height as f32, t.ui_scale) {
-            return render_illustrated_home(
-                model,
-                m,
-                art.clone(),
-                split,
-                &recents[..recents.len().min(HOME_RECENTS)],
-                t,
-                cx,
-            );
-        }
+    let ([width, height], _) = m.image_geometry();
+    let (width, height) = (width as f32, height as f32);
+    if m.theme_home_art.is_some() && (width <= 0. || height <= 0.) {
+        return div()
+            .absolute()
+            .inset_0()
+            .bg(t.window_bg)
+            .into_any_element();
     }
-    let recents = &recents[..recents.len().min(6)];
-    let mono_font = ThemeFonts::of(cx).mono;
-
+    let art = m
+        .theme_home_art
+        .as_ref()
+        .zip(home_split(width, height, t.ui_scale));
+    let limit = if art.is_some() { 3 } else { 6 };
+    let recents = &recents[..recents.len().min(limit)];
     div()
         .absolute()
         .inset_0()
+        .overflow_hidden()
         .bg(t.window_bg)
         .on_scroll(|_, _, cx| cx.stop_propagation())
+        .when_some(art, |d, (image, (side, _))| {
+            d.child(
+                img(image.clone())
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(px(side))
+                    .object_fit(ObjectFit::Contain),
+            )
+        })
         .child(
             div()
                 .id("empty-state-scroll")
+                .relative()
                 .size_full()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .child(
                     div()
-                        .w_full()
                         .flex_none()
                         .my_auto()
-                        .px(px(EMPTY_PAD_X))
                         .py(px(EMPTY_PAD_Y))
                         .flex()
                         .flex_col()
-                        .items_center()
                         .gap(px(EMPTY_STACK_GAP))
-                        .children(empty_illustration(m, t, recents.len()))
+                        .map(|column| match art {
+                            Some((_, (side, inset))) => column
+                                .ml(px(inset))
+                                .w(px(
+                                    (HOME_TEXT_W * t.ui_scale).min(width - inset - side * 0.86)
+                                ))
+                                .items_start(),
+                            None => column
+                                .items_center()
+                                .px(px(EMPTY_PAD_X))
+                                .children(empty_illustration(m, t, recents.len())),
+                        })
                         .child(
                             div()
-                                .text_size(t.text_lg)
-                                .text_color(t.text_dim)
-                                .text_center()
-                                .child(loc.pick(
-                                    "拖入本地媒体 / 文件夹，或连接网络流与远程数据源",
-                                    "Drop local media or folders, or connect a network stream or remote source",
-                                )),
-                        )
-                        .child(render_home_actions(model, m, false, &mono_font, t, cx))
-                        .child(render_empty_links_row(model, m, &mono_font, t))
-                        .when(privacy_mode, |d| {
-                            d.child(render_empty_privacy_pill(model, m, t))
-                        })
-                        .children(render_home_recents(model, m, recents, false, t, cx)),
+                                .w(px(HOME_RECENTS_W * t.ui_scale))
+                                .max_w_full()
+                                .flex()
+                                .when(art.is_none() && recents.is_empty(), |d| d.justify_center())
+                                .child(render_home_content(model, m, recents, t, cx)),
+                        ),
                 ),
         )
         .into_any_element()
@@ -1242,11 +974,6 @@ pub(super) fn render_photo_filmstrip(
     )
 }
 
-/// Command titles carry the menu-style trailing "…"; on a plain button it reads as noise.
-fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
-    super::strings::actions::action_title(loc, id).trim_end_matches('…')
-}
-
 #[cfg(test)]
 mod filmstrip_tests {
     use super::{
@@ -1325,21 +1052,15 @@ mod tests {
     }
 
     #[test]
-    fn greeting_covers_the_whole_day() {
-        let zh = |hour| greeting(hour, UiLocale::ZhHans);
-        assert_eq!(
-            [zh(0), zh(4), zh(5), zh(10), zh(11), zh(13), zh(18), zh(23)],
-            [
-                "夜深了",
-                "夜深了",
-                "早上好",
-                "早上好",
-                "中午好",
-                "午后好",
-                "晚上好",
-                "夜深了"
-            ]
-        );
-        assert!(crate::platform::local_time().0 < 24);
+    fn remote_failure_does_not_suggest_a_moved_local_file_or_echo_the_url() {
+        let uri = MediaUri::HttpUrl("https://example.org/play?token=private".into());
+        for loc in [UiLocale::En, UiLocale::ZhHans] {
+            let remote = media_error_text(loc, Some(&uri));
+            assert_ne!(
+                remote,
+                media_error_text(loc, Some(&MediaUri::Local("a.mp4".into())))
+            );
+            assert!(!remote.0.contains("private") && !remote.1.contains("private"));
+        }
     }
 }

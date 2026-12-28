@@ -278,10 +278,11 @@ fn bind_pin(model: &Entity<WindowShell>, m: &WindowShell, button: Button) -> Any
         .stop_mouse_down(MouseButton::Right)
         .disabled_with_tip(
             blocked(m),
-            loc.pick(
-                "请先关闭当前菜单或对话框",
-                "Close the current menu or dialog first",
-            ),
+            if m.has_active_modal() {
+                loc.pick("先关闭对话框", "Close the dialog first")
+            } else {
+                loc.pick("先关闭菜单", "Close the menu first")
+            },
             tip(label, m.key_hint("toggle_always_on_top")),
         )
         .on_click(model_listener(model, move |this, _, w, cx| {

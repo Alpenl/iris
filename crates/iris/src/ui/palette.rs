@@ -22,7 +22,7 @@ use iris_core::store::Annotations;
 use super::actions::{ContentIntent, MenuPluginCommand, ShortcutTrigger, shortcut_trigger};
 use super::kit::list_row::{reveal_menu_row, sync_menu_rows, with_kb_focus_ring};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{badge_pill, ellipsis_text, hstack, stable_element_id};
+use super::kit::{IconSize, ellipsis_text, icon, stable_element_id};
 use super::nav::ListCursor;
 use super::state::{ActiveOverlayLayer, BuiltinDialog, ChapterTarget, SettingsTab};
 use super::strings::actions::{action_category_label, action_search_keywords, action_title};
@@ -31,7 +31,6 @@ use super::strings::presets as p_str;
 use super::views::model_listener;
 use super::{SearchQuery, WindowShell};
 use crate::assets::Icon;
-use crate::platform::IS_MACOS;
 use crate::theme::{BUILTIN_THEMES, ThemeFonts, ThemeTokens, builtin_theme_id};
 
 const EMPTY_QUERY_RECENT_CAP: usize = 4;
@@ -61,6 +60,7 @@ enum PaletteTarget {
     SavePreset,
     BrowsePluginSource {
         plugin_id: String,
+        installation: String,
         source_id: String,
     },
     Bookmark(PinnedBookmark),
@@ -68,22 +68,24 @@ enum PaletteTarget {
         uri: MediaUri,
         title: Option<String>,
     },
-    PinLocation,
+    PinLocation(u64),
+    Workbench(String, String),
+    ExportPhotos(u64),
     Chapter(ChapterTarget),
     Marker {
         id: String,
         position_ms: u64,
     },
     OpenNotes(bool),
-    OpenPanel(String, String),
+    OpenPanel(String, String, String),
     Plugin(MenuPluginCommand),
-    AddSource(MenuPluginCommand),
 }
 
 #[derive(Clone, Debug)]
 struct PaletteEntry {
     title: String,
     subtitle: Option<String>,
+    active: bool,
     badge: String,
     shortcut: Option<String>,
     keywords: String,
@@ -110,6 +112,7 @@ impl PaletteEntry {
         Self {
             title: title.into(),
             subtitle: None,
+            active: false,
             badge: badge.into(),
             shortcut: None,
             keywords: String::new(),
@@ -120,6 +123,25 @@ impl PaletteEntry {
     fn sub(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = Some(subtitle.into());
         self
+    }
+
+    fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    fn detail(&self) -> Option<&str> {
+        match self.target {
+            PaletteTarget::RecentMedia { .. }
+            | PaletteTarget::Chapter(_)
+            | PaletteTarget::Marker { .. } => self.subtitle.as_deref(),
+            PaletteTarget::Theme(_) if !self.badge.is_empty() => Some(&self.badge),
+            PaletteTarget::Bookmark(_)
+            | PaletteTarget::BrowsePluginSource { .. }
+            | PaletteTarget::OpenPanel(..)
+            | PaletteTarget::Plugin(_) => Some(&self.badge),
+            _ => None,
+        }
     }
 
     fn keys(mut self, shortcut: Option<String>) -> Self {
@@ -191,18 +213,22 @@ impl PaletteMedia {
                 generation,
                 annotations,
                 locale,
-                visible: (0..entries.len()).collect(),
+                visible: Rc::from([]),
                 entries: Rc::new(entries),
                 tokens: Vec::new(),
             }
         });
         if query.tokens != media.tokens {
-            media.visible = media
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(ix, row)| row.matches(&mut query).then_some(ix))
-                .collect();
+            media.visible = if query.is_empty() {
+                Rc::from([])
+            } else {
+                media
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ix, row)| row.matches(&mut query).then_some(ix))
+                    .collect()
+            };
             media.tokens = query.tokens;
         }
         media
@@ -218,8 +244,7 @@ impl PaletteMedia {
             Vec::with_capacity(chapters.len() + annotations.map_or(0, |ann| ann.markers.len()));
         let timed = |badge: &str, label: &str, seconds, target| {
             let ts = format_time(seconds);
-            let sep = loc.pick("：", ": ");
-            PaletteEntry::new(format!("{badge}{sep}{label} ({ts})"), badge, target).sub(ts)
+            PaletteEntry::new(label, badge, target).sub(ts)
         };
         for (ix, ch) in chapters.iter().enumerate() {
             let fallback;
@@ -284,19 +309,58 @@ impl PaletteEntries {
     }
 }
 
-fn sidebar_mode_entry(loc: UiLocale, current: SidebarMode) -> PaletteEntry {
-    let next = current.cycled();
+fn sidebar_mode_entry(loc: UiLocale, mode: SidebarMode) -> PaletteEntry {
+    let (title, keywords) = match mode {
+        SidebarMode::Browse => (
+            loc.pick("打开文件面板", "Open Files Panel"),
+            "directory browse files library 浏览 媒体库",
+        ),
+        SidebarMode::Playlist => (
+            loc.pick("打开播放列表", "Open Playlist"),
+            "playlist queue 队列",
+        ),
+    };
     PaletteEntry::new(
-        loc.pick("切换侧栏视图", "Cycle Sidebar View"),
-        loc.pick("工作区", "Workspace"),
-        PaletteTarget::SidebarMode(next),
+        title,
+        chrome::sidebar_mode_label(loc, mode),
+        PaletteTarget::SidebarMode(mode),
     )
-    .sub(format!(
-        "{} → {}",
-        chrome::sidebar_mode_label(loc, current),
-        chrome::sidebar_mode_label(loc, next)
-    ))
-    .kw("sidebar mode browse playlist files library sources queue 浏览 播放列表 文件 媒体库 队列 cl meitiku sjy")
+    .kw(format!("切换侧栏视图 cycle sidebar view {keywords}"))
+}
+
+fn frequent_rank(entry: &PaletteEntry) -> usize {
+    match entry.target {
+        PaletteTarget::OpenNotes(true) => 2,
+        PaletteTarget::Action(id) | PaletteTarget::Control(id, _) => match id {
+            "open_file" => 0,
+            "open_url" => 1,
+            "take_screenshot" => 3,
+            "toggle_window_frame" => 4,
+            "open_settings" => 5,
+            _ => usize::MAX,
+        },
+        _ => usize::MAX,
+    }
+}
+
+fn section(entry: &PaletteEntry, loc: UiLocale) -> Option<&'static str> {
+    match entry.target {
+        PaletteTarget::Host("apply_update") => None,
+        PaletteTarget::RecentMedia { .. }
+        | PaletteTarget::Bookmark(_)
+        | PaletteTarget::BrowsePluginSource { .. } => Some(loc.pick("最近", "Recent")),
+        _ if frequent_rank(entry) != usize::MAX => Some(loc.pick("常用", "Frequent")),
+        _ => Some(loc.pick("全部", "All")),
+    }
+}
+
+fn recent_parent(uri: &MediaUri) -> Option<String> {
+    let path = match uri {
+        MediaUri::Local(path) => path.parent()?,
+        MediaUri::Archive { archive, .. } => archive.as_path(),
+        _ => return None,
+    };
+    Some(path.file_name()?.to_string_lossy().into_owned())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -407,29 +471,18 @@ impl WindowShell {
         use PaletteTarget::Host;
 
         let loc = self.ui_locale();
-        let reset_title = match loc {
-            UiLocale::ZhHans => format!(
-                "{}（清除无边框与插件主题覆盖）",
-                chrome::reset_appearance_label(loc)
-            ),
-            UiLocale::En => format!(
-                "{} (Clear frameless & plugin theme overrides)",
-                chrome::reset_appearance_label(loc)
-            ),
-        };
-        let update_sub = match loc {
-            UiLocale::ZhHans => format!(
-                "当前版本 v{} · 从 GitHub Releases 检查并准备最新正式版",
-                env!("CARGO_PKG_VERSION")
-            ),
-            UiLocale::En => format!(
-                "Current v{} · Check GitHub Releases for the latest release",
-                env!("CARGO_PKG_VERSION")
-            ),
-        };
         let capabilities = self.palette_capabilities(window, cx);
         let action_entry = |action: &keymap::ActionEntry| {
+            if action.id == "open_folder" && cx.can_select_mixed_files_and_dirs() {
+                return None;
+            }
             let mut entry = palette_action_entry(loc, action, capabilities)?;
+            if action.id == "cycle_preset" {
+                entry.keywords.push_str(p_str::switch_preset_action(loc));
+            }
+            if action.id == "open_file" && cx.can_select_mixed_files_and_dirs() {
+                entry.keywords.push_str(" 打开文件夹 open folder directory");
+            }
             if let Some(intent) = ContentIntent::for_action(action.id) {
                 let control = self.content_control(intent);
                 if !control.enabled() {
@@ -469,48 +522,67 @@ impl WindowShell {
                 "Play HTTP/HTTPS video, HLS streams, or remote photos directly",
             ))
             .keys(hint("open_url")),
+            sidebar_mode_entry(loc, SidebarMode::Browse),
+            sidebar_mode_entry(loc, SidebarMode::Playlist),
             item(
-                loc.pick("打开文件目录面板", "Open Files Panel"),
+                loc.pick("打开通用笔记", "Open General Notes"),
                 ws,
-                "files directory browse 文件目录 浏览",
-                PaletteTarget::SidebarMode(SidebarMode::Browse),
-            ),
-            item(
-                loc.pick("打开播放列表面板", "Open Playlist Panel"),
-                ws,
-                "playlist queue 播放列表 队列",
-                PaletteTarget::SidebarMode(SidebarMode::Playlist),
-            ),
-            item(
-                loc.pick("打开笔记", "Open Notes"),
-                ws,
-                "notes markdown 随手记 视频学习",
+                "notes markdown 随手记 视频学习 打开笔记 Open Notes",
                 PaletteTarget::OpenNotes(false),
             ),
             item(
-                loc.pick("打开当前媒体笔记", "Open Current Media Notes"),
-                ws,
-                "notes markdown 时间笔记 视频学习",
-                PaletteTarget::OpenNotes(true),
-            ),
-            sidebar_mode_entry(loc, self.catalog().sidebar_mode()),
-            item(
                 loc.pick(
-                    "书签：固定当前目录到常驻书签",
-                    "Bookmark: Pin Current Folder",
+                    "把当前状态存为工作区预设",
+                    "Save Current Workspace as Preset",
                 ),
-                loc.pick("书签", "Bookmark"),
-                "pin bookmark sq shuqian",
-                PaletteTarget::PinLocation,
-            ),
-            item(
-                p_str::palette_save_preset_title(loc),
                 p_str::preset_shortcut_badge(loc),
                 "preset save workspace mode ys yushe baocun",
                 PaletteTarget::SavePreset,
             )
-            .sub(p_str::palette_save_preset_sub(loc)),
+            .sub(format!(
+                "{} {}",
+                p_str::palette_save_preset_title(loc),
+                p_str::palette_save_preset_sub(loc)
+            )),
         ]);
+        if self.playback_view().is_loaded()
+            && !self.media_load_pending()
+            && !self.settings().privacy_mode
+            && self.playback_view().current_media_uri().is_some()
+        {
+            primary.push(item(
+                loc.pick("打开本片笔记", "Open Media Notes"),
+                ws,
+                "notes markdown 时间笔记 视频学习 打开当前媒体笔记 Open Current Media Notes",
+                PaletteTarget::OpenNotes(true),
+            ));
+        }
+        let can_pin = match self.catalog().visible_source() {
+            Some(iris_app::ActiveSource::Local) => self.catalog().local_dir().folder().is_some(),
+            Some(iris_app::ActiveSource::Archive) => self.catalog().archive_dir().is_some(),
+            Some(iris_app::ActiveSource::Plugin(_)) => true,
+            None => false,
+        };
+        if can_pin {
+            primary.push(item(
+                loc.pick("把当前文件夹固定为书签", "Bookmark Current Folder"),
+                loc.pick("书签", "Bookmark"),
+                "pin bookmark sq shuqian 固定当前目录到常驻书签",
+                PaletteTarget::PinLocation(self.catalog().dir_generation()),
+            ));
+        }
+        if (self.gallery_open()
+            || self.playback_view().kind() == Some(iris_core::library::Kind::Photo))
+            && self.can_export_photos()
+            && !self.photo_transfer.exporting()
+        {
+            primary.push(item(
+                loc.pick("复制筛选结果到文件夹", "Copy Filtered Photos to Folder"),
+                loc.pick("照片", "Photos"),
+                "photo export copy 导出照片",
+                PaletteTarget::ExportPhotos(self.catalog().dir_generation()),
+            ));
+        }
 
         primary.extend(
             keymap::actions()
@@ -569,13 +641,13 @@ impl WindowShell {
         let plugin_badge = loc.pick("插件", "Plugin");
         primary.extend([
             item(
-                loc.pick("管理快捷键方案与按键录制…", "Manage Shortcuts & Keymap…"),
+                loc.pick("快捷键", "Keyboard Shortcuts"),
                 loc.pick("设置", "Settings"),
-                "shortcuts keymap kjj kuaijiejian",
+                "shortcuts keymap kjj kuaijiejian 管理快捷键方案与按键录制",
                 Host("shortcuts"),
             ),
             item(
-                loc.pick("管理插件…", "Manage Plugins…"),
+                loc.pick("管理插件", "Manage Plugins"),
                 plugin_badge,
                 "plugins manage cj chajian",
                 Host("plugins"),
@@ -598,14 +670,13 @@ impl WindowShell {
 
         let maintenance: Vec<PaletteEntry> = [
             item(
-                loc.pick("检查客户端更新", "Check for App Updates"),
+                loc.pick("检查更新", "Check for Updates"),
                 loc.pick("更新", "Update"),
-                "update release version gx gengxin",
+                "update release version gx gengxin 检查客户端更新",
                 Host("check_updates"),
-            )
-            .sub(update_sub),
+            ),
             item(
-                loc.pick("从 GitHub 安装插件…", "Install Plugin from GitHub…"),
+                loc.pick("从 GitHub 安装插件", "Install Plugin from GitHub"),
                 plugin_badge,
                 "install github plugin az chajian",
                 Host("install_github_plugin"),
@@ -615,9 +686,9 @@ impl WindowShell {
                 "Install a community plugin by owner/repo, #tag, or GitHub URL",
             )),
             item(
-                loc.pick("检查 GitHub 插件更新", "Check GitHub Plugin Updates"),
+                loc.pick("检查插件更新", "Check for Plugin Updates"),
                 plugin_badge,
-                "plugin update github gx chajian",
+                "plugin update github gx chajian 检查 GitHub 插件更新",
                 Host("check_plugin_updates"),
             )
             .sub(loc.pick(
@@ -625,11 +696,12 @@ impl WindowShell {
                 "Check all unpinned GitHub-installed plugins for updates",
             )),
             item(
-                &reset_title,
+                chrome::reset_appearance_label(loc),
                 loc.pick("安全", "Safety"),
                 "reset appearance theme restore huifu waiguan",
                 PaletteTarget::Action("reset_appearance"),
             )
+            .keys(hint("reset_appearance"))
             .sub(loc.pick(
                 "一键停用异常外观插件、恢复标题栏与默认石墨配色",
                 "Disable theme plugins and restore the titlebar and default Graphite theme",
@@ -653,7 +725,6 @@ impl WindowShell {
         hint: &impl Fn(&str) -> Option<String>,
     ) {
         let loc = self.ui_locale();
-        let active_tag = loc.pick(" [当前]", " [Active]");
 
         let recent_limit = if has_query {
             usize::MAX
@@ -661,45 +732,28 @@ impl WindowShell {
             EMPTY_QUERY_RECENT_CAP
         };
         for item in self.app.browse_home_recent_items(recent_limit) {
-            let sub = match &item.uri {
-                MediaUri::Local(p) => p.display().to_string(),
-                other => other.to_uri_string(),
-            };
-            let title = match loc {
-                UiLocale::ZhHans => format!("最近：{}", item.display_name),
-                UiLocale::En => format!("Recent: {}", item.display_name),
-            };
-            top_context.push(
-                PaletteEntry::new(
-                    title,
-                    loc.pick("最近", "Recent"),
-                    PaletteTarget::RecentMedia {
-                        uri: item.uri,
-                        title: item.title,
-                    },
-                )
-                .sub(sub)
-                .kw("recent history zj zuijin lishi"),
-            );
+            let parent = recent_parent(&item.uri);
+            let mut entry = PaletteEntry::new(
+                item.display_name,
+                loc.pick("最近", "Recent"),
+                PaletteTarget::RecentMedia {
+                    uri: item.uri,
+                    title: item.title,
+                },
+            )
+            .kw("recent history zj zuijin lishi");
+            entry.subtitle = parent;
+            top_context.push(entry);
         }
 
         let bookmark_limit = if has_query { usize::MAX } else { 4 };
         for bm in self.catalog().bookmarks().iter().take(bookmark_limit) {
-            let title = match loc {
-                UiLocale::ZhHans => format!("书签：打开 {}", bm.name),
-                UiLocale::En => format!("Bookmark: Open {}", bm.name),
-            };
-            let sub = match &bm.uri {
-                MediaUri::Local(p) => p.display().to_string(),
-                other => other.to_uri_string(),
-            };
             top_context.push(
                 PaletteEntry::new(
-                    title,
+                    bm.name.clone(),
                     loc.pick("书签", "Bookmark"),
                     PaletteTarget::Bookmark(bm.clone()),
                 )
-                .sub(sub)
                 .kw("bookmark sq shuqian"),
             );
         }
@@ -711,15 +765,15 @@ impl WindowShell {
             .into_iter()
             .take(source_limit)
         {
-            let title = match loc {
-                UiLocale::ZhHans => format!("媒体库：浏览 {} · {}", src.plugin_name, src.name),
-                UiLocale::En => format!("Library: Browse {} · {}", src.plugin_name, src.name),
+            let Some(installation) = self.live_plugin_installation(src.plugin_id) else {
+                continue;
             };
             let mut entry = PaletteEntry::new(
-                title,
+                src.name.to_owned(),
                 src.plugin_name,
                 PaletteTarget::BrowsePluginSource {
                     plugin_id: src.plugin_id.to_owned(),
+                    installation: installation.into(),
                     source_id: src.id.to_owned(),
                 },
             )
@@ -733,64 +787,78 @@ impl WindowShell {
 
         if !self.plugins().is_safe_mode() && self.app.active_custom_workbench().is_none() {
             for (pid, name, panel) in self.plugins().window().panel_specs() {
+                let Some(installation) = self.live_plugin_installation(pid) else {
+                    continue;
+                };
                 secondary_dynamic.push(
                     PaletteEntry::new(
                         panel.title.clone(),
                         name,
-                        PaletteTarget::OpenPanel(pid.into(), panel.id.clone()),
+                        PaletteTarget::OpenPanel(pid.into(), panel.id.clone(), installation.into()),
                     )
                     .kw(format!("panel 面板 {pid} {}", panel.id)),
                 );
             }
         }
+        if !self.plugins().is_safe_mode() {
+            for (pid, name, _) in self.plugins().window().workbenches() {
+                let Some(installation) = self.live_plugin_installation(pid) else {
+                    continue;
+                };
+                let active = self
+                    .app
+                    .active_custom_workbench()
+                    .is_some_and(|active| active.plugin_id == pid);
+                secondary_dynamic.push(
+                    PaletteEntry::new(
+                        name,
+                        loc.pick("工作台", "Workbench"),
+                        PaletteTarget::Workbench(pid.into(), installation.into()),
+                    )
+                    .active(active)
+                    .kw(format!("workbench 工作台 {pid}")),
+                );
+            }
+            if self.app.active_custom_workbench().is_some() {
+                secondary_dynamic.push(
+                    PaletteEntry::new(
+                        loc.pick("换回 Iris 界面", "Return to Iris"),
+                        loc.pick("工作台", "Workbench"),
+                        PaletteTarget::Action("exit_custom_workbench"),
+                    )
+                    .kw("workbench 工作台 退出"),
+                );
+            }
+        }
+        let providers = self.plugins().window().source_providers();
         for (pid, pname, cmd) in self.plugins().window().commands() {
             let Some(command) = self.menu_plugin_command(pid, &cmd.id) else {
                 continue;
             };
             let bound = hint(&command.shortcut_id());
-            let hint_note = if bound.is_none() {
-                cmd.shortcut_hint.as_deref().and_then(|s| {
-                    let disp = keymap::format_keystroke_display(s, IS_MACOS);
-                    (!disp.is_empty()).then(|| match loc {
-                        UiLocale::ZhHans => format!("未绑定（建议 {disp}）"),
-                        UiLocale::En => format!("Unbound (suggested {disp})"),
-                    })
-                })
-            } else {
-                None
-            };
-            let subtitle = match (cmd.subtitle.as_deref(), hint_note.as_deref()) {
-                (Some(sub), Some(note)) => Some(format!("{sub} · {note}")),
-                (Some(sub), None) => Some(sub.to_string()),
-                (None, Some(note)) => Some(note.to_string()),
-                (None, None) => None,
-            };
-            let mut entry =
-                PaletteEntry::new(cmd.title.clone(), pname, PaletteTarget::Plugin(command))
-                    .keys(bound)
-                    .kw(format!("plugin {pid} {}", cmd.id));
-            entry.subtitle = subtitle;
-            secondary_dynamic.push(entry);
-        }
-
-        for (pid, spec) in self.plugins().window().source_providers() {
-            let Some(command) = self.menu_plugin_command(&pid, &spec.add_command_id) else {
-                continue;
-            };
-            let bound = hint(&command.shortcut_id());
-            let title = match loc {
-                UiLocale::ZhHans => format_zh_prefix_label("媒体库：添加", &spec.label, "…"),
-                UiLocale::En => format!("Library: Add {}…", spec.label),
-            };
-            secondary_dynamic.push(
-                PaletteEntry::new(
+            let provider = providers
+                .iter()
+                .find(|(owner, spec)| owner == pid && spec.add_command_id == cmd.id);
+            let (title, keywords) = if let Some((_, spec)) = provider {
+                let title = match loc {
+                    UiLocale::ZhHans => format_zh_prefix_label("添加", &spec.label, ""),
+                    UiLocale::En => format!("Add {}", spec.label),
+                };
+                (
                     title,
-                    loc.pick("媒体库", "Library"),
-                    PaletteTarget::AddSource(command),
+                    format!(
+                        "library source provider add meitiku sjy 媒体库：添加 {} {}",
+                        spec.label, cmd.title
+                    ),
                 )
+            } else {
+                (cmd.title.clone(), String::new())
+            };
+            let mut entry = PaletteEntry::new(title, pname, PaletteTarget::Plugin(command))
                 .keys(bound)
-                .kw("library source provider add meitiku sjy"),
-            );
+                .kw(format!("plugin {pid} {} {keywords}", cmd.id));
+            entry.subtitle = cmd.subtitle.clone();
+            secondary_dynamic.push(entry);
         }
 
         for preset in self.app.all_presets() {
@@ -803,14 +871,24 @@ impl WindowShell {
             let badge = p_str::preset_origin_badge(loc, &preset.origin);
             let bound = hint(&format!("preset:{}", preset.id));
             let mut entry = PaletteEntry::new(
-                p_str::palette_preset_title(loc, &name, active),
+                match loc {
+                    UiLocale::ZhHans => format!("工作区预设：{name}"),
+                    UiLocale::En => format!("Workspace Preset: {name}"),
+                },
                 badge,
                 PaletteTarget::ActivatePreset(preset.id.clone()),
             )
             .keys(bound)
+            .active(active)
             .kw(format!(
-                "preset workspace mode ys yushe moshi {}",
-                preset.id
+                "preset workspace mode ys yushe moshi {} {} {}",
+                preset.id,
+                p_str::palette_preset_title(loc, &name, false),
+                if preset.id == "default" {
+                    p_str::return_default_preset_action(loc)
+                } else {
+                    p_str::switch_preset_action(loc)
+                }
             ));
             if !desc.trim().is_empty() {
                 entry = entry.sub(desc);
@@ -819,49 +897,39 @@ impl WindowShell {
         }
 
         for size in iris_core::settings::UiSize::ALL {
-            let cur = if self.settings().ui_size == size {
-                active_tag
-            } else {
-                ""
-            };
-            secondary_dynamic.push(PaletteEntry::new(
-                format!("{}{cur}", p_str::ui_size_label(size, loc)),
-                "",
-                PaletteTarget::UiSize(size),
-            ));
-        }
-        for th in BUILTIN_THEMES {
-            let cur = if builtin_theme_id(&self.settings().theme_id) == Some(th.id) {
-                active_tag
-            } else {
-                ""
-            };
-            let tname = th.display_name(loc);
-            let title = match loc {
-                UiLocale::ZhHans => format!("主题：切换到 {tname}{cur}"),
-                UiLocale::En => format!("Theme: Switch to {tname}{cur}"),
-            };
             secondary_dynamic.push(
                 PaletteEntry::new(
-                    title,
-                    loc.pick("主题", "Theme"),
+                    p_str::ui_size_label(size, loc),
+                    "",
+                    PaletteTarget::UiSize(size),
+                )
+                .active(self.settings().ui_size == size),
+            );
+        }
+        let theme_title = |name: &str| match loc {
+            UiLocale::ZhHans => format!("主题：{name}"),
+            UiLocale::En => format!("Theme: {name}"),
+        };
+        for th in BUILTIN_THEMES {
+            secondary_dynamic.push(
+                PaletteEntry::new(
+                    theme_title(th.display_name(loc)),
+                    "",
                     PaletteTarget::Theme(th.id.to_string()),
                 )
+                .active(builtin_theme_id(&self.settings().theme_id) == Some(th.id))
                 .sub(th.display_description(loc))
-                .kw(format!("theme {} zt zhuti", th.id)),
+                .kw(format!(
+                    "theme {} zt zhuti 主题：切换到 {}",
+                    th.id,
+                    th.display_name(loc)
+                )),
             );
         }
 
         for opt in self.plugins().selectable_plugin_themes() {
-            let cur = if self.settings().theme_id.eq_ignore_ascii_case(&opt.theme_id) {
-                active_tag
-            } else {
-                ""
-            };
-            let title = match loc {
-                UiLocale::ZhHans => format!("插件主题：切换到 {}{cur}", opt.display_name),
-                UiLocale::En => format!("Plugin Theme: Switch to {}{cur}", opt.display_name),
-            };
+            let active = self.settings().theme_id.eq_ignore_ascii_case(&opt.theme_id);
+            let title = theme_title(&opt.display_name);
             let sub = match loc {
                 UiLocale::ZhHans => format!("由插件 {} 提供的界面外观", opt.plugin_id),
                 UiLocale::En => format!("Appearance provided by plugin {}", opt.plugin_id),
@@ -869,13 +937,18 @@ impl WindowShell {
             secondary_dynamic.push(
                 PaletteEntry::new(
                     title,
-                    loc.pick("主题", "Theme"),
+                    loc.pick("插件", "Plugin"),
                     PaletteTarget::Theme(opt.theme_id),
                 )
+                .active(active)
                 .sub(sub)
                 .kw(format!("plugin theme {} zt zhuti", opt.plugin_id)),
             );
         }
+    }
+
+    fn palette_generation(&self) -> u64 {
+        super::kit::stable_ui_hash((self.playback().load_generation(), self.app.privacy_epoch()))
     }
 
     fn palette_entries(&self, window: &Window, cx: &App) -> PaletteEntries {
@@ -894,8 +967,8 @@ impl WindowShell {
             && replacement.can_replace_in_place()
         {
             let title = match loc {
-                UiLocale::ZhHans => format!("立即重启并更新至 Iris v{}", info.version),
-                UiLocale::En => format!("Restart and Update to Iris v{}", info.version),
+                UiLocale::ZhHans => format!("重启并更新到 v{}", info.version),
+                UiLocale::En => format!("Restart and Update to v{}", info.version),
             };
             entries.push(
                 PaletteEntry::new(
@@ -913,6 +986,7 @@ impl WindowShell {
 
         self.dynamic_palette_entries(&mut entries, &mut secondary, !query.is_empty(), &hint);
         if query.is_empty() {
+            primary.sort_by_key(frequent_rank);
             entries.append(&mut primary);
         }
         primary.extend(secondary);
@@ -951,7 +1025,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let entries = self.palette_entries(window, cx);
-        let generation = self.playback().load_generation();
+        let generation = self.palette_generation();
         let cur =
             palette_selected_index(&self.overlays.palette_selection, entries.iter(), generation);
         let Some(next) = ListCursor::move_by(cur, delta, entries.len()) else {
@@ -983,11 +1057,9 @@ impl WindowShell {
             return;
         }
         let entries = self.palette_entries(window, cx);
-        let Some(index) = palette_selected_index(
-            &selection,
-            entries.iter(),
-            self.playback().load_generation(),
-        ) else {
+        let Some(index) =
+            palette_selected_index(&selection, entries.iter(), self.palette_generation())
+        else {
             return;
         };
         let Some(entry) = entries.iter().nth(index) else {
@@ -1059,6 +1131,7 @@ impl WindowShell {
             PaletteTarget::BrowsePluginSource {
                 plugin_id,
                 source_id,
+                ..
             } => {
                 self.browse_plugin_source(&plugin_id, &source_id, None, cx);
             }
@@ -1075,7 +1148,11 @@ impl WindowShell {
                     );
                 });
             }
-            PaletteTarget::PinLocation => self.pin_current_location(cx),
+            PaletteTarget::PinLocation(_) => self.pin_current_location(cx),
+            PaletteTarget::ExportPhotos(_) => self.export_filtered_photos(cx),
+            PaletteTarget::Workbench(plugin_id, _) => {
+                self.open_custom_workbench_from_ui(&plugin_id, window, cx)
+            }
             PaletteTarget::Chapter(target) => {
                 self.select_chapter_target(target, cx);
             }
@@ -1084,8 +1161,8 @@ impl WindowShell {
                 self.apply_playback_action(out, cx);
             }
             PaletteTarget::OpenNotes(media) => self.open_notes(media, cx),
-            PaletteTarget::OpenPanel(pid, panel) => self.open_panel(&pid, &panel, cx),
-            PaletteTarget::Plugin(command) | PaletteTarget::AddSource(command) => {
+            PaletteTarget::OpenPanel(pid, panel, _) => self.open_panel(&pid, &panel, cx),
+            PaletteTarget::Plugin(command) => {
                 self.invoke_menu_plugin_command(command, window, cx);
             }
         }
@@ -1103,7 +1180,7 @@ pub(super) fn render_command_palette(
     let t = ThemeTokens::of(cx);
     let mono_font = ThemeFonts::of(cx).mono;
     let entries = m.palette_entries(window, cx);
-    let generation = m.playback().load_generation();
+    let generation = m.palette_generation();
     let active_ix =
         palette_selected_index(&m.overlays.palette_selection, entries.iter(), generation);
     let scroll = m.overlays.palette_scroll.clone();
@@ -1115,11 +1192,12 @@ pub(super) fn render_command_palette(
             .pb(px(22.))
             .text_size(t.text_md)
             .text_color(t.text_faint)
-            .child(loc.pick("没有匹配的命令", "No matching commands"))
+            .child(loc.pick("没有找到", "No results"))
             .into_any_element()
     } else {
         let rows = model.clone();
-        list(scroll, move |ix, _, cx| {
+        let grouped = m.text_inputs.palette_input.text().trim().is_empty();
+        list(scroll, move |ix, _, _| {
             let Some(entry) = entries.iter().nth(ix) else {
                 return div().into_any_element();
             };
@@ -1146,51 +1224,70 @@ pub(super) fn render_command_palette(
                 .on_click(model_listener(&rows, move |this, _, w, cx| {
                     this.run_palette_selection(OnceCell::from((ix, selection.clone())), w, cx);
                 }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            hstack(0.).w_full().child(
-                                ellipsis_text(entry.title.clone())
-                                    .flex_1()
-                                    .text_size(t.text_md)
-                                    .text_color(t.text),
-                            ),
-                        )
-                        .when_some(entry.subtitle.clone(), |d, sub| {
-                            d.child(
-                                hstack(0.).w_full().child(
-                                    ellipsis_text(sub)
-                                        .flex_1()
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_dim),
-                                ),
-                            )
-                        }),
+                .when(selected, |d| d.border_l_2().border_color(t.accent))
+                .when_some(
+                    match entry.target {
+                        PaletteTarget::Marker { .. } | PaletteTarget::Bookmark(_) => {
+                            Some(Icon::Bookmark)
+                        }
+                        PaletteTarget::Chapter(_) => Some(Icon::Layers),
+                        PaletteTarget::BrowsePluginSource { .. } => Some(Icon::Globe),
+                        PaletteTarget::RecentMedia { .. } => Some(Icon::Play),
+                        _ => None,
+                    },
+                    |d, glyph| d.child(icon(glyph, IconSize::Sm, t.text_dim, t)),
                 )
                 .child(
-                    hstack(6.)
-                        .flex_none()
-                        .child(
-                            badge_pill(entry.badge.clone(), selected, t, cx)
-                                .when(selected, |d| d.bg(t.panel)),
-                        )
-                        .when_some(entry.shortcut.clone(), |d, key| {
-                            d.child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .font_family(mono_font.clone())
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_dim)
-                                    .child(key),
-                            )
-                        }),
-                );
-            div().w_full().pb(px(2.)).child(row).into_any_element()
+                    ellipsis_text(entry.title.clone())
+                        .flex_1()
+                        .text_size(t.text_md)
+                        .text_color(t.text),
+                )
+                .when_some(entry.detail(), |d, info| {
+                    d.child(
+                        ellipsis_text(info.to_owned())
+                            .max_w(px(144.))
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim),
+                    )
+                })
+                .when(entry.active, |d| {
+                    d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                })
+                .when_some(entry.shortcut.clone(), |d, key| {
+                    d.child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(mono_font.clone())
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(key),
+                    )
+                });
+            let heading = section(entry, loc).filter(|label| {
+                grouped
+                    && (ix == 0
+                        || entries
+                            .iter()
+                            .nth(ix - 1)
+                            .and_then(|prev| section(prev, loc))
+                            != Some(*label))
+            });
+            div()
+                .w_full()
+                .pb(px(2.))
+                .when_some(heading, |d, label| {
+                    d.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .text_size(t.text_xs)
+                            .text_color(t.text_faint)
+                            .child(label),
+                    )
+                })
+                .child(row)
+                .into_any_element()
         })
         .flex_1()
         .w_full()
@@ -1205,7 +1302,7 @@ pub(super) fn render_command_palette(
     let scale = t.ui_scale.max(1.0);
     let top = (avail_h * 0.08).clamp(margin, 56.);
     let width = (f32::from(viewport.width) - 2. * margin).clamp(0., (560. * scale).round());
-    let height = (avail_h - top - margin).clamp(0., (440. * scale).round());
+    let height = (avail_h - top - margin).clamp(0., (552. * scale).round());
 
     div()
         .id("palette-backdrop")
@@ -1267,12 +1364,12 @@ pub(super) fn render_command_palette(
                                     kind: TextFieldKind::Palette,
                                     placeholder: loc
                                         .pick(
-                                            "输入命令、最近媒体、书签、主题或插件动作…",
-                                            "Type a command, recent item, bookmark, theme, or plugin action…",
+                                            "搜索命令、文件和书签",
+                                            "Search commands, files, and bookmarks",
                                         )
                                         .into(),
                                     height: px((f32::from(t.control_h_md) + 6.).max(34.)),
-                                    leading_icon: Some(Icon::Command),
+                                    leading_icon: Some(Icon::Search),
                                     borderless: true,
                                 },
                                 Some(window),
@@ -1289,25 +1386,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sidebar_entry_shows_the_selected_destination_and_keeps_legacy_aliases() {
-        use SidebarMode::{Browse, Playlist};
+    fn sidebar_destinations_are_direct_and_recent_details_hide_paths() {
+        let loc = UiLocale::ZhHans;
+        let files = sidebar_mode_entry(loc, SidebarMode::Browse);
+        let playlist = sidebar_mode_entry(loc, SidebarMode::Playlist);
+        assert_eq!(files.title, "打开文件面板");
+        assert_eq!(playlist.title, "打开播放列表");
+        assert!(files.matches(&mut SearchQuery::new("files")));
+        assert!(playlist.matches(&mut SearchQuery::new("队列")));
+        assert_ne!(files.element_id(1), playlist.element_id(1));
+        assert_eq!(
+            recent_parent(&MediaUri::Local("private/Films/Movie.mp4".into())).as_deref(),
+            Some("Films")
+        );
+        assert_eq!(
+            recent_parent(&MediaUri::HttpUrl("https://example.org/?private".into())),
+            None
+        );
+    }
 
-        for (loc, current, target, transition) in [
-            (UiLocale::ZhHans, Browse, Playlist, "浏览 → 播放列表"),
-            (UiLocale::ZhHans, Playlist, Browse, "播放列表 → 浏览"),
-            (UiLocale::En, Browse, Playlist, "Browse → Playlist"),
-            (UiLocale::En, Playlist, Browse, "Playlist → Browse"),
-        ] {
-            let entry = sidebar_mode_entry(loc, current);
-            assert_eq!(entry.title, loc.pick("切换侧栏视图", "Cycle Sidebar View"));
-            assert_eq!(entry.subtitle.as_deref(), Some(transition));
-            assert!(matches!(entry.target, PaletteTarget::SidebarMode(mode) if mode == target));
-            for alias in ["files", "library", "queue", "媒体库", "队列"] {
-                assert!(entry.matches(&mut SearchQuery::new(alias)));
-            }
-            assert!(!entry.matches(&mut SearchQuery::new("plugins")));
-            assert!(!entry.matches(&mut SearchQuery::new("插件")));
-        }
+    #[test]
+    fn frequent_commands_have_one_order_for_actions_and_content_controls() {
+        let loc = UiLocale::En;
+        let mut rows = [
+            sidebar_mode_entry(loc, SidebarMode::Playlist),
+            PaletteEntry::new("Settings", "", PaletteTarget::Action("open_settings")),
+            PaletteEntry::new("Notes", "", PaletteTarget::OpenNotes(true)),
+            PaletteEntry::new("File", "", PaletteTarget::Action("open_file")),
+        ];
+        rows.sort_by_key(frequent_rank);
+        assert_eq!(
+            rows.each_ref().map(|row| section(row, loc)),
+            [
+                Some("Frequent"),
+                Some("Frequent"),
+                Some("Frequent"),
+                Some("All")
+            ]
+        );
+        assert_eq!(rows[0].title, "File");
+        assert_eq!(rows[1].title, "Notes");
     }
 
     #[test]
@@ -1487,8 +1605,15 @@ mod tests {
         };
         assert_ne!(id(media("one")), id(media("two")));
         let command = MenuPluginCommand::new("private-plugin", "run", "installation");
-        let plugin = id(PaletteTarget::Plugin(command.clone()));
-        assert_ne!(plugin, id(PaletteTarget::AddSource(command)));
+        let plugin = id(PaletteTarget::Plugin(command));
+        assert_ne!(
+            plugin,
+            id(PaletteTarget::Plugin(MenuPluginCommand::new(
+                "private-plugin",
+                "run",
+                "replacement"
+            )))
+        );
         assert_ne!(
             plugin,
             id(PaletteTarget::Plugin(MenuPluginCommand::new(
@@ -1528,11 +1653,15 @@ mod tests {
             (media.entries.clone(), media.visible.clone())
         };
         let en = UiLocale::En;
+        assert!(load(&original, 1, en, None, "").1.is_empty());
         let (a, hits) = load(&original, 1, en, None, "first");
         let (b, same) = load(&original, 1, en, None, "FIRST");
         assert!(Rc::ptr_eq(&a, &b) && Rc::ptr_eq(&hits, &same));
+        assert_eq!(&*hits, &[0]);
+        assert!(load(&original, 1, en, None, "").1.is_empty());
         assert!(load(&chapters("Second"), 1, en, None, "first").1.is_empty());
-        let (c, _) = load(&original, 2, en, None, "");
+        let (c, empty) = load(&original, 2, en, None, "");
+        assert!(empty.is_empty());
         assert_ne!(a[0].element_id(2), c[0].element_id(2));
         assert_eq!(
             load(&original, 2, UiLocale::ZhHans, None, "章节").1.len(),

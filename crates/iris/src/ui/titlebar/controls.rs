@@ -168,7 +168,14 @@ pub(super) fn render_sidebar_button(
     let id = if open { "tb-dir-hide" } else { "tb-dir-show" };
     let unavailable = (page && m.page_column_open().is_none())
         .then(|| m.ui_locale().pick("先打开一个视频", "Open a video first"));
-    let tooltip = m.act_tip(label, "toggle_directory");
+    let tooltip = m.act_tip(
+        if page {
+            label
+        } else {
+            m.ui_locale().pick("侧栏", "Sidebar")
+        },
+        "toggle_directory",
+    );
     let btn = title_button_unless(unavailable, id, glyph, open, m, t, tooltip).on_click(
         model_listener(model, |this, _, w, cx| {
             this.toggle_directory_with_kb(false, w, cx);
@@ -348,11 +355,15 @@ pub(super) fn render_workbench_control(
         ));
     }
     let (plugin_id, name, _) = m.plugins().window().workbenches().into_iter().next()?;
+    let installation = m.live_plugin_installation(plugin_id)?.to_owned();
     let pid = plugin_id.to_owned();
     Some(render_title_action(
         model,
         TitleAction {
-            id: "tb-enter-custom-workbench".into(),
+            id: super::super::kit::stable_element_id(
+                "tb-enter-custom-workbench",
+                (&pid, &installation),
+            ),
             label: name.to_owned().into(),
             tooltip_text: match loc {
                 UiLocale::ZhHans => format!("打开{name}"),
@@ -365,7 +376,15 @@ pub(super) fn render_workbench_control(
         },
         t,
         move |this, w, cx| {
-            if !this.has_active_modal() {
+            if !this.has_active_modal()
+                && this.live_plugin_installation(&pid) == Some(installation.as_str())
+                && this
+                    .plugins()
+                    .window()
+                    .workbenches()
+                    .iter()
+                    .any(|(id, _, _)| *id == pid)
+            {
                 this.open_custom_workbench_from_ui(&pid, w, cx);
             }
         },

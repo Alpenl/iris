@@ -377,11 +377,11 @@ impl WindowShell {
         let (pinned, wb) = self.app.workbench_mut().toggle_always_on_top();
         self.apply_workbench_changes(wb, Some(window), cx);
         let loc = self.ui_locale();
-        self.show_toast(
+        self.show_osd(
             if pinned {
-                loc.pick("窗口已置顶", "Always on Top Enabled")
+                loc.pick("已置顶", "Window pinned")
             } else {
-                loc.pick("已取消窗口置顶", "Always on Top Disabled")
+                loc.pick("已取消置顶", "Window unpinned")
             },
             cx,
         );
@@ -396,11 +396,11 @@ impl WindowShell {
         self.toggle_window_frame(Some(window), cx);
         let frameless = self.settings().window_frame == WindowFrame::Frameless;
         let loc = self.ui_locale();
-        self.show_toast(
+        self.show_osd(
             if frameless {
-                loc.pick("无边框窗口", "Frameless Window")
+                loc.pick("无边框", "Frameless Window")
             } else {
-                loc.pick("标准窗口", "Standard Window")
+                loc.pick("有边框", "Standard Window")
             },
             cx,
         );
@@ -472,18 +472,14 @@ impl WindowShell {
         let loc = self.ui_locale();
         if !self.can_take_screenshot() {
             let message = match self.viewport_media_kind() {
-                Some(Kind::Audio) => loc.pick(
-                    "当前为音频文件，无法截图",
-                    "Screenshots are unavailable for audio",
-                ),
+                Some(Kind::Audio) => {
+                    loc.pick("音频不能截图", "Screenshots are unavailable for audio")
+                }
                 Some(Kind::Photo) => loc.pick(
-                    "请先打开一张可截图的静态照片",
+                    "先打开一张照片",
                     "Open a still photo that supports screenshots first",
                 ),
-                _ => loc.pick(
-                    "当前没有可截图的画面",
-                    "No frame available for a screenshot",
-                ),
+                _ => loc.pick("没有画面可截", "No frame available for a screenshot"),
             };
             self.show_toast(message, cx);
             return;
@@ -512,7 +508,7 @@ impl WindowShell {
         let ext = self.settings().screenshot_format.extension();
         let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
         // Resolve test isolation before either backend can touch a user's folder.
-        let unavailable = loc.pick("截图保存目录不可用", "Screenshot folder unavailable");
+        let unavailable = loc.pick("截图文件夹用不了", "Screenshot folder unavailable");
         let Some(dir) = screenshot_directory(Target::resolve(), &self.settings().screenshot_dir)
         else {
             self.show_error_toast(unavailable, cx);
@@ -685,7 +681,6 @@ impl WindowShell {
                     }
                     _ => None,
                 };
-                let is_archive = ticket.is_archive;
                 let accepted =
                     this.app
                         .finish_local_directory_refresh(&ticket, scan, load_generation);
@@ -715,14 +710,7 @@ impl WindowShell {
                 this.ensure_filmstrip_thumbnails(cx);
                 this.notify_ui(cx);
                 let loc = this.ui_locale();
-                this.show_toast(
-                    if is_archive {
-                        loc.pick("压缩包已刷新", "Archive Refreshed")
-                    } else {
-                        loc.pick("目录已刷新", "Folder Refreshed")
-                    },
-                    cx,
-                );
+                this.show_toast(loc.pick("已刷新", "Refreshed"), cx);
             });
         }));
     }
@@ -921,9 +909,9 @@ impl WindowShell {
     pub(in crate::ui) fn rotate_media(&mut self, clockwise: bool, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         let (degrees, label) = if clockwise {
-            (90, loc.pick("顺时针旋转 90°", "Rotate 90° CW"))
+            (90, loc.pick("右转 90°", "Rotate 90° CW"))
         } else {
-            (-90, loc.pick("逆时针旋转 90°", "Rotate 90° CCW"))
+            (-90, loc.pick("左转 90°", "Rotate 90° CCW"))
         };
         let out = self.app.playback_mut().rotate_media(degrees, label);
         self.apply_playback_action(out, cx);

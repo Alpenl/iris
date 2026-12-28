@@ -1123,6 +1123,7 @@ mod tests {
                 ui::strings::actions::action_title(locale, "toggle_fullscreen"),
                 ui::strings::chrome::open_stream_label(locale),
                 ui::strings::chrome::media_info_label(locale),
+                locale.pick("笔记", "Notes"),
                 ui::strings::chrome::reset_appearance_label(locale),
             ] {
                 assert!(
@@ -1130,6 +1131,16 @@ mod tests {
                     "missing canonical menu label {expected:?} for {locale:?}"
                 );
             }
+            let prev = labels
+                .iter()
+                .position(|label| {
+                    label == ui::strings::actions::action_title(locale, "prev_chapter")
+                })
+                .unwrap();
+            assert_eq!(
+                labels[prev + 1],
+                ui::strings::actions::action_title(locale, "next_chapter")
+            );
             if crate::platform::IS_MACOS {
                 assert!(menu_names.iter().any(|n| n == locale.pick("编辑", "Edit")));
                 assert!(
