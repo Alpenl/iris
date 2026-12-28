@@ -7,18 +7,21 @@ use iris_plugin_sdk::{
 use crate::catalog::RECOMMEND_SOURCE_ID;
 
 pub fn comments_request(post_id: &str, cursor: Option<&str>) -> String {
-    iris_plugin_sdk::serde_json::json!({
+    let mut request = iris_plugin_sdk::serde_json::json!({
         "pid": post_id.parse::<u64>().unwrap_or(0),
         "page": 0,
-        "sort": 0,
+        "sort": "0",
         "pre_rid": 0,
         "last_rid": 0,
-        "next_cb": cursor.unwrap_or(""),
         "jump_to_rid": 0,
         "scenes_type": 3,
         "action": "fullplayer",
         "audio": 1
-    }).to_string()
+    });
+    if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
+        request["next_cb"] = iris_plugin_sdk::serde_json::Value::String(cursor.to_owned());
+    }
+    request.to_string()
 }
 
 /// The Android client uses this endpoint for a comment's flat reply list.
@@ -181,7 +184,12 @@ mod tests {
         assert_eq!(value["pid"], 123);
         assert_eq!(value["scenes_type"], 3);
         assert_eq!(value["action"], "fullplayer");
-        assert_eq!(value["next_cb"], "");
+        assert!(value.get("next_cb").is_none());
+        assert_eq!(value["sort"], "0");
+        assert_eq!(value["audio"], 1);
+        assert_eq!(value["scenes_type"], 3);
+        assert!(value.get("rids").is_none());
+
         let next = comments_request("123", Some("cursor"));
         let value: serde_json::Value = serde_json::from_str(&next).unwrap();
         assert_eq!(value["next_cb"], "cursor");
