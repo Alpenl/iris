@@ -1,5 +1,4 @@
-//! Reusable playback control widgets (step buttons, loop, speed selector,
-//! stream quality variant trigger, and capped plugin toolbar button slot).
+//! Playback control widgets: previous/next, speed and the plugin buttons.
 
 use crate::ui::kit::IconSize;
 use gpui::{
@@ -16,7 +15,6 @@ use super::super::kit::{Button, ellipsis_text, hstack, icon, text_button, tip};
 use super::super::plugin_ui::overlay::resolve_overlay_color;
 use super::super::plugin_ui::plugin_icon_svg;
 use super::super::state::PopoverKind;
-use super::super::strings::settings::media::on_eof_label;
 use super::super::views::model_listener;
 use super::anchor_wrap;
 use crate::assets::Icon;
@@ -24,25 +22,18 @@ use crate::theme::ThemeTokens;
 
 pub(super) fn render_plugin_toolbar_slot(
     model: &Entity<WindowShell>,
-    compact: bool,
-    t: ThemeTokens,
     visible: usize,
+    t: ThemeTokens,
     cx: &App,
-) -> Option<impl IntoElement> {
+) -> impl IntoElement {
     let m = model.read(cx);
-    let loc = m.ui_locale();
     let buttons: Vec<(String, iris_api::ToolbarButton)> = m
         .visible_toolbar_buttons()
         .into_iter()
+        .take(visible)
         .map(|(pid, b)| (pid.to_string(), b.clone()))
         .collect();
-    if buttons.is_empty() {
-        return None;
-    }
-    let total = buttons.len();
-    let overflow = total.saturating_sub(visible);
-
-    let items = buttons.into_iter().take(visible).map(|(pid, btn)| {
+    let items = buttons.into_iter().map(|(pid, btn)| {
         let hi = btn.active || btn.accent;
         let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
         let tip_lbl = btn
@@ -63,10 +54,7 @@ pub(super) fn render_plugin_toolbar_slot(
         let icon_path = btn
             .icon
             .as_deref()
-            .and_then(crate::assets::custom_icon_path)
-            .or_else(|| {
-                (btn.icon.is_some() && compact).then(|| crate::assets::icon_path(Icon::Puzzle))
-            });
+            .and_then(crate::assets::custom_icon_path);
         // `accent` tints the glyph; an orange frame on top read as a pressed primary button.
         let base = Button::ghost(stable_id, t)
             .selected(hi)
@@ -97,88 +85,14 @@ pub(super) fn render_plugin_toolbar_slot(
             .max_w(px((88. * t.ui_scale).round()))
             .text_size(t.text_sm)
             .text_color(col);
-        base.px(px(if compact { 5. } else { 7. }))
+        base.px(px(7.))
             .gap(px(4.))
             .child(icon(Icon::Puzzle, IconSize::Sm, glyph_col, t))
             .child(lbl)
             .on_click(click)
     });
 
-    let overflow_btn = (overflow > 0).then(|| {
-        let pop_open = m.overlays.popover == Some(PopoverKind::PluginOverflow);
-        let btn = text_button("plugin-tb-overflow", format!("+{overflow}"), t, cx)
-            .selected(pop_open)
-            .accent_when_selected(true)
-            .tooltip(tip(
-                loc.pick("更多插件工具栏操作", "More Plugin Toolbar Actions"),
-                None,
-            ))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                if this.overlays.popover == Some(PopoverKind::PluginOverflow)
-                    && this.plugin_ui.overflow_from_status
-                {
-                    this.plugin_ui.overflow_from_status = false;
-                    this.notify_ui(cx);
-                } else {
-                    this.plugin_ui.overflow_from_status = false;
-                    this.toggle_popover(PopoverKind::PluginOverflow, w, cx);
-                }
-            }));
-        anchor_wrap(
-            m.chrome.probes.popover_slot(PopoverKind::PluginOverflow),
-            btn,
-        )
-    });
-
-    Some(
-        hstack(if compact { 2. } else { 3. })
-            .children(items)
-            .children(overflow_btn),
-    )
-}
-
-impl WindowShell {
-    pub(in crate::ui) fn stream_variant_control_label(&self) -> Option<String> {
-        let meta = self.app.switchable_stream()?;
-        Some(meta.reported_variant_index().map_or_else(
-            || self.ui_locale().pick("未报告", "Unreported").to_owned(),
-            |i| meta.variants[i].label.clone(),
-        ))
-    }
-}
-
-pub(super) fn render_variant_selector(
-    model: &Entity<WindowShell>,
-    t: ThemeTokens,
-    cx: &App,
-) -> Option<impl IntoElement> {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let label = m.stream_variant_control_label()?;
-    let var_pop = m.overlays.popover == Some(PopoverKind::Variants);
-    let tip_text = format!(
-        "{} · {label}",
-        loc.pick("切换清晰度 / 播放线路", "Switch Quality / Stream")
-    );
-    // Plugins label variants like "480P 清晰 · HEVC"; the dock shows the head (the quality),
-    // the tooltip and popover carry the full label.
-    let short = label
-        .split(" · ")
-        .next()
-        .unwrap_or(&label)
-        .trim()
-        .to_string();
-    let btn = text_button("variants", short, t, cx)
-        .selected(var_pop)
-        .accent_when_selected(true)
-        .tooltip(tip(tip_text, None))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_popover(PopoverKind::Variants, w, cx);
-        }));
-    Some(anchor_wrap(
-        m.chrome.probes.popover_slot(PopoverKind::Variants),
-        btn,
-    ))
+    hstack(4.).flex_none().children(items)
 }
 
 pub(super) fn step_button(
@@ -194,10 +108,10 @@ pub(super) fn step_button(
     let photo = control.is_photo_step();
     let glyph = if delta < 0 { Icon::Prev } else { Icon::Next };
     let reason = match (photo, delta < 0) {
-        (true, true) => loc.pick("没有可浏览的上一张照片", "No previous photo available"),
-        (true, false) => loc.pick("没有可浏览的下一张照片", "No next photo available"),
-        (false, true) => loc.pick("没有可播放的上一个媒体", "No previous item available"),
-        (false, false) => loc.pick("没有可播放的下一个媒体", "No next item available"),
+        (true, true) => loc.pick("没有上一张", "No previous photo"),
+        (true, false) => loc.pick("没有下一张", "No next photo"),
+        (false, true) => loc.pick("没有上一项", "No previous item"),
+        (false, false) => loc.pick("没有下一项", "No next item"),
     };
     Button::icon(control.element_id(id), glyph, t)
         .disabled_with_tip(
@@ -220,60 +134,14 @@ pub(in crate::ui) const fn playback_mode_icon(mode: OnEof) -> Icon {
     }
 }
 
-pub(super) fn playback_mode_button(
-    model: &Entity<WindowShell>,
-    mode: OnEof,
-    is_live: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let pop_open = m.overlays.popover == Some(PopoverKind::PlaybackMode);
-    let active = !is_live && mode != OnEof::Pause;
-    let glyph = if is_live {
-        Icon::Repeat
+/// `1.0×`, `1.5×`, `1.25×`: at least one decimal, a second one only when it says something.
+pub(in crate::ui) fn speed_label(speed: f64) -> String {
+    let hundredths = (speed * 100.).round() as i64;
+    if hundredths % 10 == 0 {
+        format!("{speed:.1}×")
     } else {
-        playback_mode_icon(mode)
-    };
-    let tip_txt = format!(
-        "{} · {} · {}",
-        loc.pick("播放模式", "Playback Mode"),
-        on_eof_label(loc, mode),
-        loc.pick("点击选择，右键切换", "Click to pick, right-click to cycle"),
-    );
-    // Only the mode/live explanation changes the tooltip, not the popover.
-    let tip_key = if is_live { 0 } else { 1 + mode as usize };
-    let btn = Button::icon(("loop", tip_key), glyph, t)
-        .selected(active || (!is_live && pop_open))
-        .accent_when_selected(active)
-        .disabled_with_tip(
-            is_live,
-            loc.pick(
-                "直播流不支持循环模式",
-                "Loop modes unavailable for live streams",
-            ),
-            tip(tip_txt, None),
-        )
-        .on_click_and_right_down(
-            model_listener(model, |this, _, w, cx| {
-                if !this.playback_view().state().is_live {
-                    this.toggle_popover(PopoverKind::PlaybackMode, w, cx);
-                }
-            }),
-            model_listener(model, |this, _, w, cx| {
-                cx.stop_propagation();
-                if this.playback_view().state().is_live {
-                    return;
-                }
-                if this.overlays.popover.take().is_some() {
-                    this.overlays.popover_selection = None;
-                    this.touch_dock_if_visible(cx);
-                }
-                this.cycle_playback_mode(w, cx);
-            }),
-        );
-    anchor_wrap(m.chrome.probes.popover_slot(PopoverKind::PlaybackMode), btn)
+        format!("{speed:.2}×")
+    }
 }
 
 pub(super) fn speed_button(
@@ -286,22 +154,18 @@ pub(super) fn speed_button(
     let loc = m.ui_locale();
     let speed_pop = m.overlays.popover == Some(PopoverKind::Speed);
     let modified = (speed - 1.).abs() > 0.001;
-    let tip_txt = loc.pick(
-        "播放速度 · 点击选择，右键还原 1.0×",
-        "Playback Speed · Click to pick, right-click for 1.0×",
-    );
-    let btn = text_button("speed", format!("{speed:.2}×"), t, cx)
+    let tip_txt = loc.pick("倍速，右键恢复 1.0×", "Speed, right-click for 1.0×");
+    let btn = text_button("speed", speed_label(speed), t, cx)
         .selected(speed_pop)
-        .accent_when_selected(modified)
-        .when(!speed_pop && modified, |d| d.text_color(t.accent))
+        .when(modified, |d| d.text_color(t.text))
         .tooltip(tip(tip_txt, None))
         .on_click_and_right_down(
             model_listener(model, |this, _, w, cx| {
                 this.toggle_popover(PopoverKind::Speed, w, cx);
             }),
             model_listener(model, |this, _, _, cx| {
-                if this.overlays.popover.take().is_some() {
-                    this.overlays.popover_selection = None;
+                if this.overlays.popover.is_some() {
+                    this.overlays.close_popover();
                     this.touch_dock_if_visible(cx);
                 }
                 let (out, wb) = this.app.reset_speed();

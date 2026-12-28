@@ -2604,7 +2604,7 @@ impl WindowShell {
             self.show_toast(feedback::unsupported_subtitle(loc), cx);
             return;
         }
-        let track_label = super::strings::chrome::track_label(loc, &selected.track);
+        let track_label = super::strings::chrome::track_name(loc, &selected.track);
         let source_lang =
             (!selected.track.lang.trim().is_empty()).then(|| selected.track.lang.trim().to_owned());
         let workbench_instance_id = self

@@ -1024,7 +1024,7 @@ impl WindowShell {
         let layout = self
             .current_dock_visibility(window)
             .filter(|_| dock_visible);
-        let toolbar_inline = layout.and_then(|v| v.toolbar_inline);
+        let toolbar_inline = layout.map(|v| v.toolbar_inline);
         let json = format_ui_json(&UiJsonInput {
             theme_id: snap.theme_id,
             ui_size: self.settings().ui_size,
@@ -1055,7 +1055,7 @@ impl WindowShell {
             toolbar_total,
             toolbar_inline: toolbar_inline.is_some(),
             toolbar_visible: toolbar_inline.unwrap_or_default(),
-            status_visible: layout.and_then(|v| v.status_inline).unwrap_or_default(),
+            status_visible: 0,
             toolbar_buttons: &probes.toolbar_buttons.borrow(),
             toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
             status_total,

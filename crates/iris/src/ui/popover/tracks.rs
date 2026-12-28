@@ -1,888 +1,475 @@
-//! Subtitle track & delay popover (`kit::form::stepper`) and audio track /
-//! output device selection popover, driven by a single [`PopoverModel`] source of truth.
+//! Subtitle and audio panels: pick a track first, tune it under "More options".
 
-use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
-};
 use iris_app::UiLocale;
-use iris_app::playback::{audio_eq_preset_label, format_audio_delay, format_sub_delay};
+use iris_app::playback::{format_audio_delay, format_sub_delay};
 use iris_core::player::{AudioDevice, SubtitleSlot, Track, TrackKind};
 use iris_core::settings::{
-    AudioEqPreset, DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_POS,
-    DEFAULT_SUB_SCALE, MAX_AUDIO_DELAY, MAX_SECONDARY_SUB_GAP, MAX_SUB_DELAY, MAX_SUB_POS,
-    MAX_SUB_SCALE, MIN_SECONDARY_SUB_GAP, MIN_SUB_POS, MIN_SUB_SCALE,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SECONDARY_SUB_GAP,
+    DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, MAX_AUDIO_DELAY,
+    MAX_SECONDARY_SUB_GAP, MAX_SUB_DELAY, MAX_SUB_POS, MAX_SUB_SCALE, MIN_SECONDARY_SUB_GAP,
+    MIN_SUB_POS, MIN_SUB_SCALE,
 };
 
-use super::super::WindowShell;
-use super::super::kit::form::{StepAvailability, chip_button, segmented, stepper_for, toggle};
-use super::super::kit::list_row::{select_row, with_kb_focus_ring};
-use super::super::kit::{hbetween, text_label, tip, vstack};
-use super::super::strings::settings::media as settings_media;
-use super::super::views::model_listener;
-use super::{
-    FixedAction, POPOVER_ROW_PAD_X, PopoverAction, PopoverModel, RenderAction, RenderScrollNode,
-    ScrollNode, popover_header,
-};
-use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
+use super::more::more_options_row;
+use super::{INDENT, MenuNode, PopoverAction, PopoverSection};
+use crate::assets::Icon;
+use crate::ui::WindowShell;
+use crate::ui::strings::chrome::{audio_device_label, track_detail, track_name};
+use crate::ui::strings::settings::media::{audio_channels_options, audio_eq_options};
 
-const TRACK_ADJ_PAD_Y: f32 = 6.;
-const TRACK_ADJ_GAP: f32 = 6.;
-const SUB_LIST_MAX_H: f32 = 320.;
-const AUDIO_GROUP_GAP: f32 = 5.;
-
-fn track_adjustment_row(label: &'static str, t: ThemeTokens) -> gpui::Div {
-    hbetween(TRACK_ADJ_GAP)
-        .py(px(TRACK_ADJ_PAD_Y))
-        .flex_none()
-        .px(px(POPOVER_ROW_PAD_X))
-        .flex_wrap()
-        .border_b_1()
-        .border_color(t.line)
-        .child(
-            text_label(label, t.text_sm, t.text_dim)
-                .flex_none()
-                .whitespace_nowrap(),
-        )
+fn track_node(
+    loc: UiLocale,
+    prefix: &str,
+    track: &Track,
+    selected: bool,
+    indent: f32,
+    action: PopoverAction,
+) -> MenuNode {
+    MenuNode::choice(
+        format!("{prefix}:{}", track.id),
+        track_name(loc, track),
+        Some(track_detail(loc, track).into()),
+        selected,
+        indent,
+        action,
+    )
 }
 
-pub(super) enum SubStatic {
-    Header { slot: SubtitleSlot },
-    Empty,
-    SecondaryPosition,
-}
-
-pub(super) enum SubAction {
-    Clear {
-        slot: SubtitleSlot,
-        active: bool,
-    },
-    Track {
-        id: i64,
-        slot: SubtitleSlot,
-        active: bool,
-    },
-    LoadExternal {
-        slot: SubtitleSlot,
-    },
-}
-
-pub(super) enum AudioStatic {
-    EmptyTracks,
-    ChannelsAndEq,
-    OutputDeviceHeader,
-}
-
-pub(super) enum AudioAction {
-    VolumeBoost { enabled: bool },
-    Track { id: i64, active: bool },
-    Device { index: usize, active: bool },
-}
-
-fn audio_volume_boost_label(loc: UiLocale) -> &'static str {
-    loc.pick("音量增益放大 (最高 200%)", "Volume Boost (up to 200%)")
-}
-
-pub(super) fn build_sub_model(m: &WindowShell) -> PopoverModel<SubStatic, SubAction> {
+pub(super) fn subtitle_nodes(m: &WindowShell) -> Vec<MenuNode> {
     let loc = m.ui_locale();
     let session = m.playback_view();
     let state = session.state();
     let tracks = session.tracks_of(TrackKind::Sub);
-    let primary_visible = tracks.iter().any(|tr| tr.selected) && state.subs_visible;
-    let secondary_id = state.secondary_sub.parse::<i64>().ok();
-    let secondary_visible = secondary_id.is_some() && state.secondary_subs_visible;
-
-    let mut scroll_nodes = Vec::new();
-    for slot in [SubtitleSlot::Primary, SubtitleSlot::Secondary] {
-        let visible = match slot {
-            SubtitleSlot::Primary => primary_visible,
-            SubtitleSlot::Secondary => secondary_visible,
-        };
-        let (clear_label, load_label) = match slot {
-            SubtitleSlot::Primary => (
-                if visible {
-                    loc.pick("关闭主字幕", "Turn Off Primary Subtitles")
-                } else {
-                    loc.pick("主字幕已关闭", "Primary Subtitles Off")
-                },
-                loc.pick("+ 加载主字幕文件…", "+ Load Primary Subtitle…"),
-            ),
-            SubtitleSlot::Secondary => (
-                if visible {
-                    loc.pick("关闭副字幕", "Turn Off Secondary Subtitles")
-                } else {
-                    loc.pick("副字幕已关闭", "Secondary Subtitles Off")
-                },
-                loc.pick("+ 加载副字幕文件…", "+ Load Secondary Subtitle…"),
-            ),
-        };
-        scroll_nodes.push(ScrollNode::Static(SubStatic::Header { slot }));
-        scroll_nodes.push(ScrollNode::Action {
-            label: clear_label.into(),
-            action: PopoverAction::ClearSubtitleSlot(slot),
-            row: SubAction::Clear {
-                slot,
-                active: !visible,
+    let load = |slot| {
+        MenuNode::action(
+            match slot {
+                SubtitleSlot::Primary => "sub-load",
+                SubtitleSlot::Secondary => "sub-load-second",
             },
-        });
-        if tracks.is_empty() {
-            scroll_nodes.push(ScrollNode::Static(SubStatic::Empty));
-        } else {
-            for tr in &tracks {
-                let id = tr.id;
-                let (action, active) = match slot {
-                    SubtitleSlot::Primary => (
-                        PopoverAction::SelectSubtitle(id),
-                        primary_visible && tr.selected,
-                    ),
-                    SubtitleSlot::Secondary => (
-                        PopoverAction::SelectSecondarySubtitle(id),
-                        secondary_visible && secondary_id == Some(id),
-                    ),
-                };
-                scroll_nodes.push(ScrollNode::Action {
-                    label: super::super::strings::chrome::track_label(loc, tr).into(),
-                    action,
-                    row: SubAction::Track { id, slot, active },
-                });
-            }
-        }
-        scroll_nodes.push(ScrollNode::Action {
-            label: load_label.into(),
-            action: PopoverAction::LoadExternalSubtitle(slot),
-            row: SubAction::LoadExternal { slot },
-        });
-        if matches!(slot, SubtitleSlot::Secondary) {
-            scroll_nodes.push(ScrollNode::Static(SubStatic::SecondaryPosition));
-        }
-    }
-
-    PopoverModel {
-        leading_fixed: Vec::new(),
-        scroll_nodes,
-        trailing_fixed: Vec::new(),
-    }
-}
-
-pub(super) fn build_audio_model(m: &WindowShell) -> PopoverModel<AudioStatic, AudioAction> {
-    let loc = m.ui_locale();
-    let tracks = m.playback_view().tracks_of(TrackKind::Audio);
-    build_audio_model_from_parts(
-        loc,
-        m.settings().volume_boost,
-        &tracks,
-        m.playback().audio_devices(),
-        &m.settings().audio_device,
-    )
-}
-
-fn build_audio_model_from_parts(
-    loc: UiLocale,
-    volume_boost: bool,
-    tracks: &[&Track],
-    audio_devices: &[AudioDevice],
-    current_device: &str,
-) -> PopoverModel<AudioStatic, AudioAction> {
-    let cur_dev = if current_device.trim().is_empty() {
-        "auto"
-    } else {
-        current_device.trim()
+            Icon::Plus,
+            loc.pick("载入字幕文件", "Load Subtitle File"),
+            match slot {
+                SubtitleSlot::Primary => m.key_hint("load_subtitle"),
+                SubtitleSlot::Secondary => None,
+            },
+            PopoverAction::LoadExternalSubtitle(slot),
+        )
     };
-
-    let leading_fixed = vec![FixedAction {
-        label: audio_volume_boost_label(loc).into(),
-        action: PopoverAction::ToggleVolumeBoost,
-        row: AudioAction::VolumeBoost {
-            enabled: volume_boost,
-        },
-    }];
-
-    let mut scroll_nodes = Vec::new();
     if tracks.is_empty() {
-        scroll_nodes.push(ScrollNode::Static(AudioStatic::EmptyTracks));
-    } else {
-        for tr in tracks {
-            let id = tr.id;
-            scroll_nodes.push(ScrollNode::Action {
-                label: super::super::strings::chrome::track_label(loc, tr).into(),
-                action: PopoverAction::SelectAudioTrack(id),
-                row: AudioAction::Track {
-                    id,
-                    active: tr.selected,
-                },
-            });
-        }
-    }
-    scroll_nodes.push(ScrollNode::Static(AudioStatic::ChannelsAndEq));
-    scroll_nodes.push(ScrollNode::Static(AudioStatic::OutputDeviceHeader));
-
-    for (index, dev) in audio_devices.iter().enumerate() {
-        let label = super::super::strings::chrome::audio_device_label(loc, dev, false);
-        scroll_nodes.push(ScrollNode::Action {
-            label: SharedString::from(label.clone()),
-            action: PopoverAction::SelectAudioDevice {
-                name: dev.name.clone(),
-                osd_label: label,
-            },
-            row: AudioAction::Device {
-                index,
-                active: dev.name == cur_dev,
-            },
-        });
+        return vec![
+            MenuNode::note(loc.pick("这个视频没有字幕", "This video has no subtitles")),
+            load(SubtitleSlot::Primary),
+        ];
     }
 
-    PopoverModel {
-        leading_fixed,
-        scroll_nodes,
-        trailing_fixed: Vec::new(),
-    }
-}
+    let primary = tracks
+        .iter()
+        .find(|track| track.selected && state.subs_visible)
+        .copied();
+    let second_id = state
+        .secondary_sub
+        .parse::<i64>()
+        .ok()
+        .filter(|_| state.secondary_subs_visible);
+    let mut nodes = vec![MenuNode::choice(
+        "sub-off",
+        loc.pick("关闭", "Off"),
+        None,
+        primary.is_none(),
+        0.,
+        PopoverAction::ClearSubtitleSlot(SubtitleSlot::Primary),
+    )];
+    nodes.extend(tracks.iter().map(|track| {
+        track_node(
+            loc,
+            "sub",
+            track,
+            primary.is_some_and(|primary| primary.id == track.id),
+            0.,
+            PopoverAction::SelectSubtitle(track.id),
+        )
+    }));
+    nodes.push(load(SubtitleSlot::Primary));
+    nodes.push(MenuNode::divider());
 
-fn render_sub_row(
-    model: &Entity<WindowShell>,
-    item: RenderAction<SubAction>,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    let action = item.action;
-    match item.row {
-        SubAction::Clear { slot, active } => {
-            let id = match slot {
-                SubtitleSlot::Primary => "sub-clear-p",
-                SubtitleSlot::Secondary => "sub-clear-s",
-            };
-            select_row(id, item.label, None, active, item.kb_focused, false, t, cx)
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.execute_popover_action(action.clone(), w, cx);
-                }))
-                .into_any_element()
-        }
-        SubAction::Track { id, slot, active } => {
-            let row_id = match slot {
-                SubtitleSlot::Primary => "sub-track-p",
-                SubtitleSlot::Secondary => "sub-track-s",
-            };
-            select_row(
-                (row_id, id as usize),
-                item.label,
-                None,
-                active,
-                item.kb_focused,
-                false,
-                t,
-                cx,
-            )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.execute_popover_action(action.clone(), w, cx);
-            }))
-            .into_any_element()
-        }
-        SubAction::LoadExternal { slot } => {
-            let id = match slot {
-                SubtitleSlot::Primary => "sub-load-p",
-                SubtitleSlot::Secondary => "sub-load-s",
-            };
-            with_kb_focus_ring(
-                div()
-                    .id(id)
-                    .flex_none()
-                    .h(t.row_h)
-                    .px(px(POPOVER_ROW_PAD_X))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(t.text_sm)
-                    .text_color(t.accent)
-                    .hover(|s| s.bg(t.hover))
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.execute_popover_action(action.clone(), w, cx);
-                    }))
-                    .child(item.label),
-                item.kb_focused,
-                t,
-            )
-            .into_any_element()
-        }
+    let open = m
+        .overlays
+        .popover_view
+        .is_open(PopoverSection::SecondSubtitle);
+    let second = tracks.iter().find(|track| Some(track.id) == second_id);
+    nodes.push(MenuNode::value(
+        "sub-second",
+        None,
+        loc.pick("第二字幕", "Second Subtitles"),
+        second.map_or_else(
+            || loc.pick("关闭", "Off").to_owned(),
+            |track| track_name(loc, track),
+        ),
+        Some(open),
+        PopoverAction::ToggleSection(PopoverSection::SecondSubtitle),
+    ));
+    if open {
+        nodes.push(MenuNode::choice(
+            "sub-second-off",
+            loc.pick("关闭", "Off"),
+            None,
+            second.is_none(),
+            INDENT,
+            PopoverAction::ClearSubtitleSlot(SubtitleSlot::Secondary),
+        ));
+        // The same line twice helps nobody, so the main track is not offered here.
+        nodes.extend(
+            tracks
+                .iter()
+                .filter(|track| primary.is_none_or(|primary| primary.id != track.id))
+                .map(|track| {
+                    track_node(
+                        loc,
+                        "sub-second",
+                        track,
+                        second_id == Some(track.id),
+                        INDENT,
+                        PopoverAction::SelectSecondarySubtitle(track.id),
+                    )
+                }),
+        );
+        nodes.push(load(SubtitleSlot::Secondary));
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pb_track_stepper_row<T: PartialOrd + Copy>(
-    model: &Entity<WindowShell>,
-    label: &'static str,
-    id: &'static str,
-    display: String,
-    (val, min, max): (T, T, T),
-    dirty: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-    on_step: impl Fn(&mut WindowShell, isize, &mut Context<WindowShell>) + Copy + 'static,
-    on_reset: impl Fn(&mut WindowShell, &mut Context<WindowShell>) + 'static,
-) -> gpui::Div {
-    track_adjustment_row(label, t).child(stepper_for(
-        id,
-        display,
-        StepAvailability::between(val, min, max),
-        dirty,
+    let delay = state.sub_delay;
+    nodes.push(MenuNode::stepper(
+        "sub-delay",
+        loc.pick("时间偏移", "Delay"),
+        format_sub_delay(delay),
+        (delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
+        delay != 0.,
         loc,
-        t,
-        cx,
-        model_listener(model, move |this, _, _, cx| {
-            on_step(this, -1, cx);
-            this.notify_ui(cx);
-        }),
-        model_listener(model, move |this, _, _, cx| {
-            on_step(this, 1, cx);
-            this.notify_ui(cx);
-        }),
-        model_listener(model, move |this, _, _, cx| {
-            on_reset(this, cx);
-            this.notify_ui(cx);
-        }),
-    ))
+        |this, direction, cx| {
+            let out = this
+                .app
+                .playback_mut()
+                .adjust_sub_delay(direction as f64 * 0.1);
+            this.apply_playback_action(out, cx);
+        },
+        |this, cx| {
+            let out = this.app.playback_mut().reset_sub_delay();
+            this.apply_playback_action(out, cx);
+        },
+    ));
+    nodes.extend(subtitle_options(m, primary, second.is_some()));
+    nodes
 }
 
-fn render_sub_adjustments(
-    model: &Entity<WindowShell>,
-    delay: f64,
-    sub_pos: i64,
-    sub_scale: f64,
+/// Why size and position cannot be changed for this track, if they cannot.
+fn fixed_style_reason(
     loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> [gpui::Div; 3] {
-    [
-        pb_track_stepper_row(
-            model,
-            loc.pick("时间偏移", "Delay"),
-            "sub-delay",
-            format_sub_delay(delay),
-            (delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
-            delay != 0.,
-            loc,
-            t,
-            cx,
-            |this, dir, cx| {
-                let out = this.app.playback_mut().adjust_sub_delay(dir as f64 * 0.1);
-                this.apply_playback_action(out, cx);
-            },
-            |this, cx| {
-                let out = this.app.playback_mut().reset_sub_delay();
-                this.apply_playback_action(out, cx);
-            },
-        ),
-        pb_track_stepper_row(
-            model,
-            loc.pick("垂直位置", "Position"),
-            "sub-pos",
-            format!("{sub_pos}%"),
-            (sub_pos, MIN_SUB_POS, MAX_SUB_POS),
-            sub_pos != DEFAULT_SUB_POS,
-            loc,
-            t,
-            cx,
-            |this, dir, cx| {
-                let (out, wb) = this.app.step_sub_pos(dir as i64 * 5);
-                this.apply_remembered_playback_action(out, wb, cx);
-            },
-            |this, cx| {
-                let (out, wb) = this.app.reset_sub_pos();
-                this.apply_remembered_playback_action(out, wb, cx);
-            },
-        ),
-        pb_track_stepper_row(
-            model,
-            loc.pick("字幕缩放", "Scale"),
+    track: &Track,
+    ass_override: AssOverride,
+) -> Option<&'static str> {
+    if !track.is_text_codec {
+        return Some(loc.pick("图片字幕不能调", "Picture subtitles have a fixed size"));
+    }
+    let styled = matches!(track.codec.to_ascii_lowercase().as_str(), "ass" | "ssa");
+    (styled && ass_override == AssOverride::No).then(|| {
+        loc.pick(
+            "自带样式的字幕，要先在设置里允许调整",
+            "These subtitles bring their own style; allow changes in Settings first",
+        )
+    })
+}
+
+fn subtitle_options(m: &WindowShell, primary: Option<&Track>, second: bool) -> Vec<MenuNode> {
+    let loc = m.ui_locale();
+    let s = m.settings();
+    let (size, position) = (s.sub_scale, s.sub_pos);
+    let (follow, gap, second_position) = (
+        s.secondary_sub_follow_primary,
+        s.secondary_sub_gap,
+        s.secondary_sub_pos,
+    );
+    let changed = [
+        size != DEFAULT_SUB_SCALE,
+        position != DEFAULT_SUB_POS,
+        second && follow && gap != DEFAULT_SECONDARY_SUB_GAP,
+        second && !follow && second_position != DEFAULT_SECONDARY_SUB_POS,
+    ];
+    let changed = changed.into_iter().filter(|changed| *changed).count();
+    let mut nodes = Vec::from(more_options_row(m, changed));
+    if !m.overlays.popover_view.is_open(PopoverSection::MoreOptions) {
+        return nodes;
+    }
+    if let Some(reason) =
+        primary.and_then(|track| fixed_style_reason(loc, track, s.sub_ass_override))
+    {
+        nodes.push(MenuNode::note(reason));
+    } else {
+        nodes.push(MenuNode::stepper(
             "sub-scale",
-            format!("{sub_scale:.2}×"),
-            (sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
-            sub_scale != DEFAULT_SUB_SCALE,
+            loc.pick("大小", "Size"),
+            format!("{:.0}%", size * 100.),
+            (size, MIN_SUB_SCALE, MAX_SUB_SCALE),
+            size != DEFAULT_SUB_SCALE,
             loc,
-            t,
-            cx,
-            |this, dir, cx| {
-                let wb = this.app.step_sub_scale(dir as f64 * 0.1);
+            |this, direction, cx| {
+                let wb = this.app.step_sub_scale(direction as f64 * 0.1);
                 this.apply_workbench_changes(wb, None, cx);
             },
             |this, cx| {
                 let wb = this.app.reset_sub_scale();
                 this.apply_workbench_changes(wb, None, cx);
             },
-        ),
-    ]
-}
-
-pub(super) fn render_sub_popover(
-    model: &Entity<WindowShell>,
-    sub_model: PopoverModel<SubStatic, SubAction>,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let state = m.playback_view().state();
-    let delay = state.sub_delay;
-    let sub_pos = m.settings().sub_pos;
-    let sub_scale = m.settings().sub_scale;
-    let (_, subtitle_geometry_hint) = settings_media::sub_scale_copy(loc);
-    let focused_ix = sub_model.focused_index(m);
-    let scroll_handle = m.overlays.menu_scroll.clone();
-    let sub_hint = m
-        .key_hint("cycle_sub")
-        .map(|key| format!("{} {key}", loc.pick("换轨", "Cycle")).into());
-
-    let parts = sub_model.into_render_parts(focused_ix);
-    let scroll_children: Vec<AnyElement> = parts
-        .scroll
-        .into_iter()
-        .map(|node| match node {
-            RenderScrollNode::Static(SubStatic::Header { slot }) => {
-                section_header(loc, slot, t).into_any_element()
-            }
-            RenderScrollNode::Static(SubStatic::Empty) => div()
-                .w_full()
-                .flex_none()
-                .px(px(POPOVER_ROW_PAD_X))
-                .py(px(SPACE_XS))
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .child(loc.pick("当前媒体没有字幕轨", "No subtitle tracks"))
-                .into_any_element(),
-            RenderScrollNode::Static(SubStatic::SecondaryPosition) => {
-                if m.settings().secondary_sub_follow_primary {
-                    let v = m.settings().secondary_sub_gap;
-                    pb_track_stepper_row(
-                        model,
-                        loc.pick("副字幕间距", "Secondary Gap"),
-                        "secondary-sub-gap",
-                        format!("{v}%"),
-                        (v, MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP),
-                        v != DEFAULT_SECONDARY_SUB_GAP,
-                        loc,
-                        t,
-                        cx,
-                        |this, dir, cx| {
-                            let (out, wb) = this.app.step_secondary_sub_gap(dir as i64);
-                            this.apply_remembered_playback_action(out, wb, cx);
-                        },
-                        |this, cx| {
-                            let (out, wb) = this.app.reset_secondary_sub_gap();
-                            this.apply_remembered_playback_action(out, wb, cx);
-                        },
-                    )
-                    .into_any_element()
-                } else {
-                    let v = m.settings().secondary_sub_pos;
-                    pb_track_stepper_row(
-                        model,
-                        loc.pick("副字幕位置", "Secondary Position"),
-                        "secondary-sub-pos",
-                        format!("{v}%"),
-                        (v, MIN_SUB_POS, MAX_SUB_POS),
-                        v != DEFAULT_SECONDARY_SUB_POS,
-                        loc,
-                        t,
-                        cx,
-                        |this, dir, cx| {
-                            let (out, wb) = this.app.step_secondary_sub_pos(dir as i64 * 5);
-                            this.apply_remembered_playback_action(out, wb, cx);
-                        },
-                        |this, cx| {
-                            let (out, wb) = this.app.reset_secondary_sub_pos();
-                            this.apply_remembered_playback_action(out, wb, cx);
-                        },
-                    )
-                    .into_any_element()
-                }
-            }
-            RenderScrollNode::Action(item) => render_sub_row(model, item, t, cx),
-        })
-        .collect();
-
-    div()
-        .w_full()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(popover_header(
-            loc.pick("字幕轨道", "Subtitles"),
-            sub_hint,
-            t,
-            cx,
-        ))
-        .children(render_sub_adjustments(
-            model, delay, sub_pos, sub_scale, loc, t, cx,
-        ))
-        .child(
-            div()
-                .id("sub-geometry-hint")
-                .w_full()
-                .flex_none()
-                .px(px(POPOVER_ROW_PAD_X))
-                .py(px(SPACE_XS))
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-                .child(subtitle_geometry_hint),
-        )
-        .child(
-            div()
-                .id("sub-list")
-                .flex_1()
-                .min_h_0()
-                .max_h(px(SUB_LIST_MAX_H))
-                .overflow_y_scroll()
-                .track_scroll(&scroll_handle)
-                .pt(px(SPACE_XS))
-                .flex()
-                .flex_col()
-                .children(scroll_children)
-                .child(div().w_full().h(px(SPACE_XS)).flex_none()),
-        )
-}
-
-fn section_header(loc: UiLocale, slot: SubtitleSlot, t: ThemeTokens) -> gpui::Div {
-    let title = match slot {
-        SubtitleSlot::Primary => loc.pick("主字幕", "Primary Subtitles"),
-        SubtitleSlot::Secondary => loc.pick("副字幕", "Secondary Subtitles"),
-    };
-    div()
-        .w_full()
-        .flex_none()
-        .mt(px(SPACE_XS))
-        .px(px(POPOVER_ROW_PAD_X))
-        .py(px(SPACE_XS))
-        .border_t_1()
-        .border_color(t.line)
-        .text_size(t.text_xs)
-        .text_color(t.text_dim)
-        .child(title)
-}
-
-pub(super) fn render_audio_popover(
-    model: &Entity<WindowShell>,
-    audio_model: PopoverModel<AudioStatic, AudioAction>,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let audio_delay = m.playback_view().state().audio_delay;
-    let audio_channels = m.settings().audio_channels;
-    let audio_eq = m.settings().audio_eq_preset;
-    let focused_ix = audio_model.focused_index(m);
-    let scroll_handle = m.overlays.menu_scroll.clone();
-    let audio_hint = m
-        .key_hint("cycle_audio")
-        .map(|key| format!("{} {key}", loc.pick("换轨", "Cycle")).into());
-    let channel_opts = settings_media::audio_channels_options(loc);
-
-    let parts = audio_model.into_render_parts(focused_ix);
-    let (_, boost_hint) = settings_media::volume_boost_copy(loc);
-
-    let volume_boost_row = parts.leading.into_iter().next().and_then(|item| {
-        let AudioAction::VolumeBoost { enabled } = item.row else {
-            return None;
-        };
-        Some(with_kb_focus_ring(
-            div()
-                .id(("audio-vol-boost-row", usize::from(enabled)))
-                .py(px(TRACK_ADJ_PAD_Y))
-                .flex_none()
-                .px(px(POPOVER_ROW_PAD_X))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(TRACK_ADJ_GAP))
-                .border_b_1()
-                .border_color(t.line)
-                .cursor_pointer()
-                .hover(|s| s.bg(t.hover))
-                .tooltip(tip(boost_hint, None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.set_volume_boost(!enabled, cx);
-                }))
-                .child(
-                    text_label(
-                        item.label,
-                        t.text_sm,
-                        if enabled { t.text } else { t.text_dim },
-                    )
-                    .flex_none()
-                    .whitespace_nowrap(),
-                )
-                .child(toggle(
-                    "pop-vol-boost",
-                    enabled,
-                    t,
-                    None,
-                    model_listener(model, |this, &next, _, cx| {
-                        this.set_volume_boost(next, cx);
-                    }),
-                )),
-            item.kb_focused,
-            t,
-        ))
-    });
-
-    let scroll_children: Vec<AnyElement> = parts
-        .scroll
-        .into_iter()
-        .filter_map(|node| match node {
-            RenderScrollNode::Action(item) => {
-                let action = item.action;
-                match item.row {
-                    AudioAction::VolumeBoost { .. } => None,
-                    AudioAction::Track { id, active } => Some(
-                        select_row(
-                            ("audio-track", id as usize),
-                            item.label,
-                            None,
-                            active,
-                            item.kb_focused,
-                            false,
-                            t,
-                            cx,
-                        )
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            this.execute_popover_action(action.clone(), w, cx);
-                        }))
-                        .into_any_element(),
-                    ),
-                    AudioAction::Device { index, active } => Some(
-                        select_row(
-                            ("audio-dev", index),
-                            item.label,
-                            None,
-                            active,
-                            item.kb_focused,
-                            false,
-                            t,
-                            cx,
-                        )
-                        .text_size(t.text_sm)
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            this.execute_popover_action(action.clone(), w, cx);
-                        }))
-                        .into_any_element(),
-                    ),
-                }
-            }
-            RenderScrollNode::Static(AudioStatic::EmptyTracks) => Some(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .px(px(POPOVER_ROW_PAD_X))
-                    .py(px(SPACE_SM))
-                    .text_size(t.text_sm)
-                    .text_color(t.text_faint)
-                    .child(loc.pick("当前媒体没有音轨", "No audio tracks in current media"))
-                    .into_any_element(),
-            ),
-            RenderScrollNode::Static(AudioStatic::ChannelsAndEq) => {
-                let audio_eq_chips =
-                    AudioEqPreset::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, preset)| {
-                            let active = audio_eq == preset;
-                            chip_button(
-                                ("audio-eq", i),
-                                audio_eq_preset_label(loc, preset),
-                                active,
-                                t,
-                            )
-                            .px(px(TRACK_ADJ_GAP))
-                            .text_size(t.text_xs)
-                            .on_click(model_listener(
-                                model,
-                                move |this, _, _, cx| {
-                                    let (out, wb) = this.app.set_audio_eq_preset(preset);
-                                    this.apply_playback_action(out, cx);
-                                    this.apply_workbench_changes(wb, None, cx);
-                                },
-                            ))
-                        });
-                Some(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .mt(px(SPACE_XS))
-                        .border_t_1()
-                        .border_color(t.line)
-                        .px(px(POPOVER_ROW_PAD_X))
-                        .py(px(SPACE_SM))
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_SM))
-                        .child(
-                            vstack(AUDIO_GROUP_GAP)
-                                .w_full()
-                                .child(text_label(
-                                    loc.pick("声道输出", "Channels"),
-                                    t.text_xs,
-                                    t.text_dim,
-                                ))
-                                .child(segmented(
-                                    "pop-audio-channels",
-                                    &channel_opts,
-                                    audio_channels,
-                                    t,
-                                    model,
-                                    |this, mode, _, cx| {
-                                        let (out, wb) = this.app.set_audio_channels(mode);
-                                        this.apply_playback_action(out, cx);
-                                        this.apply_workbench_changes(wb, None, cx);
-                                    },
-                                )),
-                        )
-                        .child(
-                            vstack(AUDIO_GROUP_GAP)
-                                .child(text_label(
-                                    loc.pick("音效预设", "Audio EQ"),
-                                    t.text_xs,
-                                    t.text_dim,
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(SPACE_XS))
-                                        .children(audio_eq_chips),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            }
-            RenderScrollNode::Static(AudioStatic::OutputDeviceHeader) => Some(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(t.line)
-                    .min_h(t.control_h_sm)
-                    .px(px(POPOVER_ROW_PAD_X))
-                    .flex()
-                    .items_center()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(loc.pick("音频输出设备", "Output Device"))
-                    .into_any_element(),
-            ),
-        })
-        .collect();
-
-    div()
-        .w_full()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(popover_header(
-            loc.pick("音轨", "Audio Tracks"),
-            audio_hint,
-            t,
-            cx,
-        ))
-        .children(volume_boost_row)
-        .child(pb_track_stepper_row(
-            model,
-            loc.pick("音画同步", "A/V Sync"),
-            "audio-delay",
-            format_audio_delay(audio_delay),
-            (audio_delay, -MAX_AUDIO_DELAY, MAX_AUDIO_DELAY),
-            audio_delay != 0.,
+        ));
+        nodes.push(MenuNode::stepper(
+            "sub-pos",
+            loc.pick("位置", "Position"),
+            format!("{position}%"),
+            (position, MIN_SUB_POS, MAX_SUB_POS),
+            position != DEFAULT_SUB_POS,
             loc,
-            t,
-            cx,
-            |this, dir, cx| {
+            |this, direction, cx| {
+                let (out, wb) = this.app.step_sub_pos(direction as i64 * 5);
+                this.apply_remembered_playback_action(out, wb, cx);
+            },
+            |this, cx| {
+                let (out, wb) = this.app.reset_sub_pos();
+                this.apply_remembered_playback_action(out, wb, cx);
+            },
+        ));
+    }
+    if second {
+        nodes.push(MenuNode::switch(
+            "sub-second-follow",
+            loc.pick(
+                "第二字幕跟着主字幕",
+                "Second Subtitles Follow the Main Ones",
+            ),
+            None,
+            follow,
+            PopoverAction::ToggleSecondaryFollow,
+        ));
+        nodes.push(if follow {
+            MenuNode::stepper(
+                "sub-second-gap",
+                loc.pick("两条字幕的间距", "Gap Between Them"),
+                format!("{gap}%"),
+                (gap, MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP),
+                gap != DEFAULT_SECONDARY_SUB_GAP,
+                loc,
+                |this, direction, cx| {
+                    let (out, wb) = this.app.step_secondary_sub_gap(direction as i64);
+                    this.apply_remembered_playback_action(out, wb, cx);
+                },
+                |this, cx| {
+                    let (out, wb) = this.app.reset_secondary_sub_gap();
+                    this.apply_remembered_playback_action(out, wb, cx);
+                },
+            )
+        } else {
+            MenuNode::stepper(
+                "sub-second-pos",
+                loc.pick("第二字幕位置", "Second Subtitle Position"),
+                format!("{second_position}%"),
+                (second_position, MIN_SUB_POS, MAX_SUB_POS),
+                second_position != DEFAULT_SECONDARY_SUB_POS,
+                loc,
+                |this, direction, cx| {
+                    let (out, wb) = this.app.step_secondary_sub_pos(direction as i64 * 5);
+                    this.apply_remembered_playback_action(out, wb, cx);
+                },
+                |this, cx| {
+                    let (out, wb) = this.app.reset_secondary_sub_pos();
+                    this.apply_remembered_playback_action(out, wb, cx);
+                },
+            )
+        });
+    }
+    nodes
+}
+
+pub(super) fn audio_nodes(m: &WindowShell) -> Vec<MenuNode> {
+    let loc = m.ui_locale();
+    let session = m.playback_view();
+    let tracks = session.tracks_of(TrackKind::Audio);
+    let mut nodes = if tracks.is_empty() {
+        vec![MenuNode::note(loc.pick("没有音轨", "No audio tracks"))]
+    } else {
+        tracks
+            .iter()
+            .map(|track| {
+                track_node(
+                    loc,
+                    "audio",
+                    track,
+                    track.selected,
+                    0.,
+                    PopoverAction::SelectAudioTrack(track.id),
+                )
+            })
+            .collect()
+    };
+    nodes.push(MenuNode::divider());
+    nodes.extend(device_nodes(
+        loc,
+        m.playback().audio_devices(),
+        &m.settings().audio_device,
+        m.overlays
+            .popover_view
+            .is_open(PopoverSection::OutputDevice),
+    ));
+
+    let s = m.settings();
+    let delay = session.state().audio_delay;
+    let changed = [
+        delay != 0.,
+        s.volume_boost,
+        s.audio_channels != AudioChannelsMode::default(),
+        s.audio_eq_preset != AudioEqPreset::default(),
+    ];
+    let changed = changed.into_iter().filter(|changed| *changed).count();
+    nodes.extend(more_options_row(m, changed));
+    if !m.overlays.popover_view.is_open(PopoverSection::MoreOptions) {
+        return nodes;
+    }
+    nodes.extend([
+        MenuNode::stepper(
+            "audio-delay",
+            loc.pick("音画同步", "Audio Sync"),
+            format_audio_delay(delay),
+            (delay, -MAX_AUDIO_DELAY, MAX_AUDIO_DELAY),
+            delay != 0.,
+            loc,
+            |this, direction, cx| {
                 let out = this
                     .app
                     .playback_mut()
-                    .adjust_audio_delay(dir as f64 * 0.05);
+                    .adjust_audio_delay(direction as f64 * 0.05);
                 this.apply_playback_action(out, cx);
             },
             |this, cx| {
                 let out = this.app.playback_mut().reset_audio_delay();
                 this.apply_playback_action(out, cx);
             },
-        ))
-        .child(
-            div()
-                .id("audio-popover-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&scroll_handle)
-                .pt(px(SPACE_XS))
-                .flex()
-                .flex_col()
-                .children(scroll_children)
-                .child(div().w_full().h(px(SPACE_XS)).flex_none()),
-        )
+        ),
+        MenuNode::switch(
+            "audio-boost",
+            loc.pick("音量可调到 200%", "Allow Volume up to 200%"),
+            Some(loc.pick("声音可能失真", "Sound may distort")),
+            s.volume_boost,
+            PopoverAction::ToggleVolumeBoost,
+        ),
+        MenuNode::segments(
+            "audio-channels",
+            loc.pick("声道", "Channels"),
+            audio_channels_options(loc).to_vec(),
+            s.audio_channels,
+            None,
+            |this, value, cx| {
+                let (out, wb) = this.app.set_audio_channels(value);
+                this.apply_playback_action(out, cx);
+                this.apply_workbench_changes(wb, None, cx);
+            },
+        ),
+        MenuNode::segments(
+            "audio-eq",
+            loc.pick("音效", "Sound"),
+            audio_eq_options(loc).to_vec(),
+            s.audio_eq_preset,
+            None,
+            |this, value, cx| {
+                let (out, wb) = this.app.set_audio_eq_preset(value);
+                this.apply_playback_action(out, cx);
+                this.apply_workbench_changes(wb, None, cx);
+            },
+        ),
+    ]);
+    nodes
+}
+
+fn device_nodes(
+    loc: UiLocale,
+    devices: &[AudioDevice],
+    current: &str,
+    open: bool,
+) -> Vec<MenuNode> {
+    let current = match current.trim() {
+        "" => "auto",
+        name => name,
+    };
+    let shown = devices.iter().find(|device| device.name == current);
+    let mut nodes = vec![MenuNode::value(
+        "audio-output",
+        None,
+        loc.pick("输出设备", "Output Device"),
+        shown.map_or_else(
+            || {
+                if current == "auto" {
+                    loc.pick("自动", "Auto").to_owned()
+                } else {
+                    current.to_owned()
+                }
+            },
+            |device| audio_device_label(loc, device, false),
+        ),
+        Some(open),
+        PopoverAction::ToggleSection(PopoverSection::OutputDevice),
+    )];
+    if open {
+        nodes.extend(devices.iter().map(|device| {
+            let label = audio_device_label(loc, device, false);
+            MenuNode::choice(
+                format!("audio-output:{}", device.name),
+                label.clone(),
+                None,
+                device.name == current,
+                INDENT,
+                PopoverAction::SelectAudioDevice {
+                    name: device.name.clone(),
+                    osd_label: label,
+                },
+            )
+        }));
+    }
+    nodes
 }
 
 #[cfg(test)]
 mod tests {
     use iris_app::UiLocale;
-    use iris_core::player::{AudioDevice, Track, TrackKind};
-    use iris_core::settings::BOOST_MAX_VOLUME;
+    use iris_core::player::{AudioDevice, Track};
+    use iris_core::settings::AssOverride;
 
-    use super::{
-        AudioAction, PopoverAction, audio_volume_boost_label, build_audio_model_from_parts,
-        settings_media,
-    };
+    use super::{device_nodes, fixed_style_reason};
+    use crate::ui::popover::{PopoverAction, PopoverModel};
 
     #[test]
-    fn audio_popover_surfaces_volume_boost_toggle_at_leading_fixed_slot() {
-        let track = Track {
-            id: 1,
-            kind: TrackKind::Audio,
-            title: "English".into(),
-            lang: "en".into(),
-            codec: "aac".into(),
-            selected: true,
-            external: false,
-            external_path: None,
-            is_text_codec: false,
+    fn devices_with_the_same_label_stay_separate_and_hide_until_opened() {
+        let device = |name: &str| AudioDevice {
+            name: name.into(),
+            description: "Speakers".into(),
         };
-        let devices = vec![AudioDevice {
-            name: "auto".into(),
-            description: "Auto".into(),
-        }];
+        let devices = [device("a"), device("b")];
+        let nodes = |open| PopoverModel(device_nodes(UiLocale::En, &devices, "b", open));
+        assert_eq!(nodes(false).entry_count(), 1);
+        let open = nodes(true);
+        assert_eq!(open.entry_count(), 3);
+        let names: Vec<_> = (1..3)
+            .map(|ix| match open.entry_at(ix).unwrap().action {
+                PopoverAction::SelectAudioDevice { name, .. } => name,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+    }
 
-        let off_model =
-            build_audio_model_from_parts(UiLocale::ZhHans, false, &[&track], &devices, "auto");
-        let off_entries = off_model.entries();
-        assert_eq!(off_entries.len(), 3);
-        assert_eq!(off_entries[0].action, PopoverAction::ToggleVolumeBoost);
-        assert_eq!(off_entries[0].scroll_child, None);
-        assert_eq!(off_entries[0].label.as_ref(), "音量增益放大 (最高 200%)");
-        assert_eq!(off_entries[1].action, PopoverAction::SelectAudioTrack(1));
-        assert_eq!(off_entries[1].scroll_child, Some(0));
-        assert_eq!(off_entries[2].scroll_child, Some(3));
-        assert!(matches!(
-            off_model.leading_fixed[0].row,
-            AudioAction::VolumeBoost { enabled: false }
-        ));
-
-        let on_model = build_audio_model_from_parts(UiLocale::En, true, &[], &devices, "auto");
-        let on_entries = on_model.entries();
-        assert_eq!(on_entries.len(), 2);
-        assert_eq!(on_entries[0].action, PopoverAction::ToggleVolumeBoost);
-        assert_eq!(on_entries[0].label.as_ref(), "Volume Boost (up to 200%)");
-        assert!(matches!(
-            on_model.leading_fixed[0].row,
-            AudioAction::VolumeBoost { enabled: true }
-        ));
-
-        let pct = format!("{:.0}%", BOOST_MAX_VOLUME);
-        for loc in [UiLocale::ZhHans, UiLocale::En] {
-            assert!(audio_volume_boost_label(loc).contains(&pct));
-            assert!(settings_media::volume_boost_copy(loc).0.contains(&pct));
-        }
+    #[test]
+    fn size_and_position_say_why_they_are_locked() {
+        let track = |codec: &str| Track {
+            codec: codec.into(),
+            ..Default::default()
+        };
+        let reason = |codec: &str, mode| fixed_style_reason(UiLocale::En, &track(codec), mode);
+        assert!(reason("subrip", AssOverride::No).is_none());
+        assert!(reason("ass", AssOverride::No).is_some());
+        assert!(reason("ass", AssOverride::Force).is_none());
+        assert!(reason("hdmv_pgs_subtitle", AssOverride::Force).is_some());
     }
 }

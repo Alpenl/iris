@@ -2,14 +2,11 @@
 
 use gpui::{Context, SharedString, Window};
 
-use super::menus::{
-    build_photo_zoom_model, build_playback_mode_model, build_plugin_overflow_model,
-    build_speed_model, build_variants_model,
-};
-use super::{PopoverEntry, PopoverModel, more, presets, tracks};
+use super::{PopoverSection, build_model};
 use crate::ui::WindowShell;
 use crate::ui::nav::MenuKey;
 use crate::ui::state::{ChapterTarget, PopoverKind};
+use iris_app::UiLocale;
 use iris_core::player::SubtitleSlot;
 use iris_core::settings::OnEof;
 
@@ -24,6 +21,7 @@ pub(in crate::ui) enum PopoverAction {
     ClearSubtitleSlot(SubtitleSlot),
     LoadExternalSubtitle(SubtitleSlot),
     ToggleVolumeBoost,
+    ToggleSecondaryFollow,
     SelectAudioTrack(i64),
     SelectAudioDevice {
         name: String,
@@ -42,6 +40,8 @@ pub(in crate::ui) enum PopoverAction {
         action_id: SharedString,
     },
     OpenPopover(PopoverKind),
+    ToggleSection(PopoverSection),
+    OpenNotes,
     SelectChapter(ChapterTarget),
     ActivatePreset(String),
     SaveNewPreset,
@@ -88,37 +88,6 @@ impl PopoverSelection {
     }
 }
 
-impl<S, A> PopoverModel<S, A> {
-    fn target_entry(&self, m: &WindowShell, command: MenuKey) -> Option<PopoverEntry> {
-        let with_chapters = m.overlays.popover == Some(PopoverKind::More);
-        let chapters = &m.playback_view().state().chapters;
-        let count = self.entry_count();
-        let len = if with_chapters {
-            count + chapters.len()
-        } else {
-            count
-        };
-        let current = match m.live_popover_selection().map(|s| &s.action) {
-            Some(PopoverAction::SelectChapter(target)) if with_chapters => target
-                .resolve(m.playback().committed_generation(), chapters)
-                .map(|i| count + i),
-            _ => self.focused_index(m),
-        };
-        let ix = command.target(current, len, |_| true)?;
-        if ix < count {
-            // Select by reference before cloning. Mapping first also copies skipped actions.
-            return self.rows().nth(ix).map(Self::owned_entry);
-        }
-        let index = ix - count;
-        let (target, label) = more::chapter_item(m, index)?;
-        Some(PopoverEntry {
-            label,
-            action: PopoverAction::SelectChapter(target),
-            scroll_child: Some(self.scroll_nodes.len() + index),
-        })
-    }
-}
-
 impl WindowShell {
     pub(super) fn live_popover_selection(&self) -> Option<&PopoverSelection> {
         self.overlays
@@ -148,14 +117,13 @@ impl WindowShell {
         if self.overlays.popover != Some(PopoverKind::PhotoZoom) {
             return None;
         }
-        build_photo_zoom_model(self)
+        super::PopoverModel(super::menus::photo_zoom_nodes(self))
             .rows()
             .position(|(_, action, _)| matches!(action, PopoverAction::FitPhotoWidth))
     }
 
     pub(in crate::ui) fn dismiss_popover(&mut self, cx: &mut Context<Self>) {
-        self.overlays.popover = None;
-        self.overlays.popover_selection = None;
+        self.overlays.close_popover();
         self.touch_dock_if_visible(cx);
     }
 
@@ -213,6 +181,12 @@ impl WindowShell {
             PopoverAction::ToggleVolumeBoost => {
                 self.set_volume_boost(!self.settings().volume_boost, cx);
             }
+            PopoverAction::ToggleSecondaryFollow => {
+                let follow = !self.settings().secondary_sub_follow_primary;
+                let (out, wb) = self.app.set_secondary_sub_follow_primary(follow);
+                self.apply_remembered_playback_action(out, wb, cx);
+                self.notify_ui(cx);
+            }
             PopoverAction::SelectAudioTrack(id) => {
                 let out = self.app.playback_mut().select_audio(id);
                 self.dismiss_popover(cx);
@@ -225,7 +199,10 @@ impl WindowShell {
                 self.apply_playback_action(out, cx);
                 self.dismiss_popover(cx);
                 self.show_osd(
-                    format!("{} · {osd_label}", loc.pick("音频输出", "Audio Output")),
+                    match loc {
+                        UiLocale::ZhHans => format!("输出到 {osd_label}"),
+                        UiLocale::En => format!("Output to {osd_label}"),
+                    },
                     cx,
                 );
                 self.apply_workbench_changes(wb, None, cx);
@@ -240,9 +217,7 @@ impl WindowShell {
             PopoverAction::SetPhotoScale(scale) => {
                 self.dismiss_popover(cx);
                 if let Some(view) = self.photo_view_at_scale(scale) {
-                    let previous = self.active().image;
-                    self.active_mut().image = view;
-                    self.apply_image_change(previous, cx);
+                    self.apply_photo_view(view, cx);
                 }
                 self.notify_ui(cx);
             }
@@ -260,18 +235,22 @@ impl WindowShell {
                 self.invoke_plugin_action(&plugin_id, &action_id, window, cx);
             }
             PopoverAction::OpenPopover(target) => {
-                self.overlays.popover = Some(target);
-                self.overlays.popover_selection = None;
-                self.overlays.reset_menu_scroll();
+                self.overlays.open_popover_from_more(target);
                 self.notify_ui(cx);
+            }
+            PopoverAction::ToggleSection(section) => {
+                self.overlays.popover_view.toggle(section);
+                self.notify_ui(cx);
+            }
+            PopoverAction::OpenNotes => {
+                self.dismiss_popover(cx);
+                self.open_notes(!self.settings().privacy_mode, cx);
             }
             PopoverAction::FitPhotoWidth => {
                 self.dismiss_popover(cx);
                 if let Some(view) = self.photo_view_at_width() {
                     self.app.playback_mut().take_pending_photo_actual();
-                    let previous = self.active().image;
-                    self.active_mut().image = view;
-                    self.apply_image_change(previous, cx);
+                    self.apply_photo_view(view, cx);
                 }
                 self.notify_ui(cx);
             }
@@ -319,23 +298,10 @@ impl WindowShell {
         let Some(command) = MenuKey::parse(key, false) else {
             return false;
         };
-        let target = match kind {
-            PopoverKind::Subtitles => tracks::build_sub_model(self).target_entry(self, command),
-            PopoverKind::Audio => tracks::build_audio_model(self).target_entry(self, command),
-            PopoverKind::Speed => build_speed_model(self).target_entry(self, command),
-            PopoverKind::PhotoZoom => build_photo_zoom_model(self).target_entry(self, command),
-            PopoverKind::PlaybackMode => {
-                build_playback_mode_model(self).target_entry(self, command)
-            }
-            PopoverKind::Variants => build_variants_model(self).target_entry(self, command),
-            PopoverKind::PluginOverflow => build_plugin_overflow_model(self, window)
-                .1
-                .target_entry(self, command),
-            PopoverKind::More => more::build_more_model(self, window)
-                .1
-                .target_entry(self, command),
-            PopoverKind::Presets => presets::build_presets_model(self).target_entry(self, command),
-        };
+        let model = build_model(self, kind, window, cx);
+        let target = command
+            .target(model.focused_index(self), model.entry_count(), |_| true)
+            .and_then(|ix| model.entry_at(ix));
         let Some(entry) = target else {
             return command == MenuKey::Activate && self.overlays.popover_selection.is_some();
         };
@@ -348,13 +314,7 @@ impl WindowShell {
             label: entry.label,
             action: entry.action,
         });
-        if let Some(child) = entry.scroll_child {
-            if kind == PopoverKind::More {
-                crate::ui::kit::list_row::reveal_menu_row(&self.overlays.more_scroll, child);
-            } else {
-                self.overlays.menu_scroll.scroll_to_item(child);
-            }
-        }
+        crate::ui::kit::list_row::reveal_menu_row(&self.overlays.popover_rows, entry.node);
         self.notify_ui(cx);
         true
     }
@@ -396,23 +356,23 @@ mod tests {
     }
 
     #[test]
-    fn inserting_clear_ab_loop_cannot_switch_frame_direction() {
-        let forward = PopoverAction::dismiss("frame_forward");
-        let back = PopoverAction::dismiss("frame_back");
-        let clear = PopoverAction::dismiss("clear_ab_loop");
+    fn rows_appearing_above_cannot_move_the_selection_to_another_action() {
+        let info = PopoverAction::dismiss("toggle_info");
+        let shot = PopoverAction::dismiss("take_screenshot");
+        let clear = PopoverAction::stay("clear_ab_loop");
         let selected = PopoverSelection {
             generation: 1,
-            label: "Next".into(),
-            action: forward.clone(),
+            label: "Info".into(),
+            action: info.clone(),
         };
         let locate = |rows: &[&PopoverAction]| {
             rows.iter()
-                .position(|row| selected.matches(&"Next".into(), row))
+                .position(|row| selected.matches(&"Info".into(), row))
         };
-        assert_eq!(locate(&[&back, &forward]), Some(1));
-        assert_eq!(locate(&[&clear, &back, &forward]), Some(2));
-        assert_eq!(locate(&[&clear, &back]), None);
-        assert!(!selected.matches(&"Previous".into(), &forward));
+        assert_eq!(locate(&[&shot, &info]), Some(1));
+        assert_eq!(locate(&[&shot, &clear, &info]), Some(2));
+        assert_eq!(locate(&[&shot, &clear]), None);
+        assert!(!selected.matches(&"Other".into(), &info));
     }
 
     #[test]
@@ -425,20 +385,14 @@ mod tests {
             "toggle_slideshow",
             "photo_shuffle",
             "rotate_cw",
-            "toggle_hflip",
-            "toggle_vflip",
             "jump_to_time",
-            "add_time_marker",
-            "cycle_ab_loop",
             "clear_ab_loop",
-            "frame_back",
-            "frame_forward",
             "take_screenshot",
             "toggle_info",
             "toggle_mute",
-            "toggle_favorite",
-            "toggle_image_size",
             "toggle_filmstrip",
+            "fullscreen_display_1",
+            "fullscreen_display_2",
         ] {
             assert!(
                 keymap::find_action(id).is_some(),

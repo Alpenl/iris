@@ -42,6 +42,7 @@ pub(super) struct OverlayState {
     pub(super) info_scroll: ScrollHandle,
     pub(super) popover: Option<PopoverKind>,
     pub(super) popover_selection: Option<PopoverSelection>,
+    pub(super) popover_view: super::popover::PopoverView,
     pub(super) context_menu: Option<ContextMenu>,
     pub(super) context_menu_selection: Option<gpui::ElementId>,
     pub(in crate::ui) app_menu: Option<AppMenuState>,
@@ -49,7 +50,7 @@ pub(super) struct OverlayState {
     pub(super) palette_selection: OnceCell<(usize, gpui::ElementId)>,
     pub(super) palette_media: std::cell::RefCell<Option<super::palette::PaletteMedia>>,
     pub(super) palette_scroll: gpui::ListState,
-    pub(super) more_scroll: gpui::ListState,
+    pub(super) popover_rows: gpui::ListState,
     pub(super) menu_scroll: ScrollHandle,
     pub(super) dialog: Option<BuiltinDialog>,
     pub(super) dialog_in_settings: bool,
@@ -90,6 +91,7 @@ impl Default for OverlayState {
             info_scroll: ScrollHandle::new(),
             popover: None,
             popover_selection: None,
+            popover_view: Default::default(),
             context_menu: None,
             context_menu_selection: None,
             app_menu: None,
@@ -97,7 +99,7 @@ impl Default for OverlayState {
             palette_selection: OnceCell::new(),
             palette_media: Default::default(),
             palette_scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(96.)),
-            more_scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(96.)),
+            popover_rows: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(96.)),
             menu_scroll: ScrollHandle::new(),
             dialog: None,
             dialog_in_settings: false,
@@ -299,8 +301,7 @@ impl OverlayState {
     }
 
     pub(super) fn close_menus(&mut self) {
-        self.popover = None;
-        self.popover_selection = None;
+        self.close_popover();
         self.context_menu = None;
         self.context_menu_selection = None;
         self.app_menu = None;
@@ -308,9 +309,22 @@ impl OverlayState {
 
     pub(super) fn close_variants_popover(&mut self) {
         if self.popover == Some(PopoverKind::Variants) {
-            self.popover = None;
-            self.popover_selection = None;
+            self.close_popover();
         }
+    }
+
+    pub(super) fn close_popover(&mut self) {
+        self.popover = None;
+        self.popover_selection = None;
+        self.popover_view = Default::default();
+    }
+
+    /// Swaps the panel in place: into one of "More"'s own panels, or back to "More".
+    pub(super) fn open_popover_from_more(&mut self, kind: PopoverKind) {
+        self.close_popover();
+        self.popover = Some(kind);
+        self.popover_view.from_more = kind != PopoverKind::More;
+        self.reset_menu_scroll();
     }
 
     pub(super) fn is_confirming(&self, key: &str, now: Instant) -> bool {
@@ -446,7 +460,7 @@ impl OverlayState {
     }
 
     pub(super) fn reset_menu_scroll(&self) {
-        self.more_scroll.reset(0);
+        self.popover_rows.reset(0);
         self.menu_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
     }
@@ -645,8 +659,7 @@ impl OverlayState {
                 EscapeStep::CloseAppMenu
             }
             Some(ActiveOverlayLayer::Popover) => {
-                self.popover = None;
-                self.popover_selection = None;
+                self.close_popover();
                 EscapeStep::ClosePopover
             }
             Some(

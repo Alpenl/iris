@@ -410,7 +410,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             self.deferred_osd.audio = false;
             let label = self.session.selected_track(TrackKind::Audio).map_or_else(
                 || locale.pick("无音轨", "No Audio").into(),
-                |tr| crate::i18n::track_label(locale, tr),
+                |tr| crate::i18n::track_name(locale, tr),
             );
             let prefix = locale.pick("音轨", "Audio");
             osd_messages.push(format!("{prefix} · {label}"));
@@ -424,7 +424,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             }
             let label = selected.map_or_else(
                 || locale.pick("无字幕", "No Subtitle").into(),
-                |tr| crate::i18n::track_label(locale, tr),
+                |tr| crate::i18n::track_name(locale, tr),
             );
             let prefix = locale.pick("字幕", "Subtitle");
             osd_messages.push(format!("{prefix} · {label}"));

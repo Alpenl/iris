@@ -16,10 +16,11 @@ use super::WindowShell;
 use super::state::LiveImageSet;
 use crate::theme::ThemeTokens;
 
-/// The curve itself is the seek surface, including a continuous quiet floor.
-pub(in crate::ui) const CURVE_BASE_H: f32 = 2.;
-pub(in crate::ui) const CURVE_MAX_H: f32 = 22.;
-const CREST_H: f32 = 1.25;
+/// The curve sits on a solid strip of this height, so quiet parts stay easy to hit.
+pub(in crate::ui) const CURVE_BASE_H: f32 = 3.;
+/// Height of the curve above the strip at rest and under the pointer.
+pub(in crate::ui) const CURVE_REST_H: f32 = 10.;
+pub(in crate::ui) const CURVE_ACTIVE_H: f32 = 18.;
 /// Four columns per sample keep steep crests smooth on wide timelines.
 const CURVE_TEX_W: u32 = 1024;
 /// Skipping through a playlist should not start a decode for every item.
@@ -148,9 +149,9 @@ impl TimelineCurveState {
             .map(|(_, img)| img.clone())
     }
 
-    pub(in crate::ui) fn crest_height(&self, ratio: f32) -> Option<f32> {
-        let samples = &self.sprites.as_ref()?.curve;
-        Some(curve_height(samples, ratio) - CREST_H * 0.5)
+    /// Relative height of the curve above its base strip, in `0.0..=1.0`.
+    pub(in crate::ui) fn level(&self, ratio: f32) -> Option<f32> {
+        Some(curve_level(&self.sprites.as_ref()?.curve, ratio))
     }
 
     pub(in crate::ui) fn sprites(&self) -> Option<CurveSprites> {
@@ -198,13 +199,9 @@ impl TimelineCurveState {
         } else {
             1.
         };
-        let phys_h = (CURVE_MAX_H * scale).round().max(CURVE_MAX_H) as u32;
-        let mut played = t.timeline_fill;
-        played.a *= 0.98;
-        let mut rest = t.text;
-        rest.a *= 0.66;
-        let played_bgra = rgba_to_bgra(played);
-        let rest_bgra = rgba_to_bgra(rest);
+        let phys_h = (CURVE_ACTIVE_H * scale).round() as u32;
+        let played_bgra = rgba_to_bgra(t.timeline_fill);
+        let rest_bgra = rgba_to_bgra(t.timeline_buffer);
 
         if let Some(cached) = &mut self.sprites
             && Arc::ptr_eq(&cached.curve, &curve)
@@ -623,11 +620,10 @@ fn eval_curve_spline(curve: &[f32], u: f32) -> f32 {
     0.5 * omt * omt * y(i - 1) + (0.5 + t - t * t) * y(i) + 0.5 * t * t * y(i + 1)
 }
 
-/// Share the display transform between the thumb and the rasterized silhouette.
-fn curve_height(curve: &[f32], ratio: f32) -> f32 {
+/// The display transform shared by the markers, the playhead and the rasterized silhouette.
+fn curve_level(curve: &[f32], ratio: f32) -> f32 {
     let u = ratio.clamp(0., 1.) * (curve.len() - 1) as f32;
-    let amp = eval_curve_spline(curve, u).clamp(0., 1.);
-    CURVE_BASE_H + (CURVE_MAX_H - CURVE_BASE_H) * amp.powf(0.8)
+    eval_curve_spline(curve, u).clamp(0., 1.).powf(0.8)
 }
 
 /// Rasterizes `(played, rest)` straight-BGRA [`RenderImage`] sprites with 4-tap
@@ -648,7 +644,6 @@ fn rasterize_curve_sprites(
     let w = width as usize;
     let h = height as usize;
     let h_f = height as f32;
-    let scale = h_f / CURVE_MAX_H;
     let inv_w = 1. / width as f32;
     const SUB_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
 
@@ -658,7 +653,7 @@ fn rasterize_curve_sprites(
         let mut tops = [h_f; 4];
         for (k, &off) in SUB_OFFSETS.iter().enumerate() {
             let ratio = (px as f32 + off) * inv_w;
-            tops[k] = h_f - curve_height(curve, ratio) * scale;
+            tops[k] = h_f - curve_level(curve, ratio) * h_f;
         }
         col_tops.push(tops);
     }
@@ -673,15 +668,10 @@ fn rasterize_curve_sprites(
         let row_bottom = (py + 1) as f32;
         let row_offset = py * w * 4;
         for (px, tops) in col_tops.iter().enumerate() {
-            // Keep a crisp contour and fade its fill toward the baseline.
-            let mut cov = 0.;
-            for top in tops {
-                let depth = row_bottom - top;
-                let area = depth.clamp(0., 1.);
-                let interior = (depth - CREST_H * scale).clamp(0., 1.);
-                let fade = (h_f - row_bottom + 0.5) / (h_f - top);
-                cov += (area - interior + interior * (0.035 + 0.38 * fade)) * 0.25;
-            }
+            let cov = tops
+                .iter()
+                .map(|top| (row_bottom - top).clamp(0., 1.) * 0.25)
+                .sum::<f32>();
             let idx = row_offset + px * 4;
             played_buf[idx] = played_bgra[0];
             played_buf[idx + 1] = played_bgra[1];
@@ -801,20 +791,12 @@ mod tests {
         for chunk in bytes.as_chunks::<4>().0 {
             assert_eq!(&chunk[..3], &played_bgra[..3]);
         }
-        // Top-left is above the quiet floor -> alpha 0; the full-height crest is brighter than its interior.
-        assert_eq!(bytes[3], 0);
-        let bottom_right = ((19 * 16) + 15) * 4;
-        let crest = bytes[15 * 4 + 3];
-        let fill = bytes[bottom_right + 3];
-        assert!(crest > fill && fill > 0 && crest <= played_bgra[3]);
-        let middle = bytes[(10 * 16 + 15) * 4 + 3];
-        assert!(crest > middle && middle > fill);
-        assert_eq!(curve_height(&[0., 1.], 0.), CURVE_BASE_H);
-        assert_eq!(curve_height(&[0., 1.], 1.), CURVE_MAX_H);
-        let flat = rasterize_curve_sprites(&[0., 0.], 16, 22, played_bgra, rest_bgra).unwrap();
-        let pixels = flat.rest.as_bytes(0).unwrap();
-        assert_eq!(pixels[19 * 16 * 4 + 3], 0);
-        assert!(pixels[20 * 16 * 4 + 3] > 0);
+        // The silent start is empty, the loud end is a solid column.
+        let alpha = |x: usize, y: usize| bytes[(y * 16 + x) * 4 + 3];
+        assert_eq!((alpha(0, 0), alpha(0, 19)), (0, 0));
+        assert_eq!((alpha(15, 1), alpha(15, 19)), (128, 128));
+        assert_eq!(curve_level(&[0., 1.], 0.), 0.);
+        assert_eq!(curve_level(&[0., 1.], 1.), 1.);
     }
 
     #[test]

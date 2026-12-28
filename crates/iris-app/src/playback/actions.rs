@@ -851,7 +851,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.session
             .available_tracks(kind)
             .find(|tr| tr.id == id)
-            .map(|tr| format!("{prefix} · {}", crate::i18n::track_label(locale, tr)))
+            .map(|tr| format!("{prefix} · {}", crate::i18n::track_name(locale, tr)))
     }
 
     pub(crate) fn seek_subtitle_cue(&mut self, next: bool) -> PlaybackActionOutcome {

@@ -539,6 +539,15 @@ impl WindowShell {
         format_photo_zoom(self.photo_pixel_scale(scale_factor))
     }
 
+    /// The control bar's zoom button: the percentage only once the photo no longer fits.
+    pub(super) fn photo_zoom_control_label(&self, scale_factor: f64) -> String {
+        if self.photo_fits_window() {
+            self.ui_locale().pick("适应窗口", "Fit").to_owned()
+        } else {
+            self.photo_zoom_label(scale_factor)
+        }
+    }
+
     pub(super) fn photo_view_at_scale(&self, scale: f64) -> Option<ImageView> {
         if !self.photo_interactive() {
             return None;

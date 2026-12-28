@@ -837,8 +837,13 @@ pub(in crate::ui) fn sync_menu_rows(
     row_h: gpui::Pixels,
 ) {
     if scroll.item_count() != len {
+        // A line that opens in place changes the length; keep what the user was looking at.
+        let top = scroll.logical_scroll_top();
         scroll.set_follow_mode(gpui::FollowMode::Normal);
         scroll.reset_with_uniform_height(len, row_h);
+        if top.item_ix < len {
+            scroll.scroll_to(top);
+        }
         if let Some(index) = selected {
             reveal_menu_row(scroll, index);
         }

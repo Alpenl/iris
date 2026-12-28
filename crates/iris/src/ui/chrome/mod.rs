@@ -1295,12 +1295,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn info_label(&self) -> &'static str {
-        let loc = self.ui_locale();
-        if self.playback_view().kind() == Some(Kind::Photo) {
-            loc.pick("照片详情", "Photo Details")
-        } else {
-            super::strings::chrome::media_info_label(loc)
-        }
+        super::strings::chrome::media_info_label(self.ui_locale())
     }
 
     pub(in crate::ui) fn active_video_display_size(&self) -> Option<(f32, f32)> {

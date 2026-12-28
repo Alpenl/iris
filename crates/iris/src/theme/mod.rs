@@ -445,7 +445,7 @@ impl ThemeTokens {
         let mut timeline_buffer = p.timeline_buffer;
         let mut timeline_fill = p.accent;
         let mut timeline_ab = p.text;
-        let mut timeline_marker = p.accent;
+        let mut timeline_marker = p.text;
 
         if let Some(spec) = plugin_override {
             apply_hex_override(&mut p.window_bg, spec.window_bg.as_deref());
@@ -483,7 +483,7 @@ impl ThemeTokens {
             };
             timeline_fill = p.accent;
             timeline_ab = p.text;
-            timeline_marker = p.accent;
+            timeline_marker = p.text;
 
             apply_hex_override(&mut accent_text, spec.accent_text.as_deref());
             apply_hex_override(&mut titlebar_bg, spec.titlebar_bg.as_deref());

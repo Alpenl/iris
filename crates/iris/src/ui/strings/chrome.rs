@@ -1,7 +1,7 @@
 //! Bilingual (`zh-Hans` / `en`) playback chrome labels, capability badges, and canonical UI terminology.
 
 use iris_api::v2::Capability;
-pub(in crate::ui) use iris_app::{aspect_label, track_label};
+pub(in crate::ui) use iris_app::{aspect_label, track_detail, track_name};
 use iris_core::catalog::{MediaFilter, SidebarMode};
 use iris_core::locale::UiLocale;
 
@@ -54,9 +54,9 @@ l10n! {
 }
 
 l10n! {
-    pub(crate) open_stream_label => ("打开网络流…", "Open Network Stream…");
-    pub(in crate::ui) open_stream_dialog_title => ("打开网络流", "Open Network Stream");
-    pub(crate) media_info_label => ("媒体详情", "Media Info");
+    pub(crate) open_stream_label => ("打开网址", "Open URL");
+    pub(in crate::ui) open_stream_dialog_title => ("打开网址", "Open URL");
+    pub(crate) media_info_label => ("媒体信息", "Media Info");
 }
 
 pub(in crate::ui) fn pin_toggle_label(
@@ -90,7 +90,7 @@ pub(in crate::ui) fn audio_device_label(
         return if verbose_auto {
             locale.pick("自动选择（跟随系统默认）", "Auto (Follow System Default)")
         } else {
-            locale.pick("自动选择设备", "Auto Device")
+            locale.pick("自动", "Auto")
         }
         .to_string();
     }

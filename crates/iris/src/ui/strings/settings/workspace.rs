@@ -277,7 +277,9 @@ l10n! {
         workbench_consent_cancel_btn => ("保持默认界面", "Keep Default UI");
 
         // ── Safe Mode plugin management ───────────────────────────────────────────────
-        safe_mode_pill_label => ("安全模式", "Safe Mode");
+        safe_mode_label => ("安全模式", "Safe Mode");
+        safe_mode_status => ("安全模式 · 插件已停用", "Safe Mode · Plugins Off");
+        relaunch_normally => ("正常重启", "Restart Normally");
         safe_mode_manage_plugins_btn => ("管理插件", "Manage Plugins");
         safe_mode_banner_title => ("安全模式已启用", "Safe Mode Active");
         safe_mode_banner_desc => ("本次会话已跳过全部插件（包括官方内置插件）、插件主题、插件预设、自定义工作台与后台插件更新，零 Wasm 代码执行。你可以在下方安全禁用或卸载问题插件，然后正常重新启动。", "All plugins (including bundled official plugins), plugin themes, presets, custom workbenches, and plugin auto-updates are skipped in this session with zero Wasm execution. Disable or uninstall problematic plugins below, then relaunch normally.");

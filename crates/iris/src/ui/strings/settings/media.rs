@@ -124,22 +124,10 @@ pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str
 pub(in crate::ui) const fn on_eof_label(loc: UiLocale, mode: OnEof) -> &'static str {
     match mode {
         OnEof::Pause => loc.pick("播完暂停", "Pause at End"),
-        OnEof::Next => loc.pick("顺序连播", "Play Next"),
+        OnEof::Next => loc.pick("播完放下一个", "Play Next"),
         OnEof::RepeatAll => loc.pick("列表循环", "Repeat All"),
         OnEof::Loop => loc.pick("单曲循环", "Repeat One"),
         OnEof::Shuffle => loc.pick("随机循环", "Shuffle"),
-    }
-}
-
-pub(in crate::ui) const fn effective_on_eof_label(
-    loc: UiLocale,
-    mode: OnEof,
-    in_queue: bool,
-) -> &'static str {
-    if in_queue && matches!(mode, OnEof::Pause) {
-        loc.pick("本曲播完暂停", "Pause After Current")
-    } else {
-        on_eof_label(loc, mode)
     }
 }
 

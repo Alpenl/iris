@@ -253,7 +253,7 @@ impl StepAvailability {
         }
     }
 
-    fn button(
+    pub(in crate::ui) fn button(
         self,
         id: impl Into<ElementId>,
         increment: bool,
@@ -314,6 +314,31 @@ pub(in crate::ui) fn stepper_box(
         .child(steps.button(inc_id, true, t, on_inc))
 }
 
+/// The quiet "back to default" action beside a control that has been changed.
+pub(in crate::ui) fn reset_link(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    t: ThemeTokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .h(t.control_h_sm)
+        .px(px(8.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .text_size(t.text_sm)
+        .text_color(t.text_dim)
+        .whitespace_nowrap()
+        .hover(move |s| s.bg(t.hover).text_color(t.text))
+        .child(label)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn stepper_for(
     id: &'static str,
@@ -332,24 +357,12 @@ pub(in crate::ui) fn stepper_for(
         .items_center()
         .gap(px(6.))
         .when(can_reset, |d| {
-            d.child(
-                div()
-                    .id((id, 99usize))
-                    .h(t.control_h_sm)
-                    .px(px(8.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .rounded(t.radius_sm)
-                    .cursor_pointer()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .whitespace_nowrap()
-                    .hover(|s| s.bg(t.hover).text_color(t.text))
-                    .child(loc.pick("重置", "Reset"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(on_reset),
-            )
+            d.child(reset_link(
+                (id, 99usize),
+                loc.pick("还原", "Reset"),
+                t,
+                on_reset,
+            ))
         })
         .child(stepper_box(
             (id, 0usize),

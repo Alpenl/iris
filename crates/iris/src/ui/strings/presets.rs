@@ -9,7 +9,7 @@ use iris_core::settings::{AlwaysOnTopMode, DockStyle, WindowFrame};
 
 use crate::theme::builtin_theme_id;
 
-l10n!(pub(in crate::ui) default_preset_name => ("默认工作区", "Default Workspace"););
+l10n!(pub(in crate::ui) default_preset_name => ("默认", "Default"););
 
 pub(in crate::ui) fn preset_display_name(loc: UiLocale, preset: &WorkspacePreset) -> String {
     preset.localized_name(loc).to_owned()
@@ -19,41 +19,29 @@ pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &Workspac
     preset.localized_description(loc).to_owned()
 }
 
-pub(in crate::ui) fn pill_tooltip(loc: UiLocale, active_name: &str, modified: bool) -> String {
-    match (loc, modified) {
-        (UiLocale::ZhHans, true) => {
-            format!("工作区预设：{active_name}（已微调）· 点击切换或保存")
-        }
-        (UiLocale::ZhHans, false) => format!("工作区预设：{active_name} · 点击快速切换或保存"),
-        (UiLocale::En, true) => {
-            format!("Workspace Preset: {active_name} (Modified) · Click to switch or save")
-        }
-        (UiLocale::En, false) => {
-            format!("Workspace Preset: {active_name} · Click to switch or save")
-        }
-    }
-}
-
 l10n! {
     pub(in crate::ui), {
         popover_title => ("工作区预设", "Workspace Presets");
         section_builtin => ("内置预设", "Built-in Presets");
         section_plugins => ("插件模式", "Plugin Presets");
         section_custom => ("我的预设", "My Presets");
-        modified_badge => ("已微调", "Modified");
+        popover_note => ("预设记住窗口布局、播放和字幕偏好、开着哪些插件。切回「默认」就恢复原样。", "A preset remembers the window layout, playback and subtitle preferences, and which plugins are on. Switch back to Default to restore yours.");
+        modified_badge => ("有改动", "Changed");
         active_badge => ("当前", "Active");
         builtin_origin_badge => ("内置", "Built-in");
         custom_origin_badge => ("自定义", "Custom");
-        save_new_action => ("+ 保存当前状态为新预设…", "+ Save Current as New Preset…");
+        save_new_action => ("把现在的样子存为预设", "Save Current Setup as a Preset");
     }
 }
 
-l10n_fmt!(update_active_action(name: &str) => ("↻ 更新「{name}」", "↻ Update \"{name}\""));
+l10n_fmt!(from_plugin(name: &str) => ("来自 {name}", "From {name}"));
+
+l10n_fmt!(update_active_action(name: &str) => ("把改动存进「{name}」", "Save Changes to \"{name}\""));
 
 l10n! {
     pub(in crate::ui), {
-        reapply_active_action => ("↺ 还原到预设初始状态", "↺ Reset Preset Changes");
-        manage_presets_action => ("管理全部预设…", "Manage Presets…");
+        reapply_active_action => ("撤销改动", "Undo Changes");
+        manage_presets_action => ("管理预设", "Manage Presets");
         return_default_preset_action => ("退回默认预设", "Return to Default Preset");
         switch_preset_action => ("切换预设…", "Switch Preset…");
 
@@ -390,8 +378,6 @@ mod tests {
         );
 
         let en_dynamic = [
-            pill_tooltip(UiLocale::En, "Cinema", false),
-            pill_tooltip(UiLocale::En, "Cinema", true),
             update_active_action(UiLocale::En, "Night"),
             scope_window_size_label(UiLocale::En, Some((1280., 720.))),
             scope_window_size_label(UiLocale::En, None),

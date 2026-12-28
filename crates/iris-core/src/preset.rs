@@ -218,7 +218,7 @@ impl WorkspacePreset {
     pub fn localized_name(&self, locale: UiLocale) -> &str {
         if self.is_builtin() {
             match self.id.as_str() {
-                "default" => return locale.pick("默认工作区", "Default Workspace"),
+                "default" => return locale.pick("默认", "Default"),
                 "cinema" => return locale.pick("沉浸观影", "Cinema"),
                 "study" => return locale.pick("精听学习", "Study"),
                 "compact" => return locale.pick("小窗置顶", "Compact Pin"),
@@ -234,28 +234,23 @@ impl WorkspacePreset {
         if self.is_builtin() {
             match self.id.as_str() {
                 "default" => {
-                    return locale.pick(
-                        "恢复你的个人日常基线配置",
-                        "Restore your personal baseline configuration",
-                    );
+                    return locale
+                        .pick("你平时的布局和偏好", "Your everyday layout and preferences");
                 }
                 "cinema" => {
                     return locale.pick(
-                        "纯黑 OLED 主题 · 无边框 · 悬浮胶囊控制栏 · 收起侧栏",
-                        "Pure black OLED theme · Frameless · Floating capsule dock · Collapsed sidebar",
+                        "纯黑、无边框、收起侧栏",
+                        "Pure black, frameless, sidebar hidden",
                     );
                 }
                 "study" => {
                     return locale.pick(
-                        "控制栏逐帧与 A-B 按钮 · 3 秒快进步长 · 放大字幕 · 变速不变调",
-                        "Frame-step & A-B loop controls · 3s seek step · Larger subtitles · Pitch-preserving speed",
+                        "逐帧和 A-B 按钮、每次跳 3 秒",
+                        "Frame and A-B buttons, 3-second jumps",
                     );
                 }
                 "compact" => {
-                    return locale.pick(
-                        "640×360 无边框窗口置顶 · 贴合画面比例",
-                        "640×360 frameless always-on-top window · Fit window to video",
-                    );
+                    return locale.pick("640×360，始终在最前", "640×360, always on top");
                 }
                 _ => {}
             }
@@ -591,8 +586,8 @@ impl PresetManager {
         vec![
             WorkspacePreset {
                 id: "default".into(),
-                name: "默认工作区".into(),
-                description: "恢复你的个人日常基线配置".into(),
+                name: "默认".into(),
+                description: "你平时的布局和偏好".into(),
                 origin: PresetOrigin::Builtin,
                 layout: None,
                 playback: None,
@@ -602,7 +597,7 @@ impl PresetManager {
             WorkspacePreset {
                 id: "cinema".into(),
                 name: "沉浸观影".into(),
-                description: "纯黑 OLED 主题 · 无边框 · 悬浮胶囊控制栏 · 收起侧栏".into(),
+                description: "纯黑、无边框、收起侧栏".into(),
                 origin: PresetOrigin::Builtin,
                 layout: Some(LayoutPatch {
                     theme_id: Some("oled".into()),
@@ -619,7 +614,7 @@ impl PresetManager {
             WorkspacePreset {
                 id: "study".into(),
                 name: "精听学习".into(),
-                description: "控制栏逐帧与 A-B 按钮 · 3 秒快进步长 · 放大字幕 · 变速不变调".into(),
+                description: "逐帧和 A-B 按钮、每次跳 3 秒".into(),
                 origin: PresetOrigin::Builtin,
                 layout: Some(LayoutPatch {
                     dock_precision_controls: Some(true),
@@ -639,7 +634,7 @@ impl PresetManager {
             WorkspacePreset {
                 id: "compact".into(),
                 name: "小窗置顶".into(),
-                description: "640×360 无边框窗口置顶 · 贴合画面比例".into(),
+                description: "640×360，始终在最前".into(),
                 origin: PresetOrigin::Builtin,
                 layout: Some(LayoutPatch {
                     window_frame: Some(WindowFrame::Frameless),

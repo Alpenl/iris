@@ -189,8 +189,8 @@ impl ContentControl {
             (true, _, false) => loc.pick("下一页", "Next Page"),
             (_, true, true) => loc.pick("上一张", "Previous Photo"),
             (_, true, false) => loc.pick("下一张", "Next Photo"),
-            (_, _, true) => loc.pick("上一个", "Previous"),
-            (_, _, false) => loc.pick("下一个", "Next"),
+            (_, _, true) => loc.pick("上一项", "Previous"),
+            (_, _, false) => loc.pick("下一项", "Next"),
         }
     }
 

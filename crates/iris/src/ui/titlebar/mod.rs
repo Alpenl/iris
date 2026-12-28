@@ -4,25 +4,24 @@
 //!
 //! macOS (`IS_MACOS`):
 //! - Left: runtime-sized native `NSWindow` traffic lights + blue Pin light → (`SidebarToggle` when `Side::Left`)
-//! - Middle: pointer-threshold drag area with `IRIS` (responsive `vX.Y.Z`) + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
+//! - Middle: pointer-threshold drag area with `folder / file`, empty while nothing is open
+//! - Right: safe mode, workbench, update and preset text actions when they apply, then
+//!   `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
 //!
 //! Windows (`!IS_MACOS`):
 //! - Left: compact `☰` in-window App Menu → (`SidebarToggle` when `Side::Left`)
 //! - Middle: `WindowControlArea::Drag` (leaving top 4px unobstructed for `HTTOP` when windowed)
-//!   containing `IRIS` (responsive `vX.Y.Z`) + divider + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
-//!   compact 40px Win11 caption strip: `[Pin]` + OS trio when windowed, or
-//!   `[Minimize]` `[Exit Fullscreen]` `[Close]` in fullscreen.
+//!   containing the same breadcrumb
+//! - Right: the same actions, then the compact 40px Win11 caption strip: `[Pin]` + OS trio when
+//!   windowed, or `[Minimize]` `[Exit Fullscreen]` `[Close]` in fullscreen.
 
 mod app_menu;
 mod chrome;
 mod controls;
 
 use gpui::{
-    AnyElement, App, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Styled, Window, WindowControlArea, div, prelude::FluentBuilder,
-    px,
+    AnyElement, App, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Styled, Window, WindowControlArea, div, prelude::FluentBuilder, px,
 };
 use iris_core::settings::Side;
 
@@ -30,7 +29,7 @@ use super::WindowShell;
 use super::kit::{ellipsis_text, hstack};
 use super::views::model_listener;
 use crate::platform;
-use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
 
 pub(super) use app_menu::render_app_menu;
 pub(super) use chrome::LightHover;
@@ -40,9 +39,7 @@ const HAIRLINE_PX: f32 = 1.;
 const TIGHT_GAP: f32 = 2.;
 const COMPACT_GAP: f32 = 6.;
 const MACOS_TOOLS_TRAIL_PAD: f32 = 10.;
-const MACOS_DIVIDER_H: f32 = 14.;
 const WINDOWS_DIVIDER_H: f32 = 12.;
-const VERSION_PAD_X: f32 = 5.;
 /// Unmaximized Windows top non-client resize edge (`HTTOP`) kept clear of drag/caption areas.
 pub(super) const WIN_TOP_RESIZE_EDGE: f32 = SPACE_XS;
 
@@ -55,13 +52,10 @@ pub(super) fn render_titlebar(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let t = ThemeTokens::of(cx);
-    let modal_open = m.has_active_modal();
     let win_w = f32::from(window.viewport_size().width);
     let dir_side = m.settings().directory_side;
 
     let normal_width = win_w / t.ui_scale.max(1.);
-    let breadcrumb = render_title_breadcrumb(m, normal_width, t, cx);
-    let show_version = breadcrumb.is_none() && !m.page_names_media() && normal_width >= 640.;
     let hide_dividers = m.hide_shell_dividers();
     let compact = normal_width < 680.;
     let mac = platform::IS_MACOS;
@@ -103,30 +97,7 @@ pub(super) fn render_titlebar(
                     .window_control_area(WindowControlArea::Drag),
             )
         })
-        .when(!compact && breadcrumb.is_some(), |d| {
-            d.when_some(m.theme_illustration.as_ref(), |d, art| {
-                d.child(
-                    gpui::img(art.clone())
-                        .flex_none()
-                        .size(t.titlebar_h * 0.68)
-                        .rounded_full(),
-                )
-            })
-        })
-        .child(render_brand_version(show_version, t, cx))
-        .when_some(breadcrumb, |d, bc| {
-            d.child(titlebar_divider(hide_dividers, t, 0.))
-                .child(bc)
-                .when(normal_width >= 900., |d| {
-                    d.children(m.playback().media_info().map(|info| {
-                        ellipsis_text(info)
-                            .max_w(px(win_w * 0.21))
-                            .font_family(ThemeFonts::of(cx).mono)
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim)
-                    }))
-                })
-        });
+        .children(render_title_breadcrumb(m, normal_width, compact, t));
 
     let sidebar = || controls::render_sidebar_button(model, m, t);
     let tools = div()
@@ -135,21 +106,10 @@ pub(super) fn render_titlebar(
         .items_center()
         .gap(px(if mac { SPACE_XS } else { TIGHT_GAP }))
         .when(mac, |d| d.pr(px(MACOS_TOOLS_TRAIL_PAD)))
-        .children(controls::render_safe_mode_controls(
-            model, m, modal_open, compact, t,
-        ))
-        .children(controls::render_fullscreen_display_controls(
-            model, m, compact, t, cx,
-        ))
-        .children(controls::render_workbench_controls(
-            model, m, modal_open, compact, t,
-        ))
-        .children(controls::render_update_pill(
-            model, m, modal_open, compact, t,
-        ))
-        .child(controls::render_preset_pill(
-            model, m, modal_open, compact, t,
-        ))
+        .children(controls::render_safe_mode_controls(model, m, compact, t))
+        .children(controls::render_workbench_control(model, m, compact, t))
+        .children(controls::render_update_button(model, m, t))
+        .children(controls::render_preset_button(model, m, compact, t))
         .child(controls::render_frameless_button(model, m, t))
         .child(controls::render_settings_button(model, m, t))
         .when(dir_side == Side::Right, |d| d.child(sidebar()));
@@ -187,65 +147,25 @@ pub(super) fn render_titlebar(
         .child(title)
         .child(tools)
         .when(!mac, |d| {
-            d.child(titlebar_divider(hide_dividers, t, TIGHT_GAP))
+            d.child(caption_divider(hide_dividers, t))
                 .child(chrome::win_controls(model, m, window, t))
         })
 }
 
-fn titlebar_divider(hide_dividers: bool, t: ThemeTokens, margin_x: f32) -> Div {
-    let divider_h = if platform::IS_MACOS {
-        MACOS_DIVIDER_H
-    } else {
-        WINDOWS_DIVIDER_H
-    };
+fn caption_divider(hide_dividers: bool, t: ThemeTokens) -> Div {
     div()
         .flex_none()
         .w(px(HAIRLINE_PX))
-        .h(px(divider_h))
-        .mx(px(margin_x))
+        .h(px(WINDOWS_DIVIDER_H))
+        .mx(px(TIGHT_GAP))
         .when(!hide_dividers, |d| d.bg(t.line))
-}
-
-fn render_brand_version(show_version: bool, t: ThemeTokens, cx: &App) -> Div {
-    hstack(COMPACT_GAP)
-        .flex_none()
-        .child(
-            div()
-                .flex_none()
-                .font_weight(FontWeight::BOLD)
-                .text_size(if platform::IS_MACOS {
-                    t.text_lg
-                } else {
-                    t.text_md
-                })
-                .text_color(t.text)
-                .whitespace_nowrap()
-                .child("IRIS"),
-        )
-        .when(show_version, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .px(px(VERSION_PAD_X))
-                    .py(px(HAIRLINE_PX))
-                    .rounded(t.radius_sm)
-                    .bg(t.panel)
-                    .border_1()
-                    .border_color(t.line)
-                    .font_family(ThemeFonts::of(cx).mono)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .whitespace_nowrap()
-                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-            )
-        })
 }
 
 fn render_title_breadcrumb(
     m: &WindowShell,
     win_w: f32,
+    compact: bool,
     t: ThemeTokens,
-    cx: &App,
 ) -> Option<AnyElement> {
     if m.page_names_media() {
         return None;
@@ -257,34 +177,31 @@ fn render_title_breadcrumb(
         .map(|n| n.to_string_lossy().into_owned())
         .or_else(|| session.current_title().map(str::to_string))?;
     // Name where the playing item comes from, not what the sidebar happens to browse.
-    let local_parent = session
+    let folder = session
         .current()
         .and_then(|p| p.parent())
         .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned());
-    let remote_badge = local_parent.is_none();
-    let folder = local_parent.unwrap_or_else(|| {
-        m.plugins()
-            .active_stream_meta()
-            .and_then(|meta| meta.plugin_id.as_deref())
-            .map(|pid| m.plugins().display_name(pid))
-            .unwrap_or_else(|| m.ui_locale().pick("远程媒体", "Remote Media").to_string())
-    });
-    // Prioritize filename on narrow windows by collapsing the folder prefix below 680px.
-    let show_folder = !folder.is_empty() && win_w >= 680.;
-    let folder_cap = (win_w * 0.15).clamp(56., 128.);
+        .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| {
+            m.plugins()
+                .active_stream_meta()
+                .and_then(|meta| meta.plugin_id.as_deref())
+                .map(|pid| m.plugins().display_name(pid))
+        })
+        // The file name matters more once the window is narrow.
+        .filter(|folder| !compact && !folder.is_empty());
+    let folder_cap = (win_w * 0.15).clamp(56., 160.);
     Some(
         hstack(COMPACT_GAP)
             .flex_1()
             .min_w_0()
-            .font_family(ThemeFonts::of(cx).mono)
-            .text_size(t.text_sm)
-            .when(show_folder, |d| {
+            .text_size(t.text_md)
+            .when_some(folder, |d, folder| {
                 d.child(
                     ellipsis_text(folder)
                         .flex_shrink_1()
                         .max_w(px(folder_cap))
-                        .text_color(if remote_badge { t.accent } else { t.text_dim }),
+                        .text_color(t.text_faint),
                 )
                 .child(div().flex_none().text_color(t.text_faint).child("/"))
             })

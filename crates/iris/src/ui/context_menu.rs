@@ -30,7 +30,7 @@ use super::nav::MenuKey;
 use super::photo_transfer::CopyPhoto;
 use super::state::{ActiveOverlayLayer, PopoverKind};
 use super::strings::actions::action_title;
-use super::strings::settings::media::effective_on_eof_label;
+use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
 use super::window_manager::{WindowLaunchAction, WindowManager};
 use crate::assets::Icon;
@@ -547,20 +547,15 @@ struct ViewportPlaybackMenuState {
     in_queue: bool,
 }
 
-fn after_playback_context_entries(
-    loc: UiLocale,
-    current: OnEof,
-    in_queue: bool,
-) -> Vec<ContextEntry> {
+fn after_playback_context_entries(loc: UiLocale, current: OnEof) -> Vec<ContextEntry> {
     let mut out = Vec::with_capacity(OnEof::ALL.len() + 1);
     out.push(ContextEntry::Header(
         loc.pick("播完后", "After Playback").to_string(),
     ));
     for mode in OnEof::ALL {
-        let label = effective_on_eof_label(loc, mode, in_queue);
         out.push(ContextEntry::item(
             Some(playback_mode_icon(mode)),
-            label,
+            on_eof_label(loc, mode),
             None,
             current == mode,
             ContextAction::SetPlaybackMode(mode),
@@ -615,11 +610,7 @@ fn viewport_playback_context_entries(
             push_act(None, "frame_forward", false);
         }
         out.push(ContextEntry::Divider);
-        out.extend(after_playback_context_entries(
-            loc,
-            state.effective_mode,
-            state.in_queue,
-        ));
+        out.extend(after_playback_context_entries(loc, state.effective_mode));
     }
     out.push(ContextEntry::Divider);
     out

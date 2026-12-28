@@ -1,9 +1,8 @@
-//! Typed responsive media transport dock layout (`DockVisibility::for_width`),
-//! pure separator-collapsing builder (`collapse_dock_tokens`), and shared dock widgets.
+//! Playback control bar: responsive visibility shared with the More panel, the timeline row,
+//! and the buttons every media kind ends with.
 
 mod rows;
 
-use crate::ui::kit::IconSize;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -11,141 +10,57 @@ use gpui::{
 };
 use iris_core::library::Kind;
 use iris_core::player::format_time;
-use iris_core::settings::DockStyle;
 
 use super::super::WindowShell;
-use super::super::kit::{Button, icon, icon_on_ghost, tip};
-use super::super::plugin_ui::{
-    MAX_VISIBLE_STATUS_BADGES, visible_status_badge_limit, visible_toolbar_limit,
-};
+use super::super::kit::{Button, tip};
 use super::super::state::PopoverKind;
 use super::super::views::model_listener;
 use super::timeline::render_timeline;
-use super::{anchor_wrap, dock_row_pad_x, dock_sep};
+use super::{DOCK_PAD_X, anchor_wrap};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-/// Width reclamation starts from four occupied button slots. The inline limit
-/// is calculated separately by the responsive toolbar and ranges from 2 to 12.
-const TOOLBAR_BASELINE_BUTTONS: usize = 4;
+/// Plugin buttons beyond this count, and every plugin status, live in the plugin panel.
+pub(in crate::ui) const MAX_TOOLBAR_BUTTONS: usize = 2;
 
-/// Live occupancy of optional plugin/stream slots on the bottom dock so empty slots do not
-/// reserve phantom width and starve core controls (`Volume`, `Speed`, `Audio`, `Loop`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui) struct DockSlotOccupancy {
-    pub(in crate::ui) toolbar_buttons: usize,
-    pub(in crate::ui) status_badges: usize,
-    pub(in crate::ui) has_stream_variant: bool,
-}
-
-impl DockSlotOccupancy {
-    /// Conservative worst-case slot occupancy used by static baseline `for_width`.
-    #[cfg(test)]
-    pub(in crate::ui) const WORST_CASE: Self = Self {
-        toolbar_buttons: TOOLBAR_BASELINE_BUTTONS,
-        status_badges: MAX_VISIBLE_STATUS_BADGES,
-        has_stream_variant: true,
-    };
-
-    /// Normalized logical width reclaimed when optional plugin/stream slots are empty or sparse.
-    /// Zero hidden slack: every occupied toolbar button, status badge, or stream variant
-    /// immediately reduces reclaimed width, and `Kind::Photo` never claims stream-variant credit.
-    pub(in crate::ui) fn reclaimed_width_for_kind(self, kind: Kind) -> f32 {
-        let free_tb = TOOLBAR_BASELINE_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
-        let free_status =
-            MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 32.0;
-        let free_variant = if kind != Kind::Photo && !self.has_stream_variant {
-            18.0
-        } else {
-            0.0
-        };
-        free_tb + free_status + free_variant
-    }
-}
-
-/// Every secondary dock control that can overflow into `MoreMenu` when window width narrows.
+/// Controls that move into the More panel when the control bar is too narrow for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum DockOverflowControl {
     Subtitles,
     AudioTrack,
     Speed,
-    StreamVariant,
-    Loop,
     Volume,
-    Favorite,
-    MediaInfo,
-    PluginToolbar,
-    PluginStatus,
     PhotoZoom,
-    PhotoFit,
-    PhotoActualSize,
     PhotoRotateCw,
-    PhotoFlipH,
     PhotoFilmstrip,
 }
 
-/// Deterministic responsive visibility matrix shared between `controls/dock` and `popover/more.rs`.
+/// Responsive visibility shared between the control bar and the More panel.
+/// Widths are normalized to a 1.0x interface scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct DockVisibility {
-    pub(in crate::ui) compact: bool,
     pub(in crate::ui) show_frame_step: bool,
     pub(in crate::ui) show_idle_ab_loop: bool,
+    pub(in crate::ui) show_ab_range: bool,
     pub(in crate::ui) show_subtitles: bool,
     pub(in crate::ui) show_audio_track: bool,
-    pub(in crate::ui) show_audio_lang: bool,
     pub(in crate::ui) show_speed: bool,
-    pub(in crate::ui) show_loop: bool,
-    pub(in crate::ui) show_volume_bars: bool,
-    pub(in crate::ui) show_favorite: bool,
-    pub(in crate::ui) show_info: bool,
-    /// None routes the entire group to More. Otherwise the first N items are
-    /// mounted on the dock and only the remaining items go to its +N menu.
-    pub(in crate::ui) status_inline: Option<usize>,
-    pub(in crate::ui) toolbar_inline: Option<usize>,
-    pub(in crate::ui) show_stream_variant: bool,
-    pub(in crate::ui) show_photo_zoom_pct: bool,
-    pub(in crate::ui) show_photo_slideshow: bool,
-    pub(in crate::ui) show_photo_fit: bool,
-    pub(in crate::ui) show_photo_actual: bool,
+    pub(in crate::ui) show_volume_slider: bool,
+    /// The slider is folded into the volume button and slides out under the pointer.
+    pub(in crate::ui) volume_slider_on_hover: bool,
+    /// Plugin buttons mounted on the control bar; the rest belong to the plugin panel.
+    pub(in crate::ui) toolbar_inline: usize,
+    pub(in crate::ui) show_photo_zoom: bool,
     pub(in crate::ui) show_photo_rotate: bool,
-    pub(in crate::ui) show_photo_flip_h: bool,
     pub(in crate::ui) show_photo_filmstrip: bool,
 }
 
 impl DockVisibility {
-    #[cfg(test)]
-    pub(in crate::ui) fn for_scaled_width(
+    pub(in crate::ui) fn for_width(
         avail_w: f32,
         ui_scale: f32,
         kind: Kind,
-        style: DockStyle,
-    ) -> Self {
-        Self::for_scaled_width_with_slots(
-            avail_w,
-            ui_scale,
-            kind,
-            style,
-            DockSlotOccupancy::WORST_CASE,
-        )
-    }
-
-    #[cfg(test)]
-    pub(in crate::ui) fn for_scaled_width_with_slots(
-        avail_w: f32,
-        ui_scale: f32,
-        kind: Kind,
-        style: DockStyle,
-        slots: DockSlotOccupancy,
-    ) -> Self {
-        Self::for_scaled_width_with_precision(avail_w, ui_scale, kind, style, slots, false)
-    }
-
-    pub(in crate::ui) fn for_scaled_width_with_precision(
-        avail_w: f32,
-        ui_scale: f32,
-        kind: Kind,
-        style: DockStyle,
-        slots: DockSlotOccupancy,
+        toolbar_buttons: usize,
         precision_controls: bool,
     ) -> Self {
         let scale = if ui_scale.is_finite() && ui_scale > 0. {
@@ -153,217 +68,68 @@ impl DockVisibility {
         } else {
             iris_core::settings::UiSize::Standard.layout_scale()
         };
-        let norm_w = if avail_w.is_finite() {
+        let w = if avail_w.is_finite() {
             avail_w.max(0.) / scale
         } else {
             0.
         };
-        Self::for_width_with_precision(norm_w, kind, style, slots, precision_controls)
-    }
-
-    #[cfg(test)]
-    pub(in crate::ui) fn for_width(avail_w: f32, kind: Kind, style: DockStyle) -> Self {
-        Self::for_width_with_slots(avail_w, kind, style, DockSlotOccupancy::WORST_CASE)
-    }
-
-    #[cfg(test)]
-    pub(in crate::ui) fn for_width_with_slots(
-        avail_w: f32,
-        kind: Kind,
-        style: DockStyle,
-        slots: DockSlotOccupancy,
-    ) -> Self {
-        Self::for_width_with_precision(avail_w, kind, style, slots, false)
-    }
-
-    pub(in crate::ui) fn for_width_with_precision(
-        avail_w: f32,
-        kind: Kind,
-        style: DockStyle,
-        slots: DockSlotOccupancy,
-        precision_controls: bool,
-    ) -> Self {
-        let raw_w = if avail_w.is_finite() {
-            avail_w.max(0.)
-        } else {
-            0.
-        };
-        let floating = style == DockStyle::Floating;
-        // Reserve room for HH:MM:SS before reclaiming unused plugin and stream slots.
-        let compact = raw_w < 680.;
-        let available_w = if raw_w >= 460. {
-            raw_w + slots.reclaimed_width_for_kind(kind)
-        } else {
-            raw_w
-        };
-        let (show_frame_step, show_idle_ab_loop, secondary_w) = match kind {
-            Kind::Video => {
-                let show = precision_controls && raw_w >= 620. && available_w >= 792.;
-                let cost = if show { 112. } else { 0. };
-                (show, show, (available_w - cost).max(0.))
-            }
-            Kind::Audio => {
-                let show_ab = precision_controls && raw_w >= 560. && available_w >= 682.;
-                let cost = if show_ab { 42. } else { 0. };
-                (false, show_ab, (available_w - cost).max(0.))
-            }
-            Kind::Photo => (false, false, available_w),
-        };
-
-        // Gate plugin toolbar/status strictly on true geometric width (`raw_w`) so empty slots
-        // never self-bootstrap plugin buttons onto a narrow dock and clip `More`/`Fullscreen`.
-        let (status_min, toolbar_min) = match (kind, floating) {
-            (Kind::Video, true) => (660., 540.),
-            (Kind::Video, false) => (760., 620.),
-            (Kind::Audio, true) => (640., 520.),
-            (Kind::Audio, false) => (720., 580.),
-            (Kind::Photo, true) => (660., 520.),
-            (Kind::Photo, false) => (780., 560.),
-        };
-        // Precision video needs a wider dock for status badges in either dock style.
-        let status_min = if show_frame_step { 880. } else { status_min };
-        let status_inline = (raw_w >= status_min)
-            .then(|| slots.status_badges.min(visible_status_badge_limit(raw_w)));
-        let toolbar_inline =
-            (raw_w >= toolbar_min).then(|| slots.toolbar_buttons.min(visible_toolbar_limit(raw_w)));
-
-        // Secondary controls use the remaining width after frame-step and A-B controls.
-        let (favorite_min, info_min) = match kind {
-            Kind::Video => (760., 900.),
-            Kind::Audio => (740., 880.),
-            Kind::Photo => (720., 860.),
-        };
         let photo = kind == Kind::Photo;
+        let av = !photo;
         Self {
-            compact,
-            show_frame_step,
-            show_idle_ab_loop,
-            status_inline,
-            toolbar_inline,
-            show_subtitles: !photo && secondary_w >= 520.,
-            show_audio_track: !photo && secondary_w >= 560.,
-            show_audio_lang: kind == Kind::Video && !floating && secondary_w >= 860.,
-            show_speed: !photo && secondary_w >= 600.,
-            show_loop: !photo && secondary_w >= 680.,
-            show_volume_bars: !photo && secondary_w >= 640.,
-            show_favorite: secondary_w >= favorite_min,
-            show_info: secondary_w >= info_min,
-            show_stream_variant: !photo && secondary_w >= 560.,
-            show_photo_zoom_pct: photo && secondary_w >= 540.,
-            show_photo_slideshow: photo && secondary_w >= 800.,
-            show_photo_fit: photo && secondary_w >= 560.,
-            show_photo_actual: photo && secondary_w >= 600.,
-            show_photo_rotate: photo && secondary_w >= 640.,
-            show_photo_flip_h: photo && secondary_w >= 760.,
-            show_photo_filmstrip: photo && secondary_w >= 680.,
+            show_frame_step: precision_controls && kind == Kind::Video && w >= 680.,
+            show_idle_ab_loop: precision_controls && av && w >= 620.,
+            show_ab_range: av && w >= 680.,
+            show_subtitles: kind == Kind::Video && w >= 460.,
+            show_audio_track: av && w >= 540.,
+            show_speed: av && w >= 600.,
+            show_volume_slider: av && w >= 760.,
+            volume_slider_on_hover: av && (600. ..760.).contains(&w),
+            toolbar_inline: if w >= 620. {
+                toolbar_buttons.min(MAX_TOOLBAR_BUTTONS)
+            } else {
+                0
+            },
+            show_photo_zoom: photo && w >= 460.,
+            show_photo_rotate: photo && w >= 540.,
+            show_photo_filmstrip: photo && w >= 600.,
         }
     }
 
-    /// Returns the exact list of secondary controls hidden on the dock at the current width so
-    /// `MoreMenu` can surface them dynamically without losing mouse reachability.
+    /// Controls the More panel lists first because the control bar has no room for them.
     pub(in crate::ui) fn overflow_controls(self, kind: Kind) -> Vec<DockOverflowControl> {
-        self.partition_secondary_controls(kind, false)
-    }
-
-    #[cfg(test)]
-    pub(in crate::ui) fn visible_secondary_controls(self, kind: Kind) -> Vec<DockOverflowControl> {
-        self.partition_secondary_controls(kind, true)
-    }
-
-    fn partition_secondary_controls(
-        self,
-        kind: Kind,
-        want_visible: bool,
-    ) -> Vec<DockOverflowControl> {
         use DockOverflowControl::*;
-
-        let media: &[(bool, DockOverflowControl)] = match kind {
-            Kind::Video | Kind::Audio => &[
+        let controls: &[(bool, DockOverflowControl)] = match kind {
+            Kind::Video => &[
                 (self.show_subtitles, Subtitles),
                 (self.show_audio_track, AudioTrack),
                 (self.show_speed, Speed),
-                (self.show_stream_variant, StreamVariant),
-                (self.show_volume_bars, Volume),
-                (self.show_loop, Loop),
+                (
+                    self.show_volume_slider || self.volume_slider_on_hover,
+                    Volume,
+                ),
+            ],
+            Kind::Audio => &[
+                // Lyrics tracks are rare enough on audio that they never take a button.
+                (false, Subtitles),
+                (self.show_audio_track, AudioTrack),
+                (self.show_speed, Speed),
+                (
+                    self.show_volume_slider || self.volume_slider_on_hover,
+                    Volume,
+                ),
             ],
             Kind::Photo => &[
-                (self.show_photo_zoom_pct, PhotoZoom),
-                (self.show_photo_fit, PhotoFit),
-                (self.show_photo_actual, PhotoActualSize),
+                (self.show_photo_zoom, PhotoZoom),
                 (self.show_photo_rotate, PhotoRotateCw),
-                (self.show_photo_flip_h, PhotoFlipH),
                 (self.show_photo_filmstrip, PhotoFilmstrip),
             ],
         };
-        let common = [
-            (self.show_favorite, Favorite),
-            (self.show_info, MediaInfo),
-            (self.toolbar_inline.is_some(), PluginToolbar),
-            (self.status_inline.is_some(), PluginStatus),
-        ];
-        media
+        controls
             .iter()
-            .chain(&common)
-            .filter(|(visible, _)| *visible == want_visible)
-            .map(|(_, ctrl)| *ctrl)
+            .filter(|(visible, _)| !visible)
+            .map(|(_, control)| *control)
             .collect()
     }
-}
-
-/// Token in a horizontal dock row before separator collapsing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::ui) enum DockToken<T> {
-    Item(T),
-    Separator,
-    Spacer,
-}
-
-/// Pure separator-collapsing pass: strips leading, trailing, duplicate/adjacent, and
-/// spacer-adjacent `Separator` tokens so bars never show dangling divider ticks.
-pub(in crate::ui) fn collapse_dock_tokens<T>(tokens: Vec<DockToken<T>>) -> Vec<DockToken<T>> {
-    let mut out: Vec<DockToken<T>> = Vec::with_capacity(tokens.len());
-    let mut pending_sep = false;
-    let mut has_item_since_break = false;
-
-    for tok in tokens {
-        match tok {
-            DockToken::Separator => {
-                if has_item_since_break {
-                    pending_sep = true;
-                }
-            }
-            DockToken::Spacer => {
-                pending_sep = false;
-                has_item_since_break = false;
-                out.push(DockToken::Spacer);
-            }
-            DockToken::Item(item) => {
-                if pending_sep {
-                    out.push(DockToken::Separator);
-                    pending_sep = false;
-                }
-                out.push(DockToken::Item(item));
-                has_item_since_break = true;
-            }
-        }
-    }
-    out
-}
-
-fn materialize_tokens(
-    tokens: Vec<DockToken<AnyElement>>,
-    compact: bool,
-    hide_dividers: bool,
-    t: ThemeTokens,
-) -> Vec<AnyElement> {
-    collapse_dock_tokens(tokens)
-        .into_iter()
-        .map(|tok| match tok {
-            DockToken::Item(el) => el,
-            DockToken::Separator => dock_sep(compact, hide_dividers, t).into_any_element(),
-            DockToken::Spacer => div().flex_1().min_w(px(4.)).into_any_element(),
-        })
-        .collect()
 }
 
 /// Format-aware monospace minimum width (`MM:SS`, `H:MM:SS`, `HH:MM:SS`, optionally prefixed with `-`)
@@ -406,198 +172,111 @@ pub(super) fn timestamp_min_w(
     (chars * font_px * 0.64 + pad * 2.0).ceil()
 }
 
-/// The curve fills the upper part of the row, so labels follow the track at its bottom.
-fn align_to_track(row: gpui::Div, curve: bool) -> gpui::Div {
-    if curve {
-        row.items_end()
-    } else {
-        row.items_center()
-    }
-}
-
-/// Renders row 0 for hover-overlay Video/Audio docks: elapsed + integrated timeline + total/remaining.
-pub(super) fn render_floating_timeline_row(
+/// Elapsed time, the timeline and the total (or remaining) time.
+pub(super) fn render_timeline_row(
     model: &Entity<WindowShell>,
-    compact: bool,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
     let m = model.read(cx);
     let state = m.playback_view().state();
-    let mono_font = ThemeFonts::of(cx).mono;
-    let pad_x = dock_row_pad_x(compact);
-    let curve = m.settings().timeline_curve;
-    let row_h = super::floating_timeline_height(t.ui_scale, curve);
-    if state.is_live {
-        return div()
+    let loc = m.ui_locale();
+    let label_h = px((20. * t.ui_scale).round());
+    let label = || {
+        div()
             .flex_none()
-            .w_full()
-            .h(px(row_h))
-            .pt(px(2.))
-            .px(px(pad_x))
+            .h(label_h)
             .flex()
-            .map(|row| align_to_track(row, curve))
-            .gap(px(8.))
+            .items_center()
+            .whitespace_nowrap()
+            .font_family(ThemeFonts::of(cx).mono)
+            .text_size(t.text_sm)
+    };
+    let row = div()
+        .flex_none()
+        .w_full()
+        .h(px(super::timeline_row_height(t.ui_scale)))
+        .px(px(DOCK_PAD_X))
+        .flex()
+        .items_end()
+        .gap(px(12.));
+    if state.is_live {
+        return row
             .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .font_family(mono_font)
-                    .text_size(t.text_sm)
+                label()
+                    .font_family(ThemeFonts::of(cx).ui)
                     .text_color(t.accent)
-                    .child("● LIVE"),
+                    .child(loc.pick("直播", "Live")),
             )
             .child(render_timeline(model, t, cx))
             .into_any_element();
     }
-    let elapsed = format_time(state.time_pos);
-    let right_text = if m.chrome.show_remaining && state.duration > 0. {
-        format!(
-            "-{}",
-            format_time((state.duration - state.time_pos).max(0.))
-        )
-    } else if state.duration > 0. {
-        format_time(state.duration)
-    } else {
-        "--:--".into()
-    };
+    let known = state.duration.is_finite() && state.duration > 0.;
     let font_px = f32::from(t.text_sm);
     let left_min_w = timestamp_min_w(state.duration, state.time_pos, false, 0., font_px);
-    let right_min_w = timestamp_min_w(state.duration, state.time_pos, true, 2., font_px);
-    let loc = m.ui_locale();
-    div()
-        .flex_none()
-        .w_full()
-        .h(px(row_h))
-        .pt(px(2.))
-        .px(px(pad_x))
-        .flex()
-        .map(|row| align_to_track(row, curve))
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_none()
-                .min_w(px(left_min_w))
-                .whitespace_nowrap()
-                .font_family(mono_font.clone())
-                .text_size(t.text_sm)
-                .text_color(t.text)
-                .child(elapsed),
-        )
-        .child(render_timeline(model, t, cx))
-        .child(
-            div()
-                .id("float-time-right")
-                .flex_none()
-                .min_w(px(right_min_w))
-                .flex()
-                .items_center()
+    row.child(
+        label()
+            .min_w(px(left_min_w))
+            .text_color(t.text)
+            .child(format_time(state.time_pos)),
+    )
+    .child(render_timeline(model, t, cx))
+    .when(known, |row| {
+        let remaining = m.chrome.show_remaining;
+        let text = if remaining {
+            format!(
+                "\u{2212}{}",
+                format_time((state.duration - state.time_pos).max(0.))
+            )
+        } else {
+            format_time(state.duration)
+        };
+        let min_w = timestamp_min_w(state.duration, state.time_pos, remaining, 0., font_px);
+        row.child(
+            label()
+                .id("timeline-total")
+                .min_w(px(min_w))
                 .justify_end()
-                .whitespace_nowrap()
-                .px(px(2.))
-                .rounded(t.radius_sm)
                 .cursor_pointer()
-                .hover(|s| s.bg(t.hover).text_color(t.text))
-                .font_family(mono_font)
-                .text_size(t.text_sm)
                 .text_color(t.text_dim)
+                .hover(|s| s.text_color(t.text))
                 .tooltip(tip(
-                    loc.pick("点击切换剩余 / 总时长", "Toggle Remaining / Total"),
+                    if remaining {
+                        loc.pick("显示总时长", "Show Total Time")
+                    } else {
+                        loc.pick("显示剩余时间", "Show Remaining Time")
+                    },
                     None,
                 ))
                 .on_click(model_listener(model, |this, _, _, cx| {
                     this.chrome.show_remaining = !this.chrome.show_remaining;
                     this.notify_ui(cx);
                 }))
-                .child(right_text),
+                .child(text),
         )
-        .into_any_element()
+    })
+    .into_any_element()
 }
 
-/// Renders the primary transport/controls row for `kind` at the active `DockVisibility`.
+/// The control row for `kind`, ending with More and Fullscreen.
 pub(super) fn render_dock_controls_row(
     model: &Entity<WindowShell>,
     kind: Kind,
     vis: DockVisibility,
-    hide_dividers: bool,
     window: &Window,
     cx: &App,
 ) -> Vec<AnyElement> {
-    let t = ThemeTokens::of(cx);
-    let tokens = rows::build_tokens(model, kind, vis, t, window, cx);
-    materialize_tokens(tokens, vis.compact, hide_dividers, t)
-}
-
-pub(super) fn render_favorite_button(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    t: ThemeTokens,
-) -> Option<AnyElement> {
-    let loc = m.ui_locale();
-    let uri = m.app.current_favorite_target()?;
-    let favorite = m.catalog().store().is_favorite(&uri);
-    Some(
-        Button::ghost(("favorite", usize::from(favorite)), t)
-            .child(if favorite {
-                icon(Icon::StarFill, IconSize::Md, t.accent, t)
-            } else {
-                icon_on_ghost(Icon::Star, t.text_dim, t)
-            })
-            .tooltip(tip(
-                if favorite {
-                    loc.pick("取消收藏", "Remove Favorite")
-                } else {
-                    loc.pick("收藏", "Favorite")
-                },
-                m.key_hint("toggle_favorite"),
-            ))
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if this.app.current_favorite_target().as_ref() == Some(&uri)
-                    && this.catalog().store().is_favorite(&uri) == favorite
-                {
-                    this.toggle_favorite(cx);
-                }
-            })),
-    )
-}
-
-pub(super) fn render_info_button(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    t: ThemeTokens,
-) -> AnyElement {
-    let open = m.overlays.info_open;
-    Button::icon("info", Icon::Info, t)
-        .selected(open)
-        .tooltip(tip(m.info_label(), m.key_hint("toggle_info")))
-        .on_click(model_listener(model, |this, _, _, cx| this.toggle_info(cx)))
+    rows::build(model, kind, vis, ThemeTokens::of(cx), window, cx)
 }
 
 pub(super) fn render_more_button(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    kind: Kind,
     t: ThemeTokens,
 ) -> AnyElement {
-    let loc = m.ui_locale();
-    let more_pop = m.overlays.popover == Some(PopoverKind::More);
-    let more_tip = match kind {
-        Kind::Photo => loc.pick(
-            "更多工具 / 幻灯片 / 色彩调整 / 镜像 / 详情",
-            "More Tools / Slideshow / Image EQ / Flip / Info",
-        ),
-        Kind::Audio => loc.pick(
-            "更多控制 / 跳转时间 / A-B 循环 / 标记 / 章节",
-            "More Controls / Jump to Time / A-B Loop / Markers / Chapters",
-        ),
-        Kind::Video => loc.pick(
-            "更多控制 / 画面比例 / 均衡器 / 旋转 / 截图 / 章节",
-            "More Controls / Aspect / EQ / Rotate / Screenshot / Chapters",
-        ),
-    };
     let btn = Button::icon("more", Icon::More, t)
-        .selected(more_pop)
-        .tooltip(tip(more_tip, None))
+        .selected(m.overlays.popover == Some(PopoverKind::More))
+        .tooltip(tip(m.ui_locale().pick("更多", "More"), None))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::More, w, cx);
         }));
@@ -625,7 +304,7 @@ pub(super) fn render_fullscreen_button(
         if fs {
             loc.pick("退出全屏", "Exit Fullscreen")
         } else {
-            loc.pick("全屏播放", "Fullscreen Playback")
+            loc.pick("全屏", "Fullscreen")
         },
         m.key_hint("toggle_fullscreen"),
     ))

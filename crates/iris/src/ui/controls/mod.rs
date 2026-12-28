@@ -1,5 +1,5 @@
-//! Calm host playback dock (`render_dock`): hidden on empty state, typed media transport
-//! bound cleanly to [`DockStyle`] (`Standard`, `Floating`), plus volume bar.
+//! Playback control bar (`render_dock`): the timeline row, the transport row and the volume
+//! slider. Hidden while nothing is open.
 
 mod dock;
 mod fields;
@@ -9,28 +9,32 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Rgba, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas,
-    div, prelude::FluentBuilder, px,
+    App, Bounds, Div, Entity, HoverListenerMode, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, ScrollEvent, StatefulInteractiveElement, Styled, Window,
+    canvas, div, prelude::FluentBuilder, px, relative,
 };
 use iris_core::library::Kind;
 use iris_core::settings::DEFAULT_MAX_VOLUME;
 
-pub(in crate::ui) use dock::{DockOverflowControl, DockSlotOccupancy, DockVisibility};
-#[cfg(test)]
-pub(in crate::ui) use dock::{DockToken, collapse_dock_tokens};
-pub(in crate::ui) use fields::playback_mode_icon;
+pub(in crate::ui) use dock::{DockOverflowControl, DockVisibility, MAX_TOOLBAR_BUTTONS};
+pub(in crate::ui) use fields::{playback_mode_icon, speed_label};
 
 use super::WindowShell;
-use super::kit::{Button, separator, tip};
+use super::kit::{Button, tip};
 use super::views::model_listener;
-use super::volume::{VOLUME_BAR_COUNT, is_boost_zone_bar, volume_filled_bars};
+use super::volume::volume_to_bar_ratio;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 pub(in crate::ui) const FLOATING_DOCK_MAX_W: f32 = 760.;
 
-const BOOST_ZONE_UNLIT_ALPHA: f32 = 0.32;
+/// Side padding shared by the timeline and the buttons below it.
+const DOCK_PAD_X: f32 = 12.;
+/// Space below the buttons, and above them when there is no timeline row.
+const DOCK_PAD_Y: f32 = 4.;
+/// The 20 px line of time labels plus the space above it, which the curve grows into.
+const TIMELINE_ROW_H: f32 = 26.;
+const VOLUME_TRACK_W: f32 = 72.;
 
 pub(super) fn anchor_wrap(slot: Rc<Cell<Option<Bounds<Pixels>>>>, child: impl IntoElement) -> Div {
     div().relative().flex_none().child(child).child(
@@ -41,27 +45,8 @@ pub(super) fn anchor_wrap(slot: Rc<Cell<Option<Bounds<Pixels>>>>, child: impl In
     )
 }
 
-/// Platform-symmetric horizontal outer padding shared by Row 0 timeline and Row 1 controls
-/// so left/right edges align vertically to the pixel across macOS and Windows.
-pub(super) const fn dock_row_pad_x(compact: bool) -> f32 {
-    if compact { 8. } else { 10. }
-}
-
-// The container and its non-shrinking ruler must reserve the same height.
-fn floating_timeline_height(scale: f32, curve: bool) -> f32 {
-    let base = 2. + timeline::timeline_hit_height(curve);
-    (base * scale).round().max(base)
-}
-
-pub(super) fn dock_sep(compact: bool, hide_dividers: bool, t: ThemeTokens) -> Div {
-    if hide_dividers {
-        let (h, mx) = if compact { (14., 3.) } else { (16., 6.) };
-        div().flex_none().w(px(1.)).h(px(h)).mx(px(mx))
-    } else if compact {
-        div().flex_none().w(px(1.)).h(px(14.)).mx(px(3.)).bg(t.line)
-    } else {
-        separator(t)
-    }
+fn timeline_row_height(scale: f32) -> f32 {
+    (TIMELINE_ROW_H * scale).round()
 }
 
 impl WindowShell {
@@ -87,29 +72,24 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn effective_dock_height(&self, t: ThemeTokens) -> f32 {
-        let base = f32::from(t.dock_h);
-        let timeline_visible =
-            self.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never;
-        match self.playback_view().kind() {
-            Some(Kind::Video | Kind::Audio) if timeline_visible => {
-                base + floating_timeline_height(t.ui_scale, self.settings().timeline_curve)
-            }
-            Some(Kind::Photo) => base,
-            None => 0.,
-            _ => base,
-        }
+        let Some(kind) = self.playback_view().kind() else {
+            return 0.;
+        };
+        let top = if self.timeline_row_visible(kind) {
+            timeline_row_height(t.ui_scale)
+        } else {
+            DOCK_PAD_Y
+        };
+        top + f32::from(t.dock_h) + DOCK_PAD_Y
+    }
+
+    fn timeline_row_visible(&self, kind: Kind) -> bool {
+        matches!(kind, Kind::Video | Kind::Audio)
+            && self.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never
     }
 
     pub(in crate::ui) fn dock_available_width(&self, window: &Window) -> f32 {
         self.dock_width_for(f32::from(window.viewport_size().width))
-    }
-
-    pub(in crate::ui) fn dock_slot_occupancy(&self) -> DockSlotOccupancy {
-        DockSlotOccupancy {
-            toolbar_buttons: self.visible_toolbar_buttons().len(),
-            status_badges: self.visible_status_badges().len(),
-            has_stream_variant: self.app.switchable_stream().is_some(),
-        }
     }
 
     pub(in crate::ui) fn dock_visibility_for_kind(
@@ -117,13 +97,11 @@ impl WindowShell {
         kind: Kind,
         window: &Window,
     ) -> DockVisibility {
-        let avail_w = self.dock_available_width(window);
-        DockVisibility::for_scaled_width_with_precision(
-            avail_w,
+        DockVisibility::for_width(
+            self.dock_available_width(window),
             self.settings().ui_size.layout_scale(),
             kind,
-            self.effective_shell_config().dock_style,
-            self.dock_slot_occupancy(),
+            self.visible_toolbar_buttons().len(),
             self.settings().dock_precision_controls,
         )
     }
@@ -144,31 +122,25 @@ pub(in crate::ui) fn render_dock(
     let t = ThemeTokens::of(cx);
     let vis = m.dock_visibility_for_kind(kind, window);
     let pres = m.shell_presentation();
-    let has_timeline = matches!(kind, Kind::Video | Kind::Audio)
-        && m.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never;
+    let has_timeline = m.timeline_row_visible(kind);
     let capsule = pres.floating_dock.capsule;
     let total_h = m.effective_dock_height(t);
-    let pad_x = dock_row_pad_x(vis.compact);
-    let gap_x = if vis.compact { 2. } else { 4. };
     let hide_dividers = pres.hide_dividers;
     let dock_slot = m.chrome.probes.dock_bounds.clone();
 
-    let controls_children =
-        dock::render_dock_controls_row(model, kind, vis, hide_dividers, window, cx);
     let controls_row = div()
         .id("dock-row-controls")
         .w_full()
-        .flex_1()
-        .min_h(t.control_h_md)
-        .px(px(pad_x))
+        .flex_none()
+        .h(t.dock_h)
+        .px(px(DOCK_PAD_X))
         .overflow_hidden()
         .flex()
         .items_center()
-        .gap(px(gap_x))
-        .children(controls_children);
+        .gap(px(4.))
+        .children(dock::render_dock_controls_row(model, kind, vis, window, cx));
 
-    let top_timeline_row =
-        has_timeline.then(|| dock::render_floating_timeline_row(model, vis.compact, t, cx));
+    let timeline_row = has_timeline.then(|| dock::render_timeline_row(model, t, cx));
     let flow_docked = pres.dock == super::chrome::DockState::Docked;
     let dock_bg = if flow_docked || t.dock_bg.a < 0.99 {
         t.dock_bg
@@ -179,11 +151,12 @@ pub(in crate::ui) fn render_dock(
     div()
         .relative()
         .w_full()
-        .h(px(total_h.max(f32::from(t.dock_h))))
+        .h(px(total_h))
         .flex_none()
         .flex()
         .flex_col()
-        .justify_center()
+        .justify_end()
+        .pb(px(DOCK_PAD_Y))
         .bg(dock_bg)
         .when(capsule, |d| d.rounded(t.radius_lg))
         .when(!hide_dividers, |d| {
@@ -201,49 +174,58 @@ pub(in crate::ui) fn render_dock(
                 .inset_0()
                 .size_full(),
         )
-        .children(top_timeline_row)
+        .children(timeline_row)
         .child(controls_row)
 }
 
+/// Mute button plus a thin slider. The number only appears above 100, where the line alone
+/// no longer says how loud it is.
 pub(super) fn render_volume(
     model: &Entity<WindowShell>,
-    narrow: bool,
-    compact: bool,
+    vis: DockVisibility,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let state = m.playback_view().state();
-    let volume = state.volume;
+    let (volume, muted) = (state.volume, state.muted);
     let max_vol = m.settings().max_volume();
-    let muted = state.muted;
     let silent = muted || volume <= 0.5;
     let boosted = !muted && volume > DEFAULT_MAX_VOLUME + 0.5;
-    let filled = volume_filled_bars(volume, muted, max_vol);
-    let boost_unlit = Rgba {
-        a: BOOST_ZONE_UNLIT_ALPHA,
-        ..t.accent
+    let fill = if muted {
+        0.
+    } else {
+        volume_to_bar_ratio(volume, max_vol) as f32
     };
+    let slider = vis.show_volume_slider
+        || (vis.volume_slider_on_hover
+            && (m.chrome.scrub.volume_hover || m.chrome.scrub.dragging_volume));
     let vol_slot = m.chrome.probes.vol_bounds.clone();
-    let mute_hint = m.key_hint("toggle_mute");
+    let vol_tip = format!("{} {volume:.0}", loc.pick("音量", "Volume"));
     let vol_hint = m.paired_key_hint("volume_down", "volume_up");
-    let mono_font = ThemeFonts::of(cx).mono;
+    let reset = model_listener(
+        model,
+        |this: &mut WindowShell, _: &MouseDownEvent, _, cx| {
+            this.reset_volume(cx);
+            cx.stop_propagation();
+        },
+    );
     div()
         .id("volume")
-        .group("volume")
         .flex_none()
         .h(t.control_h_md)
         .flex()
         .items_center()
-        .gap(px(if compact { 2. } else { 4. }))
-        .on_mouse_down(
-            MouseButton::Right,
-            model_listener(model, |this, _, _, cx| {
-                this.reset_volume(cx);
-                cx.stop_propagation();
-            }),
-        )
+        .gap(px(4.))
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+        .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
+            if this.chrome.scrub.volume_hover != *hovered {
+                this.chrome.scrub.volume_hover = *hovered;
+                this.notify_ui(cx);
+            }
+        }))
+        .on_mouse_down(MouseButton::Right, reset)
         .on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
             let delta = this
                 .chrome
@@ -264,14 +246,13 @@ pub(super) fn render_volume(
                 },
                 t,
             )
-            .selected(silent)
-            .tooltip(tip(
+            .tooltip(m.act_tip(
                 if silent {
-                    loc.pick("取消静音 · 右键恢复 100%", "Unmute · right-click for 100%")
+                    loc.pick("取消静音", "Unmute")
                 } else {
-                    loc.pick("静音 · 右键恢复 100%", "Mute · right-click for 100%")
+                    loc.pick("静音", "Mute")
                 },
-                mute_hint,
+                "toggle_mute",
             ))
             .on_click_and_right_down(
                 model_listener(model, |this, _, _, cx| this.toggle_mute(cx)),
@@ -281,29 +262,18 @@ pub(super) fn render_volume(
                 }),
             ),
         )
-        .when(!narrow, |d| {
+        .when(slider, |d| {
             d.child(
                 div()
-                    .id("vol-bars")
+                    .id("vol-slider")
                     .relative()
+                    .flex_none()
+                    .w(px((VOLUME_TRACK_W * t.ui_scale).round()))
+                    .h(t.control_h_md)
                     .flex()
                     .items_center()
-                    .h(t.control_h_md)
                     .cursor_pointer()
-                    .tooltip(tip(
-                        if max_vol <= DEFAULT_MAX_VOLUME {
-                            loc.pick(
-                                "音量 · 点击或拖动调节，右键恢复 100%（音频菜单可开启 200% 增益）",
-                                "Volume · Click or drag, right-click for 100% (enable 200% boost in Audio menu)",
-                            )
-                        } else {
-                            loc.pick(
-                                "音量 · 点击或拖动调节，右键恢复 100%",
-                                "Volume · Click or drag to adjust, right-click for 100%",
-                            )
-                        },
-                        vol_hint.clone(),
-                    ))
+                    .tooltip(tip(vol_tip, vol_hint))
                     .on_mouse_down(
                         MouseButton::Left,
                         model_listener(model, |this, ev: &MouseDownEvent, _, cx| {
@@ -313,108 +283,47 @@ pub(super) fn render_volume(
                             cx.stop_propagation();
                         }),
                     )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        model_listener(model, |this, _, _, cx| {
-                            this.reset_volume(cx);
-                            cx.stop_propagation();
-                        }),
-                    )
                     .child(
                         canvas(move |b, _, _| vol_slot.set(Some(b)), |_, _, _, _| {})
                             .absolute()
                             .inset_0()
                             .size_full(),
                     )
-                    .children((0..VOLUME_BAR_COUNT).map(|i| {
-                        let on = i < filled;
-                        let boost_bar = is_boost_zone_bar(i, max_vol);
+                    .child(
                         div()
-                            .w(px(if compact { 5. } else { 6. }))
-                            .h(t.control_h_md)
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(if compact { 3. } else { 4. }))
-                                    .h(px(10.))
-                                    .rounded(px(1.))
-                                    .when(on && boost_bar, |d| d.bg(t.accent))
-                                    .when(on && !boost_bar, |d| {
-                                        d.bg(t.text_dim)
-                                            .group_hover("volume", move |s| s.bg(t.text))
-                                    })
-                                    .when(!on && boost_bar, |d| d.bg(boost_unlit))
-                                    .when(!on && !boost_bar, |d| d.bg(t.line_strong)),
-                            )
-                    })),
+                            .w_full()
+                            .h(px(4.))
+                            .bg(t.line_strong)
+                            .child(div().h_full().w(relative(fill)).bg(t.text_muted)),
+                    ),
             )
-            .when(!compact, |d| {
-                let readout_min_w = (f32::from(t.text_sm) * 2.1 + 3.).ceil().max(26.);
-                d.child(
-                    div()
-                        .id("vol-readout")
-                        .flex_none()
-                        .h(t.control_h_md)
-                        .min_w(px(readout_min_w))
-                        .pl(px(3.))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .cursor_pointer()
-                        .whitespace_nowrap()
-                        .font_family(mono_font)
-                        .text_size(t.text_sm)
-                        .text_color(if muted {
-                            t.text_faint
-                        } else if boosted {
-                            t.accent
-                        } else {
-                            t.text_dim
-                        })
-                        .tooltip(tip(
-                            loc.pick("音量 · 右键恢复 100%", "Volume · right-click for 100%"),
-                            vol_hint,
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            model_listener(model, |this, _, _, cx| {
-                                this.reset_volume(cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(if muted {
-                            "0".to_string()
-                        } else {
-                            format!("{volume:.0}")
-                        }),
-                )
-            })
+        })
+        .when(boosted && (slider || vis.volume_slider_on_hover), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .pl(px(4.))
+                    .whitespace_nowrap()
+                    .font_family(ThemeFonts::of(cx).mono)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .child(format!("{volume:.0}")),
+            )
         })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::dock_row_pad_x;
-
     #[test]
-    fn floating_timeline_reserves_its_scaled_height_above_the_controls() {
+    fn timeline_row_scales_with_the_interface() {
         use iris_core::settings::UiSize;
-        for (size, plain, curve) in [
-            (UiSize::Small, 20., 37.),
-            (UiSize::Standard, 22., 40.),
-            (UiSize::Large, 25., 46.),
-            (UiSize::XLarge, 28., 52.),
+        for (size, height) in [
+            (UiSize::Small, 26.),
+            (UiSize::Standard, 28.),
+            (UiSize::Large, 33.),
+            (UiSize::XLarge, 37.),
         ] {
-            let scale = size.layout_scale();
-            assert_eq!(super::floating_timeline_height(scale, false), plain);
-            assert_eq!(super::floating_timeline_height(scale, true), curve);
+            assert_eq!(super::timeline_row_height(size.layout_scale()), height);
         }
-    }
-
-    #[test]
-    fn timeline_and_controls_share_row_padding() {
-        assert_eq!(dock_row_pad_x(true), 8.0);
-        assert_eq!(dock_row_pad_x(false), 10.0);
     }
 }

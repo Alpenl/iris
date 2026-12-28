@@ -134,44 +134,28 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
-/// Localized label for an audio or subtitle track.
-pub fn track_label(locale: UiLocale, track: &Track) -> String {
-    use std::fmt::Write as _;
+/// What the user calls a track: its title and language, or its number when it has neither.
+pub fn track_name(locale: UiLocale, track: &Track) -> String {
+    let lang_says_more =
+        !track.lang.is_empty() && !contains_ignore_ascii_case(&track.title, &track.lang);
+    match (track.title.is_empty(), lang_says_more) {
+        (false, true) => format!("{} · {}", track.title, track.lang),
+        (false, false) => track.title.clone(),
+        (true, true) => track.lang.clone(),
+        (true, false) => match locale {
+            UiLocale::ZhHans => format!("轨道 {}", track.id),
+            UiLocale::En => format!("Track {}", track.id),
+        },
+    }
+}
 
-    let cap = track.title.len() + track.lang.len() + track.codec.len() + 24;
-    let mut text = String::with_capacity(cap);
-    let push_sep = |buf: &mut String| {
-        if !buf.is_empty() {
-            buf.push_str(" · ");
-        }
-    };
-    if !track.title.is_empty() {
-        text.push_str(&track.title);
-    }
-    if !track.lang.is_empty() && !contains_ignore_ascii_case(&track.title, &track.lang) {
-        push_sep(&mut text);
-        text.push_str(&track.lang);
-    }
-    if !track.codec.is_empty() {
-        push_sep(&mut text);
-        for ch in track.codec.chars() {
-            text.push(ch.to_ascii_uppercase());
-        }
-    }
-    if text.is_empty() {
-        match locale {
-            UiLocale::ZhHans => {
-                let _ = write!(text, "轨道 {}", track.id);
-            }
-            UiLocale::En => {
-                let _ = write!(text, "Track {}", track.id);
-            }
-        }
-    }
+/// The quiet detail beside a track: where it came from if it was added, else its format.
+pub fn track_detail(locale: UiLocale, track: &Track) -> String {
     if track.external {
-        text.push_str(locale.pick(" [外挂]", " [External]"));
+        locale.pick("外挂", "External").to_owned()
+    } else {
+        track.codec.to_ascii_uppercase()
     }
-    text
 }
 
 /// Localized label for a one-click video EQ profile.
@@ -343,7 +327,7 @@ mod tests {
     use super::{
         aspect_label, audio_channels_label, audio_eq_preset_label, audio_kind_label,
         audio_passthrough_label, default_plugin_media_title, deinterlace_label, error_code_label,
-        hwdec_badge, player_action_error_label, theme_select_error_label, track_label,
+        hwdec_badge, player_action_error_label, theme_select_error_label, track_detail, track_name,
         video_eq_profile_label,
     };
 
@@ -476,11 +460,9 @@ mod tests {
             external_path: None,
             is_text_codec: true,
         };
-        assert_eq!(track_label(UiLocale::ZhHans, &unnamed_ext), "轨道 3 [外挂]");
-        assert_eq!(
-            track_label(UiLocale::En, &unnamed_ext),
-            "Track 3 [External]"
-        );
+        assert_eq!(track_name(UiLocale::ZhHans, &unnamed_ext), "轨道 3");
+        assert_eq!(track_name(UiLocale::En, &unnamed_ext), "Track 3");
+        assert_eq!(track_detail(UiLocale::ZhHans, &unnamed_ext), "外挂");
         assert_eq!(hwdec_badge(UiLocale::ZhHans, "no"), "软解");
         assert_eq!(hwdec_badge(UiLocale::En, "no"), "SW");
         assert_eq!(hwdec_badge(UiLocale::En, "videotoolbox"), "HW videotoolbox");
