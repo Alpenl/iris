@@ -70,15 +70,20 @@ pub fn parse_comments_page(
             .or_else(|| item.get("comment"))
             .unwrap_or(item);
         // A comment without a numeric server ID cannot be opened as a reply folder.
-        let Some(id) = first_id(comment, &["id", "_id", "comment_id", "commentId"]) else {
+        let Some(id) = first_id(comment, &["id", "_id", "comment_id", "commentId", "reviewId", "review_id"]) else {
             continue;
         };
-        let content = first_text(comment, &["review", "content", "review_content"]);
+        let content = first_text(comment, &["reviewContent", "review_content", "review", "content"]);
         let author = first_text(comment, &["mname", "nick_name", "nickName", "name"]);
         let author = if author.is_empty() { "匿名皮友".to_owned() } else { author };
-        let likes = number_text(comment.get("likes").or_else(|| comment.get("up")));
-        let replies = number_text(comment.get("subreviewcnt").or_else(|| comment.get("sub_review_count")));
-        let time = first_text(comment, &["ct_desc", "time_desc"]);
+        let likes = number_text(comment.get("upCount")
+            .or_else(|| comment.get("likeCount"))
+            .or_else(|| comment.get("likes"))
+            .or_else(|| comment.get("up")));
+        let replies = number_text(comment.get("subReviewCount")
+            .or_else(|| comment.get("subreviewcnt"))
+            .or_else(|| comment.get("sub_review_count")));
+        let time = first_text(comment, &["ctDesc", "ct_desc", "time_desc"]);
         let mut meta = vec![author];
         if let Some(value) = likes { meta.push(format!("{value} 赞")); }
         if let Some(value) = replies { meta.push(format!("{value} 回复")); }
@@ -216,14 +221,14 @@ mod tests {
         let raw = json!({
             "code": 0,
             "data": {
-                "list": [{
-                    "review": {
-                        "id": 99,
-                        "review": "这条评论内容",
-                        "mname": "评论用户",
-                        "up": 12,
-                        "subreviewcnt": 3,
-                        "ct_desc": "刚刚"
+                "commentList": [{
+                    "comment": {
+                        "reviewId": 99,
+                        "reviewContent": "这条评论内容",
+                        "nickName": "评论用户",
+                        "upCount": 12,
+                        "subReviewCount": 3,
+                        "ctDesc": "刚刚"
                     }
                 }],
                 "next_cb": "next-comment-page"
