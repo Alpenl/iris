@@ -2345,7 +2345,7 @@ fn eof_batches_keep_open_pause_does_not_cancel_continuous_playback() {
         shuffle: false,
     };
     for kind in [Kind::Video, Kind::Audio] {
-        for order in [0, 1, 2] {
+        for order in 0..6 {
             expect_eof_across_batches(
                 || {
                     let mut ctrl = PlaybackOrchestrator::new(
@@ -2361,24 +2361,19 @@ fn eof_batches_keep_open_pause_does_not_cancel_continuous_playback() {
                     ctrl.session_mut()
                         .state
                         .track_submission(&Command::TogglePlayback, 1);
+                    let mut resume = [CommandReply { id: 1, error: 0 }, Paused(false)];
+                    if order >= 3 {
+                        resume.swap(0, 1);
+                    }
+                    let [first, second] = resume;
                     let mut tail = [Position(179.75), Paused(true), Ended(true)];
-                    match order {
+                    match order % 3 {
                         1 => tail.swap(1, 2),
                         2 => tail.swap(0, 1),
                         _ => {}
                     }
                     let [a, b, c] = tail;
-                    (
-                        ctrl,
-                        [
-                            CommandReply { id: 1, error: 0 },
-                            Paused(false),
-                            Position(41.),
-                            a,
-                            b,
-                            c,
-                        ],
-                    )
+                    (ctrl, [first, second, Position(41.), a, b, c])
                 },
                 next,
             );
@@ -2403,7 +2398,7 @@ fn eof_batches_keep_open_pause_does_not_cancel_continuous_playback() {
 fn eof_batches_respect_pause_ownership_and_paused_seek() {
     use SessionEvent::*;
     for sibling in [false, true] {
-        for pause_first in [false, true] {
+        for order in 0..6 {
             expect_eof_across_batches(
                 || {
                     let mut ctrl = PlaybackOrchestrator::new(
@@ -2425,9 +2420,10 @@ fn eof_batches_respect_pause_ownership_and_paused_seek() {
                         .state
                         .track_submission(&Command::SetPaused(true), 8);
                     let mut events = [CommandReply { id: 8, error: 0 }, Paused(true), Ended(true)];
-                    if pause_first {
+                    if order >= 3 {
                         events.swap(0, 1);
                     }
+                    events.rotate_left(order % 3);
                     (ctrl, events)
                 },
                 EofOutcome::SaveAndSettle,
@@ -2442,6 +2438,62 @@ fn eof_batches_respect_pause_ownership_and_paused_seek() {
             (ctrl, [Seek, Position(180.), Ended(true)])
         },
         EofOutcome::SaveAndSettle,
+    );
+}
+
+#[test]
+fn eof_batches_intervening_control_or_replacement_owns_a_paused_item() {
+    use SessionEvent::*;
+    for action in ["seek", "pause", "sibling", "replacement", "pending play"] {
+        let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+        episode_tick(&mut ctrl, OnEof::Next, vec![Position(32.), Paused(true)]);
+        match action {
+            "seek" => assert!(ctrl.seek_absolute(180.).repositioned),
+            "pause" => assert!(matches!(
+                ctrl.handle_media_key(MediaKeyInput::Pause),
+                MediaKeyOutcome::Ignored
+            )),
+            "sibling" => assert!(!ctrl.yield_playback(false)),
+            "replacement" => {
+                ctrl.begin_local_load(Some(PathBuf::from("another.mp4")));
+                ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+                episode_tick(&mut ctrl, OnEof::Next, vec![Loaded, Paused(true)]);
+            }
+            "pending play" => {
+                ctrl.session_mut().async_pause = true;
+                assert!(ctrl.toggle_pause().claimed_playback);
+                ctrl.session_mut()
+                    .state
+                    .track_submission(&Command::TogglePlayback, 4);
+                episode_tick(
+                    &mut ctrl,
+                    OnEof::Next,
+                    vec![CommandReply { id: 3, error: 0 }, Paused(false)],
+                );
+            }
+            _ => unreachable!(),
+        }
+        let report = episode_tick(&mut ctrl, OnEof::Next, vec![Ended(true)]);
+        assert_eq!(report.eof_outcome, EofOutcome::SaveAndSettle, "{action}");
+    }
+}
+
+#[test]
+fn eof_batches_automatic_outro_seek_preserves_the_playing_intent() {
+    use SessionEvent::*;
+    expect_eof_across_batches(
+        || {
+            let mut ctrl = episode(0.);
+            for pos in [164.9, 165.1] {
+                episode_tick(&mut ctrl, OnEof::Next, vec![Position(pos)]);
+            }
+            assert_eq!(ctrl.session().commands, ["SeekAbsolute(180)"]);
+            (ctrl, [Seek, Position(180.), Paused(true), Ended(true)])
+        },
+        EofOutcome::SaveAndStepNext {
+            wrap: false,
+            shuffle: false,
+        },
     );
 }
 
