@@ -4,6 +4,27 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+## [v0.0.67] — 2026-12-28
+
+### 播放与队列
+
+- 从其他来源选集播放后，Iris 会按新来源的顺序续播，原有的手动队列仍会保留。播放时新增的队列条目可以插播，播完再回到原来的剧集。
+- 从目录选择文件后，即使文件还在加载，「上一项」和「下一项」也会按目录顺序切换。手动队列里有同一文件也不会改变顺序。
+- 修复部分音视频自然播完后偶尔停在最后一帧、没有继续播放的问题。手动暂停、逐帧查看和拖到末尾仍会停留。
+
+### 文档与窗口
+
+- 看 PDF 时，键盘、工具栏和控制窗会按当前文档翻页。到达第一页或最后一页时，不会误切到其他文件。
+- 快速换片时，上一段视频迟到的尺寸变化不再覆盖当前窗口的大小。
+
+### English
+
+- Choosing a new playback source keeps your saved queue intact and continues within that source. Items you explicitly add during playback still play next, then Iris returns to the source.
+- When you select a file in a folder, Previous and Next follow the folder order even while the file is loading or if it also appears in your queue.
+- Fixed intermittent stalls at the end of a track or video. Pausing, stepping through frames and dragging to the end still keep playback in place.
+- PDF page controls on the keyboard, toolbar and presenter window act on the current document. Reaching a page boundary no longer switches files.
+- Late resize requests from a previous video no longer change the new video's window size.
+
 ## [v0.0.66] — 2026-12-28
 
 ### 菜单与键盘操作
