@@ -339,6 +339,18 @@ def reductions(prefix):
             yield candidate
 
 
+def replay_outcome(trial, platform, fault):
+    """An earlier occurrence of the same turn does not confirm the final step."""
+    observed = judge(trial["steps"], trial, platform)
+    if "reason" in trial:
+        return "incomplete"
+    if observed is None:
+        return "passed"
+    if observed != fault or len(trial["frames"]) != len(trial["steps"]):
+        return "different"
+    return "reproduced"
+
+
 def exercise(seed, platform, replay):
     steps = schedule(seed)
     trials = []
@@ -360,11 +372,11 @@ def exercise(seed, platform, replay):
         shortest = None
         for candidate in itertools.islice(reductions(prefix), MAX_REPLAYS):
             result = run(candidate)
-            if judge(candidate, result, platform) != fault:
+            if replay_outcome(result, platform, fault) != "reproduced":
                 if candidate == prefix:
                     break
                 continue
-            shortest = candidate[:len(result["frames"])]
+            shortest = candidate
             if candidate != prefix:
                 break
         return dict(data, status="failed", reason=fault["check"], failure=fault, shortest=shortest)
