@@ -57,9 +57,9 @@ jobs:
           import com.github.unidbg.linux.android.dvm.DvmClass;
           import com.github.unidbg.linux.android.dvm.VM;
           import com.github.unidbg.linux.android.dvm.array.ByteArray;
-          import com.github.unidbg.linux.android.dvm.wrapper.StringObject;
+          import com.github.unidbg.linux.android.dvm.StringObject;
           import com.github.unidbg.memory.Memory;
-          import com.github.unidbg.arm.backend.unicorn.Unicorn2Factory;
+          import com.github.unidbg.arm.backend.Unicorn2Factory;
           import java.io.File;
           import java.nio.charset.StandardCharsets;
           import java.util.UUID;
