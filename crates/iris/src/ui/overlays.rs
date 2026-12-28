@@ -77,9 +77,9 @@ impl Default for OverlayState {
             settings_tab_kb_focused: false,
             settings_scroll: ScrollHandle::new(),
             general_view: GeneralView::Basic,
-            appearance_view: AppearanceView::ThemeFonts,
-            playback_view: PlaybackView::Video,
-            tracks_view: TracksView::Subtitles,
+            appearance_view: AppearanceView::Overview,
+            playback_view: PlaybackView::Overview,
+            tracks_view: TracksView::Overview,
             plugins_view: PluginsView::Installed,
             plugin_detail: None,
             shortcut_filter: ShortcutFilter::All,
@@ -386,12 +386,9 @@ impl OverlayState {
         match key {
             settings_keys::UI_FONT | settings_keys::MONO_FONT => {
                 self.settings_tab == SettingsTab::Appearance
-                    && self.appearance_view == AppearanceView::ThemeFonts
+                    && self.appearance_view == AppearanceView::Advanced
             }
-            settings_keys::SUB_FONT => {
-                self.settings_tab == SettingsTab::Tracks
-                    && self.tracks_view == TracksView::Subtitles
-            }
+            settings_keys::SUB_FONT => self.settings_tab == SettingsTab::Tracks,
             settings_keys::SHORTCUT_FILTER => self.settings_tab == SettingsTab::Shortcuts,
             settings_keys::PLUGIN_DIR_SEARCH => {
                 self.settings_tab == SettingsTab::Plugins

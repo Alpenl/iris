@@ -503,11 +503,11 @@ class ValidateUiSnapshotTests(unittest.TestCase):
     def test_responsive_toolbar_cap_requires_measured_geometry(self):
         for width, expected in (
             (float("nan"), 0), (float("inf"), 0), (-100.0, 0), (0.0, 0),
-            (619.9, 0), (620.0, 2), (1760.0, 2),
+            (623.9, 0), (624.0, 1), (755.9, 1), (756.0, 2), (1760.0, 2),
         ):
             self.assertEqual(harness.visible_toolbar_limit(width), expected, msg=f"width={width!r}")
 
-        for width, cap in ((560., 0), (620., 2), (1440., 2)):
+        for width, cap in ((560., 0), (624., 1), (756., 2), (1440., 2)):
             at_cap = _toolbar_snapshot("small", 1., width, cap, total=cap + 2)
             self.assertEqual(harness.validate_ui_snapshot(at_cap), [])
             over_cap = _toolbar_snapshot("small", 1., width, cap + 1, total=cap + 2)
@@ -530,14 +530,14 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         # Fixed measured inputs and independently calculated capacities. The
         # last pair straddles the actual f32 breakpoint at Standard size.
         for size, scale, width, cap in (
-            ("small", 1, 619.99, 0),
-            ("small", 1, 620, 2),
-            ("large", 1.25, 774.99, 0),
-            ("large", 1.25, 775, 2),
-            ("xlarge", 17/12, 878.32, 0),
-            ("xlarge", 17/12, 878.34, 2),
-            ("standard", 13/12, 671.66, 0),
-            ("standard", 13/12, 671.67, 2),
+            ("small", 1, 623.99, 0), ("small", 1, 624, 1),
+            ("small", 1, 755.99, 1), ("small", 1, 756, 2),
+            ("large", 1.25, 779.99, 0), ("large", 1.25, 780, 1),
+            ("large", 1.25, 944.99, 1), ("large", 1.25, 945, 2),
+            ("xlarge", 17/12, 883.99, 0), ("xlarge", 17/12, 884.01, 1),
+            ("xlarge", 17/12, 1070.99, 1), ("xlarge", 17/12, 1071.01, 2),
+            ("standard", 13/12, 675.99, 0), ("standard", 13/12, 676.01, 1),
+            ("standard", 13/12, 818.99, 1), ("standard", 13/12, 819.01, 2),
         ):
             with self.subTest(size=size, width=width):
                 snapshot = _toolbar_snapshot(size, scale, width, cap, total=15)
@@ -561,12 +561,12 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         sidebar["plugins"]["toolbar_visible"] = 8
         self.assertIn("exceeds cap 2", str(harness.validate_ui_snapshot(sidebar)))
 
-        floating = _toolbar_snapshot("standard", 13/12, 760, 2)
+        floating = _toolbar_snapshot("standard", 13/12, 760, 1)
         floating["dock_style"] = "floating"
         floating["shell"].update(dock_margin=12, floating_dock_max_width=760)
         self.assertEqual(harness.validate_ui_snapshot(floating), [])
         floating["plugins"]["toolbar_visible"] = 4
-        self.assertIn("exceeds cap 2", str(harness.validate_ui_snapshot(floating)))
+        self.assertIn("exceeds cap 1", str(harness.validate_ui_snapshot(floating)))
 
     def test_toolbar_distinguishes_hidden_empty_and_unmeasured_snapshots(self):
         empty = _toolbar_snapshot("small", 1, 1440, 0, total=0)
@@ -1279,7 +1279,7 @@ while True:
             more = {{"x": w - 68.0, "y": more_y, "w": 28.0, "h": 28.0}} if dock_vis else None
             def control(x):
                 return {{"x": x, "y": 4., "w": 28., "h": 28.}} if title_vis else None
-            toolbar_active = bool(state["watch_stats"] and dock_vis and dock_w >= 620)
+            toolbar_count = (int(dock_w >= 624) + int(dock_w >= 756)) if state["watch_stats"] and dock_vis else 0
             loaded = active_plugin_theme_loaded()
             if state["theme_id"] in BUILTINS:
                 colors = THEMES[state["theme_id"]]
@@ -1327,11 +1327,11 @@ while True:
                 }},
                 "plugins": {{
                     "toolbar_total": 2 if state["watch_stats"] else 0,
-                    "toolbar_visible": 2 if toolbar_active else 0,
+                    "toolbar_visible": toolbar_count,
                     "toolbar_buttons": [
                         {{"plugin_id": "stats", "id": str(i), "action_id": str(i),
                           "bounds": [dock_x + 10 + i * 32, h - dock_h + 2, 28, 28]}}
-                        for i in range(2) if toolbar_active
+                        for i in range(toolbar_count)
                     ],
                     "toolbar_overflow_buttons": [],
                     "status_total": 1 if state["watch_stats"] else 0,

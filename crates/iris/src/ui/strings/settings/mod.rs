@@ -183,7 +183,7 @@ settings_index! {
         Gestures: "插件手势", "Plugin Gestures", "触控板 双指 滑动 swipe";
         Photo: "照片默认视图", "Default Photo View", "原始 适应 1:1 zoom";
         PhotoDouble: "双击照片", "Photo Double Click", "原始 1:1 actual";
-        Strip: "底部缩略图条", "Photo Filmstrip", "照片 thumbnails";
+        Strip: "底部胶片条", "Photo Filmstrip", "照片 thumbnails";
     }
     SettingsTarget::Tracks(TracksView::Overview) => {
         Lang: "字幕优先语言", "Preferred Subtitle Language", "简中 繁中 英文 自动 slang";

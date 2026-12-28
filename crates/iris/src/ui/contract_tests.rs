@@ -1303,10 +1303,10 @@ fn dock_and_more_partition_media_controls_at_every_breakpoint() {
         ] {
             let scale = size.layout_scale();
             for width in [
-                0., 320., 459., 460., 539., 540., 599., 600., 619., 620., 679., 680., 759., 760.,
-                1080., 1920.,
+                0., 319., 320., 339., 340., 419., 420., 459., 460., 539., 540., 599., 600., 623.,
+                624., 679., 680., 755., 756., 759., 760., 1080., 1920.,
             ] {
-                let dock = DockVisibility::for_width(width * scale, scale, kind, 10, false);
+                let dock = DockVisibility::for_width(width * scale, scale, kind, 10, false, false);
                 let overflow = dock.overflow_controls(kind);
                 let expected: &[_] = if kind == Kind::Photo {
                     &[
@@ -1338,35 +1338,20 @@ fn dock_and_more_partition_media_controls_at_every_breakpoint() {
             }
         }
     }
-    let video = |width| DockVisibility::for_width(width, 1., Kind::Video, 3, false);
-    assert_eq!(
-        video(459.).overflow_controls(Kind::Video),
-        [Subtitles, AudioTrack, Speed, Volume]
-    );
-    assert_eq!(
-        video(460.).overflow_controls(Kind::Video),
-        [AudioTrack, Speed, Volume]
-    );
-    assert_eq!(video(540.).overflow_controls(Kind::Video), [Speed, Volume]);
-    assert!(video(600.).overflow_controls(Kind::Video).is_empty());
-    assert!(video(759.).volume_slider_on_hover);
-    assert!(video(760.).show_volume_slider);
-    assert_eq!(video(619.).toolbar_inline, 0);
-    assert_eq!(video(620.).toolbar_inline, 2);
+    let video = |width| DockVisibility::for_width(width, 1., Kind::Video, 3, false, false);
+    assert_eq!(video(623.).toolbar_inline, 0);
+    assert_eq!(video(624.).toolbar_inline, 1);
+    assert_eq!(video(755.).toolbar_inline, 1);
+    assert_eq!(video(756.).toolbar_inline, 2);
     assert_eq!(video(f32::NAN).toolbar_inline, 0);
-    assert_eq!(
-        DockVisibility::for_width(1440., 1., Kind::Video, 1, false).toolbar_inline,
-        1
-    );
-    assert_eq!(
-        DockVisibility::for_width(1440., 1., Kind::Video, 0, false).toolbar_inline,
-        0
-    );
+    for count in 0..=3 {
+        let wide = DockVisibility::for_width(1440., 1., Kind::Video, count, false, false);
+        assert_eq!(wide.toolbar_inline, count.min(2));
+    }
 }
 
 #[test]
 fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadlocks() {
-    use iris_core::keymap::ActionCategory;
     use iris_core::locale::UiLocale;
 
     use super::settings::matching_settings_entries;
@@ -1377,8 +1362,8 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     let mut ov = OverlayState {
         settings_open: true,
         settings_tab: SettingsTab::Appearance,
-        appearance_view: AppearanceView::ThemeFonts,
-        tracks_view: TracksView::Subtitles,
+        appearance_view: AppearanceView::Advanced,
+        tracks_view: TracksView::Overview,
         plugins_view: PluginsView::Discover,
         ..Default::default()
     };
@@ -1391,14 +1376,15 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     assert!(!ov.is_settings_form_key_visible("settings:shortcut-filter", false));
     assert!(!ov.is_settings_form_key_visible("settings:plugin-dir-search", false));
 
-    ov.appearance_view = AppearanceView::LayoutOverlays;
+    ov.appearance_view = AppearanceView::Overview;
     assert!(!ov.is_settings_form_key_visible("settings:ui-font", false));
     assert!(!ov.is_settings_form_key_visible("settings:mono-font", false));
 
     ov.settings_tab = SettingsTab::Tracks;
     assert!(ov.is_settings_form_key_visible("settings:sub-font", false));
-    ov.tracks_view = TracksView::Audio;
-    assert!(!ov.is_settings_form_key_visible("settings:sub-font", false));
+    ov.tracks_view = TracksView::Advanced;
+    assert!(ov.is_settings_form_key_visible("settings:sub-font", false));
+    assert!(!ov.is_settings_form_key_visible("settings:sub-font", true));
 
     ov.settings_tab = SettingsTab::Shortcuts;
     assert!(ov.is_settings_form_key_visible("settings:shortcut-filter", false));
@@ -1415,7 +1401,7 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     ov.settings_tab = SettingsTab::Plugins;
     ov.plugins_view = PluginsView::Installed;
     ov.plugin_detail = Some("community.bilibili".into());
-    ov.shortcut_filter = ShortcutFilter::Category(ActionCategory::View);
+    ov.shortcut_filter = ShortcutFilter::Modified;
     buf.form_fields.insert(
         "settings:global-search".into(),
         TextInputState::with_text("字幕"),
@@ -1464,46 +1450,27 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
         EscapeStep::CloseSettings
     );
 
-    // 3. Global Settings Search shows `Tab › Sub-tab` badges, includes new keywords
-    //    (volume/200, png/jpeg/webp), routes Startup Window State to General -> Basic,
-    //    and excludes deleted live toggles.
-    let vol_hits = matching_settings_entries(UiLocale::En, "volume 200");
-    assert!(
-        vol_hits
-            .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::Tracks
-                && badge == "Subtitles & Audio › Audio"),
-        "expected volume 200 hit in Subtitles & Audio › Audio: {vol_hits:?}"
-    );
-    let shot_hits = matching_settings_entries(UiLocale::En, "webp");
-    assert!(
-        shot_hits
-            .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
-        "expected webp hit in Playback › Video: {shot_hits:?}"
-    );
-    let startup_hits = matching_settings_entries(UiLocale::En, "startup");
-    assert!(
-        startup_hits
-            .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::General && badge == "General › Basic"),
-        "expected startup hit in General › Basic: {startup_hits:?}"
-    );
-    let about_hits = matching_settings_entries(UiLocale::En, "iris-plugins");
-    assert!(
-        about_hits
-            .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::About && badge == "About"),
-        "expected iris-plugins hit in About: {about_hits:?}"
-    );
-    let update_hits = matching_settings_entries(UiLocale::En, "update");
-    assert!(
-        update_hits
-            .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::About && badge == "About"),
-        "expected update hit in About: {update_hits:?}"
-    );
-    assert!(matching_settings_entries(UiLocale::En, "always on top").is_empty());
+    // 3. Search badges describe the actual route, including disclosures.
+    for (query, title, section) in [
+        ("grotesk", "UI Font", "Appearance › Advanced"),
+        ("always on top", "Always on Top", "Appearance › Advanced"),
+        ("iris-plugins", "Add Plugins", "Plugins › Add Plugins"),
+        (
+            "passthrough",
+            "Dolby / DTS Passthrough",
+            "Subtitles & Audio › Advanced",
+        ),
+        ("webp", "Screenshot Format", "Playback"),
+        ("startup", "Startup Window", "General"),
+    ] {
+        let hits = matching_settings_entries(UiLocale::En, query);
+        assert!(
+            hits.iter()
+                .any(|(_, label, badge)| *label == title && badge == section),
+            "missing {title} in {section} for {query}: {hits:?}"
+        );
+    }
+    assert!(matching_settings_entries(UiLocale::En, "volume 200").is_empty());
 }
 
 #[test]
@@ -1512,16 +1479,17 @@ fn ui_scale_controls_overflow_and_filmstrip_respects_window_bounds() {
     use super::viewport_cards::photo_filmstrip_window_len;
     use iris_core::library::Kind;
 
-    let unscaled = DockVisibility::for_width(720., 1., Kind::Video, 5, false);
+    let unscaled = DockVisibility::for_width(720., 1., Kind::Video, 5, false, false);
     let scaled = DockVisibility::for_width(
         720.,
         iris_core::settings::UiSize::XLarge.layout_scale(),
         Kind::Video,
         5,
         false,
+        false,
     );
     assert!(unscaled.volume_slider_on_hover && unscaled.show_speed);
-    assert_eq!(unscaled.toolbar_inline, 2);
+    assert_eq!(unscaled.toolbar_inline, 1);
     assert!(!scaled.volume_slider_on_hover && !scaled.show_speed);
     assert_eq!(scaled.toolbar_inline, 0);
     assert_eq!(
@@ -2316,18 +2284,23 @@ fn dock_precision_controls_are_opt_in_and_follow_media_and_width() {
     use iris_core::library::Kind;
 
     for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
-        for width in [500., 619., 620., 679., 680., 760., 1280.] {
+        for width in [500., 619., 620., 679., 680., 779., 780., 1280.] {
             for enabled in [false, true] {
-                let layout = DockVisibility::for_width(width, 1., kind, 10, enabled);
-                assert_eq!(
-                    layout.show_frame_step,
-                    enabled && kind == Kind::Video && width >= 680.
-                );
-                assert_eq!(
-                    layout.show_idle_ab_loop,
-                    enabled && kind != Kind::Photo && width >= 620.
-                );
-                assert_eq!(layout.show_ab_range, kind != Kind::Photo && width >= 680.);
+                for active in [false, true] {
+                    let layout = DockVisibility::for_width(width, 1., kind, 10, enabled, active);
+                    assert_eq!(
+                        layout.show_frame_step,
+                        enabled && kind == Kind::Video && width >= if active { 780. } else { 680. }
+                    );
+                    assert_eq!(
+                        layout.show_idle_ab_loop,
+                        enabled && !active && kind == Kind::Video && width >= 620.
+                    );
+                    assert_eq!(
+                        layout.show_ab_range,
+                        active && kind != Kind::Photo && width >= 680.
+                    );
+                }
             }
         }
     }
@@ -2430,29 +2403,29 @@ fn hold_speed_boost_keymap_firewalls_scope_badge_and_settings_search_contracts()
     assert!(
         zh_hits
             .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "播放 › 视频播放"),
-        "expected zh hold-speed hit in Playback › Video: {zh_hits:?}"
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "播放"),
+        "expected zh hold-speed hit in Playback: {zh_hits:?}"
     );
     let en_hits = matching_settings_entries(UiLocale::En, "hold right speed");
     assert!(
         en_hits
             .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
-        "expected en hold-speed hit in Playback › Video: {en_hits:?}"
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback"),
+        "expected en hold-speed hit in Playback: {en_hits:?}"
     );
     let zh_simul = matching_settings_entries(UiLocale::ZhHans, "多窗口 同时播放");
     assert!(
         zh_simul
             .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "播放 › 视频播放"),
-        "expected zh simultaneous playback hit in Playback › Video: {zh_simul:?}"
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "播放 › 高级"),
+        "expected zh simultaneous playback hit in Playback › Advanced: {zh_simul:?}"
     );
     let en_simul = matching_settings_entries(UiLocale::En, "simultaneous playback");
     assert!(
         en_simul
             .iter()
-            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
-        "expected en simultaneous playback hit in Playback › Video: {en_simul:?}"
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Advanced"),
+        "expected en simultaneous playback hit in Playback › Advanced: {en_simul:?}"
     );
 }
 

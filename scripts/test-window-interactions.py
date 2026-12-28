@@ -140,6 +140,16 @@ def focus_window(session, window_id):
                 f"window {window_id} to receive input")
 
 
+def focus_ui_font(session):
+    # UI Font belongs to Advanced. A search hit must reveal the actual field
+    # and return keyboard navigation to the expanded settings page.
+    click_setting(session, 4)
+    for ch in "grotesk":
+        check(reply(session, f"settings-window key {ch}") == "key true", "search for UI font")
+    check(reply(session, "settings-window key enter") == "key true", "show advanced appearance")
+    check(reply(session, "settings-window key tab") == "key true", "focus UI font")
+
+
 def check_focus(session):
     start = interaction(session)
     count = start["pause_dispatches"]
@@ -168,8 +178,7 @@ def check_focus(session):
         check(state["pause_dispatches"] == count + offset and state["query_chars"] == 0, state)
     check(settings_window(session) == child, "player shortcuts dismissed Settings")
     # A player-side reset removes the focused font field from the child's dispatch tree.
-    check(reply(session, f"settings-window key {MOD}-2") == "key true", "Appearance tab")
-    check(reply(session, "settings-window key tab") == "key true", "focus UI font")
+    focus_ui_font(session)
     check(reply(session, "settings-window key left") == "key true", "font field owns input")
     key(session, "secondary-alt-shift-r")
     check(reply(session, "settings-window key tab") == "key true", "refocus font after player reset")
@@ -496,19 +505,9 @@ def check_rapid_window_turnover(session):
     return remaining[0]["id"]
 
 
-def open_account_settings(session):
-    key(session, f"{MOD}-,")
-    settings_window(session)
-    check(reply(session, f"settings-window key {MOD}-1") == "key true", "General tab")
-
-    def open_page():
-        switches = interaction(session)["telemetry_controls"]
-        if not all(switches):
-            # Center of the middle sub-tab in the standard-size Settings window.
-            check(reply(session, "settings-window click 450 33") == "pointer true", "Account tab")
-        return switches
-
-    return wait(open_page, all, "account settings", interval=0.2)
+def open_telemetry_settings(session):
+    open_settings_tab(session, 1)
+    return wait(lambda: interaction(session)["telemetry_controls"], all, "telemetry in General")
 
 
 def check_account_settings(binary, log):
@@ -528,19 +527,19 @@ def check_account_settings(binary, log):
             check(reply(session, "new-window") == "ok", "new window failed")
             secondary = wait(lambda: interaction(session)["window_id"], lambda w: w != primary,
                              "second account window")
-            _, errors = open_account_settings(session)
+            _, errors = open_telemetry_settings(session)
             click(session, errors, target="settings-window ")
             wait(preferences, lambda p: p == {"telemetry_enabled": "true", "telemetry_errors": "false"},
                  "error opt-out without disabling active counts")
             close_settings(session)
             focus_window(session, primary)
-            activity, _ = open_account_settings(session)
+            activity, _ = open_telemetry_settings(session)
             click(session, activity, target="settings-window ")
             off = {"telemetry_enabled": "false", "telemetry_errors": "false"}
             wait(preferences, lambda p: p == off, "telemetry opt-out")
             close_settings(session)
             focus_window(session, secondary)
-            _, errors = open_account_settings(session)
+            _, errors = open_telemetry_settings(session)
             click(session, errors, target="settings-window ")
             close_settings(session)
             check(reply(session, "close-window") == "ok", "close secondary window")
@@ -1163,8 +1162,7 @@ def check_inline_focus(session):
     # A refresh of the same inline form (e.g. WebDAV test result) must leave Settings alone.
     key(session, f"{MOD}-,")
     settings_window(session)
-    check(reply(session, f"settings-window key {MOD}-2") == "key true", "Appearance tab")
-    check(reply(session, "settings-window key tab") == "key true", "focus UI font")
+    focus_ui_font(session)
     wait(lambda: interaction(session), lambda s: not s["form_focus"], "player releases form focus")
     check(reply(session, "refresh-plugin-modal") == "true", "modal refresh was not consumed")
     check(reply(session, "settings-window key left") == "key true", "font focus after form refresh")
@@ -1377,10 +1375,10 @@ def check_toolbar(session):
         return wait(session.query_ui_json, lambda s: s["plugins"]["toolbar_overflow_buttons"],
                     "plugin actions in More")
 
-    # The 760px dock fits two buttons at Standard but none at Large. Verify
+    # The 760px dock fits one button at Standard but none at Large. Verify
     # dispatch through measured targets on each side of the scale breakpoint.
     for width, size, shortcut, expected in [
-        (1440, "small", "-", 2), (760, "standard", "0", 2),
+        (1440, "small", "-", 2), (760, "standard", "0", 1),
         (760, "large", "=", 0), (760, "xlarge", "=", 0),
         (560, "standard", "0", 0), (960, "standard", "0", 2),
     ]:
@@ -1410,7 +1408,11 @@ def check_toolbar(session):
             # Read that reply back on the dock after making room for it.
             session.resize(960, 700)
             session.reveal_dock()
-        wait(visible_dock, lambda s: picked(s, expected + 1), "overflow plugin reply")
+        reply_frame = wait(visible_dock, lambda s: picked(s, expected + 1), "overflow plugin reply")
+        if not expected:
+            # Avoid accepting the last narrow case's acknowledgement again.
+            click(session, reply_frame["plugins"]["toolbar_buttons"][1]["bounds"])
+            wait(visible_dock, lambda s: picked(s, 2), "reset after narrow toolbar")
         results.append({"width": width, "size": size, "inline": expected, "overflow": expected + 1})
 
     # The first row goes back to More. Buttons 6 and 7 have identical

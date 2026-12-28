@@ -106,7 +106,9 @@ def _is_non_negative_int(value: Any) -> bool:
 
 def visible_toolbar_limit(width: float) -> int:
     """Return the button cap for a dock width normalized to 1.0× UI scale."""
-    return 2 if _is_real_number(width) and width >= 620.0 else 0
+    if not _is_real_number(width) or width < 624:
+        return 0
+    return 1 if width < 756 else 2
 
 
 def hex_to_rgba(value: str) -> tuple[float, float, float, float]:
@@ -422,7 +424,7 @@ def _f32(value: float) -> float:
     return struct.unpack("f", struct.pack("f", value))[0]
 
 
-def _toolbar_cap(snapshot: dict[str, Any], errors: list[str]) -> int | None:
+def _toolbar_width(snapshot: dict[str, Any], errors: list[str]) -> float | None:
     size = snapshot.get("ui_size")
     scale = UI_LAYOUT_SCALES.get(size) if isinstance(size, str) else None
     if scale is None:
@@ -444,22 +446,27 @@ def _toolbar_cap(snapshot: dict[str, Any], errors: list[str]) -> int | None:
     except (OverflowError, ValueError) as exc:
         errors.append(f"toolbar width unmeasured: {exc}")
         return None
-    return visible_toolbar_limit(normalized)
+    return normalized
 
 
 def _validate_toolbar(snapshot: dict[str, Any], tolerance: float) -> list[str]:
     errors: list[str] = []
     plugins = snapshot["plugins"]
     total, visible = plugins["toolbar_total"], plugins["toolbar_visible"]
-    cap = _toolbar_cap(snapshot, errors)
+    width = _toolbar_width(snapshot, errors)
+    cap = visible_toolbar_limit(width) if width is not None else None
     if visible > total:
         errors.append(f"plugins.toolbar_visible={visible} > toolbar_total={total}")
     if cap is not None and visible > cap:
         errors.append(f"plugins.toolbar_visible={visible} exceeds cap {cap} for measured dock")
     if snapshot["dock_visible"] is not True and visible:
         errors.append("plugins.toolbar_visible must be zero with a hidden dock")
-    if cap is not None and visible < min(total, cap):
-        errors.append(f"plugins.toolbar_visible={visible} below expected inline count {min(total, cap)}")
+    if width is not None:
+        # A full A–B range and both step controls reserve an extra 288
+        # logical pixels. All media layouts must fit at least this many.
+        minimum = min(total, visible_toolbar_limit(width - 288))
+        if visible < minimum:
+            errors.append(f"plugins.toolbar_visible={visible} below expected inline count {minimum}")
 
     bounds = snapshot["bounds"] if isinstance(snapshot["bounds"], dict) else {}
     dock = bounds.get("dock")
