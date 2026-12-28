@@ -393,10 +393,7 @@ impl Plugin {
                         )];
                     }
                 };
-                let Some(item) = media_id.as_deref()
-                    .and_then(|id| post.media.iter().find(|item| item.id == id))
-                    .or_else(|| post.media.first())
-                else {
+                let Some(item) = select_media(&post, media_id.as_deref()) else {
                     return vec![source_error(
                         pending.request_id,
                         "帖子中没有可用的视频或图片",
@@ -456,6 +453,16 @@ impl Plugin {
                 }]
             }
         }
+    }
+}
+
+fn select_media<'a>(
+    post: &'a parser::ParsedPost,
+    media_id: Option<&str>,
+) -> Option<&'a parser::MediaItem> {
+    match media_id {
+        Some(id) => post.media.iter().find(|item| item.id == id),
+        None => post.media.first(),
     }
 }
 
@@ -604,6 +611,23 @@ mod tests {
         assert_eq!(page.entries[2].kind, SourceEntryKind::Photo);
         assert_eq!(page.entries[0].id, "asset:123:42:9001:0");
         assert_eq!(page.entries[2].id, "asset:123:42:9003:2");
+    }
+
+    #[test]
+    fn selected_media_does_not_fall_back_to_first_item() {
+        let post = ParsedPost {
+            id: "123".to_owned(),
+            title: "测试".to_owned(),
+            author: None,
+            text: String::new(),
+            media: vec![
+                MediaItem { kind: MediaKind::Video, id: "1".to_owned(), url: "https://cdn.ippzone.com/1.mp4".to_owned(), cover: None },
+                MediaItem { kind: MediaKind::Image, id: "2".to_owned(), url: "https://file.ippzone.com/2.jpg".to_owned(), cover: None },
+            ],
+        };
+        assert_eq!(super::select_media(&post, Some("2")).map(|item| item.id.as_str()), Some("2"));
+        assert!(super::select_media(&post, Some("missing")).is_none());
+        assert_eq!(super::select_media(&post, None).map(|item| item.id.as_str()), Some("1"));
     }
 
     #[test]
