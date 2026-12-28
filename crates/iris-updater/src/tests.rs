@@ -63,6 +63,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[cfg(not(windows))]
 const MOCK_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -478,14 +479,8 @@ fn wait_for_app_updater_idle() {
 }
 
 // A simulated archive can prove staging on other hosts, but never a native launch.
-#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn outcome_handoff_signed_update_restarts_in_place_and_rechecks() {
-    loopback_end_to_end_requires_signed_manifest_for_auto_install();
-}
-
-#[cfg_attr(not(any(target_os = "macos", windows)), test)]
-fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     let _serial = APP_UPDATER_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
