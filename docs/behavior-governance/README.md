@@ -2,7 +2,7 @@
 
 [总单 #473](https://github.com/Alpenl/iris/issues/473) · [先做 #474](https://github.com/Alpenl/iris/issues/474) · [验收矩阵](ACCEPTANCE.md) · [97 项动作评审](ACTIONS.md) · [19 个跨动作场景](ACTION-TABLES.md#验收场景)
 
-> **实施记录**　四个阶段的复现、修复、验收命令和未覆盖平台见[测试记录](../TESTING.md)。当前的[操作约定](../DECISIONS.md)及[状态归属](../ARCHITECTURE.md)已纳入项目文档。下文保留立项时的判断和代码位置。动作评审中的 97 项及后来新增的 3 项均有[按 ID 列出的预期](../../crates/iris/src/ui/actions/catalog_tests.rs)。
+> **实施记录**　四个阶段的复现、修复、验收命令和未覆盖平台见[测试记录](../TESTING.md)。后续的[用户结果验证](OUTCOMES.md)列出了跨入口、真实桌面和更新交接的验证方法。当前的[操作约定](../DECISIONS.md)及[状态归属](../ARCHITECTURE.md)已纳入项目文档。下文保留立项时的判断和代码位置。动作评审中的 97 项及后来新增的 3 项均有[按 ID 列出的预期](../../crates/iris/src/ui/actions/catalog_tests.rs)。
 
 **先用两条真实用户操作证明测试能发现回归，再改决定这些行为的写入路径。** 每次改动都要说清用户要求改变什么，谁能批准，哪些状态必须保持，下一次输入或重启能观察到什么。实现只应改动获准的范围。第一阶段只治理现有行为，不扩充产品能力。
 
