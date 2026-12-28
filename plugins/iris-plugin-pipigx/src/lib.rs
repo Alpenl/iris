@@ -503,7 +503,7 @@ fn build_share_page(
         entries.push(SourceEntry {
             playback_id: None,
             details: None,
-            id: format!("asset:{post_id}:{}:{}:{index}", mid.unwrap_or("")),
+            id: format!("asset:{post_id}:{}:{}:{index}", mid.unwrap_or(""), media.id),
             name,
             kind,
             size: None,
