@@ -288,7 +288,7 @@ mod tests {
             ("905870230587".to_owned(), Some("8281720543066".to_owned()))
         );
         assert_eq!(
-            extract_post_identity(&format!("  \\u{FEFF}<{url}>\\u{200B}  ")).unwrap(),
+            extract_post_identity(&format!("  \u{FEFF}<{url}>\u{200B}  ")).unwrap(),
             ("905870230587".to_owned(), Some("8281720543066".to_owned()))
         );
         assert_eq!(
