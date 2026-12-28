@@ -12,7 +12,7 @@ pub const TOPICS_FOLDER_ID: &str = "topics";
 pub fn user_profile_request(member_id: &str, source_post_id: &str) -> String {
     iris_plugin_sdk::serde_json::json!({
         "mid": member_id.parse::<u64>().unwrap_or(0),
-        "c_types": [0, 101, 103, 104, 211, 213, 111],
+        "c_types": [1, 2, 101, 103, 104, 107, 108, 111],
         "pid": source_post_id.parse::<u64>().unwrap_or(0),
         "scenes_type": 8
     }).to_string()
@@ -23,8 +23,9 @@ pub fn user_posts_request(member_id: &str, cursor: Option<&str>) -> String {
     iris_plugin_sdk::serde_json::json!({
         "mid": member_id.parse::<u64>().unwrap_or(0),
         "t": cursor.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0),
-        "c_types": [0, 101, 103, 104, 211, 213, 111],
-        "tag_type": 0
+        "c_types": [1, 2, 111, 101, 103, 104, 107, 108],
+        "tag_type": 0,
+        "scenes_type": 4
     }).to_string()
 }
 
@@ -39,8 +40,10 @@ pub fn topic_posts_request(topic_id: &str, cursor: Option<&str>) -> String {
     iris_plugin_sdk::serde_json::json!({
         "tid": topic_id.parse::<u64>().unwrap_or(0),
         "next_cb": cursor.unwrap_or(""),
-        "c_types": [0, 101, 103, 104, 211, 213, 111],
-        "pid": 0
+        "folder_id": 0,
+        "c_types": [1, 2, 111, 101, 103, 104, 107, 108],
+        "pid": 0,
+        "scenes_type": 2
     }).to_string()
 }
 
@@ -786,13 +789,16 @@ mod tests {
         assert_eq!(value["mid"], 42);
         assert_eq!(value["pid"], 123);
         assert_eq!(value["scenes_type"], 8);
-        assert_eq!(value["c_types"][0], 0);
+        assert_eq!(value["c_types"][0], 1);
+        assert_eq!(value["c_types"][7], 111);
 
         let first = user_posts_request("42", None);
         let value: serde_json::Value = serde_json::from_str(&first).unwrap();
         assert_eq!(value["mid"], 42);
         assert_eq!(value["t"], 0);
         assert_eq!(value["tag_type"], 0);
+        assert_eq!(value["scenes_type"], 4);
+        assert_eq!(value["c_types"][2], 111);
 
         let next = user_posts_request("42", Some("1700000000"));
         let value: serde_json::Value = serde_json::from_str(&next).unwrap();
@@ -858,8 +864,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&posts).unwrap();
         assert_eq!(value["tid"], 777);
         assert_eq!(value["next_cb"], "post-cursor");
+        assert_eq!(value["folder_id"], 0);
         assert_eq!(value["pid"], 0);
-        assert_eq!(value["c_types"][0], 0);
+        assert_eq!(value["scenes_type"], 2);
+        assert_eq!(value["c_types"][0], 1);
+        assert_eq!(value["c_types"][2], 111);
     }
 
     #[test]
