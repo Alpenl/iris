@@ -4612,7 +4612,10 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
     assert!(peer.catalog().queue_items_snapshot().is_empty());
     assert!(matches!(
         source.commit_prepared_local_open(private_gen, Ok(private_photo), Instant::now()),
-        MediaOpenCommit::Opened { .. }
+        MediaOpenCommit::Opened {
+            media_open_confirmed: true,
+            ..
+        }
     ));
     assert_eq!(
         source.playback.session().current(),
@@ -4647,7 +4650,10 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
     );
     assert!(matches!(
         peer.commit_prepared_local_open(fresh, Ok(ready), Instant::now()),
-        MediaOpenCommit::Opened { .. }
+        MediaOpenCommit::Opened {
+            media_open_confirmed: true,
+            ..
+        }
     ));
     peer.save_current_progress_sync();
     let saved = Store::load_from_dir(&store);
