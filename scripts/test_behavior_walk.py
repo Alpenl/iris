@@ -1,13 +1,16 @@
 """Offline tests for the walk generator, pixel oracle, reduction and publication."""
 from copy import deepcopy
 from pathlib import Path
+import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
-import behavior_walk as walk
-import run_evidence as evidence
-from plugin_ui_codecs import decode_png
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+import behavior_walk as walk  # noqa: E402
+import run_evidence as evidence  # noqa: E402
+from plugin_ui_codecs import decode_png  # noqa: E402
 
 
 def sample(index):
@@ -87,6 +90,63 @@ class WalkTests(unittest.TestCase):
         session.snap.side_effect = snap
         self.assertEqual(walk.visible(session, 11, 4, 1)["samples"], [sample(1)])
         self.assertEqual(walk.visible(session, 11, 4, 1)["samples"], [sample(0), sample(0)])
+
+    def test_click_reacquires_the_moving_strip_and_waits_for_hover_paint(self):
+        session, click = MagicMock(), MagicMock()
+        layout = dict(dock_visible=True, bounds={"dock": {"y": 500}}, window={"w": 840, "h": 580})
+        session.query_ui_json.side_effect = [dict(renders=1, dock_visible=False)] + [
+            dict(layout, renders=n) for n in (2, 2, 2, 3, 3, 4)]
+        strip = dict(x=300, y=400, w=180, h=48)
+        state = dict(window_id=22, active=True, viewport_focus=True, privacy=True,
+                     photo_generation=5, photo_viewport_scene=[5, True], filmstrip=strip)
+        obscured = dict(state, filmstrip=dict(strip, y=490))
+        moved = dict(state, filmstrip=dict(strip, x=330))
+        with (patch.dict(walk.UI, click=click), patch.object(walk.UI["time"], "sleep"),
+              patch.object(walk, "interaction", side_effect=[
+                  dict(state, active=False), state, dict(state, filmstrip=None), obscured, state, moved, moved, moved])):
+            self.assertEqual(walk.dispatch(session, {False: 22}, [], "click-2", 2), (22, 5))
+        session.reveal_dock.assert_called_once_with(after_render=1)
+        self.assertEqual(session.move_mouse.call_args_list, [call(450, 424), call(480, 424)])
+        self.assertEqual(session.query_ui_json.call_count, 7)
+        click.assert_called_once_with(session, dict(strip, x=450, w=60))
+
+    def test_no_click_without_a_fresh_paint_in_the_same_player(self):
+        state = dict(window_id=22, active=True, viewport_focus=True, privacy=True,
+                     photo_generation=5, photo_viewport_scene=[5, True],
+                     filmstrip=dict(x=330, y=400, w=180, h=48))
+        layout = dict(renders=5, dock_visible=True, bounds={"dock": {"y": 500}}, window={"w": 840, "h": 580})
+        for last, error in ((state, TimeoutError), (dict(state, window_id=11), RuntimeError),
+                            (dict(state, photo_generation=6), RuntimeError)):
+            session, click = MagicMock(), MagicMock()
+            session.query_ui_json.return_value = layout
+            with (patch.dict(walk.UI, click=click), patch.object(walk.UI["time"], "sleep"),
+                  patch.object(walk.UI["time"], "monotonic", side_effect=[0, 0, 0, 6]),
+                  patch.object(walk, "interaction", side_effect=[state, state, last]),
+                  self.assertRaises(error)):
+                walk.dispatch(session, {False: 22}, [], "click-0", 0)
+            session.move_mouse.assert_called_once_with(360, 424)
+            click.assert_not_called()
+
+    def test_expired_observation_stops_the_walk_without_reclassifying_other_errors(self):
+        session = MagicMock(private_dir=Path(self.enterContext(tempfile.TemporaryDirectory())))
+        session.__enter__.return_value = session
+        stale = dict(window_id=11, active=True, viewport_focus=True, privacy=True, photo_generation=4,
+                     media_ready=True, photo_native=True, photo_upgrading=False)
+        self.enterContext(patch.dict(walk.UI, IrisHarnessSession=lambda *a, **kw: session,
+                                     focus_test_window=lambda _: None))
+        for result, reason in ((stale, "timeout"), (AssertionError("private"), "run-failed"),
+                               (FileNotFoundError("private"), "missing-input")):
+            with (patch.object(walk, "dispatch", return_value=(11, 4)) as dispatch,
+                  patch.object(walk, "interaction", side_effect=[result]),
+                  patch.object(walk.UI["time"], "monotonic", side_effect=[0, 12])):
+                raw = with_inputs(walk.exercise(0, "macos", lambda steps: walk.play(None, [], steps)))
+            self.assertEqual((raw["status"], raw["reason"]), ("skipped", reason))
+            self.assertEqual(raw["trials"][0]["stage"], "observe")
+            self.assertNotIn("private", str(raw))
+            dispatch.assert_called_once()
+            session.send.assert_not_called()
+            session.snap.assert_not_called()
+            walk.verify_observations(raw, "macos")
 
     def test_play_uses_clean_profiles_and_requires_process_exit(self):
         profiles = []

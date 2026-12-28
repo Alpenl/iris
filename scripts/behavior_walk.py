@@ -101,6 +101,27 @@ def identify(rgb):
     return next((i for i, layout in enumerate(LAYOUTS) if frames.layout_matches(pixels, layout)), None)
 
 
+def wait_for_probe(read, description, **timing):
+    # The shared poller signals expiry with AssertionError. Keep assertions from
+    # the probe itself separate, and never publish the poller's last observation.
+    def sample():
+        try:
+            return read()
+        except AssertionError:
+            raise RuntimeError("probe failed") from None
+
+    try:
+        return wait(sample, bool, description, **timing)
+    except AssertionError:
+        raise TimeoutError(description) from None
+
+
+def active_player(session, owner):
+    state = interaction(session)
+    if state["window_id"] == owner and state["active"] and state["viewport_focus"] and state["privacy"]:
+        return state
+
+
 def visible(session, window_id, after, target):
     """Sample a committed, painted generation, without waiting for the intended identity."""
     path = session.private_dir / "sample.png"
@@ -108,10 +129,11 @@ def visible(session, window_id, after, target):
 
     def read():
         nonlocal previous
-        state = interaction(session)
+        state = active_player(session, window_id)
+        if not state:
+            return None
         generation = state["photo_generation"]
-        if not (state["active"] and state["window_id"] == window_id and state["viewport_focus"]
-                and state["privacy"] and state["media_ready"] and state["photo_native"]
+        if not (state["media_ready"] and state["photo_native"]
                 and not state["photo_upgrading"] and generation > after
                 and state["photo_viewport_scene"] == [generation, True]
                 and state["photo_ready_index"] is not None
@@ -144,7 +166,37 @@ def visible(session, window_id, after, target):
                     capture=backend[1], visibility=backend[2], active=fresh["active"],
                     viewport_focus=fresh["viewport_focus"], samples=shots)
 
-    return wait(read, bool, "a visible, identifiable photo frame", timeout=12, interval=0.06)
+    return wait_for_probe(read, "a visible, identifiable photo frame", timeout=12, interval=0.06)
+
+
+def filmstrip_tile(session, owner, generation, target):
+    before = session.query_ui_json()
+    session.reveal_dock(after_render=None if before["dock_visible"] else before["renders"])
+    hovered = None
+
+    def read():
+        nonlocal hovered
+        layout = session.query_ui_json()
+        state = active_player(session, owner)
+        if not state or state["photo_generation"] != generation:
+            raise RuntimeError("click source changed")
+        strip, window, dock = state["filmstrip"], layout["window"], layout["bounds"]["dock"]
+        if not (layout["dock_visible"] and dock and strip
+                and state["photo_viewport_scene"] == [generation, True]
+                and 0 <= strip["x"] < strip["x"] + strip["w"] <= window["w"]
+                and 0 <= strip["y"] < strip["y"] + strip["h"] <= min(window["h"], dock["y"])):
+            return None
+        # A media fit can move the strip between hover and paint. Reacquire
+        # the tile before pressing, without ever replaying the click.
+        width = strip["w"] / 3
+        tile = dict(strip, x=strip["x"] + target * width, w=width)
+        if not hovered or hovered[0] != tile:
+            session.move_mouse(tile["x"] + width / 2, tile["y"] + tile["h"] / 2)
+            hovered = tile, layout["renders"]
+        elif layout["renders"] > hovered[1]:
+            return tile
+
+    return wait_for_probe(read, "painted filmstrip under pointer")
 
 
 def dispatch(session, windows, paths, action, target):
@@ -156,17 +208,13 @@ def dispatch(session, windows, paths, action, target):
         owner = windows[target == 3]
         if action in ("guard", "resume"):
             UI["focus_window"](session, owner)
-    state = wait(lambda: interaction(session), lambda s: s["window_id"] == owner and s["active"]
-                 and s["viewport_focus"] and s["privacy"], "active isolated player")
+    state = wait_for_probe(lambda: active_player(session, owner), "active isolated player")
     if action in SETUP:
         reply(session, f"open {paths[target]}")
     elif action in ("left", "right"):
         UI["key"](session, action)
     elif action.startswith("click-"):
-        session.reveal_dock()
-        strip = wait(lambda: interaction(session)["filmstrip"], bool, "painted filmstrip")
-        # Three equal tiles share the measured strip. Hit the interior, clear of borders.
-        UI["click"](session, dict(strip, x=strip["x"] + target * strip["w"] / 3, w=strip["w"] / 3))
+        UI["click"](session, filmstrip_tile(session, owner, state["photo_generation"], target))
     return owner, -1 if action in ("guard", "resume") else state["photo_generation"]
 
 
