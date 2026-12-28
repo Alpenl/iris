@@ -616,13 +616,21 @@ fn parse_post_card(card: &Value) -> Option<SourceEntry> {
         clip(&content, 120)
     };
 
-    let imgs = card.get("imgs").and_then(Value::as_array);
-    let videos = card.get("videos").and_then(Value::as_object);
+    let imgs = card.get("imgs")
+        .or_else(|| card.get("images"))
+        .and_then(Value::as_array);
+    let videos = card.get("videos")
+        .or_else(|| card.get("videoJsons"))
+        .or_else(|| card.get("video_jsons"))
+        .and_then(Value::as_object);
     let is_video = videos.is_some_and(|v| !v.is_empty())
         || imgs.is_some_and(|list| list.iter().any(|img| {
             img.get("video").is_some_and(|v| {
                 v.as_bool() == Some(true) || v.as_i64() == Some(1) || v.as_str() == Some("1")
             })
+            || img.get("videoStatus").and_then(Value::as_i64).is_some_and(|value| value != 0)
+            || img.get("mp4Id").and_then(Value::as_u64).is_some_and(|value| value != 0)
+            || img.get("videoBean").is_some_and(|value| !value.is_null())
         }));
     let has_images = imgs.is_some_and(|v| !v.is_empty());
     // A post opens as a detail folder. The nested page exposes its media assets
@@ -643,8 +651,13 @@ fn parse_post_card(card: &Value) -> Option<SourceEntry> {
         })
     });
 
-    let likes = number_text(card.get("likes").or_else(|| card.get("up")));
-    let comments = number_text(card.get("reviews").or_else(|| card.get("review_count")));
+    let likes = number_text(card.get("upCount")
+        .or_else(|| card.get("likeCount"))
+        .or_else(|| card.get("likes"))
+        .or_else(|| card.get("up")));
+    let comments = number_text(card.get("reviewCount")
+        .or_else(|| card.get("reviews"))
+        .or_else(|| card.get("review_count")));
     let views = number_text(card.get("view_num").or_else(|| card.get("viewNumber")));
     let mut meta = vec![author.to_owned()];
     if let Some(v) = views { meta.push(format!("{v} 浏览")); }
@@ -779,6 +792,44 @@ mod tests {
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].name, "猫猫帖子");
         assert_eq!(page.next_page.as_deref(), Some("search-cursor"));
+    }
+
+    #[test]
+    fn parses_android_post_data_bean_field_names() {
+        let raw = json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "postId": 321,
+                    "content": "真实字段的帖子",
+                    "mid": 42,
+                    "member": { "id": 42, "nickName": "安卓皮友" },
+                    "images": [{
+                        "id": 8001,
+                        "videoStatus": 1,
+                        "mp4Id": 9001
+                    }],
+                    "videoJsons": {
+                        "8001": { "url": "https://cdn.example/video.mp4" }
+                    },
+                    "upCount": 23,
+                    "reviewCount": 7,
+                    "viewNumber": 456
+                }]
+            }
+        });
+        let page = parse_search_page(&raw, "真实字段").unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, "post:321:42");
+        assert_eq!(page.entries[0].name, "真实字段的帖子");
+        assert_eq!(page.entries[0].badge.as_deref(), Some("视频"));
+        assert!(page.entries[0].subtitle.as_deref().unwrap().contains("23 赞"));
+        assert!(page.entries[0].subtitle.as_deref().unwrap().contains("7 评论"));
+        assert!(page.entries[0].subtitle.as_deref().unwrap().contains("456 浏览"));
+        assert_eq!(
+            page.entries[0].thumbnail.as_ref().map(|resource| resource.url.as_str()),
+            Some("https://file.ippzone.com/img/frame/id/8001")
+        );
     }
 
     #[test]
