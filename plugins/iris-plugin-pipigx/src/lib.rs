@@ -80,6 +80,17 @@ impl Plugin {
             }
             HostEvent::Window { window, generation, body } => {
                 let state = self.windows.entry(window).or_default();
+                if state.feed_session_id.is_empty() {
+                    // The Android client keeps one UUID-like feed session for its app window.
+                    // Iris supplies a stable numeric window ID, which we encode into a UUID-shaped
+                    // correlation token and reuse for all pages in this window.
+                    let value = window.0;
+                    state.feed_session_id = format!(
+                        "{:08x}-0000-4000-8000-{:012x}",
+                        (value >> 32) as u32,
+                        value & 0x0000_ffff_ffff_ffff
+                    );
+                }
                 if state.generation != generation {
                     // Iris revokes operations from the old context generation.
                     state.pending.clear();
@@ -420,7 +431,7 @@ impl Plugin {
         request_id: Id,
         cursor: Option<String>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let body = catalog::recommend_request(cursor.as_deref());
+        let body = catalog::recommend_request(cursor.as_deref(), &state.feed_session_id);
         Self::begin_http(
             host,
             state,
