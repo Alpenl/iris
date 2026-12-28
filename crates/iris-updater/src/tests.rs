@@ -23,6 +23,10 @@ use super::{
     MANIFEST_SIGNATURE_CONTEXT, SemVer, TargetAssetKind, UpdaterConfig, UpdaterEvent,
     UpdaterHandle, UpdaterState, parse_public_keys, parse_semver, verify_manifest_signature,
 };
+
+#[cfg(any(target_os = "macos", windows))]
+mod handoff;
+
 static NEXT_TEST_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct TestDir(PathBuf);
@@ -59,6 +63,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[cfg(not(windows))]
 const MOCK_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -90,17 +95,7 @@ fn sign_mock_mac_bundle(app_dir: &std::path::Path) {
     std::fs::create_dir_all(&macos_dir).unwrap();
     std::fs::write(app_dir.join("Contents/Info.plist"), MOCK_INFO_PLIST).unwrap();
 
-    let c_src = src_root.join("stub.c");
-    std::fs::write(&c_src, "int main(void) { return 0; }\n").unwrap();
-    let bin_path = macos_dir.join("iris");
-
-    let cc_ok = Command::new("/usr/bin/cc")
-        .arg(&c_src)
-        .arg("-o")
-        .arg(&bin_path)
-        .status()
-        .unwrap();
-    assert!(cc_ok.success(), "failed to compile mock Mach-O binary");
+    handoff::build_probe(src_root, &macos_dir.join("iris"), "0.0.5");
 
     let sign_ok = Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-"])
@@ -129,7 +124,7 @@ fn build_mock_mac_zip(dir: &TestDir) -> Vec<u8> {
     std::fs::read(&zip_out).unwrap()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn build_mock_mac_zip(_dir: &TestDir) -> Vec<u8> {
     let mut buf = std::io::Cursor::new(Vec::new());
     {
@@ -483,14 +478,20 @@ fn wait_for_app_updater_idle() {
     }
 }
 
+// A simulated archive can prove staging on other hosts, but never a native launch.
 #[test]
-fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
+fn outcome_handoff_signed_update_restarts_in_place_and_rechecks() {
     let _serial = APP_UPDATER_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     wait_for_app_updater_idle();
     let dir = TestDir::new("updater-loopback-e2e");
+    #[cfg(not(windows))]
     let zip_bytes = build_mock_mac_zip(&dir);
+    #[cfg(windows)]
+    let zip_bytes = handoff::build_windows_zip(&dir);
+    let platform = crate::current_platform_target().unwrap_or(PlatformTarget::MacosArm64);
+    let asset_name = format!("Iris-0.0.5-{}.zip", platform.slug());
     let valid_sha = hex_sha256(&zip_bytes);
     let key = test_signing_key();
     let wrong_key = test_signing_key();
@@ -508,8 +509,8 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
             published_at: Some("2026-11-29T08:00:00Z".into()),
             notes: "Signed auto-update".into(),
             assets: vec![LatestManifestAsset {
-                name: "Iris-0.0.5-macos-arm64.zip".into(),
-                url: format!("{base}/download/Iris-0.0.5-macos-arm64.zip"),
+                name: asset_name.clone(),
+                url: format!("{base}/download/{asset_name}"),
                 sha256: sha256.into(),
                 size: Some(zip_bytes.len() as u64),
             }],
@@ -570,8 +571,15 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
         .unwrap(),
     ));
 
-    std::thread::spawn(move || {
+    let (stop, shutdown) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
+            if shutdown.try_recv().is_ok() {
+                break;
+            }
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
             let mut req_buf = [0u8; 2048];
             let n = stream.read(&mut req_buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&req_buf[..n]);
@@ -597,18 +605,36 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
         }
     });
 
-    let target_app = dir.join("Applications/Iris.app");
-    std::fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
-    std::fs::write(target_app.join("Contents/MacOS/iris"), b"old-bin").unwrap();
+    let target_app = dir
+        .join("test install")
+        .join(if cfg!(windows) { "Iris" } else { "Iris.app" });
+    let relative_exe = if cfg!(windows) {
+        "iris.exe"
+    } else {
+        "Contents/MacOS/iris"
+    };
+    let exe = target_app.join(relative_exe);
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    #[cfg(any(target_os = "macos", windows))]
+    handoff::build_probe(&dir, &exe, "0.0.4");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    std::fs::write(&exe, b"old-bin").unwrap();
     let config = |manifest: &str, updates: &str| UpdaterConfig {
         current_version: "0.0.4".into(),
         latest_json_url: format!("{base}/{manifest}"),
         github_api_latest_url: format!("{base}/api/latest"),
         updates_root: Some(dir.join(updates)),
-        install_target: InstallTargetKind::MacAppBundle {
-            app_bundle: target_app.clone(),
+        install_target: if cfg!(windows) {
+            InstallTargetKind::WindowsPortableDir {
+                app_dir: target_app.clone(),
+                exe_path: exe.clone(),
+            }
+        } else {
+            InstallTargetKind::MacAppBundle {
+                app_bundle: target_app.clone(),
+            }
         },
-        platform_target: Some(PlatformTarget::MacosArm64),
+        platform_target: Some(platform),
         allow_loopback_http: true,
         manifest_keys: vec![public_key(&key)],
     };
@@ -620,12 +646,12 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
         state
     };
 
-    // 1. Signed `latest.json` -> streaming download -> SHA-256 verified -> extracted `Iris.app`.
+    // 1. Signed `latest.json` -> streaming download -> SHA-256 verified -> extracted application.
     let UpdaterState::ReadyToRestart { info, staged, .. } = run(config("latest.json", "ok")) else {
         panic!("signed manifest must stage the update");
     };
     assert_eq!(info.version, "0.0.5");
-    assert!(staged.payload_path.join("Contents/MacOS/iris").is_file());
+    assert!(staged.payload_path.join(relative_exe).is_file());
 
     // A cache/query suffix belongs to the URL, not the path. Signature lookup must
     // append `.sig` before the query string so signed updates remain installable.
@@ -682,7 +708,7 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
 
     // Only macOS has the native signing tools used by the replacement helper.
     #[cfg(target_os = "macos")]
-    {
+    let staged = {
         let version = staged.payload_path.join("Contents/Resources/version");
         staged.verify_for_handoff().unwrap();
         std::fs::write(&version, "corrupt").unwrap();
@@ -698,25 +724,26 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
         };
         assert_eq!(recovered.payload_path, staged.payload_path);
         assert_eq!(std::fs::read_to_string(&version).unwrap(), "new");
-        let output = super::apply::macos_swap_command(
-            999_999_999,
-            &target_app,
-            &staged.payload_path,
-            &staged.staging_dir,
-            false,
-            3,
-        )
-        .output()
-        .unwrap();
+        recovered
+    };
+
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut next = config("latest.json", "ok");
+        next.current_version = handoff::install_and_restart(&dir, &exe, &staged);
+        assert_eq!(inspect_exe_install_target(&exe), next.install_target);
         assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            run(next),
+            UpdaterState::UpToDate {
+                current_version: "0.0.5".into(),
+                manual: true
+            },
         );
-        let replaced = std::fs::read(target_app.join("Contents/MacOS/iris")).unwrap();
-        assert_eq!(&replaced[..4], &[0xCF, 0xFA, 0xED, 0xFE]);
+        assert!(!staged.staging_dir.exists());
     }
+    stop.send(()).unwrap();
+    drop(std::net::TcpStream::connect(addr).unwrap());
+    server.join().unwrap();
 }
 
 #[cfg(unix)]
@@ -1541,24 +1568,24 @@ fn macos_delta_cache_revalidates_the_signed_resources() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_swap_rejects_resource_damage_after_staging() {
+fn outcome_handoff_macos_swap_rejects_resource_damage_after_staging() {
     let dir = TestDir::new("swap-codesign");
     let target = dir.join("Iris.app");
     let stage = dir.join("updates/v2");
     let payload = stage.join("extracted/Iris.app");
-    std::fs::create_dir_all(&target).unwrap();
-    std::fs::write(target.join("version"), "old").unwrap();
+    let exe = target.join("Contents/MacOS/iris");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    handoff::build_probe(&dir, &exe, "0.0.4");
+    let original = std::fs::read(&exe).unwrap();
     sign_mock_mac_bundle(&payload);
     std::fs::write(payload.join("Contents/Resources/version"), "corrupt").unwrap();
-    let output = super::apply::macos_swap_command(999_999_999, &target, &payload, &stage, false, 3)
-        .output()
-        .unwrap();
+    let report = dir.join("relaunched");
+    let output = handoff::mac_swap(&target, &payload, &stage, Some(&report));
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("signature invalid"));
-    assert_eq!(
-        std::fs::read_to_string(target.join("version")).unwrap(),
-        "old"
-    );
+    assert!(!report.exists());
+    assert_eq!(std::fs::read(&exe).unwrap(), original);
+    assert_eq!(handoff::launch(&exe, &dir.join("after-failure")), "0.0.4");
     assert!(payload.exists());
 }
 
@@ -1586,9 +1613,7 @@ fn macos_swap_helper_bumps_replaced_bundle_mtime() {
     }
     let staged_mtime = std::fs::metadata(&payload).unwrap().modified().unwrap();
 
-    let output = super::apply::macos_swap_command(999_999_999, &target, &payload, &stage, false, 3)
-        .output()
-        .unwrap();
+    let output = handoff::mac_swap(&target, &payload, &stage, None);
     assert_eq!(
         output.status.code(),
         Some(0),

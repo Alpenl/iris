@@ -441,7 +441,37 @@ python3 -B scripts/dev.py report --require-pipeline --require-detail --require-c
 | `reading` | 核对长图适应宽度、默认原生照片路径的透明度与背景、拍摄时间排序、随机幻灯片和坏图位置。 |
 | `mode` | 验证照片模式、幻灯片以及图片与视频混合的工作流。 |
 
-手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行基础三组与 `--collection` 五组并严格复核。手动检查未启用 `--mixed-media`。Windows 还会用固定版本和 SHA-256 的 Pillow 生成下节的可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。大目录响应与持续翻页的测量方法见[性能基准](PERFORMANCE.md#目录规模与同尺寸翻页)。
+手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行基础三组、`--collection` 五组和下方双窗行为检查并严格复核。手动检查未启用 `--mixed-media`。Windows 还会用固定版本和 SHA-256 的 Pillow 生成可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。大目录响应与持续翻页的测量方法见[性能基准](PERFORMANCE.md#目录规模与同尺寸翻页)。
+
+### 设置组合与重启
+
+`--workbench-suite` 中的 `preference-outcomes` 在临时配置下交叉验证三个选择。分别选择整条进度条始终显示或隐藏、开启或关闭续播、开启或关闭隐私模式。单独验证可运行以下命令。可用 `--movie` 指向与工作台相同的 100 秒测试片，省略时用 FFmpeg 生成。
+
+```bash
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --preference-outcomes --output-report target/preference-outcomes.json
+```
+
+由播放器先生成一份 24 秒位置的记录。8 组各从这份原件启动，读取窗口、媒体代次、控制栏和进度条实际布局及起播位置，定位到 64 秒后退出。比较记录原件，再用相反的显示设置、开启续播的普通会话重启，确认真正能读回的位置。隐私模式下不查询文件路径。读到旧进度不能证明新进度已保存。布局观测只验证控件范围，细节颜色和实体屏幕仍需另验。
+
+整条进度条显隐和写回进度应能独立选择，四种结果必须都出现。任一设置错配、重复配置或缺证都会使本组失败。`unobserved_read_write` 依次记录本次没有观察到的「读取旧进度、保存新进度」组合。是否要求这些组合由产品约定决定，不能据此自动改变默认值或放开写入。
+
+### 双窗翻页与反向对照
+
+在干净提交和可见的隔离桌面上运行。以下命令适用于 macOS。Windows 请将 `--binary` 改为 `target/debug/iris.exe`，并仅在允许采集桌面矩形时给第二条命令加 `--allow-desktop-capture`。使用 release 开发版时，构建和走查命令都加 `--release` 并改用对应程序路径。
+
+```bash
+cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/behavior_walk.py --binary target/debug/iris --seed 17 --output target/v2-contracts/behavior-walk.json
+python3 -B scripts/dev.py report --require-behavior
+```
+
+脚本以临时配置打开两扇窗口，用合成按键、胶片栏点击和窗口切换访问四张合成图。主序列共 18 步，每步检查活动窗口、焦点、画面代次、已提交索引和四角采样。跨入口往返后最后再切到另一窗口并切回，核对两窗内容保持不变。第二个独立进程重做开场并反向翻页。必须看到反向目标，且同一画面按原方向判定时必须因 `displayed-content` 失败。超时、缺帧、过期观测、未正常退出或缺少对照都不能通过。自动走查未验证物理键鼠、系统输入法或实体多屏布局。
+
+走查退出码 `0` 表示两轮均符合预期，`1` 表示主序列已观察到偏差，`2` 表示缺证。失败时先保留 `behavior-walk.json` 和 `behavior-walk.evidence.json`，再按结果里的 `seed` 重跑。根据 `failure.check` 核对预期和实际图号（`displayed-content`）、索引（`committed-index`）或代次（`media-reloaded`）。跳过时查看 `reason` 和中断阶段。
+
+`trials` 记录操作与采样。独立进程先重放从开场到首次偏差的全部操作。若这次重放通过、中断，或偏差的步骤或结果不同，报告会说明情况，保留原失败并将 `shortest` 留空。只有在同一步复现相同偏差才尝试缩短序列。`shortest` 记录有限次重放中末步复现该偏差的最短序列。
+
+`report --require-behavior` 离线复核这对记录、当前构建的程序摘要和重新生成的四张图，再按种子重算两轮结果。缺证、跳过、历史提交或校验失败均返回非零。只在同一干净提交、平台和架构上复用。手动 CI 用 `GITHUB_RUN_ID` 作种子，重试沿用同一操作顺序，但证据必须属于本次运行和本次尝试。本地与 CI 不能互借记录。常规 PR 通过 `check-project.py` 自动运行离线正反例，无需桌面。
 
 ### 复制图片、文件及筛选结果
 
@@ -688,7 +718,8 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --playlis
 
 - [控件脚本](../scripts/test-controls.py)驱动[四页样例](UI-CONTROLS.md#隔离预览)，按实际控件边界点击，用 GPUI 按下和松开事件检验 Enter 与空格。核对监听次数、焦点、禁用与忙碌、表单冒泡、菜单切换、复制反馈续期和重置。等待渲染就绪后再读取几何与状态。`--output-report` 可省略。
 - 表单页组合深浅两种主题、四档尺寸、中英文和 960 × 660、480 × 660 两种窗口，共 32 组。检查长标签换行、两端点击和样例值保留。其余三页另查两个窗口下的英文 XL 布局。照片的真实缩放边界见[混合媒体与幻灯片](#混合媒体与幻灯片)。
-- 播放列表拖放专项 `--playlist-drop` 使用隔离配置，在键盘操作后向 GPUI 发送外部文件拖放事件。检查空白处追加、指定行上半区前插、末行下半区追加、首尾双向拖动排序、队列落盘顺序、暂停状态和窗口数。仍需分别用 Finder 与资源管理器复核系统拖入。双屏投屏时，在控制台「播放列表」核对手动队列顺序和当前项，清空队列后核对来源列表，点播末行后确认主窗同步且列表保留。切换到「当前目录」应仍可浏览文件。
+- 播放列表拖放专项 `--playlist-drop` 使用隔离配置，在键盘操作后向 GPUI 发送外部文件拖放事件。检查空白处追加、指定行上半区前插、末行下半区追加、首尾双向拖动排序、队列落盘顺序、暂停状态和窗口数。双击手动队列末项后，暂停定位到第 97 秒，恢复播放，核对同一窗口、加载代次和文件的时钟连续前进，直至自然结束并暂停，队列保持不变。`manual_eof` 记录定位、播放采样和结束位置。
+- 仍需分别用 Finder 与资源管理器复核系统拖入。双屏投屏时，在控制台「播放列表」核对手动队列顺序和当前项，清空队列后核对来源列表，点播末行后确认主窗同步且列表保留。切换到「当前目录」应仍可浏览文件。
 - [输入焦点专项](../scripts/test-window-interactions.py)的 `--inline-focus` 需要附带官方 WebDAV 插件。用临时配置打开添加来源表单，在右键菜单打开时单击另一个可见字段。刷新和继续输入后，按控件几何验证焦点仍在新字段。另查 Esc、菜单外点击和下层按钮隔离。该项不读取字段正文，不提交表单，也不连接远端服务。macOS 上先连续发送 ⌘N、⌘W，不等待新窗口创建完成。在唯一剩余的窗口中执行上述检查，再用 ⌘W 关闭末窗，要求进程在 8 秒内正常退出。报告记录剩余窗口 ID 和退出结果。
 
 这两项是按需运行的实窗回归，不依赖桌面截图。预览中的复制只模拟结果。记录各平台的实际运行情况，编译或无头单测不能证明窗口命中、焦点和输入法行为。
@@ -956,7 +987,7 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workben
 
 #### 复测范围与待验收项
 
-- 在 Checks 手动启用 `photo_desktop` 后，具备图形设备的两端还会跑 [工作台实窗验收](plugin-workbench/15-platform-verification.md#8-可重复的实窗验收)。结果在 `iris-photo-*` 工件的 `workbench-desktop.json`，图形设备缺失时只记录环境。不能把无头测试计作实窗通过。
+- 在 Checks 手动启用 `photo_desktop` 后，具备图形设备的两端还会跑 [工作台实窗验收](plugin-workbench/15-platform-verification.md#8-可重复的实窗验收)。`--workbench-suite` 包含独立配置的 `playlist-drop`，复用 100 秒视频。结果在 `iris-photo-*` 工件的 `workbench-desktop.json`，图形设备缺失时只记录环境。不能把无头测试计作实窗通过。
 - 照片实窗测试对动画记录首次观测到目标帧的 `frame_ms`，用末帧到下一轮首帧的观测间隔校验停留时长，避免两次截图耗时不同造成误差。截图前后须为同一帧，像素、暂停和静态图首显继续用截图完成时的 `ms` 和 `open_ms` 验证。
 - 真实播放进度环可用 `python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workbench-dial <example.amber-dial.irisplugin>` 单独复测。使用带 devtools 的构建和打包后的示例。脚本检查命中、预览、提交、键盘与取消后的延迟松手。
 - 官方 WebDAV 的回环测试同时覆盖一万条目录和超限拒绝。使用内嵌官方包，显式运行默认忽略的集成测试，命令见[七项验收清单](plugin-workbench/12-acceptance.md)。

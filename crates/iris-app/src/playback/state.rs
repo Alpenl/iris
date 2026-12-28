@@ -90,6 +90,9 @@ pub struct AutomationContext<'a> {
 
 impl AutomationContext<'_> {
     pub(crate) fn on_transport_executed(&mut self, forward_frame: bool, effect: TransportEffect) {
+        if effect != TransportEffect::None {
+            self.eof_advance_guard.backend_pause = false;
+        }
         if forward_frame && effect == TransportEffect::Step {
             self.eof_advance_guard.arm_frame_step();
         }
@@ -473,11 +476,13 @@ impl DeferredOsdAnnouncements {
     }
 }
 
-/// Tracks user scrub-seek and forward frame-step interactions that must suppress
-/// automatic EOF advance and folder-skip jumps until playback cleanly resumes or
-/// absorbs the resulting EOF.
+/// Distinguishes operator-controlled pauses, scrubbing and frame steps from
+/// the backend's automatic pause at the end of continuous playback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct EofAdvanceGuard {
+    /// The current pause started during playback without an intervening
+    /// transport request. Only the matching EOF can use this observation.
+    pub(super) backend_pause: bool,
     /// Armed by timeline scrub/click (`seek_percent`) until playback settles before EOF
     /// or absorbs a single resulting `Ended(true)` without triggering auto-advance.
     scrub_seek_pending: bool,
@@ -487,8 +492,7 @@ pub(super) struct EofAdvanceGuard {
 
 impl EofAdvanceGuard {
     pub(super) fn reset(&mut self) {
-        self.scrub_seek_pending = false;
-        self.frame_step_pending = false;
+        *self = Self::default();
     }
 
     pub(super) fn arm_scrub_seek(&mut self) {
@@ -528,24 +532,9 @@ impl EofAdvanceGuard {
         }
     }
 
-    pub(super) const fn suppresses_eof_auto_advance(
-        &self,
-        scrub_seeking: bool,
-        was_paused: bool,
-        paused: bool,
-        seeked: bool,
-    ) -> bool {
-        scrub_seeking
-            || self.scrub_seek_pending
-            || self.frame_step_pending
-            || (was_paused && (paused || seeked))
-    }
-
     pub(super) fn on_eof_absorbed(&mut self, scrub_seeking: bool) {
-        if !scrub_seeking {
-            self.scrub_seek_pending = false;
-        }
-        self.frame_step_pending = false;
+        self.reset();
+        self.scrub_seek_pending = scrub_seeking;
     }
 }
 

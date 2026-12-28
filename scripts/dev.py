@@ -263,6 +263,7 @@ def main(argv=None) -> int:
     report.add_argument("--output", type=Path, help="Write to this file (default stdout)")
     report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
     report.add_argument("--require-plugins", action="store_true", help="Require the complete runtime and inventory pair")
+    report.add_argument("--require-behavior", action="store_true", help="Require a verified two-window walk and opposite-target control")
     report.add_argument("--require-photo", action="store_true", help="Require a current, verified photo-mode result")
     report.add_argument("--require-collection", action="store_true", help="Require animation, gallery, reading, preview and transfer checks")
     report.add_argument("--require-culling", action="store_true", help="Require a current photo-culling result")
@@ -304,7 +305,7 @@ def main(argv=None) -> int:
                           require_plugins=args.require_plugins, require_photo=args.require_photo,
                           require_culling=args.require_culling, require_pipeline=args.require_pipeline,
                           require_matrix=args.require_matrix, require_detail=args.require_detail,
-                          require_collection=args.require_collection,
+                          require_collection=args.require_collection, require_behavior=args.require_behavior,
                           bundle=args.bundle, attachments=args.attach)
         if args.action == "verify-bundle":
             from acceptance_bundle import verify_bundle

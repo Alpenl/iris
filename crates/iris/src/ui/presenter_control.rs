@@ -32,6 +32,7 @@ use iris_core::library::Kind;
 use iris_core::player::{SeekStatus, format_time};
 
 use super::IrisWindow;
+use super::actions::{CONTENT_ACTIONS, ContentIntent};
 use super::kit::list_row::{drag_scrollbar, interactive_scrollbar};
 use super::kit::{
     Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, text_label, tip, vstack,
@@ -138,11 +139,9 @@ fn next_presenter_speed(current: f64) -> f64 {
 
 /// Keymap-driven presenter controls dispatched from [`PresenterControlWindow::on_key_down`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PresenterNavKey {
+pub(super) enum PresenterNavKey {
     FullscreenDisplay(usize),
-    StepMedia(isize),
-    StepPhoto(isize),
-    Pause,
+    Control(ContentIntent),
     Seek(bool),
     Volume(i8),
     Mute,
@@ -170,7 +169,11 @@ fn normalized_host_binding(spec: &str) -> Option<String> {
 
 /// This window only forwards controls it can perform without showing player OSDs.
 /// Look up the entire chord in the parent surface, including user extras.
-fn presenter_nav_key(keymap: &Keymap, scope: u8, key: &Keystroke) -> Option<PresenterNavKey> {
+pub(super) fn presenter_nav_key(
+    keymap: &Keymap,
+    scope: u8,
+    key: &Keystroke,
+) -> Option<PresenterNavKey> {
     use PresenterNavKey::*;
     let mods = key.modifiers;
     if mods.function {
@@ -181,11 +184,6 @@ fn presenter_nav_key(keymap: &Keymap, scope: u8, key: &Keystroke) -> Option<Pres
     [
         ("fullscreen_display_1", FullscreenDisplay(0)),
         ("fullscreen_display_2", FullscreenDisplay(1)),
-        ("open_prev", StepMedia(-1)),
-        ("open_next", StepMedia(1)),
-        ("photo_prev", StepPhoto(-1)),
-        ("photo_next", StepPhoto(1)),
-        ("toggle_pause", Pause),
         ("seek_back", Seek(false)),
         ("seek_forward", Seek(true)),
         ("volume_up", Volume(5)),
@@ -193,16 +191,24 @@ fn presenter_nav_key(keymap: &Keymap, scope: u8, key: &Keystroke) -> Option<Pres
         ("toggle_mute", Mute),
     ]
     .into_iter()
+    .chain(
+        CONTENT_ACTIONS
+            .iter()
+            .map(|&(id, intent)| (id, Control(intent))),
+    )
     .find_map(|(id, command)| {
-        // Documents have their own play/pause operation in the main window.
-        if command == Pause && scope == iris_core::keymap::SCOPE_DOCUMENT {
-            return None;
-        }
         keymap
             .effective_keys_in_scope(id, scope)
             .iter()
             .any(|spec| normalized_host_binding(spec).as_deref() == Some(typed.as_str()))
             .then_some(command)
+    })
+    .or_else(|| {
+        if scope == iris_core::keymap::SCOPE_DOCUMENT {
+            ContentIntent::document_key(keymap, &typed).map(Control)
+        } else {
+            None
+        }
     })
 }
 
@@ -597,18 +603,18 @@ impl PresenterControlWindow {
             return;
         };
         cx.stop_propagation();
-        if ev.is_held && !matches!(command, StepPhoto(_) | Seek(_) | Volume(_)) {
+        if ev.is_held
+            && !matches!(
+                command,
+                Control(ContentIntent::StepPhoto(_)) | Seek(_) | Volume(_)
+            )
+        {
             return;
         }
         match command {
             FullscreenDisplay(display) => self.throw_parent_to_display(display, cx),
-            StepMedia(delta) => self.with_parent_shell(cx, |shell, cx| shell.step(delta, true, cx)),
-            StepPhoto(delta) => self.with_parent_shell(cx, |shell, cx| {
-                shell.step_photo(delta, cx);
-            }),
-            Pause => self.with_parent_shell(cx, |shell, cx| {
-                let out = shell.app.playback_mut().toggle_pause();
-                shell.apply_playback_action_silent(out, cx);
+            Control(intent) => self.with_parent_shell(cx, |shell, cx| {
+                shell.run_content(intent, false, cx);
             }),
             Seek(forward) => self.with_parent_shell(cx, |shell, cx| {
                 let out = shell.app.seek_relative_step(forward);
@@ -691,21 +697,29 @@ impl Render for PresenterControlWindow {
             current_uri,
             playable_items,
             target_display_num,
-            prev_hint,
-            next_hint,
+            (previous, prev_hint),
+            (next, next_hint),
+            (play, play_hint),
         ) = {
             let shell = shell_entity.read(cx);
             let loc = shell.ui_locale();
             let presenting = shell.chrome.presenter_origin_display.is_some();
             let view = shell.playback_view();
             let st = view.state();
-            let title = view
-                .current()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
+            let title = shell
+                .document_viewer
+                .title()
+                .or_else(|| {
+                    view.current()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
                 .or_else(|| view.current_title().map(str::to_string))
                 .unwrap_or_else(|| loc.pick("未打开媒体", "No Media").to_string());
-            let media_meta = shell.playback().media_info();
+            let media_meta = shell
+                .document_viewer
+                .position_label()
+                .or_else(|| shell.playback().media_info());
             let is_timed = matches!(view.kind(), Some(Kind::Video | Kind::Audio));
             let current_uri = view.current_media_uri();
             let playable_items: Vec<_> = if self.show_directory {
@@ -723,15 +737,16 @@ impl Render for PresenterControlWindow {
                 .chrome
                 .presenter_target_display_num
                 .unwrap_or(self.target_display_num);
-            let prev_hint = shell.key_hint("open_prev");
-            let next_hint = shell.key_hint("open_next");
+            let previous = shell.content_step(-1);
+            let next = shell.content_step(1);
+            let play = shell.content_control(ContentIntent::Pause);
             (
                 presenting,
                 shell.playback().committed_generation(),
                 loc,
                 title,
                 media_meta,
-                st.paused,
+                play.paused(shell),
                 st.duration,
                 st.time_pos,
                 st.volume,
@@ -743,8 +758,9 @@ impl Render for PresenterControlWindow {
                 current_uri,
                 playable_items,
                 display_num,
-                prev_hint,
-                next_hint,
+                (previous, shell.key_hint(previous.hint_id())),
+                (next, shell.key_hint(next.hint_id())),
+                (play, shell.key_hint(play.hint_id())),
             )
         };
 
@@ -932,10 +948,13 @@ impl Render for PresenterControlWindow {
             );
 
         // Transport + Volume + Speed + Open
-        let prev_btn = Button::icon("presenter-prev", Icon::Prev, t)
-            .tooltip(tip(loc.pick("上一个", "Previous"), prev_hint))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.with_parent_shell(cx, |shell, cx| shell.step(-1, true, cx));
+        let prev_btn = Button::icon(previous.element_id("presenter-prev"), Icon::Prev, t)
+            .disabled(!previous.enabled())
+            .tooltip(tip(previous.step_label(loc), prev_hint))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.with_parent_shell(cx, |shell, cx| {
+                    shell.activate_control(previous, window, false, cx)
+                });
             }));
         let seek_back_btn = Button::text(
             "presenter-seek-back",
@@ -951,11 +970,12 @@ impl Render for PresenterControlWindow {
             });
         }));
         let play_btn = Button::icon(
-            "presenter-play-pause",
+            play.play_id("presenter-play-pause", paused),
             if paused { Icon::Play } else { Icon::Pause },
             t,
         )
         .selected(!paused)
+        .disabled(!play.enabled())
         .accent_when_selected(true)
         .tooltip(tip(
             if paused {
@@ -963,12 +983,11 @@ impl Render for PresenterControlWindow {
             } else {
                 loc.pick("暂停", "Pause")
             },
-            Some("Space".into()),
+            play_hint,
         ))
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
             this.with_parent_shell(cx, |shell, cx| {
-                let out = shell.app.playback_mut().toggle_pause();
-                shell.apply_playback_action_silent(out, cx);
+                shell.activate_control(play, window, false, cx)
             });
         }));
         let seek_fwd_btn = Button::text(
@@ -984,10 +1003,13 @@ impl Render for PresenterControlWindow {
                 shell.apply_playback_action_silent(out, cx);
             });
         }));
-        let next_btn = Button::icon("presenter-next", Icon::Next, t)
-            .tooltip(tip(loc.pick("下一个", "Next"), next_hint))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.with_parent_shell(cx, |shell, cx| shell.step(1, true, cx));
+        let next_btn = Button::icon(next.element_id("presenter-next"), Icon::Next, t)
+            .disabled(!next.enabled())
+            .tooltip(tip(next.step_label(loc), next_hint))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.with_parent_shell(cx, |shell, cx| {
+                    shell.activate_control(next, window, false, cx)
+                });
             }));
 
         let mute_btn = Button::icon(
@@ -1174,8 +1196,8 @@ impl Render for PresenterControlWindow {
                                 .text_size(t.text_sm)
                                 .text_color(t.text_faint)
                                 .child(loc.pick(
-                                    "可点击右上文件夹按钮切换投屏文件，或使用空格 / 方向键控场",
-                                    "Use the folder button above to load files, or Space / Arrows to control playback",
+                                    "点击上方文件夹按钮切换投屏文件，悬停在控制按钮上可查看快捷键",
+                                    "Open files with the folder button above. Hover over a control to see its shortcut.",
                                 )),
                         )
                     })
@@ -1275,6 +1297,7 @@ impl Render for PresenterControlWindow {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::actions::ContentIntent::{Pause, PhotoAdvance, StepMedia, StepPhoto};
     use crate::ui::actions::media_shortcut_scope;
     use gpui::{Bounds, DisplayId, Keystroke, point, px, size};
     use iris_core::keymap::{Keymap, KeymapScheme};
@@ -1384,24 +1407,24 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve(&km, Kind::Photo, "pageup"),
-            Some(PresenterNavKey::StepPhoto(1))
+            Some(PresenterNavKey::Control(StepPhoto(1)))
         );
         assert_eq!(
             resolve(&km, Kind::Video, "pageup"),
-            Some(PresenterNavKey::StepMedia(-1))
+            Some(PresenterNavKey::Control(StepMedia(-1)))
         );
         assert_eq!(
             resolve(&km, Kind::Photo, "alt-p"),
-            Some(PresenterNavKey::StepMedia(-1))
+            Some(PresenterNavKey::Control(StepMedia(-1)))
         );
         assert!(km.reset_binding("photo_next"));
         assert_eq!(
             resolve(&km, Kind::Photo, "pageup"),
-            Some(PresenterNavKey::StepMedia(-1))
+            Some(PresenterNavKey::Control(StepMedia(-1)))
         );
         assert_eq!(
             resolve(&km, Kind::Photo, "right"),
-            Some(PresenterNavKey::StepPhoto(1))
+            Some(PresenterNavKey::Control(StepPhoto(1)))
         );
     }
 
@@ -1437,11 +1460,11 @@ mod tests {
         ] {
             assert_eq!(
                 resolve(&keymap, kind, "pageup"),
-                Some(PresenterNavKey::StepMedia(-1))
+                Some(PresenterNavKey::Control(StepMedia(-1)))
             );
             assert_eq!(
                 resolve(&keymap, kind, "pagedown"),
-                Some(PresenterNavKey::StepMedia(1))
+                Some(PresenterNavKey::Control(StepMedia(1)))
             );
         }
 
@@ -1456,11 +1479,11 @@ mod tests {
         );
         assert_eq!(
             resolve(&keymap, Some(Kind::Photo), "left"),
-            Some(PresenterNavKey::StepPhoto(-1))
+            Some(PresenterNavKey::Control(StepPhoto(-1)))
         );
         assert_eq!(
             resolve(&keymap, Some(Kind::Photo), "right"),
-            Some(PresenterNavKey::StepPhoto(1))
+            Some(PresenterNavKey::Control(StepPhoto(1)))
         );
 
         // Custom overrides and extra bindings (including host primary modifier) are honored.
@@ -1484,11 +1507,11 @@ mod tests {
         };
         assert_eq!(
             resolve(&keymap, Some(Kind::Video), primary_prev),
-            Some(PresenterNavKey::StepMedia(-1))
+            Some(PresenterNavKey::Control(StepMedia(-1)))
         );
         assert_eq!(
             resolve(&keymap, Some(Kind::Video), "alt-]"),
-            Some(PresenterNavKey::StepMedia(1))
+            Some(PresenterNavKey::Control(StepMedia(1)))
         );
         assert_eq!(resolve(&keymap, Some(Kind::Video), "pagedown"), None);
 
@@ -1497,11 +1520,11 @@ mod tests {
         mpv_km.scheme = KeymapScheme::MpvClassic;
         assert_eq!(
             resolve(&mpv_km, Some(Kind::Video), "<"),
-            Some(PresenterNavKey::StepMedia(-1))
+            Some(PresenterNavKey::Control(StepMedia(-1)))
         );
         assert_eq!(
             resolve(&mpv_km, Some(Kind::Video), ">"),
-            Some(PresenterNavKey::StepMedia(1))
+            Some(PresenterNavKey::Control(StepMedia(1)))
         );
 
         let mut iina_km = Keymap::default();
@@ -1513,11 +1536,11 @@ mod tests {
         };
         assert_eq!(
             resolve(&iina_km, Some(Kind::Video), iina_prev),
-            Some(PresenterNavKey::StepMedia(-1))
+            Some(PresenterNavKey::Control(StepMedia(-1)))
         );
         assert_eq!(
             resolve(&iina_km, Some(Kind::Video), iina_next),
-            Some(PresenterNavKey::StepMedia(1))
+            Some(PresenterNavKey::Control(StepMedia(1)))
         );
     }
 
@@ -1532,8 +1555,11 @@ mod tests {
                 &Keystroke::parse(key).unwrap(),
             )
         };
-        assert_eq!(resolve(&keys, Kind::Video, "space"), Some(Pause));
-        assert_eq!(resolve(&keys, Kind::Photo, "space"), None);
+        assert_eq!(resolve(&keys, Kind::Video, "space"), Some(Control(Pause)));
+        assert_eq!(
+            resolve(&keys, Kind::Photo, "space"),
+            Some(Control(PhotoAdvance))
+        );
         assert_eq!(resolve(&keys, Kind::Video, "shift-right"), None);
         assert_eq!(resolve(&keys, Kind::Video, "shift-m"), None);
         assert_eq!(resolve(&keys, Kind::Audio, "m"), Some(Mute));

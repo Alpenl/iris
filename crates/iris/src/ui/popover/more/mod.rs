@@ -5,7 +5,7 @@
 
 mod sections;
 
-use crate::ui::strings::feedback;
+use crate::ui::actions::ContentIntent;
 use std::time::Instant;
 
 use crate::ui::kit::IconSize;
@@ -177,7 +177,7 @@ pub(super) fn build_more_model(
         nodes.push(ScrollNode::Static(MoreStatic::Transparency));
     }
 
-    if layout.is_photo && (m.catalog_ui.slideshow.is_active() || m.can_step_photo(1)) {
+    if layout.is_photo && m.content_control(ContentIntent::Slideshow).enabled() {
         let ss_active = m.catalog_ui.slideshow.is_active();
         nodes.push(ScrollNode::Static(MoreStatic::SlideshowHeader));
         nodes.push(ScrollNode::Action {
@@ -415,18 +415,8 @@ impl WindowShell {
         self.catalog_ui.slideshow_task = None;
     }
 
-    pub(in crate::ui) fn toggle_slideshow(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn toggle_slideshow(&mut self, show_osd: bool, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
-        if !self.catalog_ui.slideshow.is_active() {
-            if !self.photo_open_failed() && self.playback_view().kind() != Some(Kind::Photo) {
-                self.show_toast(feedback::slideshow_needs_photo(loc), cx);
-                return;
-            }
-            if !self.can_step_photo(1) {
-                self.show_toast(feedback::no_more_photos(loc), cx);
-                return;
-            }
-        }
         let active = self.catalog_ui.slideshow.toggle();
         if active && self.active().image.zoomed() {
             self.fit_image(cx);
@@ -441,7 +431,9 @@ impl WindowShell {
         } else {
             loc.pick("幻灯片已暂停", "Slideshow paused").into()
         };
-        self.show_osd(msg, cx);
+        if show_osd {
+            self.show_osd(msg, cx);
+        }
         self.notify_ui(cx);
     }
 

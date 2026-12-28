@@ -11,6 +11,7 @@ import tempfile
 import tomllib
 
 from acceptance_bundle import write_bundle
+import behavior_walk as walk
 import run_evidence as evidence
 from media_receipts import measurement
 from rust_tests import PLUGIN_SUITES
@@ -37,7 +38,7 @@ COLLECTION = {
     "photo-transfer": "Oriented pixels, file references and exporting without overwriting existing files.",
 }
 RECORDS = (*MATRIX_RECORDS, "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail",
-           *COLLECTION)
+           *COLLECTION, walk.KIND)
 ARCHIVES = ("plugin-v2-windows-jit-2026-11-24.json", "plugin-v2-windows-4k-transport-2026-11-25.json")
 
 # These are the reviewed observations, not a baseline count. Manual inventory rows
@@ -168,10 +169,40 @@ def _verify(target: Path, meta: dict, raw) -> dict:
     kind, fixtures = meta["kind"], meta["fixtures"]
     if kind == "ignored-tests":
         return _inventory(target, fixtures, raw)
-    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-matrix", *evidence.PHOTO_INPUTS):
+    if kind in ("jit-smoke", "folder-skips", "photo-mode", "photo-matrix", *evidence.PHOTO_INPUTS, walk.KIND):
         binary = _profile(target, meta["build_mode"]) / ("iris.exe" if os.name == "nt" else "iris")
         if not _matches(binary, meta["executable_sha256"]):
             raise ValueError("host identity mismatch")
+    if kind == walk.KIND:
+        walk.verify_observations(raw, meta["platform"])
+        # The walk discards its private inputs. Recreate them instead of trusting
+        # two matching declarations of the same digests in the receipt pair.
+        with tempfile.TemporaryDirectory(prefix="iris-walk-check-") as folder:
+            expected = {p.name: evidence.file_sha256(p) for p in walk.fixtures(Path(folder))}
+        if fixtures != expected:
+            raise ValueError("walk fixture mismatch")
+        primary = raw["trials"][0]
+        observed = dict(seed=raw["seed"], steps=len(primary["frames"]))
+        if raw["status"] == "failed":
+            fault = raw["failure"]
+            observed.update(failure=fault, shortest=raw["shortest"])
+            outcome = {"displayed-content": "displayed card", "committed-index": "committed index",
+                       "media-reloaded": "observed media generation"}[fault["check"]]
+            replay = raw["trials"][1]
+            detail = {
+                "reproduced": "reproduced the same failure at this step",
+                "passed": "passed through this step",
+                "incomplete": f"incomplete ({replay.get('reason')})",
+                "different": "differed in step or outcome",
+            }[walk.replay_outcome(replay, meta["platform"], fault)]
+            summary = (f"Seed {raw['seed']}, step {observed['steps']} ({fault['action']}) "
+                       f"{outcome} {fault['actual']} instead of {fault['expected']}. Replay {detail}.")
+        else:
+            control = raw["control"]
+            observed.update(control=control, control_steps=len(raw["trials"][1]["frames"]))
+            summary = (f"Seed {raw['seed']}, {observed['steps']} steps with synthetic input in two windows. "
+                       f"Opposite-target control detected card {control['actual']} instead of {control['expected']}.")
+        return {"summary": summary, "observations": observed}
     if kind in COLLECTION:
         observed = raw["observations"]
         suite = runpy.run_path(str(ROOT / f"scripts/test-{kind}.py"))
@@ -316,11 +347,13 @@ def _record(target: Path, kind: str, origin: dict) -> dict:
                                                         "run_id", "run_attempt"))
             or datetime.fromisoformat(meta["started_at"]) > datetime.now(timezone.utc)):
         return dict(item, status="invalid", summary="Unverified checkout, platform or run identity")
-    if meta["status"] != "passed":
+    # A completed counterexample carries observations to verify even on failure.
+    if raw is None or meta["status"] == "skipped":
         reason = meta["reason"]
         if reason not in {"source-unavailable", "unexpected-ci-source", "invalid-ci-identity", "source-changed",
                           "input-changed", "result-changed", "incomplete-run", "interrupted", "missing-input",
-                          "timeout", "process-failed", "run-failed", "workspace-inventory-not-run"}:
+                          "timeout", "process-failed", "run-failed", "workspace-inventory-not-run",
+                          "unsupported-platform", "desktop-permission-required", "control-inconclusive"}:
             reason = "No verified result"
         return dict(item, status=meta["status"], summary=reason)
     try:
@@ -328,7 +361,7 @@ def _record(target: Path, kind: str, origin: dict) -> dict:
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, ArithmeticError, AttributeError, IndexError):
         return dict(item, status="invalid", summary="Result, binary or fixture verification failed")
     facts.setdefault("fixtures", meta["fixtures"])
-    return {**item, "status": "passed", **facts}
+    return {**item, "status": meta["status"], **facts}
 
 
 def _history() -> list:
@@ -465,7 +498,7 @@ def _check_destinations(data, output, bundle, summary, attachments):
 def report(output: Path | None, fmt: str | None, github_summary: bool, require_plugins: bool,
            require_photo: bool = False, *, require_culling: bool = False, require_collection: bool = False,
            require_pipeline: bool = False, require_matrix: bool = False, require_detail: bool = False,
-           bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
+           require_behavior: bool = False, bundle: Path | None = None, attachments: list[Path] | None = None) -> int:
     attachments = attachments or []
     if attachments and bundle is None:
         raise ValueError("--attach requires --bundle")
@@ -505,5 +538,6 @@ def report(output: Path | None, fmt: str | None, github_summary: bool, require_p
     missing_matrix = require_matrix and records["photo-matrix"]["status"] != "passed"
     missing_detail = require_detail and records["photo-detail"]["status"] != "passed"
     missing_collection = require_collection and any(records[k]["status"] != "passed" for k in COLLECTION)
+    missing_behavior = require_behavior and records[walk.KIND]["status"] != "passed"
     return int(failed or missing_plugins or missing_collection or missing_photo or missing_culling or missing_pipeline
-               or missing_matrix or missing_detail)
+               or missing_matrix or missing_detail or missing_behavior)

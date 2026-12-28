@@ -677,6 +677,11 @@ impl CatalogController {
 
     /// Preserve the interrupted list while browsing another source or playing a cut-in.
     fn sync_play_source(&mut self, current: Option<&MediaUri>) {
+        // A decoder can expose a new directory before Loaded. Filters and
+        // refreshes may update visible rows but cannot replace the playing list.
+        if self.opening_native().is_some() {
+            return;
+        }
         if self.queue_return.is_some()
             || current.is_none()
             || self.current_playable_number().is_none()
@@ -1246,7 +1251,7 @@ impl CatalogController {
         if dir == 0 {
             return None;
         }
-        if self.is_queue_active(Some(current)) {
+        if self.navigates_queue(current) {
             let next = self.queue.step_photo_matching(current, dir, true, |uri| {
                 self.photo_filter.matches(uri, &self.store)
             })?;

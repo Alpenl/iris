@@ -79,12 +79,6 @@ pub struct AppModel<S = Session> {
     /// Transient percent offset that moves the secondary subtitle below the
     /// overlay titlebar. Never persisted; the user setting stays untouched.
     pub(crate) secondary_sub_titlebar_clearance: i64,
-    /// Admitted native queue loads can still fail before the session reports Loaded.
-    opening_native_queue: Option<(
-        u64,
-        iris_core::media_uri::MediaUri,
-        Option<crate::QueueReplay>,
-    )>,
     privacy_epoch: u64,
     photo_edits: photo_edits::PhotoEdits,
 }
@@ -196,7 +190,6 @@ impl<S: SessionPort> AppModel<S> {
             last_non_loop_on_eof,
             queue_pause_after_each: false,
             secondary_sub_titlebar_clearance: 0,
-            opening_native_queue: None,
             privacy_epoch: 0,
             photo_edits: Default::default(),
         }

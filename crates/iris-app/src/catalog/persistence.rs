@@ -252,9 +252,10 @@ impl CatalogController {
         self.store
             .suppress_playback_progress(private || self.current_media_private);
         if private {
-            self.queue_before_privacy = Some(self.queue.clone());
+            self.queue_before_privacy = Some((self.queue.clone(), self.cut_ins.clone()));
             self.queue.invalidate_rows();
-        } else if let Some(queue) = self.queue_before_privacy.take() {
+        } else if let Some((queue, cut_ins)) = self.queue_before_privacy.take() {
+            self.cut_ins = cut_ins;
             self.queue.replace(queue);
             // Previous / Next must not reinsert a private cut-in or playlist.
             self.queue_played.clear();
@@ -289,6 +290,7 @@ impl CatalogController {
             self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
         }
         self.reset_queue_context();
+        self.schedule_queue_rows(0, count);
         Ok(count)
     }
 
@@ -386,27 +388,24 @@ impl CatalogController {
         may_share_identity: bool,
         current_title: Option<&str>,
     ) {
-        if let Some(ret) = &mut self.queue_return {
-            ret.awaiting_load = false;
-            match current_uri.as_ref() {
-                // A row removed during opening remains the selected gap.
-                Some(uri) if self.queue.cursor() == Some(uri) => {}
-                Some(uri) if self.queue.contains(uri) => {
-                    self.queue.select(Some(uri.clone()));
-                    ret.removed = None;
-                }
-                _ => {
-                    self.queue_return = None;
-                    self.queue.select(None);
-                }
-            }
-        } else if self.queue.cursor() != current_uri.as_ref() {
-            self.queue.select(None);
-        }
-        if self.queue_return.is_none()
-            && self.selected_source.as_ref().map(|s| &s.uri) != current_uri.as_ref()
+        if let Some(uri) = current_uri.as_ref()
+            && self.is_queue_interruption(uri)
+            && let Some(ret) = &mut self.queue_return
         {
-            self.selected_source = None;
+            ret.awaiting_load = false;
+            // A row removed while opening keeps its gap, even if re-added.
+            if self.queue.cursor() != Some(uri) {
+                self.queue.select(Some(uri.clone()));
+                ret.removed = None;
+            }
+        } else {
+            self.queue_return = None;
+            if self.queue.cursor() != current_uri.as_ref() {
+                self.queue.select(None);
+            }
+            if self.selected_source.as_ref().map(|s| &s.uri) != current_uri.as_ref() {
+                self.selected_source = None;
+            }
         }
         if self.store.playback_progress_suppressed() {
             return;
@@ -613,7 +612,7 @@ impl CatalogController {
             self.queue_store = queue_store;
             self.jobs.flush.queue_sync = None;
             if self.queue_before_privacy.is_some() {
-                self.queue_before_privacy = Some(loaded_queue);
+                self.queue_before_privacy = Some((loaded_queue, Default::default()));
             } else {
                 self.queue.replace(loaded_queue);
                 self.reset_queue_context();

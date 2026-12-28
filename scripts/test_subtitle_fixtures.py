@@ -8,7 +8,7 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -151,10 +151,47 @@ class SubtitleFixturesTests(unittest.TestCase):
         ])
         self.assertEqual(suite.workbench_suite, Path("target/plugin-v2/examples"))
         self.assertEqual(suite.movie, Path("clip.mp4"))
+        prefs = parse_args(["--bin", "iris", "--preference-outcomes", "--movie", "clip.mp4"])
+        self.assertTrue(prefs.preference_outcomes)
 
         with self.assertRaises(SystemExit):
             parse_args(["--bin", "target/debug/iris", "--movie", "clip.mp4"])
 
+    def test_workbench_suite_checks_playlist_with_paused_private_clip(self):
+        suite = INTERACTIONS["check_workbench_suite"]
+
+        @contextlib.contextmanager
+        def fresh_session(_binary):
+            with tempfile.TemporaryDirectory() as folder:
+                session = Mock(private_dir=Path(folder))
+                session.pause_playback.return_value = True
+                session.get_prop.return_value = "yes"
+                yield session
+
+        def playlist(session, clip):
+            self.assertTrue(clip.is_relative_to(session.private_dir))
+            self.assertEqual(clip.read_bytes(), b"shared clip")
+            session.open_and_wait.assert_called_once_with(clip)
+            session.pause_playback.assert_called_once_with()
+            session.get_prop.assert_called_with("pause")
+            return {"manual_eof": {"samples": 3}}
+
+        others = {name: Mock() for name in (
+            "check_startup_recovery", "check_plugin_lifecycle", "check_workbench_components",
+            "check_workbench_dial", "check_workbench_video", "check_workbench_subtitle",
+            "check_workbench_windows", "check_playback_desk", "focus_test_window",
+            "check_preference_outcomes",
+        )}
+        with (tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()),
+              patch.dict(suite.__globals__, others, IrisHarnessSession=fresh_session,
+                         check_playlist_drop=playlist, make_movie=Mock(side_effect=AssertionError))):
+            root = Path(folder)
+            video = root / "workbench.mp4"
+            video.write_bytes(b"shared clip")
+            result = suite(root / "iris", root / "examples", video)
+            self.assertEqual(result["playlist-drop"], {"manual_eof": {"samples": 3}})
+            self.assertIs(result["preference-outcomes"], others["check_preference_outcomes"].return_value)
+            others["check_preference_outcomes"].assert_called_once()
 
     def test_workbench_suite_keeps_independent_results_but_rejects_partial_run(self):
         suite = INTERACTIONS["check_workbench_suite"]
@@ -173,10 +210,12 @@ class SubtitleFixturesTests(unittest.TestCase):
                       self.assertRaises(ExceptionGroup) as errors):
                     suite(root / "iris", root, video, output)
             receipt = json.loads(output.read_bytes())
-            self.assertEqual(len(errors.exception.exceptions), 8)
+            self.assertEqual(len(errors.exception.exceptions), len(receipt["failed"]))
             self.assertEqual(receipt["lifecycle"], {"verified": True})
-            self.assertEqual(len(receipt["failed"]), 8)
-            self.assertIn("components", receipt["failed"])
+            self.assertCountEqual(receipt["failed"], (
+                "recovery", "components", "amber-dial", "amber-dial-marks", "deep-cinema",
+                "subtitle", "windows", "playback-desk", "playlist-drop", "preference-outcomes",
+            ))
             self.assertNotIn("private marker", output.read_text(encoding="utf-8"))
 
 

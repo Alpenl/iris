@@ -20,6 +20,7 @@ COMMANDS = {
     "ab-receipt": "python3 -B scripts/test-ab-playback.py --ffmpeg <ffmpeg> --ffprobe <ffprobe>",
     "adaptive-receipt": "python3 -B scripts/test-plugin-v2-playback.py --ffmpeg <ffmpeg>",
     "transport-receipt": "python3 -B scripts/test-plugin-v2-transport.py --ffmpeg <ffmpeg> --ffprobe <ffprobe>",
+    "behavior-walk": "python3 -B scripts/behavior_walk.py --binary <iris> --output <json> --seed <n>",
     "folder-skips": "python3 -B scripts/test-folder-skips.py --bin <iris>",
     "photo-mode": "python3 -B scripts/test-photo-mode.py --bin <iris>",
     "photo-culling": "python3 -B scripts/test-photo-culling.py --bin <iris>",
@@ -102,7 +103,7 @@ def command_for(kind: str, system: str, mode: str | None = None, status: str | N
     if kind == "ignored-tests" and status == "skipped":
         return "python3 -B scripts/run-plugin-v2-ci.py"
     command = COMMANDS[kind]
-    if system == "windows" and kind in {"photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-animation", "photo-gallery", "photo-previews", "photo-reading"}:
+    if system == "windows" and kind in {"behavior-walk", "photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-animation", "photo-gallery", "photo-previews", "photo-reading"}:
         command += " --allow-desktop-capture"
     return command + (" --release" if mode == "release" else "")
 
@@ -145,11 +146,16 @@ class RunEvidence:
     def passed(self, kind: str, result: object, executable_sha256: str | None, fixtures: dict[str, str]):
         self.results[kind] = (result, executable_sha256, fixtures)
 
+    def behavior_walk(self, result: dict):
+        # A completed walk can contain a reproducible counterexample or a
+        # bounded inconclusive observation. Preserve its evidence in both cases.
+        self.results["behavior-walk"] = (result, result["executable_sha256"], result["fixtures"])
+
     def skip_inventory(self):
         self.results["ignored-tests"] = (None, None, {})
 
     def metadata(self, kind: str, status: str, *, digest=None, reason=None) -> dict:
-        _, executable, fixtures = self.results[kind] if status == "passed" else (None, None, {})
+        _, executable, fixtures = self.results[kind] if digest is not None else (None, None, {})
         system, arch = host()
         return {
             "schema": 1, "kind": kind, "source_commit": self.source_commit, "source_dirty": self.source_dirty,
@@ -202,7 +208,10 @@ def record_run(root: Path, paths: dict[str, Path], build_mode: str = "debug"):
                 record = run.metadata(kind, "skipped", reason="workspace-inventory-not-run")
             else:
                 digest = write_json(path, result)
-                record = run.metadata(kind, "passed", digest=digest)
+                status, reason = ("passed", None)
+                if kind == "behavior-walk":
+                    status, reason = result["status"], result.get("reason")
+                record = run.metadata(kind, status, digest=digest, reason=reason)
                 _validate(record, kind, result)
                 if file_sha256(path) != digest:
                     raise _InvalidRun("result-changed")
@@ -215,7 +224,8 @@ def record_run(root: Path, paths: dict[str, Path], build_mode: str = "debug"):
             try:
                 evidence_path(path).unlink(missing_ok=True)
                 path.unlink(missing_ok=True)
-                write_json(evidence_path(path), run.metadata(kind, "failed", reason=reason))
+                status = "skipped" if kind == "behavior-walk" else "failed"
+                write_json(evidence_path(path), run.metadata(kind, status, reason=reason))
             except (OSError, ValueError):
                 error.add_note("Could not publish failed run evidence.")
         raise
@@ -233,7 +243,7 @@ def _validate(record: dict, kind: str, result: object) -> None:
         started = record["started_at"]
         if (type(record["schema"]) is not int or record["schema"] != 1 or record["kind"] != kind
                 or status not in ("passed", "failed", "skipped")
-                or (mode != "debug" and not (kind in {"transport-receipt", "folder-skips", "photo-mode", "photo-matrix", *PHOTO_INPUTS} and mode == "release"))
+                or (mode != "debug" and not (kind in {"behavior-walk", "transport-receipt", "folder-skips", "photo-mode", "photo-matrix", *PHOTO_INPUTS} and mode == "release"))
                 or record["command"] != command_for(kind, record["platform"], mode, status)
                 or not all(re.fullmatch(r"[a-z0-9_]+", record[key]) for key in ("platform", "arch"))
                 or (identity != (None, None) and not all(RUN_NUMBER.fullmatch(value) for value in identity))
@@ -248,9 +258,26 @@ def _validate(record: dict, kind: str, result: object) -> None:
         executable = record["executable_sha256"]
         if executable is not None and not DIGEST.fullmatch(executable):
             raise ValueError("invalid executable digest")
-        if not (status == "failed" and commit is None and dirty is None):
+        interrupted = result is None and (status == "failed" or kind == "behavior-walk")
+        if not (interrupted and commit is None and dirty is None):
             if not COMMIT.fullmatch(commit) or type(dirty) is not bool:
                 raise ValueError("invalid evidence source")
+        if kind == "behavior-walk":
+            if status == "passed":
+                if "reason" in record:
+                    raise ValueError("unexpected walk failure")
+            elif not re.fullmatch(r"[a-z-]+", record["reason"]):
+                raise ValueError("invalid walk reason")
+            if result is None:
+                if status != "skipped" or record["result_sha256"] is not None or executable or fixtures:
+                    raise ValueError("missing walk result")
+            elif (not DIGEST.fullmatch(record["result_sha256"])
+                  or result["platform"] != record["platform"]
+                  or result["status"] != status or result.get("reason") != record.get("reason")
+                  or result["fixtures"] != fixtures or result["executable_sha256"] != executable
+                  or (status != "skipped" and (not executable or not fixtures))):
+                raise ValueError("walk evidence does not match result")
+            return
         if status != "passed":
             if (record["result_sha256"] is not None or not re.fullmatch(r"[a-z-]+", record["reason"])
                     or (status == "skipped" and kind != "ignored-tests")):
@@ -310,7 +337,7 @@ def load_evidence(path: Path, kind: str) -> tuple[dict, object | None]:
         raise ValueError("evidence must use regular files")
     record = json.loads(sidecar.read_bytes(), object_pairs_hook=_unique_keys)
     result = None
-    if isinstance(record, dict) and record.get("status") == "passed":
+    if isinstance(record, dict) and record.get("result_sha256") is not None:
         if not path.is_file():
             raise ValueError("missing evidence result")
         raw = path.read_bytes()

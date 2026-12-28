@@ -39,6 +39,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             self.session.state(),
         );
         let was_ended = self.session.state().ended;
+        let was_yielded = self.is_yielded();
         let was_paused = self.session.state().paused;
         let stepping_frame = self.session.state().seek_status.advancing_frame();
         let was_live = self.session.state().is_live;
@@ -53,13 +54,15 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let mut advanced_while_playing = false;
         let mut timeline_interrupted = false;
         let mut clock_changed = false;
-        let mut saw_ended_now = false;
+        let mut playing_at_eof = None;
         let mut saw_paused_true = false;
         let mut saw_unpaused_now = false;
         let mut saw_cache_end = false;
         let mut last_error: Option<i32> = None;
 
         for update in &batch {
+            let paused_before = self.session.state().paused;
+            let pause_pending = self.session.state().pause_receipt.is_some();
             let seek_before = self.session.state().seek_status;
             let position_before = self.session.state().time_pos;
             let loaded_before = self.session.is_loaded();
@@ -67,6 +70,22 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             let Some(mut ev) = self.session.apply_update(update) else {
                 continue;
             };
+            // keep-open can deliver Paused(true) before Ended(true), even
+            // across drains. Only an unrequested transition preserves play.
+            let paused = self.session.state().paused;
+            if paused != paused_before {
+                self.eof_advance_guard.backend_pause = paused
+                    && self.session.is_loaded()
+                    && !was_ended
+                    && !was_yielded
+                    && !pause_pending
+                    && !seek_before.is_step();
+            }
+            // A native seek has no submission. Do not confuse it with a
+            // seek already dispatched during playback (e.g. an outro skip).
+            if matches!(ev, SessionEvent::Seek) && seek_before == SeekStatus::Settled {
+                self.eof_advance_guard.backend_pause = false;
+            }
             // A switch can be reported before the decoder format, even when
             // paused. Keep the open Info panel in sync with accepted samples.
             if let Some(stats) = &mut self.cached_stats {
@@ -92,6 +111,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 saw_position = None;
                 advanced_while_playing = false;
             }
+            let mut ended_now = false;
             if matches!(ev, SessionEvent::QueueOverflow) {
                 // A resync invalidates pending pause acknowledgements and can
                 // also recover a lost FILE_LOADED or END_FILE for this entry.
@@ -100,7 +120,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 changes.other_session_changed = true;
                 // The same snapshot can already be at EOF, even when it also
                 // recovers FILE_LOADED. There may be no later property event.
-                saw_ended_now |= self.session.state().ended;
+                ended_now = self.session.state().ended;
                 if !loaded_before && self.session.is_loaded() {
                     ev = &SessionEvent::Loaded;
                 } else if !failed_before && self.session.is_failed() {
@@ -159,7 +179,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 SessionEvent::Speed(_) => {
                     changes.pause_or_speed_changed = true;
                 }
-                SessionEvent::Ended(true) => saw_ended_now = true,
+                SessionEvent::Ended(true) => ended_now = true,
                 SessionEvent::Audio(_) => changes.audio_track_changed = true,
                 SessionEvent::SubtitleTrack(_) => changes.subtitle_track_changed = true,
                 SessionEvent::TracksChanged => refresh_tracks = true,
@@ -190,7 +210,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 SessionEvent::Error(code) => last_error = Some(*code),
                 _ => changes.other_session_changed = true,
             }
+            if ended_now {
+                // A later reply in the same drain cannot authorize a previous EOF.
+                playing_at_eof.get_or_insert(
+                    !pause_pending && (!paused || self.eof_advance_guard.backend_pause),
+                );
+            }
         }
+        let saw_ended_now = playing_at_eof.is_some();
         // A track-list refresh can recover lost aid/sid events. A resync
         // invalidates subtitle content grants even if the same ID survived.
         let selected = |session: &S, kind| {
@@ -239,7 +266,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         // Settle the old receipt before enforcing the yielded load. A late
         // unpause may arrive independently of Loaded; a failed request must
         // not create a phantom acknowledgment or retry itself indefinitely.
-        let was_yielded = self.is_yielded();
         let state = self.session.state();
         let pause_resolved = pause_receipt.is_some() && state.pause_receipt.is_none();
         if state.pause_receipt.is_none() {
@@ -356,24 +382,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         );
 
         let mut eof_outcome = EofOutcome::None;
-        if saw_ended_now && !was_ended && source_ready && ended {
+        if let Some(playing) = playing_at_eof
+            && !was_ended
+            && source_ready
+            && ended
+        {
             let valid_av = matches!(kind, Some(Kind::Video | Kind::Audio))
                 && !self.session.state().is_live
                 && duration.is_finite()
                 && duration > 0.0;
-            let user_seek_at_eof = self.eof_advance_guard.suppresses_eof_auto_advance(
-                scrub_seeking,
-                was_paused,
-                paused,
-                changes.seeked,
-            );
+            let suppressed = !playing || self.eof_advance_guard.is_active();
             self.eof_advance_guard.on_eof_absorbed(scrub_seeking);
-            if allow_advance
-                && valid_av
-                && !loop_file
-                && !user_seek_at_eof
-                && on_eof.auto_advances()
-            {
+            if allow_advance && valid_av && !loop_file && !suppressed && on_eof.auto_advances() {
                 eof_outcome = EofOutcome::SaveAndStepNext {
                     wrap: on_eof.wraps_on_eof(),
                     shuffle: on_eof == OnEof::Shuffle,
@@ -446,6 +466,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         PlaybackEventReport {
             changes,
+            media_open_confirmed: false,
             position: saw_position,
             advanced_while_playing,
             cache_duration_changed: saw_cache_end,

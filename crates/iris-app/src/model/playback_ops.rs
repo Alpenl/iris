@@ -1289,19 +1289,17 @@ impl<S: SessionPort> AppModel<S> {
             .confirm_new_stream_item(self.playback.session_mut(), &mut report)
         {
             self.confirm_opened_item(item);
+            report.media_open_confirmed = true;
         } else if report.error_code.is_some() {
-            self.opening_native_queue = None;
+            self.catalog.take_opening_native();
         } else if report.changes.loaded
             && self.playback.session().is_loaded()
-            && let Some((generation, uri, replay)) = self.opening_native_queue.take()
+            && let Some((generation, uri, item)) = self.catalog.take_opening_native()
             && generation == self.playback.committed_generation()
             && self.playback.session().current_media_uri().as_ref() == Some(&uri)
         {
-            self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {
-                uri,
-                replay,
-                entry: None,
-            });
+            self.confirm_native_open(uri, item);
+            report.media_open_confirmed = true;
         }
         if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
             self.sync_subtitle_track_revisions_to_plugins();

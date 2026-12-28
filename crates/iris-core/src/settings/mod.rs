@@ -1170,6 +1170,73 @@ mod tests {
     }
 
     #[test]
+    fn shared_data_outcomes_preserve_settings_resets_and_unknown_keys_across_retries() {
+        let original = Settings {
+            locale: AppLocale::ZhHans,
+            speed: Some(1.25),
+            volume: Some(42.),
+            privacy_mode: true,
+            always_on_top_mode: AlwaysOnTopMode::Always,
+            ..Settings::default()
+        };
+        let expected = Settings {
+            speed: None,
+            locale: AppLocale::En,
+            ..original.clone()
+        };
+        for reverse in [false, true] {
+            let dir = crate::test_util::TestDir::new("settings-edit-retry");
+            let path = dir.join("settings.conf");
+            original.save_to(&path).unwrap();
+            let a = Settings::load_from(&path);
+            let b = Settings::load_from(&path);
+            let mut reset = a.clone();
+            reset.speed = None;
+            let mut language = b.clone();
+            language.locale = AppLocale::En;
+            let mut edits = [(&a, &reset), (&b, &language)];
+            if reverse {
+                edits.reverse();
+            }
+
+            // A new key appears after both readers have opened their copies.
+            let extra = "future.display = keep=both";
+            let raw = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{raw}{extra}\n")).unwrap();
+            let check = |wanted: &Settings| {
+                let saved = Settings::load_from_checked(&path);
+                assert!(!saved.is_write_blocked());
+                assert_eq!(&saved.settings, wanted);
+                let raw = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(raw.lines().filter(|line| *line == extra).count(), 1);
+            };
+
+            let [(first, edit), (second, draft)] = edits;
+            edit.write_to(&path, Some(first)).unwrap();
+            check(edit);
+            let valid = std::fs::read_to_string(&path).unwrap();
+            let broken = format!("{valid}unfinished line\n");
+            std::fs::write(&path, &broken).unwrap();
+            assert!(Settings::load_from_checked(&path).is_write_blocked());
+            let error = draft.write_to(&path, Some(second)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+            std::fs::write(&path, valid).unwrap();
+            draft.write_to(&path, Some(second)).unwrap();
+            check(&expected);
+            let restarted = Settings::load_from(&path);
+            let mut next = restarted.clone();
+            next.volume = None;
+            next.write_to(&path, Some(&restarted)).unwrap();
+            check(&Settings {
+                volume: None,
+                ..expected.clone()
+            });
+        }
+    }
+
+    #[test]
     fn saved_file_uses_canonical_format() {
         let dir = crate::test_util::TestDir::new("settings-format");
         let file = dir.join("settings.conf");

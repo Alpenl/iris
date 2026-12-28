@@ -68,6 +68,35 @@ class EvidenceTests(unittest.TestCase):
         with patch.dict(os.environ, ci), self.assertRaisesRegex(ValueError, "unexpected-ci-source"):
             self.publish()
 
+    def test_walk_keeps_observed_failures_but_invalidates_interrupted_results(self):
+        kind = "behavior-walk"
+        path = self.path.with_name("walk.json")
+        sidecar = evidence.evidence_path(path)
+        for status, reason in (("failed", "displayed-content"), ("skipped", "timeout")):
+            with evidence.record_run(self.root, {kind: path}, "release") as run:
+                raw = dict(status=status, reason=reason, platform=evidence.host()[0],
+                           executable_sha256=run.watch(self.binary), fixtures={"sample.png": "4" * 64})
+                run.behavior_walk(raw)
+            record, saved = evidence.load_evidence(path, kind)
+            self.assertEqual(record["status"], status)
+            self.assertEqual(saved, raw)
+            self.assertEqual(record["result_sha256"], evidence.file_sha256(path))
+            for key, value in (("status", "passed"), ("reason", "other"), ("executable_sha256", "0" * 64),
+                               ("fixtures", {}), ("source_commit", None), ("result_sha256", None)):
+                evidence.write_json(sidecar, {**record, key: value})
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    evidence.load_evidence(path, kind)
+            evidence.write_json(sidecar, record)
+            path.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                evidence.load_evidence(path, kind)
+        with self.assertRaises(TimeoutError), evidence.record_run(self.root, {kind: path}):
+            raise TimeoutError("private")
+        record, saved = evidence.load_evidence(path, kind)
+        self.assertEqual((record["status"], record["reason"]), ("skipped", "timeout"))
+        self.assertIsNone(saved)
+        self.assertFalse(path.exists())
+
     def test_missing_checkout_and_untrusted_ci_cannot_keep_success(self):
         self.publish()
         with patch.dict(os.environ, GITHUB_ACTIONS="true", GITHUB_RUN_ID="sensitive", GITHUB_RUN_ATTEMPT="1"):

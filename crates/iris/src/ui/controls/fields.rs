@@ -6,7 +6,10 @@ use gpui::{
     App, Entity, InteractiveElement, IntoElement, ParentElement, ScrollEvent, SharedString, Styled,
     prelude::FluentBuilder, px,
 };
-use iris_core::{library::Kind, settings::OnEof};
+use iris_core::settings::OnEof;
+
+#[cfg(test)]
+use super::super::content_control::{StepButtonMode, step_button_mode};
 
 use super::super::WindowShell;
 use super::super::kit::{Button, ellipsis_text, hstack, icon, text_button, tip};
@@ -178,30 +181,6 @@ pub(super) fn render_variant_selector(
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StepButtonMode {
-    Photo,
-    Media,
-}
-
-/// Selects whether the bottom dock prev/next buttons step photo-only (`photo_prev`/`photo_next`)
-/// or step across all items in the active playback list/queue (`open_prev`/`open_next`).
-///
-/// An unfiltered active manual queue (`is_queue_active`) drives mixed-media playback (`5 / 6`),
-/// so dock prev/next align with `PageUp`/`PageDown` instead of greying out on a lone photo (#347).
-/// Directory photo browsing and active photo culling filters stay photo-only.
-pub(super) const fn step_button_mode(
-    kind: Option<Kind>,
-    queue_active: bool,
-    photo_filter_active: bool,
-) -> StepButtonMode {
-    if matches!(kind, Some(Kind::Photo)) && (!queue_active || photo_filter_active) {
-        StepButtonMode::Photo
-    } else {
-        StepButtonMode::Media
-    }
-}
-
 pub(super) fn step_button(
     model: &Entity<WindowShell>,
     id: &'static str,
@@ -211,66 +190,24 @@ pub(super) fn step_button(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let mode = step_button_mode(
-        m.viewport_media_kind(),
-        m.app.photo_queue_active(),
-        m.catalog().photo_filter().active(),
-    );
-    let photo = mode == StepButtonMode::Photo;
-    let (glyph, label, action) = match (photo, delta < 0) {
-        (true, true) => (
-            Icon::Prev,
-            loc.pick("上一张", "Previous Photo"),
-            "photo_prev",
-        ),
-        (true, false) => (Icon::Next, loc.pick("下一张", "Next Photo"), "photo_next"),
-        (false, true) => (Icon::Prev, loc.pick("上一个", "Previous"), "open_prev"),
-        (false, false) => (Icon::Next, loc.pick("下一个", "Next"), "open_next"),
-    };
-    let generation = m.playback().load_generation();
-    let directory = m.catalog().dir_generation();
-    let queue = m.catalog().queue().revision();
-    let filter = m.catalog().photo_filter();
-    let can_step = move |this: &WindowShell| {
-        let kind = this.viewport_media_kind();
-        let current_mode = step_button_mode(
-            kind,
-            this.app.photo_queue_active(),
-            this.catalog().photo_filter().active(),
-        );
-        if current_mode != mode
-            || this.playback().load_generation() != generation
-            || this.catalog().dir_generation() != directory
-            || this.catalog().queue().revision() != queue
-            || this.catalog().photo_filter() != filter
-        {
-            return false;
-        }
-        match current_mode {
-            StepButtonMode::Photo => kind == Some(Kind::Photo) && this.can_step_photo(delta),
-            StepButtonMode::Media => kind.is_some() && this.app.can_step_media(delta),
-        }
-    };
-    let available = can_step(m);
+    let control = m.content_step(delta);
+    let photo = control.is_photo_step();
+    let glyph = if delta < 0 { Icon::Prev } else { Icon::Next };
     let reason = match (photo, delta < 0) {
         (true, true) => loc.pick("没有可浏览的上一张照片", "No previous photo available"),
         (true, false) => loc.pick("没有可浏览的下一张照片", "No next photo available"),
         (false, true) => loc.pick("没有可播放的上一个媒体", "No previous item available"),
         (false, false) => loc.pick("没有可播放的下一个媒体", "No next item available"),
     };
-    // GPUI caches a visible tooltip by element ID. Invalidate it when the
-    // navigation target or the explanation for a blocked step changes.
-    Button::icon(
-        (id, usize::from(photo) * 2 + usize::from(available)),
-        glyph,
-        t,
-    )
-    .disabled_with_tip(!available, reason, m.act_tip(label, action))
-    .on_click(model_listener(model, move |this, _, w, cx| {
-        if can_step(this) {
-            this.dispatch_action_id(action, w, cx);
-        }
-    }))
+    Button::icon(control.element_id(id), glyph, t)
+        .disabled_with_tip(
+            !control.enabled(),
+            reason,
+            m.act_tip(control.step_label(loc), control.hint_id()),
+        )
+        .on_click(model_listener(model, move |this, _, window, cx| {
+            this.activate_control(control, window, true, cx);
+        }))
 }
 
 pub(in crate::ui) const fn playback_mode_icon(mode: OnEof) -> Icon {
