@@ -228,6 +228,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_single_images_and_multi_image_albums() {
+        let data = json!({
+            "data": { "post": {
+                "id": 321,
+                "content": "图片图集",
+                "member": { "name": "皮友" },
+                "imgs": [
+                    {
+                        "id": 8001,
+                        "urls": {
+                            "origin": { "urls": ["https://file.ippzone.com/original/8001.jpg"] }
+                        }
+                    },
+                    { "id": 8002 }
+                ]
+            }}
+        });
+        let parsed = parse_share_response(&data, "321").unwrap();
+        assert_eq!(parsed.media.len(), 2);
+        assert_eq!(parsed.media[0].kind, MediaKind::Image);
+        assert_eq!(parsed.media[0].url, "https://file.ippzone.com/original/8001.jpg");
+        assert_eq!(parsed.media[1].kind, MediaKind::Image);
+        assert_eq!(parsed.media[1].url, "https://file.ippzone.com/img/view/id/8002");
+    }
+
+    #[test]
     fn rejects_mismatched_post_id() {
         let data = json!({
             "data": { "post": {
