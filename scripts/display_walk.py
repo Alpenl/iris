@@ -53,10 +53,24 @@ def topology(monitors, outputs):
             or any(not m["id"] or m["dpi"] <= 0 or not inside(m["rect"], m["rect"]) for m in monitors)
             or (max(x[0], y[0]) < min(x[2], y[2]) and max(x[1], y[1]) < min(x[3], y[3]))):
         raise Missing("need-extended-desktop")
+    work = a.get("work")
+    if not work or len(work) != 4 or not inside(work, x):
+        raise Missing("missing-operator-work-area")
+    if min(work[2] - work[0], work[3] - work[1]) < 160 * a["dpi"] / 96:
+        raise Missing("operator-work-area-too-small")
 
 
 def close_rect(actual, expected):
     return all(abs(a - b) <= 2 for a, b in zip(actual, expected, strict=True))
+
+
+def console_size(home):
+    # open_presenter_control requests a 560 × 380 logical client. Each axis
+    # leaves two 24 px margins until it reaches the minimum or runs out of work area.
+    l, t, r, b = home["work"]
+    scale = home["dpi"] / 96
+    return [min(default * scale, max(span - 48 * scale, minimum * scale), span)
+            for span, default, minimum in ((r-l, 560, 420), (b-t, 380, 200))]
 
 
 def check_step(raw, i, frame):
@@ -91,10 +105,14 @@ def check_step(raw, i, frame):
     if presenting:
         if not close_rect(player["outer"], audience["rect"]) or not close_rect(player["client"], audience["rect"]):
             return "incomplete-fullscreen"
-        if not console or console["monitor"] != home["id"] or not inside(console["client"], home["rect"]):
+        if (not console or console["monitor"] != home["id"]
+                or not inside(console["client"], home["work"]) or not inside(console["client"], console["outer"])):
             return "wrong-console"
         if console["dpi"] != home["dpi"]:
             return "console-dpi"
+        l, t, r, b = console["client"]
+        if not close_rect([r-l, b-t], console_size(home)):
+            return "console-size"
         if previous["console"] and console["hwnd"] != previous["console"]["hwnd"]:
             return "console-replaced"
     elif console or action == "console-escape" and frame["previous_console_live"]:
@@ -200,7 +218,8 @@ class Desktop:
             if (not u.GetMonitorInfoW(w.HANDLE(handle), c.byref(info))
                     or self.shcore.GetDpiForMonitor(w.HANDLE(handle), 0, c.byref(x), c.byref(y)) or x.value != y.value):
                 return False
-            monitors.append(dict(id=handle, rect=rect(info.rect), primary=bool(info.flags & 1), dpi=x.value))
+            monitors.append(dict(id=handle, rect=rect(info.rect), work=rect(info.work),
+                                 primary=bool(info.flags & 1), dpi=x.value))
             return True
 
         if not u.EnumDisplayMonitors(None, None, visit, 0):

@@ -16,8 +16,8 @@ def sample(card):
 
 
 def trial():
-    home = dict(id=41, rect=[0, 0, 1920, 1080], primary=True, dpi=96)
-    audience = dict(id=42, rect=[-2560, -360, 0, 1080], primary=False, dpi=144)
+    home = dict(id=41, rect=[0, 0, 1920, 1080], work=[0, 0, 1920, 1040], primary=True, dpi=96)
+    audience = dict(id=42, rect=[-2560, -360, 0, 1080], work=[-2560, -360, 0, 1080], primary=False, dpi=144)
     start = dict(hwnd=30, pid=17, monitor=41, dpi=96,
                  outer=[56, 48, 832, 544], client=[64, 56, 824, 536])
     console = dict(hwnd=31, pid=17, monitor=41, dpi=96,
@@ -56,12 +56,50 @@ class DisplayTests(unittest.TestCase):
                 console.update(outer=[400, 300, 401, 301], client=[400, 300, 401, 301])
         self.assertEqual(display.judge(raw), dict(status="failed", step=2, reason="console-size"))
 
+    def test_console_tracks_operator_dpi_and_work_area(self):
+        raw = trial()
+        raw["monitors"][0]["dpi"] = 120
+        for frame in raw["steps"]:
+            if console := frame["console"]:
+                console.update(dpi=120, client=[610, 280, 1310, 755], outer=[600, 240, 1320, 765])
+            else:
+                frame["player"]["dpi"] = 120
+                frame["view"] = [608, 384]
+        self.assertEqual(display.judge(raw), {"status": "passed"})
+        # 560 × 380 physical pixels would be correct only at 100%.
+        raw["steps"][5]["console"].update(client=[680, 320, 1240, 700], outer=[670, 280, 1250, 710])
+        self.assertEqual(display.judge(raw), dict(status="failed", step=6, reason="console-size"))
+
+        # 480 × 320 logical work area. The taskbar occupies the top 50 physical pixels.
+        raw["monitors"][0].update(rect=[0, 0, 600, 450], work=[0, 50, 600, 450])
+        for frame in raw["steps"]:
+            if console := frame["console"]:
+                console.update(client=[30, 80, 570, 420], outer=[20, 55, 580, 430])
+            else:
+                frame["player"].update(client=[40, 100, 540, 400], outer=[30, 60, 550, 410])
+                frame["view"] = [400, 240]
+        self.assertEqual(display.judge(raw), {"status": "passed"})
+        raw["steps"][2]["console"].update(client=[30, 20, 570, 360], outer=[20, 0, 580, 370])
+        self.assertEqual(display.judge(raw), dict(status="failed", step=3, reason="wrong-console"))
+
+    def test_console_minimum_and_rounding(self):
+        self.assertEqual(display.console_size(dict(work=[0, 0, 440, 220], dpi=96)), [420, 200])
+        self.assertEqual(display.console_size(dict(work=[0, 0, 400, 190], dpi=96)), [400, 190])
+        raw = trial()
+        raw["steps"][6]["console"]["client"] = [400, 300, 958, 682]
+        self.assertEqual(display.judge(raw), {"status": "passed"})
+        raw["steps"][6]["console"]["client"][3] = 683
+        self.assertEqual(display.judge(raw), dict(status="failed", step=7, reason="console-size"))
+
     def test_confirmed_wrong_results_fail_at_the_affected_step(self):
         for index, reason, alter in (
             (1, "wrong-monitor", lambda s: s["player"].update(monitor=41)),
             (2, "displayed-content", lambda s: s.update(samples=[sample(0), sample(0)])),
             (5, "incomplete-fullscreen", lambda s: s["player"]["client"].__setitem__(3, 1040)),
             (5, "wrong-console", lambda s: s["console"].update(monitor=42)),
+            (1, "wrong-console", lambda s: s["console"].update(outer=[400, 300, 401, 301])),
+            (2, "console-size", lambda s: s["console"].update(client=[400, 300, 401, 301])),
+            (5, "console-dpi", lambda s: s["console"].update(dpi=144)),
             (6, "console-replaced", lambda s: s["console"].update(hwnd=32)),
             (6, "wrong-focus", lambda s: s.update(focus=30)),
             (1, "viewport-dpi", lambda s: s.update(view=[2560, 1440])),
@@ -83,6 +121,9 @@ class DisplayTests(unittest.TestCase):
     def test_missing_or_misattributed_evidence_cannot_be_a_pass_or_a_counterexample(self):
         for alter in (
             lambda d: d["monitors"].pop(),
+            lambda d: d["monitors"][0].pop("work"),
+            lambda d: d["monitors"][0].update(work=[-1, 0, 1920, 1080]),
+            lambda d: d["monitors"][0].update(work=[0, 0, 159, 1080]),
             lambda d: d["monitors"][1].update(id=41),
             lambda d: d["monitors"][1].update(rect=[50, 30, 1850, 1040]),
             lambda d: d.update(outputs=[5, 17]),
