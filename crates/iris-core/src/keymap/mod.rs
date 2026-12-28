@@ -2059,7 +2059,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 100);
+        assert_eq!(ACTIONS.len(), 101);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -2071,7 +2071,7 @@ mod tests {
             for is_macos in [true, false] {
                 for entry in ACTIONS {
                     let key = km.effective_key(entry.id);
-                    if entry.id == "hold_speed_boost"
+                    if matches!(entry.id, "hold_speed_boost" | "toggle_portrait_window")
                         || (scheme == KeymapScheme::MpvClassic
                             && matches!(entry.id, "ui_size_up" | "ui_size_down" | "ui_size_reset"))
                     {

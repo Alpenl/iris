@@ -767,7 +767,12 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let normal_size = self.normal_window_size_u32(window);
+        let normal_size = self
+            .chrome
+            .geometry
+            .portrait_restore()
+            .map(|r| (r.w.round() as u32, r.h.round() as u32))
+            .or_else(|| self.normal_window_size_u32(window));
         let previous_id = self
             .app
             .active_custom_workbench()
@@ -792,6 +797,7 @@ impl WindowShell {
                 closed_auxiliary,
                 ..
             }) => {
+                self.restore_portrait_window(window, cx);
                 let next_pre_enter_normal_size = self
                     .app
                     .active_custom_workbench()
@@ -975,6 +981,9 @@ impl WindowShell {
         &self,
         window: Option<&Window>,
     ) -> Option<(f32, f32)> {
+        if let Some(r) = self.chrome.geometry.portrait_restore() {
+            return Some((r.w, r.h));
+        }
         if let Some(w) = window
             && w.window_handle().window_id() == self.window_handle.window_id()
             && is_normal_window(w)
@@ -1006,6 +1015,18 @@ impl WindowShell {
                 .remove_kind(super::workbench_view::TrustedModalKind::PresetStreamGuard);
         }
         self.overlays.close_menus();
+        if self.is_portrait_window() {
+            let Some(w) = window
+                .as_deref()
+                .filter(|w| w.window_handle() == self.window_handle)
+            else {
+                self.defer_on_player_window(cx, move |this, w, cx| {
+                    this.apply_preset_switch_outcome(outcome, Some(w), cx, toast);
+                });
+                return;
+            };
+            self.restore_portrait_window(w, cx);
+        }
         if self.app.active_custom_workbench().is_none()
             && (self.workbench_assets.is_some()
                 || self.active().is_hidden_for_workbench()

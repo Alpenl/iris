@@ -425,6 +425,7 @@ pub const ACTIONS: &[ActionEntry] = &[
         GLOBAL,
         ["secondary-0", "", "secondary-0", "secondary-0"],
     ),
+    act("toggle_portrait_window", C_WIN, OUTSIDE_TEXT, [""; 4]),
     act(
         "cycle_window_size",
         C_WIN,

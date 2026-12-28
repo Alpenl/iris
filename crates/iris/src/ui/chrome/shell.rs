@@ -346,6 +346,9 @@ impl WindowShell {
     #[inline]
     pub(in crate::ui) fn effective_shell_config(&self) -> EffectiveShellConfig {
         let mut config = self.chrome.cached_shell_config;
+        if self.is_portrait_window() {
+            return EffectiveShellConfig::preset(WindowFrame::Frameless, DockStyle::Floating);
+        }
         if self.page_open() {
             // The control bar serves the whole page and never fits inside the small picture.
             config.dock_style = DockStyle::Standard;
@@ -386,12 +389,13 @@ impl WindowShell {
     /// True when opening or switching sidebar focus should use a transient floating drawer
     /// (`DirectoryPopup::Manual`) instead of persisting `directory_open = true`.
     pub(in crate::ui) fn opens_sidebar_as_overlay(&self) -> bool {
-        sidebar_opens_as_overlay(
-            self.sidebar_floats(),
-            self.docked_sidebar_open(),
-            self.settings().windowed_edge_hover_sidebar,
-            self.effective_shell_config().fit_window_to_video,
-        )
+        self.is_portrait_window()
+            || sidebar_opens_as_overlay(
+                self.sidebar_floats(),
+                self.docked_sidebar_open(),
+                self.settings().windowed_edge_hover_sidebar,
+                self.effective_shell_config().fit_window_to_video,
+            )
     }
 
     /// The sidebar renders as a full-width bottom drawer (`vp_w < 560` or portrait `vp_h > vp_w * 1.25`).
@@ -414,6 +418,7 @@ impl WindowShell {
         self.app.active_custom_workbench().is_none()
             && !self.is_fullscreen()
             && !self.page_open()
+            && !self.is_portrait_window()
             && self.settings().directory_open
     }
 

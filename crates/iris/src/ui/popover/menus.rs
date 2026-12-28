@@ -894,6 +894,7 @@ mod tests {
 
     fn dummy_button(id: &str) -> ToolbarButton {
         ToolbarButton {
+            portrait_rail: false,
             id: id.into(),
             label: id.into(),
             icon: None,

@@ -73,6 +73,11 @@ pub enum ComponentFailure {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent<T> {
+    /// The source may request a first frame for this cached video (API 0.0.10).
+    VideoPreloaded {
+        preload_id: Id,
+        resource: crate::RemoteResource,
+    },
     DependencyAvailability {
         request_id: Id,
         available: bool,
@@ -230,6 +235,10 @@ pub enum HostEvent<T> {
         result: T,
     },
     StreamInit {
+        /// For directional preloads, the host only needs this many bytes
+        /// of the logical stream. Avoid speculative reads past the probe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_bytes: Option<u32>,
         session: Id,
         generation: Generation,
         context_blob: Id,
@@ -561,6 +570,10 @@ pub enum HostCommand {
     },
     TakeScreenshot,
     ToggleFullscreen,
+    /// API 0.0.10. Request a window-local presentation during a user gesture.
+    SetPortraitWindow {
+        enabled: bool,
+    },
     SetAlwaysOnTop {
         enabled: bool,
     },
@@ -679,6 +692,21 @@ pub enum HostCommand {
     ProvideSourcePage {
         request_id: Id,
         page: Box<SourcePage>,
+    },
+    /// Replace this window's optional video read-ahead list. API 0.0.10.
+    /// No playback is initiated. Empty clears the list.
+    PreloadVideos {
+        videos: Vec<crate::RemoteResource>,
+        /// Optional mapping from a declared vertical gesture to a zero-based video index.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        swipe_targets: BTreeMap<super::ViewportGesture, u8>,
+    },
+    /// Decode the first frame for a vertical swipe. An absent source uses
+    /// the preloaded bytes directly. A guest may supply a RandomAccess source.
+    PredecodeVideo {
+        preload_id: Id,
+        gesture: super::ViewportGesture,
+        source: Option<Box<super::stream::StreamSource>>,
     },
     /// A resolution always answers a live host request. Opening an unsolicited
     /// remote URI cannot be disguised as a source response.
@@ -856,6 +884,11 @@ impl HostCommand {
                 grants.contains(&Capability::MediaSource)
                     || grants.contains(&Capability::UrlResolver)
             }
+            Self::PreloadVideos { .. } | Self::PredecodeVideo { .. } => {
+                grants.contains(&Capability::MediaSource)
+                    && grants.contains(&Capability::ControlPlayback)
+                    && grants.contains(&Capability::NetHttp)
+            }
             Self::QueueAdd { .. } => {
                 grants.contains(&Capability::MediaSource)
                     && grants.contains(&Capability::ControlPlayback)
@@ -903,6 +936,7 @@ impl HostCommand {
             | Self::SetDeinterlace { .. }
             | Self::TakeScreenshot
             | Self::ToggleFullscreen
+            | Self::SetPortraitWindow { .. }
             | Self::SetAlwaysOnTop { .. }
             | Self::QueueRemove { .. }
             | Self::QueueClear
@@ -982,6 +1016,11 @@ impl HostCommand {
         use super::stream::StreamSource;
         let mut out = Vec::new();
         match self {
+            Self::PredecodeVideo { source, .. } => {
+                if let Some(StreamSource::RandomAccess { context, .. }) = source.as_deref() {
+                    out.push(context.blob);
+                }
+            }
             Self::ResolveStream { media, .. } => match &media.stream.source {
                 StreamSource::DirectHttp { identity, .. } => {
                     if let Some(identity) = identity {
@@ -1055,6 +1094,8 @@ impl HostCommand {
             | Self::SetDeinterlace { .. }
             | Self::TakeScreenshot
             | Self::ToggleFullscreen
+            | Self::PreloadVideos { .. }
+            | Self::SetPortraitWindow { .. }
             | Self::SetAlwaysOnTop { .. }
             | Self::QueueRemove { .. }
             | Self::QueueClear
@@ -1234,6 +1275,7 @@ mod tests {
             },
             HostCommand::TakeScreenshot,
             HostCommand::ToggleFullscreen,
+            HostCommand::SetPortraitWindow { enabled: true },
             HostCommand::SetAlwaysOnTop { enabled: true },
             HostCommand::QueueRemove { index: 0 },
             HostCommand::QueueClear,

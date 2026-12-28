@@ -735,6 +735,7 @@ impl Mailbox {
                         | HostCommand::DeliverText { .. }
                         | HostCommand::CopyToClipboard { .. }
                         | HostCommand::ActivatePreset { .. }
+                        | HostCommand::SetPortraitWindow { .. }
                 )
             {
                 return Err((

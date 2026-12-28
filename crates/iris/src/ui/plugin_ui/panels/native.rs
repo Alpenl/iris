@@ -211,6 +211,20 @@ impl WindowShell {
         }
     }
     pub(super) fn close_panel_key(&mut self, key: PanelKey, cx: &mut Context<Self>) {
+        if self.is_portrait_window()
+            && !self.is_fullscreen()
+            && self
+                .panels
+                .deck
+                .get(key)
+                .is_some_and(|p| p.mode != Placement::Detached)
+        {
+            self.panels.portrait_panel = None;
+            self.overlays.dir_popup = crate::ui::state::DirectoryPopup::Hidden;
+            self.on_sidebar_hidden(None, cx);
+            self.notify_ui(cx);
+            return;
+        }
         let mode = match key {
             Mounted(id) => return self.request_panel_close(id, cx),
             Native(mode) => mode,
@@ -264,7 +278,7 @@ impl WindowShell {
     }
     pub(super) fn visible_deck(&self) -> PanelDeck<PanelKey> {
         let deck = self.available_panels();
-        if self.floating_sidebar_open() {
+        if self.floating_sidebar_open() || self.is_portrait_window() {
             deck
         } else {
             deck.for_viewport(self.chrome.last_viewport_w, self.chrome.last_viewport_h)
@@ -285,10 +299,16 @@ impl WindowShell {
             }
             return deck;
         }
-        let main = !self.is_fullscreen() && self.app.active_custom_workbench().is_none();
+        let portrait = self.is_portrait_window() && !self.is_fullscreen();
+        let main =
+            !portrait && !self.is_fullscreen() && self.app.active_custom_workbench().is_none();
         deck.entries.retain(|(key, p)| match key {
             Mounted(id) => {
-                (main || p.mode == Placement::Detached)
+                (main
+                    || p.mode == Placement::Detached
+                    || (portrait
+                        && self.panels.portrait_panel == Some(*id)
+                        && !self.overlays.dir_popup.is_open()))
                     && self.panels.mounts.get(id).is_some_and(|m| m.visible(self))
             }
             Native(_) => {
@@ -297,6 +317,21 @@ impl WindowShell {
                     || self.overlays.dir_popup.is_open()
             }
         });
+        if portrait {
+            for (key, layout) in &mut deck.entries {
+                if layout.mode != Placement::Detached {
+                    layout.mode = Placement::Docked;
+                    layout.edge = Bottom;
+                    layout.collapsed = false;
+                    layout.height = self.chrome.last_viewport_h
+                        * match key {
+                            Mounted(_) => 0.4,
+                            Native(_) => 0.6,
+                        };
+                }
+            }
+            return deck;
+        }
         if self.floating_sidebar_open() {
             let edge = if self.sidebar_is_bottom_drawer() {
                 Bottom
@@ -311,6 +346,9 @@ impl WindowShell {
         }
         deck
     }
+    pub(super) fn sidebar_overlays_video(&self) -> bool {
+        self.floating_sidebar_open() && (!self.is_portrait_window() || self.is_fullscreen())
+    }
     pub(super) fn panel_rectangles(
         &self,
         deck: &PanelDeck<PanelKey>,
@@ -319,7 +357,7 @@ impl WindowShell {
     ) -> Vec<PanelRect<PanelKey>> {
         // Edge-hover and fullscreen requests are temporary. They never replace
         // the persistent edge or preferred size of either panel.
-        if !self.floating_sidebar_open() {
+        if !self.sidebar_overlays_video() {
             return deck.rectangles(w, h);
         }
         let mut transient = deck.clone();

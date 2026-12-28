@@ -66,6 +66,9 @@ pub enum ActionKind {
         allow_clipboard: bool,
     },
     ToggleFullscreen,
+    SetPortraitWindow {
+        enabled: bool,
+    },
     SetAlwaysOnTop {
         enabled: bool,
     },
@@ -350,6 +353,12 @@ pub(super) fn classify_command(
             allow_clipboard: update.user_initiated,
         },
         HostCommand::ToggleFullscreen => ActionKind::ToggleFullscreen,
+        HostCommand::SetPortraitWindow { enabled } => {
+            if !update.user_initiated {
+                return None;
+            }
+            ActionKind::SetPortraitWindow { enabled: *enabled }
+        }
         HostCommand::SetAlwaysOnTop { enabled } => ActionKind::SetAlwaysOnTop { enabled: *enabled },
         HostCommand::OpenNext => ActionKind::StepQueue { delta: 1 },
         HostCommand::OpenPrevious => ActionKind::StepQueue { delta: -1 },
@@ -484,6 +493,8 @@ pub(super) fn classify_command(
         | HostCommand::PublishSourceSummaries { .. }
         | HostCommand::ExecuteScopedSubtitleTransfer { .. }
         | HostCommand::ProvideSourcePage { .. }
+        | HostCommand::PreloadVideos { .. }
+        | HostCommand::PredecodeVideo { .. }
         | HostCommand::ResolveStream { .. }
         | HostCommand::SourceError { .. }
         | HostCommand::RequestOrigin { .. }

@@ -107,6 +107,7 @@ pub(super) struct Worker {
     pub standby_ttl: Duration,
     pub load_pool: WorkPool,
     pub disk_pool: WorkPool,
+    pub preview_pool: WorkPool,
     pub plugins: BTreeMap<String, Plugin>,
     pub windows: BTreeMap<Id, Window>,
     pub reviews: ReviewTable<PackageReviewMeta, Review>,
@@ -142,6 +143,13 @@ impl Worker {
                 4,
             )?,
             disk_pool: WorkPool::new("setup", iris_base::rt::budget::PLUGIN_SETUP_IO_WORKERS, 8)?,
+            // Two pending directional previews must never occupy both control
+            // slots while foreground SourceResolve is waiting for its headers.
+            preview_pool: WorkPool::new(
+                "preview",
+                iris_base::rt::budget::PLUGIN_VIDEO_PREVIEW_WORKERS,
+                8,
+            )?,
             plugins: BTreeMap::new(),
             windows: BTreeMap::new(),
             reviews: ReviewTable::new(2),

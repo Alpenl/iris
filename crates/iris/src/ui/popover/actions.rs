@@ -42,6 +42,8 @@ pub(in crate::ui) enum PopoverAction {
         action_id: SharedString,
     },
     OpenPopover(PopoverKind),
+    TogglePortraitWindow,
+    Fullscreen,
     SelectChapter(ChapterTarget),
     ActivatePreset(String),
     SaveNewPreset,
@@ -274,6 +276,14 @@ impl WindowShell {
                     self.apply_image_change(previous, cx);
                 }
                 self.notify_ui(cx);
+            }
+            PopoverAction::Fullscreen => {
+                self.dismiss_popover(cx);
+                self.toggle_fullscreen(window, cx);
+            }
+            PopoverAction::TogglePortraitWindow => {
+                self.dismiss_popover(cx);
+                self.set_portrait_window(!self.is_portrait_window(), window, cx);
             }
             PopoverAction::SelectChapter(target) => {
                 if self.overlays.popover == Some(PopoverKind::More)

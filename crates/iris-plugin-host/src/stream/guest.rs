@@ -28,6 +28,7 @@ impl StreamStore {
         session: Id,
         context: &StreamContext,
         blob: Arc<Blob>,
+        preview_bytes: Option<u32>,
     ) -> Result<Self, ErrorCode> {
         validate_context(context)?;
         let transports: BTreeSet<_> = context.transports.iter().copied().collect();
@@ -49,10 +50,12 @@ impl StreamStore {
             )
             .map_err(crate::json_error)?,
         )?;
-        actor.send_context(
-            serde_json::json!({"event":"stream_init","session":session,"generation":generation}),
-            blob,
-        )?;
+        let mut init =
+            serde_json::json!({"event":"stream_init","session":session,"generation":generation});
+        if let Some(limit) = preview_bytes {
+            init["preview_bytes"] = limit.into();
+        }
+        actor.send_context(init, blob)?;
         Ok(Self {
             state: Mutex::new(State {
                 actor,
@@ -121,6 +124,28 @@ impl StreamStore {
             .actor
             .stop();
     }
+    pub(super) fn preview_prefix(
+        self: &Arc<Self>,
+        resource: &str,
+        size: Option<u64>,
+        limit: usize,
+        cancel: &HttpCancel,
+    ) -> Result<(Vec<u8>, bool), ErrorCode> {
+        super::manifest::logical(resource)?;
+        // A guest may split metadata and media into separate short reads.
+        // Apply one deadline and a byte cap to the entire probe.
+        let max = size
+            .unwrap_or(u64::MAX)
+            .min(iris_api::v2::CHUNK_LIMIT as u64) as usize;
+        let reader = Arc::new(GuestReader {
+            store: self.clone(),
+            resource: resource.into(),
+            size,
+            deadline: Some(std::time::Instant::now() + Duration::from_secs(1)),
+        });
+        let probe = super::prepare::probe_prefix_eof(&reader, limit.min(max), cancel)?;
+        Ok((probe.prefix, !probe.eof && limit < max))
+    }
     pub(crate) fn reader(
         self: &Arc<Self>,
         resource: String,
@@ -131,6 +156,7 @@ impl StreamStore {
             store: self.clone(),
             resource,
             size,
+            deadline: None,
         }))
     }
 }
@@ -143,6 +169,7 @@ struct GuestReader {
     store: Arc<StreamStore>,
     resource: String,
     size: Option<u64>,
+    deadline: Option<std::time::Instant>,
 }
 impl Reader for GuestReader {
     fn size(&self, cancel: &HttpCancel) -> Result<Option<u64>, ErrorCode> {
@@ -157,6 +184,12 @@ impl Reader for GuestReader {
         Ok(self.size)
     }
     fn read_at(&self, offset: u64, len: u32, cancel: &HttpCancel) -> Result<ReadResult, ErrorCode> {
+        let timeout = match self.deadline {
+            Some(deadline) => deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or(ErrorCode::Timeout)?,
+            None => Duration::from_secs(30),
+        };
         check_read(offset, len, cancel)?;
         let (ticket, expires) = {
             let state = self.store.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,7 +199,7 @@ impl Reader for GuestReader {
                 .read(self.resource.clone(), offset, len, self.size)?;
             (ticket, state.expires)
         };
-        let result = ticket.receive_cancellable(cancel, Duration::from_secs(30))?;
+        let result = ticket.receive_cancellable(cancel, timeout)?;
         check_expiry(expires)?;
         crate::check_cancelled(cancel)?;
         Ok(result)

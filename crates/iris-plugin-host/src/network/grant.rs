@@ -178,7 +178,7 @@ struct Granted {
 }
 
 #[derive(Clone)]
-pub(crate) struct NetworkGrant(Arc<Granted>);
+pub(crate) struct NetworkGrant(Arc<Granted>, Option<super::video::VideoPreloads>);
 
 impl NetworkGrant {
     /// Call only with capabilities confirmed by the host, not the raw manifest.
@@ -190,21 +190,39 @@ impl NetworkGrant {
     ) -> Result<Self, ErrorCode> {
         validate_declaration(&mut declaration)?;
         let memory = ledger.reserve(&owner, &[(Resource::HostBytes, 2 << 20)])?;
-        Ok(Self(Arc::new(Granted {
-            owner,
-            version: next_id()?,
-            capabilities,
-            declaration,
-            origins: Mutex::new(BTreeMap::new()),
-            pool: Mutex::new(KeepAlivePool::default()),
-            bounded_range_origins: Mutex::new(BTreeSet::new()),
-            #[cfg(test)]
-            test_redirect_targets: Mutex::new(BTreeSet::new()),
-            active: AtomicBool::new(true),
-            cancel: HttpCancel::default(),
-            _memory: memory,
-            ledger: ledger.clone(),
-        })))
+        Ok(Self(
+            Arc::new(Granted {
+                owner,
+                version: next_id()?,
+                capabilities,
+                declaration,
+                origins: Mutex::new(BTreeMap::new()),
+                pool: Mutex::new(KeepAlivePool::default()),
+                bounded_range_origins: Mutex::new(BTreeSet::new()),
+                #[cfg(test)]
+                test_redirect_targets: Mutex::new(BTreeSet::new()),
+                active: AtomicBool::new(true),
+                cancel: HttpCancel::default(),
+                _memory: memory,
+                ledger: ledger.clone(),
+            }),
+            None,
+        ))
+    }
+
+    pub(crate) fn for_video_window(&self) -> Self {
+        Self(self.0.clone(), Some(Default::default()))
+    }
+
+    pub(crate) fn for_video_preview(
+        &self,
+        entry: Arc<super::video::Entry>,
+    ) -> Result<Self, ErrorCode> {
+        let cache = self.videos().ok_or(ErrorCode::StaleHandle)?;
+        Ok(Self(self.0.clone(), Some(cache.for_preview(entry))))
+    }
+    pub(crate) fn videos(&self) -> Option<&super::video::VideoPreloads> {
+        self.1.as_ref()
     }
 
     pub(crate) fn owner(&self) -> &str {
@@ -516,6 +534,16 @@ pub(crate) struct RequestGrant {
     activity: Activity,
 }
 impl RequestGrant {
+    pub(super) fn preload_only(&self) -> bool {
+        self.network.videos().is_some_and(|cache| cache.offline)
+    }
+    pub(super) fn videos(&self) -> Option<&super::video::VideoPreloads> {
+        if self.origin.is_some() {
+            return None;
+        }
+        self.network.videos()
+    }
+
     pub(crate) fn for_single_request(&self) -> Result<Arc<RequestGrant>, ErrorCode> {
         self.check_live()?;
         let cancel = self.cancel.child().map_err(|_| ErrorCode::Cancelled)?;

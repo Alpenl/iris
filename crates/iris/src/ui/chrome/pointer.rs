@@ -584,7 +584,7 @@ impl WindowShell {
         {
             self.chrome.synth_pointer_active = false;
         }
-        self.chrome.mouse_pos = None;
+        let left_portrait = self.chrome.mouse_pos.take().is_some() && self.is_portrait_window();
         self.cancel_edge_hover_dwell();
         let tb_changed = self.chrome.titlebar_hover;
         let pointer_changed = self.chrome.reset_pointer_visibility();
@@ -597,7 +597,7 @@ impl WindowShell {
         let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
         let dock_changed =
             !self.dock_held_by_interaction() && std::mem::take(&mut self.chrome.dock_revealed);
-        let mut dirty = pointer_changed || tl_changed || dock_changed;
+        let mut dirty = left_portrait || pointer_changed || tl_changed || dock_changed;
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
@@ -638,7 +638,11 @@ impl WindowShell {
             });
             return;
         }
+        let was_near_rail = self.is_portrait_window() && self.pointer_near_portrait_rail(window);
         let previous = self.chrome.mouse_pos.replace(ev.position);
+        if self.is_portrait_window() && was_near_rail != self.pointer_near_portrait_rail(window) {
+            self.notify_ui(cx);
+        }
         let pressed = ev.pressed_button.is_some();
         let wake_chrome = should_wake_chrome(self.chrome.last_pointer_pos, ev.position, pressed);
         let wake_pointer = should_wake_cursor(

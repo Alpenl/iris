@@ -172,6 +172,9 @@ pub enum PluginSideEffect {
         allow_clipboard: bool,
     },
     ToggleFullscreen,
+    SetPortraitWindow {
+        enabled: bool,
+    },
     OpenExternalUrl(String),
     ScheduleBrowseTimeout {
         plugin_id: String,

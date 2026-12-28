@@ -150,7 +150,7 @@ impl ControlServices {
             &[(Resource::Handle, 1), (Resource::HostBytes, 4096)],
         )?;
         let network = NetworkExecutor::new_control(
-            self.network_grant.clone(),
+            self.network_grant.for_video_window(),
             self.ledger.clone(),
             BTreeSet::new(),
         )?;
@@ -197,7 +197,7 @@ impl ControlServices {
         Ok(())
     }
 
-    fn window_network_context(
+    pub(crate) fn window_network_context(
         &self,
         window: Option<Id>,
         generation: Generation,

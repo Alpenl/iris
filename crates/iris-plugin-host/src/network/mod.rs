@@ -6,6 +6,7 @@ mod executor;
 mod grant;
 pub(crate) mod raw;
 mod socket;
+pub(crate) mod video;
 pub(crate) use crate::url_resolver::{
     Origin, TransportKind, normalize_url, parse_consent_origin_url,
 };

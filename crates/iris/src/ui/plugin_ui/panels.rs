@@ -90,6 +90,7 @@ impl PanelKey {
 #[derive(Default)]
 pub(in crate::ui) struct PanelWorkspace {
     deck: PanelDeck<PanelKey>,
+    pub(in crate::ui) portrait_panel: Option<Id>,
     mounts: BTreeMap<Id, PanelMount>,
     docs: BTreeMap<Id, documents::Document>,
     pub(in crate::ui) drag: Option<Drag>,
@@ -406,7 +407,9 @@ impl WindowShell {
         let Some(mut p) = self.panels.deck.get(id).or_else(|| self.initial_layout(id)) else {
             return;
         };
-        p.collapsed = false;
+        if !self.is_portrait_window() || p.mode == Placement::Detached {
+            p.collapsed = false;
+        }
         if p.mode == Placement::Detached
             && let Some(h) = self.detached_window(id, cx)
         {
@@ -421,6 +424,15 @@ impl WindowShell {
         // Another panel was asked for, so make room for it beside the player.
         if self.page_open() && self.panels.page.shows(id) == Some(false) {
             self.collapse_page(cx);
+        }
+        if self.is_portrait_window() {
+            self.panels.portrait_panel = match id {
+                Mounted(mount) => {
+                    self.overlays.dir_popup = crate::ui::state::DirectoryPopup::Hidden;
+                    Some(mount)
+                }
+                Native(_) => None,
+            };
         }
         self.place_panel(id, p, PanelChange::Activate, cx);
     }
@@ -519,7 +531,7 @@ impl WindowShell {
         if self.page_open() {
             // The page is the whole player area, not a frame around the picture.
             deck.entries.clear();
-        } else if self.floating_sidebar_open() {
+        } else if self.sidebar_overlays_video() {
             deck.entries.retain(|(k, _)| matches!(k, Mounted(_)));
         }
         move |w, h| PanelInsets::from_rects(&deck.clone().for_viewport(w, h).rectangles(w, h))
@@ -617,6 +629,7 @@ impl WindowShell {
             return;
         };
         if p.mode == Placement::Detached
+            || self.is_portrait_window()
             || window.window_handle() != self.window_handle
             || self.page_open()
         {
@@ -967,6 +980,7 @@ fn panel_body(
         return div().into_any_element();
     };
     let detached = p.mode == Placement::Detached;
+    let temporary = !detached && shell.is_portrait_window() && !shell.is_fullscreen();
     let collapse = Button::compact_icon(
         id.element("collapse"),
         if p.collapsed { Icon::Plus } else { Icon::Minus },
@@ -984,7 +998,7 @@ fn panel_body(
             cx,
         );
     }));
-    if p.collapsed {
+    if p.collapsed && !temporary {
         let frame = dock_panel(div().child(collapse).into_any_element(), None, None, t);
         return drop_target(frame, model, id).into_any_element();
     }
@@ -1086,7 +1100,7 @@ fn panel_body(
                     s.reattach_panel(id, cx)
                 })),
         );
-    } else {
+    } else if !temporary {
         if let Mounted(mount) = id
             && documents::fills_panel(&shell.panels.mounts[&mount])
         {
@@ -1119,7 +1133,7 @@ fn panel_body(
         ),
     );
     controls = controls.children(actions);
-    if shell.panels.menu == Some(id) && !detached {
+    if shell.panels.menu == Some(id) && !detached && !temporary {
         let mut bar = hstack(4.).flex_wrap().p(px(6.));
         for (edge, label) in [(Left, "左"), (Right, "右"), (Top, "上"), (Bottom, "下")] {
             bar = bar.child(
@@ -1186,10 +1200,11 @@ fn panel_body(
         .drag
         .as_ref()
         .is_some_and(|d| d.kind == DragKind::Resize && d.id == id);
-    let handle = (resizing_this
-        || shell
-            .panels
-            .can_resize(id, &visible, shell.floating_sidebar_open()))
+    let handle = (!temporary
+        && (resizing_this
+            || shell
+                .panels
+                .can_resize(id, &visible, shell.floating_sidebar_open())))
     .then(|| {
         let resize_id = id.element("resize");
         let resize_group = id.element("resize-grip");

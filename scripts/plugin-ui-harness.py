@@ -391,6 +391,14 @@ class IrisHarnessSession:
     def send(self, command: str) -> None:
         self.control.send(command)
 
+    def scroll_pixels(self, phase: str, x: float, y: float, dx: float, dy: float) -> None:
+        """Send one precise scroll phase through the live window's GPUI event path."""
+        command = f"scroll-px {phase} {x:.1f} {y:.1f} {dx:.1f} {dy:.1f}"
+        prefix = "[iris/control] scroll-px "
+        self.send(command)
+        if self.wait_for(prefix)[1] != prefix + "ok":
+            raise RuntimeError(f"pixel scroll rejected at {x:.1f}, {y:.1f}")
+
     def wait_for(self, prefixes: str | tuple[str, ...], timeout: float | None = None) -> tuple[float, str]:
         wanted = (prefixes,) if isinstance(prefixes, str) else prefixes
         deadline = time.perf_counter() + (self.timeout if timeout is None else timeout)

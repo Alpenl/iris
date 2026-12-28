@@ -1230,6 +1230,15 @@ impl WindowShell {
         if self
             .chrome
             .probes
+            .portrait_rail
+            .get()
+            .is_some_and(|bounds| bounds.contains(&pointer))
+        {
+            return true;
+        }
+        if self
+            .chrome
+            .probes
             .dock_bounds
             .get()
             .is_some_and(|b| b.contains(&pointer))
@@ -1720,9 +1729,7 @@ impl WindowShell {
     /// Plugin toolbar buttons on screen: only the owner's while an exclusive preset is
     /// active, and a source plugin's only while its own stream plays.
     pub(in crate::ui) fn visible_toolbar_buttons(&self) -> Vec<(&str, &iris_api::ToolbarButton)> {
-        let mut buttons = self.plugins().window().toolbar_buttons();
-        buttons.retain(|(pid, _)| self.plugin_control_visible(pid));
-        buttons
+        self.toolbar_buttons_for(false).collect()
     }
 
     /// Plugin status badges on screen, filtered like [`Self::visible_toolbar_buttons`].

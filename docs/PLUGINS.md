@@ -6,6 +6,94 @@
 
 Iris v0.0.63 起，同一仓库、同一插件的候选包版本号更高或 GitHub 正式发布时间更晚均可触发更新。相同归档直接跳过。只有版本没有升高时才查询最新发布和已装标签的 `published_at`，并核对两个归档的 SHA-256。无法确认发布时间时不会凭日期升级。固定标签、接口要求、权限审核、暂停更新与安装前复核继续生效。
 
+## 分段预加载与滑动方向（接口 0.0.10）
+
+在清单中声明最低接口 `0.0.10`，声明对应的 `viewport_gestures` 并申请[视频预加载](#视频预加载接口-0010)所需权限。插件选择相邻视频，顺序表示初始优先级。
+
+```rust
+use iris_plugin_sdk::{ui::playback, ViewportGesture::{SwipeDown, SwipeUp}};
+
+commands.push(playback::preload_swipes([(SwipeUp, next), (SwipeDown, previous)]));
+```
+
+- `PreloadVideos.swipe_targets` 将方向映射到从零开始的 `videos` 下标。指定方向时，每条视频对应一个不同的上滑或下滑手势。只有一条时只传实际存在的方向。省略映射时按插件列表顺序处理。
+- 本体优先处理最近一次提交的滑动方向。取消或未达到阈值不会改变顺序。该提示不改变插件的命令绑定或选集逻辑。
+- 收到前 512 KiB 或更短视频的完整数据后，本体可发送下节的 `VideoPreloaded` 事件。连续滑动时优先通知上次提交的方向，另一方向的通知最多延后到列表提交后 240 毫秒。反向拖动可提前触发通知。插件再次确认目标，按原映射调用 `predecode_video`。方向预览的随机访问流在 `StreamInit.preview_bytes` 收到逻辑读取上限（当前为 1 MiB），应仅按实际请求提供字节，避免额外向前预读。正常播放不带该字段。
+- 同一插件实例、窗口和上下文内，除当前列表外最多保留三份完整的有效前缀。插件重新提交相同的公开地址和请求头后可复用，不延长原有效期。旧标识不可复用。缓存的首帧仍须插件重新发出预解码命令，流的资源标识、大小、上下文内容、版本、传输权限和过期时间均须匹配。传空列表可一起释放。
+
+## 滑动首帧预解码（接口 0.0.10）
+
+来源插件在清单中声明最低接口 `0.0.10`，绑定 `viewport_gestures` 中的上滑或下滑命令，并按下节申请权限、提交预加载列表。每个视频开头就绪时，本体向提交它的当前来源发送一次窗口事件 `VideoPreloaded`。插件核对目标仍有效后选择方向，以下示例假设 `next_url` 是上滑命令将播放的 MP4。
+
+```rust
+use iris_plugin_sdk::{api::v2::HostEvent, ui::playback, ViewportGesture};
+
+if let HostEvent::VideoPreloaded { preload_id, resource } = event {
+    if resource.url == next_url {
+        commands.push(playback::predecode_video(preload_id, ViewportGesture::SwipeUp, None));
+    }
+}
+```
+
+- 每个 `preload_id` 只能使用一次。每份列表的 `SwipeUp` 和 `SwipeDown` 各接受一个目标，方向必须与清单绑定一致。替换列表、切换媒体或关闭窗口会使原请求失效。
+- 第三个参数传 `None` 时，直接解码预读的 MP4。需要插件流读取器时，传 `Some(StreamSource::RandomAccess { … })` 和独立的流上下文。只允许 `net_http`，不得携带来源授权。预览流只能读取该目标已缓存的字节。文件开头需含 `ftyp`、初始化信息和足够解出首帧的数据。
+- 本体在后台静音解码一张长边最多 960 像素的画面。滑动时优先展示首帧，缺少首帧时使用可用封面和标题。取消滑动不触发命令。松手达到阈值后，本体调用插件已绑定的命令，新视频就绪后淡出预览。插件应照常处理正式播放，无需等待或查询首帧状态。
+
+## 视频预加载（接口 0.0.10）
+
+正在播放的来源在 `MediaOpened` 后按优先顺序提供最多两个视频。插件自行决定选择下一条、上一条或其他目标，也自行处理滑动和正式播放。清单最低接口为 `0.0.10`，并获准使用 `media_source`、`control_playback` 和 `net_http`。
+
+```rust
+use iris_plugin_sdk::{api::RemoteResource, ui::playback};
+
+let videos = vec![RemoteResource {
+    url: next_url,
+    headers: playback_headers,
+    origin_grant: None,
+}];
+commands.push(playback::preload_videos(videos));
+```
+
+- 每次提交替换本窗口该来源的预加载列表。传 `Vec::new()` 取消。超过两个目标会返回 `QuotaExceeded`。其他来源和已过期的播放事件无法修改列表。
+- 仅选择内容固定、支持字节范围的公开 HTTPS 地址。允许与正式播放一致的 `User-Agent`、`Accept`、`Referer`、`Origin` 和 `Accept-Encoding: identity`。不传入 Range、Cookie、凭据或私有来源授权。重定向、禁用缓存、非 206 或范围不符的响应均不采用。
+- 本体依次读取每条视频开头最多 1.5 MiB，保存在内存中，有效期最多 5 分钟，受服务端 `max-age` 限制。权限、插件实例和窗口相互隔离。该操作不打开媒体、不改变播放队列或历史记录。
+- 切换时照常解析并提交媒体。插件的 GET 范围请求完全落在可用数据内时，本体直接返回对应字节。`DirectHttp` 探测也能复用开头并在播放时从下一字节续读。未命中、过期或仍在下载时直接发起正常请求，不等待预加载完成。
+
+## 竖屏操作栏（接口 0.0.10）
+
+播放来源申请 `ui_toolbar`，清单声明 `"api_version": "0.0.10"`。在现有工具栏中按优先顺序标记按钮，点击时仍收到相同的 `action_id`。仅提供按钮不需要 `control_playback`。要主动切换窗口，还需遵守下节的授权和用户操作要求。
+
+```rust
+use iris_plugin_sdk::ui::{ToolbarButtonBuilder, set_toolbar};
+
+let toolbar = set_toolbar(vec![
+    ToolbarButtonBuilder::new("episodes", "选集", "open_episodes")
+        .icon("layers")
+        .portrait_rail(true)
+        .tooltip("查看本剧全部剧集")
+        .build(),
+    ToolbarButtonBuilder::new("browse", "浏览", "open_library").build(),
+]);
+```
+
+- `portrait_rail` 默认关闭。仅当前视频来源标记的按钮可进入竖窗右侧，普通窗口仍使用原工具栏。按可用高度与界面大小最多放五个，未标记和放不下的操作保留在底栏或「更多」。建议用二到三个字的短标签，完整说明放在 `tooltip`。
+- 插件再次发送 `SetToolbar` 即可更新顺序、图标、文字和选中态。右栏与底栏共享同一份操作。换源、换集、移除按钮或撤权后，旧按钮无法继续操作。
+- 播放时移到画面右侧三分之一或底栏唤出，回到画面中央或移出窗口后收起。暂停时保留，打开选集抽屉时让出画面。全屏、非来源视频和本地文件不显示右栏。
+- `api_version` 低于 `0.0.10` 时，标记了右栏按钮的整条 `SetToolbar` 会返回 `Unsupported`。
+
+## 竖屏小窗（接口 0.0.10）
+
+用户点击命令或按钮时，来源插件可让当前原生播放器切换到 [9∶16 小窗](PORTRAIT-PLAYBACK.md)。清单至少声明 `"api_version": "0.0.10"`，并获得 `control_playback` 授权。SDK 提供以下命令。
+
+```rust
+use iris_plugin_sdk::ui::playback::set_portrait_window;
+
+let enter = set_portrait_window(true);
+let restore = set_portrait_window(false);
+```
+
+对应 `HostCommand::SetPortraitWindow { enabled }`。同一请求重复执行只生效一次。插件不能指定坐标、尺寸或目标窗口。用户仍可在本体还原窗口。没有播放视频、自定义工作台、全屏或最大化时不进入。后台事件或缺少授权返回 `Denied`，低版本清单调用返回 `Unsupported`。既有插件不调用这个命令也能使用本体入口。
+
 ## 高能进度条（接口 0.0.9）
 
 有媒体增强授权的插件用 SetTimelineMeta 一次提交当前媒体的章节、原生热度、分时弹幕数据和跳过区间。原生曲线放在 heat。SDK 的 source::audience_activity 可把按毫秒标记的弹幕与点赞数打包成 activity，Iris 统一计算热度。即使有原生曲线，也可以提供弹幕供悬停预览使用。只传公开内容，禁止传递令牌和用户标识。
@@ -21,7 +109,7 @@ Iris v0.0.63 起，同一仓库、同一插件的候选包版本号更高或 Git
 
 > 写插件请从 [`iris-plugins`](https://github.com/iris-plugins) 组织开始：[插件文档](https://iris-plugins.github.io/iris-website/plugins/overview/)、[插件模板](https://github.com/iris-plugins/iris-plugin-template)、[主题模板](https://github.com/iris-plugins/iris-theme-template)。本文记录宿主侧契约与实现细节。
 
-Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.0.9`。清单的 `api_version` 指插件所需的最低线协议版本。当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.0.9"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
+Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.0.10`。清单的 `api_version` 指插件所需的最低线协议版本。当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.0.10"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
 
 [可组合面板与多行文本开发指南](PLUGIN_PANELS.md)介绍四边停靠、浮动、独立窗口、编辑器提交和只读输出，并附两个可运行的 Wasm 示例。文件目录及播放列表也使用这个容器。
 
@@ -69,7 +157,7 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.0.9`。清单�
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，版本号各自独立于宿主，目标接口为 `api_version: "0.0.9"`。当前版本和校验摘要见[内嵌包索引](../Resources/Plugins/index.json)。官方包在构建前生成到 `Resources/Plugins/` 并嵌入宿主，宿主版本号递增不会改动官方包的源码哈希。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，版本号各自独立于宿主，目标接口为 `api_version: "0.0.10"`。当前版本和校验摘要见[内嵌包索引](../Resources/Plugins/index.json)。官方包在构建前生成到 `Resources/Plugins/` 并嵌入宿主，宿主版本号递增不会改动官方包的源码哈希。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 

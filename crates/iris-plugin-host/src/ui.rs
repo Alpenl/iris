@@ -645,14 +645,21 @@ impl WindowSession {
         variant: Option<String>,
         next_media: bool,
     ) -> Result<Id, ErrorCode> {
-        self.client.resolve(
+        let request = self.client.resolve(
             self.catalog.active_plugin(plugin)?,
             source,
             folder,
             entry,
             variant,
             next_media,
-        )
+        )?;
+        if let Some(active) = self.live_active_stream()
+            && active.plugin_id == plugin
+            && let Some(cache) = active.session.factory.video_preloads()
+        {
+            cache.yield_to_playback();
+        }
+        Ok(request)
     }
 
     pub fn resolve_url(&self, plugin: &str, url: &str) -> Result<Id, ErrorCode> {
@@ -785,6 +792,40 @@ impl WindowSession {
             .filter(|b| b.is_live())
     }
 
+    /// The last committed vertical gesture is a scheduling hint only.
+    pub fn note_video_swipe(&self, gesture: iris_api::v2::ViewportGesture) {
+        if let Some(active) = self.live_active_stream()
+            && let Some(cache) = active.session.factory.video_preloads()
+        {
+            cache.note_swipe(gesture);
+        }
+    }
+
+    /// Wake for the second preview even if no other plugin events arrive.
+    pub fn video_preload_deadline(&self) -> Option<Instant> {
+        self.live_active_stream()?
+            .session
+            .factory
+            .video_preloads()?
+            .notification_deadline(self.generation())
+    }
+
+    /// A cached first frame belonging to this window and the current media.
+    pub fn swipe_frame(
+        &self,
+        gesture: iris_api::v2::ViewportGesture,
+    ) -> Option<(Id, Arc<iris_core::player::PreviewFrame>)> {
+        let active = self.live_active_stream()?;
+        let cache = active.session.factory.video_preloads()?;
+        let generation = self.generation();
+        if cache.expedite(generation, gesture)
+            && let Some(wake) = self.waker()
+        {
+            wake();
+        }
+        cache.frame(generation, gesture)
+    }
+
     /// Bounded, non-blocking poll draining at most [`POLL_NOTICE_LIMIT`] notices,
     /// [`POLL_ACTION_LIMIT`] guest commands, and [`POLL_EFFECT_LIMIT`] [`ReadyEffect`]s.
     pub fn poll(&mut self) -> PollReport {
@@ -899,6 +940,28 @@ impl WindowSession {
                 continue;
             }
             let id = &batch.binding.installed.plugin_id;
+            // Only the admitted source can spend this window's read-ahead budget.
+            // A stale batch cannot start work after playback has moved on.
+            if batch.update.generation == current_generation
+                && let Some(videos) = batch.indices.iter().rev().find_map(|&index| {
+                    match &batch.update.commands[index] {
+                        HostCommand::PreloadVideos {
+                            videos,
+                            swipe_targets,
+                        } => Some((videos.as_slice(), swipe_targets)),
+                        _ => None,
+                    }
+                })
+                && let Some(active) = self.live_active_stream()
+                && Arc::ptr_eq(&active.binding, &batch.binding)
+            {
+                active.session.factory.preload_videos(
+                    videos,
+                    current_generation,
+                    active.session.cancellation(),
+                    self.client.waker(),
+                );
+            }
             let submission = batch.update.modal_submission();
             let foreground = submission.and_then(|_| self.modal_order_in_slots());
             let state = self
@@ -977,6 +1040,30 @@ impl WindowSession {
                 {
                     report.actions.push(action);
                 }
+            }
+        }
+        if let Some(active) = self.live_active_stream()
+            && active
+                .binding
+                .manifest
+                .api_version
+                .as_deref()
+                .and_then(iris_api::ApiVersion::parse)
+                .is_some_and(|v| v.supports(iris_api::PORTRAIT_PLAYBACK_API))
+            && active.binding.manifest.viewport_gestures.keys().any(|g| {
+                use iris_api::v2::ViewportGesture;
+                matches!(g, ViewportGesture::SwipeUp | ViewportGesture::SwipeDown)
+            })
+            && let Some(cache) = active.session.factory.video_preloads()
+        {
+            for (preload_id, resource) in cache.notifications(current_generation, Instant::now()) {
+                let _ = self.client.send(
+                    &active.plugin_id,
+                    HostEvent::VideoPreloaded {
+                        preload_id,
+                        resource,
+                    },
+                );
             }
         }
         self.reconcile_panels(&mut report.dirty);

@@ -135,23 +135,28 @@ pub(super) fn render_titlebar(
         .items_center()
         .gap(px(if mac { SPACE_XS } else { TIGHT_GAP }))
         .when(mac, |d| d.pr(px(MACOS_TOOLS_TRAIL_PAD)))
-        .children(controls::render_safe_mode_controls(
-            model, m, modal_open, compact, t,
-        ))
-        .children(controls::render_fullscreen_display_controls(
-            model, m, compact, t, cx,
-        ))
-        .children(controls::render_workbench_controls(
-            model, m, modal_open, compact, t,
-        ))
-        .children(controls::render_update_pill(
-            model, m, modal_open, compact, t,
-        ))
-        .child(controls::render_preset_pill(
-            model, m, modal_open, compact, t,
-        ))
-        .child(controls::render_frameless_button(model, m, t))
-        .child(controls::render_settings_button(model, m, t))
+        .when(m.is_portrait_window() && !m.is_fullscreen(), |d| {
+            d.child(controls::render_restore_button(model, m, t))
+        })
+        .when(!m.is_portrait_window(), |d| {
+            d.children(controls::render_safe_mode_controls(
+                model, m, modal_open, compact, t,
+            ))
+            .children(controls::render_fullscreen_display_controls(
+                model, m, compact, t, cx,
+            ))
+            .children(controls::render_workbench_controls(
+                model, m, modal_open, compact, t,
+            ))
+            .children(controls::render_update_pill(
+                model, m, modal_open, compact, t,
+            ))
+            .child(controls::render_preset_pill(
+                model, m, modal_open, compact, t,
+            ))
+            .child(controls::render_frameless_button(model, m, t))
+            .child(controls::render_settings_button(model, m, t))
+        })
         .when(dir_side == Side::Right, |d| d.child(sidebar()));
 
     div()

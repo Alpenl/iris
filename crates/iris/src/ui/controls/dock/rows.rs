@@ -56,7 +56,9 @@ pub(super) fn build_tokens(
 
     toks.push(DockToken::Separator);
     toks.push(DockToken::Item(render_more_button(model, m, kind, t)));
-    toks.push(DockToken::Item(render_fullscreen_button(model, m, t)));
+    if !m.is_portrait_window() || m.is_fullscreen() {
+        toks.push(DockToken::Item(render_fullscreen_button(model, m, t)));
+    }
     toks
 }
 
@@ -72,6 +74,23 @@ fn build_av_tokens(
     let session = m.playback_view();
     let state = session.state();
     let mut toks: Vec<DockToken<AnyElement>> = Vec::with_capacity(24);
+    if m.is_portrait_window() && !m.is_fullscreen() {
+        toks.push(DockToken::Item(
+            Button::icon("portrait-playlist", Icon::PanelLeft, t)
+                .tooltip(tip(loc.pick("播放列表", "Playlist"), None))
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_directory_with_kb(false, w, cx);
+                    if this.floating_sidebar_open() {
+                        this.switch_visible_sidebar_mode(
+                            iris_core::catalog::SidebarMode::Playlist,
+                            false,
+                            w,
+                            cx,
+                        );
+                    }
+                })),
+        ));
+    }
 
     toks.push(DockToken::Item(
         step_button(model, "prev", -1, t, cx).into_any_element(),

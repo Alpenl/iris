@@ -287,6 +287,7 @@ impl ToolbarButtonBuilder {
         Self {
             button: ToolbarButton {
                 id: id.into(),
+                portrait_rail: false,
                 label: label.into(),
                 icon: None,
                 tooltip: None,
@@ -320,6 +321,13 @@ impl ToolbarButtonBuilder {
 
     pub fn color(mut self, color: Color) -> Self {
         self.button.color = Some(color);
+        self
+    }
+
+    /// Prefer the portrait window's right edge while this source is playing (API 0.0.10).
+    /// Buttons that do not fit remain accessible through the usual toolbar overflow.
+    pub fn portrait_rail(mut self, enabled: bool) -> Self {
+        self.button.portrait_rail = enabled;
         self
     }
 
@@ -1261,6 +1269,53 @@ pub mod playback {
 
     pub fn reset_video_eq() -> HostCommand {
         HostCommand::ResetVideoEq
+    }
+
+    /// Requests portrait playback or restores the previous window without switching presets.
+    /// Requires manifest API 0.0.10, control_playback and a user-initiated event.
+    pub fn set_portrait_window(enabled: bool) -> HostCommand {
+        HostCommand::SetPortraitWindow { enabled }
+    }
+
+    /// Replace the optional video preloads for this window (API 0.0.10).
+    /// Supply up to two immutable public HTTPS resources, in priority order.
+    /// Empty cancels. A normal source resolution is always required.
+    pub fn preload_videos(videos: Vec<iris_api::RemoteResource>) -> HostCommand {
+        HostCommand::PreloadVideos {
+            videos,
+            swipe_targets: Default::default(),
+        }
+    }
+
+    /// Give Iris the direction of each candidate up front (API 0.0.10).
+    /// Use each declared vertical gesture at most once, in default priority order.
+    pub fn preload_swipes(
+        targets: impl IntoIterator<Item = (iris_api::v2::ViewportGesture, iris_api::RemoteResource)>,
+    ) -> HostCommand {
+        let mut videos = Vec::new();
+        let mut swipe_targets = std::collections::BTreeMap::new();
+        for (gesture, video) in targets {
+            swipe_targets.insert(gesture, videos.len() as u8);
+            videos.push(video);
+        }
+        HostCommand::PreloadVideos {
+            videos,
+            swipe_targets,
+        }
+    }
+
+    /// Respond to VideoPreloaded. Use None for a directly playable prefix
+    /// or supply the same RandomAccess source used for normal playback.
+    pub fn predecode_video(
+        preload_id: iris_api::v2::Id,
+        gesture: iris_api::v2::ViewportGesture,
+        source: Option<iris_api::v2::stream::StreamSource>,
+    ) -> HostCommand {
+        HostCommand::PredecodeVideo {
+            preload_id,
+            gesture,
+            source: source.map(Box::new),
+        }
     }
 
     pub fn set_always_on_top(enabled: bool) -> HostCommand {

@@ -1,8 +1,14 @@
 # 测试与实测记录
 
+## 竖屏小窗
+
+在 macOS Apple 芯片上构建带 devtools 的 Iris，运行 `python3 -B scripts/test-window-interactions.py --bin target/debug/iris --portrait --output-report target/portrait.json`。脚本使用临时配置和本地生成的横竖屏视频，通过 GPUI 发送分阶段滚动事件。
+
+本次由 900 × 600 进入 360 × 640，保持暂停位置和媒体代次。未绑定手势的本地视频没有切片或偏移。打开抽屉后视频高 220 像素，Esc 先收起抽屉。320 × 569 和 405 × 720 均可用。换横片后仍保持竖窗，退出和竖窗关闭后重开均恢复到 900 × 600。动作目录加入竖屏切换后共 101 项，默认不绑定快捷键。
+
 ## 2026-12-27 键位、确认和窗口归属（#473 第三、四阶段）
 
-[动作目录](../crates/iris-core/src/keymap/catalog.rs) 有 100 项。[逐项预期](../crates/iris/src/ui/actions/catalog_tests.rs) 覆盖原评审的 97 项及后来加入的 `next_highlight`、`play_highlights`、`note_highlight`。按动作 ID 对照，不依赖目录行号。四套方案分别检查空闲、视频、音频、图片和文档下的有效绑定、提示与触发方式。仅限媒体的按键另查弹层与输入焦点。动图、无效媒体、插件状态与连续按键还有单独的操作检查。
+[动作目录](../crates/iris-core/src/keymap/catalog.rs) 当时有 100 项。[逐项预期](../crates/iris/src/ui/actions/catalog_tests.rs) 覆盖原评审的 97 项及后来加入的 `next_highlight`、`play_highlights`、`note_highlight`。按动作 ID 对照，不依赖目录行号。四套方案分别检查空闲、视频、音频、图片和文档下的有效绑定、提示与触发方式。仅限媒体的按键另查弹层与输入焦点。动图、无效媒体、插件状态与连续按键还有单独的操作检查。
 
 ### #476 跨动作场景 01–19
 

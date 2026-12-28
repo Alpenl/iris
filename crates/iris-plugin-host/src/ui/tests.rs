@@ -1372,6 +1372,7 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
             ok: vec![HostCommand::SetToolbar {
                 buttons: vec![
                     ToolbarButton {
+                        portrait_rail: false,
                         id: "btn-1".into(),
                         label: format!("P{idx} One"),
                         icon: Some("layers".into()),
@@ -1382,6 +1383,7 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
                         color: None,
                     },
                     ToolbarButton {
+                        portrait_rail: false,
                         id: "btn-2".into(),
                         label: format!("P{idx} Two"),
                         icon: None,
@@ -1982,6 +1984,136 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     ws.shutdown();
     drop((ws, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn portrait_rail_requires_api_0_0_10_but_regular_buttons_do_not() {
+    use iris_api::v2::{HostCommand, Reply};
+    const PID: &str = "test.rail";
+    for (api, portrait_rail, supported) in [
+        ("0.0.9", false, true),
+        ("0.0.9", true, false),
+        ("0.0.10", true, true),
+    ] {
+        let dir = TestDir::new("rail");
+        let reply = serde_json::to_string(&Reply::Ok {
+            ok: vec![HostCommand::SetToolbar {
+                buttons: vec![iris_api::ToolbarButton {
+                    id: "episodes".into(),
+                    label: "Episodes".into(),
+                    action_id: "open".into(),
+                    portrait_rail,
+                    icon: None,
+                    tooltip: None,
+                    active: false,
+                    accent: false,
+                    color: None,
+                }],
+            }],
+        })
+        .unwrap();
+        let archive = build_plugin_zip_with(
+            PID,
+            &[Capability::UiToolbar],
+            &single_reply_wat(&reply),
+            serde_json::json!({"api_version": api}),
+        );
+        let host = crate::open_host_with_bundled_package(&dir.0, PID, &archive).unwrap();
+        let (mut ws, _wake) = host.open_window(&[], "");
+        activate_ws(&mut ws, PID);
+        wait(|| {
+            let report = ws.poll();
+            if supported {
+                ws.toolbar_buttons()
+                    .into_iter()
+                    .any(|(p, b)| p == PID && b.portrait_rail == portrait_rail)
+            } else {
+                assert!(ws.toolbar_buttons().is_empty());
+                report.notices.iter().any(|notice| matches!(
+                    notice, crate::hub::Notice::Error { plugin: Some(id), code: ErrorCode::Unsupported, .. } if id == PID
+                ))
+            }
+        });
+        ws.shutdown();
+    }
+}
+
+#[test]
+fn portrait_window_requires_a_user_gesture_grant_and_api_version() {
+    use iris_api::v2::{HostCommand, Reply};
+    const PID: &str = "test.portrait";
+    let command = |enabled| {
+        serde_json::to_string(&Reply::Ok {
+            ok: vec![HostCommand::SetPortraitWindow { enabled }],
+        })
+        .unwrap()
+    };
+    let wat = command_two_reply_wat(&command(true), &command(false));
+    for (api, grant, user, expected) in [
+        ("0.0.10", true, true, None),
+        ("0.0.10", true, false, Some(ErrorCode::Denied)),
+        ("0.0.10", false, true, Some(ErrorCode::Denied)),
+        ("0.1.8", true, true, Some(ErrorCode::Unsupported)),
+    ] {
+        let dir = TestDir::new("portrait");
+        let archive = build_plugin_zip_with(
+            PID,
+            if grant {
+                &[Capability::ControlPlayback]
+            } else {
+                &[]
+            },
+            &wat,
+            serde_json::json!({
+                "api_version": api,
+                "commands": [{"id":"a","title":"Enter"}, {"id":"b","title":"Restore"}]
+            }),
+        );
+        let host = crate::open_host_with_bundled_package(&dir.0, PID, &archive).unwrap();
+        let (mut ws, _wake) = host.open_window(&[], "");
+        activate_ws(&mut ws, PID);
+        wait(|| {
+            ws.poll();
+            ws.list()
+                .iter()
+                .any(|p| p.id == PID && p.status == crate::hub::PluginStatus::Ready)
+        });
+        for (id, enabled) in [("a", true), ("b", false)] {
+            let event = HostEvent::Command {
+                id: id.into(),
+                snapshot: None,
+            };
+            let report = if user {
+                ws.send_user_event(PID, event)
+            } else {
+                ws.send_to(PID, event)
+            };
+            assert!(report.notices.is_empty());
+            wait(|| {
+                let report = ws.poll();
+                if let Some(code) = expected {
+                    assert!(report.actions.is_empty());
+                    if code == ErrorCode::Unsupported {
+                        return report.notices.iter().any(|notice| {
+                            matches!(notice, crate::hub::Notice::Error {
+                                plugin: Some(id), code: ErrorCode::Unsupported, ..
+                            } if id == PID)
+                        });
+                    }
+                    return ws.list().iter().any(|p| {
+                        p.id == PID && p.status == crate::hub::PluginStatus::Failed(code)
+                    });
+                }
+                report.actions.iter().any(|action| {
+                    matches!(action.kind, ActionKind::SetPortraitWindow { enabled: value } if value == enabled)
+                })
+            });
+            if expected.is_some() {
+                break;
+            }
+        }
+        ws.shutdown();
+    }
 }
 
 #[test]

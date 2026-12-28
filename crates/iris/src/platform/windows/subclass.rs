@@ -955,7 +955,7 @@ unsafe fn handle_wm_sizing(hwnd: HWND, key: isize, wparam: WPARAM, lparam: LPARA
             (chrome_w * scale).round() as i32,
             (chrome_h * scale).round() as i32,
         );
-        let min_cli_w = iris_app::MIN_WINDOW_SIZE.0.max(if chrome_w > 0.5 {
+        let min_cli_w = lock.min_width.max(if chrome_w > 0.5 {
             chrome_w + 220.0
         } else {
             0.0

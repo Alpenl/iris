@@ -72,22 +72,35 @@ pub struct Playback {
     pub playlist_index: Option<u32>,
 }
 
-impl iris_core::player::ScopedStream for Playback {
+impl iris_core::player::ScopedStream for Relay {
     fn root_url(&self) -> anyhow::Result<String> {
-        self.relay
-            .session()
+        self.session()
             .root_url()
             .map_err(|e| anyhow::anyhow!("scoped stream root url failed: {e:?}"))
     }
     fn is_cancelled(&self) -> bool {
-        self.relay.session().cancellation().is_cancelled()
+        self.session().cancellation().is_cancelled()
     }
     fn advance_seek(&self) -> anyhow::Result<()> {
-        self.relay
-            .session()
+        self.session()
             .advance_seek()
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("scoped stream seek failed: {e:?}"))
+    }
+    fn stop(&self) {
+        Relay::stop(self);
+    }
+}
+
+impl iris_core::player::ScopedStream for Playback {
+    fn root_url(&self) -> anyhow::Result<String> {
+        self.relay.root_url()
+    }
+    fn is_cancelled(&self) -> bool {
+        self.relay.is_cancelled()
+    }
+    fn advance_seek(&self) -> anyhow::Result<()> {
+        self.relay.advance_seek()
     }
     fn stop(&self) {
         self.relay.stop();
@@ -434,10 +447,11 @@ impl Preparation {
     fn spawn_stream_store(
         &mut self,
         id: Id,
-        spec: &StreamSpec,
+        source: &StreamSource,
         blobs: &BTreeMap<Id, DetachedBlob>,
+        preview_bytes: Option<u32>,
     ) -> Result<Option<Arc<StreamStore>>, ErrorCode> {
-        let context = match &spec.source {
+        let context = match source {
             StreamSource::RandomAccess { context, .. } => Some(context),
             StreamSource::VirtualManifest { context, .. } => context.as_ref(),
             _ => None,
@@ -445,7 +459,7 @@ impl Preparation {
         let Some(context) = context else {
             return Ok(None);
         };
-        let origins = context.origin_grants.iter().copied().collect();
+        let origins: BTreeSet<_> = context.origin_grants.iter().copied().collect();
         self.network.validate_origins(&origins)?;
         let factory = self.guest.take().ok_or(ErrorCode::Unsupported)?;
         let executor = Arc::new(NetworkExecutor::new(
@@ -470,7 +484,116 @@ impl Preparation {
             id,
             context,
             blob,
+            preview_bytes,
         )?)))
+    }
+
+    /// Only a bounded in-memory MP4 is exposed to the preview decoder. A
+    /// guest gets an isolated store with cache-only HTTP and no other origins.
+    pub(crate) fn decode_frame(
+        mut self,
+        entry: Arc<crate::network::video::Entry>,
+        source: Option<&StreamSource>,
+        blobs: &BTreeMap<Id, DetachedBlob>,
+    ) -> Result<(), ErrorCode> {
+        use crate::ledger::Resource;
+        use iris_core::player::{SWIPE_FRAME_SIDE, decode_swipe_frame};
+        if entry.cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        self.network.check_live()?;
+        let _work = self.ledger.reserve(
+            self.network.owner(),
+            &[(Resource::Task, 1), (Resource::HostBytes, 2 << 20)],
+        )?;
+        let id = new_session_id()?;
+        self.network = self.network.for_video_preview(entry.clone())?;
+        let preview_bytes = entry.preview_bytes();
+        let (guest, identity) = match source {
+            None => (None, None),
+            Some(
+                source @ StreamSource::RandomAccess {
+                    resource_id,
+                    size,
+                    context,
+                },
+            ) => {
+                // Always validate the fresh grant, expiry and context, even
+                // when this video was just shown in the other direction.
+                let store = self
+                    .spawn_stream_store(id, source, blobs, preview_bytes)?
+                    .ok_or(ErrorCode::Unsupported)?;
+                let identity = if preview_bytes.is_some() {
+                    let blob = owned_blob(blobs, self.network.owner(), context.blob)?;
+                    Some(crate::network::video::GuestPreview {
+                        resource: resource_id.clone(),
+                        size: *size,
+                        version: context.version,
+                        expires: context.expires_unix_ms,
+                        transports: context.transports.clone(),
+                        digest: blake3::hash(&blob.bytes),
+                    })
+                } else {
+                    None
+                };
+                (Some((store, resource_id, size.map(|n| n.0))), identity)
+            }
+            _ => return Err(ErrorCode::Unsupported),
+        };
+        if entry.reuse_frame(&identity) {
+            return Ok(());
+        }
+        let memory = self.ledger.reserve(
+            self.network.owner(),
+            &[(Resource::HostBytes, u64::from(SWIPE_FRAME_SIDE).pow(2) * 4)],
+        )?;
+        // A logical MP4 header may be smaller than the original. Leave room
+        // for that difference in the first network block. If the first sample
+        // does not fit, make one larger attempt on this same cache-only store.
+        let started = std::time::Instant::now();
+        for full in [false, true] {
+            if entry.cancel.is_cancelled() {
+                return Err(ErrorCode::Cancelled);
+            }
+            let (bytes, more) = if let Some((store, resource, size)) = &guest {
+                let limit = if !full && preview_bytes.is_some() {
+                    192 << 10
+                } else {
+                    iris_api::v2::CHUNK_LIMIT
+                };
+                store.preview_prefix(resource, *size, limit, &entry.cancel)?
+            } else {
+                entry.bytes(full)?
+            };
+            if bytes.get(4..8) != Some(b"ftyp") || entry.cancel.is_cancelled() {
+                return Err(ErrorCode::Unsupported);
+            }
+            log::debug!(
+                "video frame probe ms={} bytes={}",
+                started.elapsed().as_millis(),
+                bytes.len()
+            );
+            let reader = MemoryReader::new(bytes, self.network.owner(), &self.ledger)?;
+            let factory = RemoteFactory::new(self.network.clone(), self.ledger.clone())?;
+            let bound = BoundRelay::bind()?;
+            let session =
+                StreamSession::new(id, self.generation, bound.authority()?, factory, None)?;
+            entry
+                .cancel
+                .link(session.cancellation())
+                .map_err(|_| ErrorCode::Cancelled)?;
+            session.commit(session.prepare_reader(Arc::new(reader))?)?;
+            let relay = bound.start(session)?;
+            if let Some(frame) = decode_swipe_frame(&relay, &entry.cancel) {
+                self.network.check_live()?;
+                entry.publish(frame, memory, identity);
+                return Ok(());
+            }
+            if !more || started.elapsed() >= std::time::Duration::from_secs(1) {
+                break;
+            }
+        }
+        Err(ErrorCode::IoError)
     }
 
     pub(crate) fn prepare(
@@ -481,10 +604,11 @@ impl Preparation {
     ) -> Result<Playback, ErrorCode> {
         validate(spec)?;
         let id = new_session_id()?;
-        let store = self.spawn_stream_store(id, spec, blobs)?;
+        let store = self.spawn_stream_store(id, &spec.source, blobs, None)?;
         let io = self.io.clone();
         let owner = self.network.owner().to_owned();
-        let factory = RemoteFactory::new(self.network.clone(), self.ledger)?;
+        let mut factory = RemoteFactory::new(self.network.clone(), self.ledger)?;
+        factory.io = io.clone();
         let bound = BoundRelay::bind()?;
         let session = StreamSession::new(
             id,

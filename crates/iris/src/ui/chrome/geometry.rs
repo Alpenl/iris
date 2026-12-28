@@ -139,8 +139,8 @@ enum StartupMode {
 enum WindowTransition {
     Idle,
     PendingStartup(StartupMode),
-    /// Recompute the default rectangle on exit, after leaving the fullscreen Space.
-    AwaitingFullscreenExit,
+    /// Restore the saved portrait parent or recompute the desktop default on exit.
+    AwaitingFullscreenExit(Option<WindowRect>),
     FullscreenExitGrace {
         until: Instant,
     },
@@ -600,6 +600,8 @@ pub(in crate::ui) struct WindowGeometryState {
     fullscreen: bool,
     transition: WindowTransition,
     fit: FitTracker,
+    /// A temporary portrait viewport never becomes the normal window or preset geometry.
+    portrait_restore: Option<WindowRect>,
     last_window_origin: Option<(f32, f32)>,
     last_window_size: Option<(f32, f32)>,
     last_windowed_display: Option<platform::DisplayWorkBounds>,
@@ -609,7 +611,99 @@ pub(in crate::ui) struct WindowGeometryState {
     last_scale: f64,
 }
 
+const PORTRAIT_MIN_WIDTH: f32 = 320.;
+const PORTRAIT_MIN_HEIGHT: f32 = 420.;
+const PORTRAIT_RATIO: f32 = 9. / 16.;
+
+fn portrait_target(bounds: WindowRect, width: f32, work: iris_app::WorkRect) -> WindowRect {
+    let w = width
+        .min(work.h * PORTRAIT_RATIO)
+        .min(work.w)
+        .max(PORTRAIT_MIN_WIDTH)
+        .round();
+    let h = (w / PORTRAIT_RATIO).round().min(work.h);
+    WindowRect {
+        x: (bounds.x + (bounds.w - w) / 2.).clamp(work.x, work.x + (work.w - w).max(0.)),
+        y: (bounds.y + (bounds.h - h) / 2.).clamp(work.y, work.y + (work.h - h).max(0.)),
+        w,
+        h,
+    }
+}
+
 impl WindowGeometryState {
+    pub(in crate::ui) fn portrait_restore(&self) -> Option<WindowRect> {
+        self.portrait_restore
+    }
+
+    pub(super) fn enter_portrait(
+        &mut self,
+        current: WindowRect,
+        work: iris_app::WorkRect,
+    ) -> Option<WindowRect> {
+        if self.portrait_restore.is_some()
+            || !rect_has_positive_geometry(current)
+            || work.w < PORTRAIT_MIN_WIDTH
+            || work.h < PORTRAIT_MIN_HEIGHT
+        {
+            return None;
+        }
+        self.cancel_pending_bounds_apply();
+        self.fit.snap_generation = None;
+        self.fit.settle_task = None;
+        self.portrait_restore = Some(current);
+        Some(portrait_target(current, 360., work))
+    }
+
+    pub(super) fn leave_portrait(&mut self) -> Option<WindowRect> {
+        let restore = self.portrait_restore.take()?;
+        if self.fullscreen {
+            // A preset can be activated from Settings while the player is fullscreen.
+            self.transition = WindowTransition::AwaitingFullscreenExit(Some(restore));
+        }
+        self.cancel_pending_bounds_apply();
+        self.fit.snap_generation = None;
+        Some(restore)
+    }
+
+    // Keep the user's restored rectangle for this load even when video fitting is
+    // enabled. Subsequent loads participate in normal fitting again.
+    pub(super) fn restored_portrait_bounds(
+        &mut self,
+        video: Option<ActiveVideoFit>,
+        generation: Option<u64>,
+        chrome_h: f32,
+        enabled: bool,
+    ) {
+        self.fit.open_size_applied_generation = generation;
+        self.fit.fitted_video = video.map(|v| v.key);
+        self.fit.applied_chrome_h = chrome_h;
+        self.fit.last_enabled = enabled;
+    }
+
+    fn portrait_fit(&mut self, bounds: WindowRect, work: iris_app::WorkRect) -> WindowFitPlan {
+        if self.fit.pending_bounds.is_some()
+            || !rect_has_positive_geometry(bounds)
+            || work.w < PORTRAIT_MIN_WIDTH
+            || work.h < PORTRAIT_MIN_HEIGHT
+        {
+            return WindowFitPlan::noop();
+        }
+        let target = portrait_target(bounds, bounds.w, work);
+        let lock = platform::WindowAspectLock {
+            min_width: PORTRAIT_MIN_WIDTH,
+            aspect: target.w / target.h,
+            chrome_w: 0.,
+            chrome_h: 0.,
+        };
+        // Moving across displays must not snap the origin back to the old display.
+        let resize = (bounds.w - target.w).abs() > 1. || (bounds.h - target.h).abs() > 1.;
+        self.finish_bounds_plan(
+            bounds,
+            resize.then_some(BoundsRequest::Explicit(target)),
+            Some(lock),
+        )
+    }
+
     pub(super) fn new(
         initial_scale: f64,
         initial_window: InitialWindowState,
@@ -629,6 +723,7 @@ impl WindowGeometryState {
             fullscreen: false,
             transition,
             fit: FitTracker::default(),
+            portrait_restore: None,
             last_window_origin: initial_window.origin,
             last_window_size: has_saved_size.then_some(initial_window.size),
             last_windowed_display: None,
@@ -714,7 +809,7 @@ impl WindowGeometryState {
     }
 
     fn has_pending_exit_bounds(&self) -> bool {
-        self.transition == WindowTransition::AwaitingFullscreenExit
+        matches!(self.transition, WindowTransition::AwaitingFullscreenExit(_))
     }
 
     fn in_fullscreen_exit_grace(&self, now: Instant) -> bool {
@@ -730,7 +825,7 @@ impl WindowGeometryState {
     fn clear_pending_startup_or_exit(&mut self) {
         if matches!(
             self.transition,
-            WindowTransition::PendingStartup(_) | WindowTransition::AwaitingFullscreenExit
+            WindowTransition::PendingStartup(_) | WindowTransition::AwaitingFullscreenExit(_)
         ) {
             self.transition = WindowTransition::Idle;
         }
@@ -766,7 +861,7 @@ impl WindowGeometryState {
                 mode == StartupMode::Fullscreen
             }
             WindowTransition::Idle
-            | WindowTransition::AwaitingFullscreenExit
+            | WindowTransition::AwaitingFullscreenExit(_)
             | WindowTransition::FullscreenExitGrace { .. } => false,
         }
     }
@@ -862,7 +957,8 @@ impl WindowGeometryState {
             self.fit.open_size_applied_generation = Some(generation);
             return OpenWindowSizePlan::Continue;
         }
-        if open.custom_workbench || open.preset_owns_window_size {
+        if self.portrait_restore.is_some() || open.custom_workbench || open.preset_owns_window_size
+        {
             self.fit.open_size_applied_generation = Some(generation);
             return OpenWindowSizePlan::Continue;
         }
@@ -967,6 +1063,13 @@ impl WindowGeometryState {
             return WindowFitPlan::noop();
         }
 
+        if self.portrait_restore.is_some() {
+            let work = self
+                .effective_windowed_display(raw_display(), false, now)
+                .visible_work_rect();
+            return self.portrait_fit(input.actual_bounds, work);
+        }
+
         // Music mode cover-aspect window fitting (#368):
         // Active while playing local audio with embedded cover art, setting enabled, and not
         // paused by a docked sidebar or custom workbench.
@@ -987,6 +1090,7 @@ impl WindowGeometryState {
             }
             let (cw, ch) = cover.size;
             let desired_lock = Some(platform::WindowAspectLock {
+                min_width: MIN_WINDOW_SIZE.0,
                 aspect: cw / ch,
                 chrome_w,
                 chrome_h,
@@ -1060,6 +1164,7 @@ impl WindowGeometryState {
 
         let desired_lock = if input.enabled {
             input.active_video.map(|video| platform::WindowAspectLock {
+                min_width: MIN_WINDOW_SIZE.0,
                 aspect: video.size.0 / video.size.1,
                 chrome_w,
                 chrome_h,
@@ -1254,6 +1359,7 @@ impl WindowGeometryState {
         self.fit.last_enabled = fit_enabled;
         if fit_enabled && allow_lock {
             active_video.map(|video| platform::WindowAspectLock {
+                min_width: MIN_WINDOW_SIZE.0,
                 aspect: video.size.0 / video.size.1,
                 chrome_w: cw,
                 chrome_h: ch,
@@ -1568,7 +1674,7 @@ impl WindowGeometryState {
             WindowCycleTarget::DefaultCentered(_) => {
                 self.fit.user_desired_video_size = None;
                 self.fit.applied_chrome_h = ch;
-                self.transition = WindowTransition::AwaitingFullscreenExit;
+                self.transition = WindowTransition::AwaitingFullscreenExit(None);
                 self.extend_ignore_custom_bounds(now, Duration::from_millis(800));
                 WindowCyclePlan::ExitFullscreen
             }
@@ -1596,6 +1702,9 @@ impl WindowGeometryState {
         raw_display: impl FnOnce() -> platform::DisplayWorkBounds,
         now: Instant,
     ) -> bool {
+        if self.portrait_restore.is_some() {
+            return false;
+        }
         let mut user_resized_now = false;
         if (input.fullscreen && self.is_pending_startup_fullscreen())
             || (input.maximized && self.is_pending_startup_maximized())
@@ -1707,7 +1816,7 @@ impl WindowGeometryState {
             self.cancel_pending_bounds_apply();
             return FullscreenTransitionAction::EnteredFullscreen;
         }
-        let restore_default = self.has_pending_exit_bounds();
+        let transition = self.transition;
         // Keep pre-fullscreen desktop work bounds authoritative across macOS Space exit
         // frames where `NSScreen.visibleFrame` still briefly omits the Dock.
         self.transition = WindowTransition::FullscreenExitGrace {
@@ -1720,14 +1829,16 @@ impl WindowGeometryState {
         self.fit.fitted_video = ctx.active_video.map(|video| video.key);
         self.fit.applied_chrome_h = ctx.chrome_insets.1;
         self.fit.last_enabled = ctx.fit_enabled;
-        if restore_default {
+        if let WindowTransition::AwaitingFullscreenExit(restore) = transition {
             let display = self.effective_windowed_display(ctx.raw_display, true, now);
-            let target = default_centered_rect(
-                display,
-                ctx.fit_enabled,
-                ctx.active_video.map(|video| video.size),
-                ctx.chrome_insets,
-            );
+            let target = restore.unwrap_or_else(|| {
+                default_centered_rect(
+                    display,
+                    ctx.fit_enabled,
+                    ctx.active_video.map(|video| video.size),
+                    ctx.chrome_insets,
+                )
+            });
             FullscreenTransitionAction::ExitedScheduleBounds(BoundsRequest::Explicit(target))
         } else {
             FullscreenTransitionAction::ExitedSyncWindowFit
@@ -1736,6 +1847,14 @@ impl WindowGeometryState {
 
     /// Builds the final persistence snapshot for `AppModel::shutdown_with_coordinator`.
     pub(in crate::ui) fn shutdown_snapshot(&self) -> WindowStateSnapshot {
+        if let Some(r) = self.portrait_restore {
+            return WindowStateSnapshot {
+                normal_origin: Some((r.x, r.y)),
+                normal_size: Some((r.w, r.h)),
+                maximized: false,
+                fullscreen: false,
+            };
+        }
         let fullscreen = self.effective_fullscreen();
         let pending_restore = match self.fit.pending_bounds {
             Some(BoundsRequest::MusicRestore(rect)) => Some(rect),
@@ -1820,6 +1939,87 @@ mod tests {
             music: MusicCoverFitInput::default(),
             actual_bounds,
         }
+    }
+
+    #[test]
+    fn portrait_window_keeps_geometry_across_loads_and_restores_the_normal_snapshot() {
+        let desktop = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2., initial_normal(), true);
+        let previous = WindowRect {
+            x: 120.,
+            y: 64.,
+            w: 800.,
+            h: 800.,
+        };
+        let work = desktop.usable_work_rect();
+        let target = geom.enter_portrait(previous, work).unwrap();
+        assert_eq!(
+            (target.x, target.y, target.w, target.h),
+            (340., 144., 360., 640.)
+        );
+        assert!(geom.enter_portrait(target, work).is_none());
+        let snapshot = geom.shutdown_snapshot();
+        assert_eq!(snapshot.normal_size, Some((800., 800.)));
+        assert_eq!(snapshot.normal_origin, Some((120., 64.)));
+        for (generation, w, h) in [(3, 1080, 1920), (4, 1920, 1080)] {
+            let plan = geom.plan_window_fit(
+                WindowFitInput {
+                    enabled: true,
+                    fullscreen: false,
+                    maximized: false,
+                    resizing_sidebar: false,
+                    music: MusicCoverFitInput::default(),
+                    chrome_insets: (0., 0.),
+                    active_video: Some(ActiveVideoFit {
+                        size: (w as f32, h as f32),
+                        key: (generation, w, h),
+                    }),
+                    actual_bounds: target,
+                },
+                || desktop,
+                None,
+                Instant::now(),
+            );
+            assert!(plan.schedule_bounds.is_none());
+            if generation == 3 {
+                let lock = plan.aspect_lock.unwrap().unwrap();
+                assert_eq!((lock.min_width, lock.aspect), (320., 9. / 16.));
+            }
+        }
+        geom.register_bounds_apply_target(BoundsRequest::Explicit(target));
+        assert_eq!(geom.leave_portrait(), Some(previous));
+        assert!(geom.fit.pending_bounds.is_none());
+        assert!(geom.leave_portrait().is_none());
+    }
+
+    #[test]
+    fn portrait_window_fits_short_and_offset_work_areas_or_declines_entry() {
+        let mut geom = WindowGeometryState::new(1., initial_normal(), true);
+        let previous = WindowRect {
+            x: -200.,
+            y: 99.,
+            w: 1000.,
+            h: 600.,
+        };
+        let mut work = iris_app::WorkRect {
+            x: -1024.,
+            y: 40.,
+            w: 1024.,
+            h: 600.,
+        };
+        let target = geom.enter_portrait(previous, work).unwrap();
+        assert_eq!(
+            (target.x, target.y, target.w, target.h),
+            (-338., 40., 338., 600.)
+        );
+        geom.leave_portrait();
+        work.h = 500.;
+        let target = geom.enter_portrait(previous, work).unwrap();
+        assert_eq!((target.w, target.h), (320., 500.));
+        geom.leave_portrait();
+        work.w = 319.;
+        assert!(geom.enter_portrait(previous, work).is_none());
+        assert!(geom.portrait_restore().is_none());
     }
 
     fn snapshot_at(bounds: WindowRect) -> WindowSnapshotInput {

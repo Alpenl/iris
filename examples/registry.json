@@ -19,7 +19,7 @@
       ],
       "homepage": "https://github.com/iris-plugins/iris-plugin-bilibili",
       "min_iris_version": "0.0.63",
-      "api_version": "0.0.9",
+      "api_version": "0.0.10",
       "permissions_hint": [
         "read_state",
         "media_source",
@@ -52,7 +52,7 @@
       ],
       "homepage": "https://github.com/iris-plugins/iris-plugin-hongguo",
       "min_iris_version": "0.0.63",
-      "api_version": "0.0.9",
+      "api_version": "0.0.10",
       "permissions_hint": [
         "net_http",
         "media_source",

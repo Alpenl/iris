@@ -189,7 +189,9 @@ pub(super) fn filter(
             }
             Some(Capability::MediaSource)
         }
-        HostEvent::SourceManage { .. } => Some(Capability::MediaSource),
+        HostEvent::VideoPreloaded { .. } | HostEvent::SourceManage { .. } => {
+            Some(Capability::MediaSource)
+        }
         HostEvent::ResolveUrl { .. } => Some(Capability::UrlResolver),
         HostEvent::OverlayWindowChanged { .. } => Some(Capability::UiOverlay),
         HostEvent::SelectionGranted { .. } | HostEvent::AnnotationResult { .. } => {

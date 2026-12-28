@@ -184,6 +184,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "ui_size_up" => locale.pick("放大界面", "Increase Interface Size"),
         "ui_size_down" => locale.pick("缩小界面", "Decrease Interface Size"),
         "ui_size_reset" => locale.pick("恢复标准大小", "Reset Interface Size"),
+        "toggle_portrait_window" => locale.pick("切换竖屏小窗", "Toggle Portrait Window"),
         "cycle_window_size" => locale.pick("循环切换窗口大小", "Cycle Window Size"),
         "toggle_always_on_top" => locale.pick("切换始终置顶", "Toggle Always on Top"),
         "toggle_window_frame" => locale.pick("切换无边框窗口", "Toggle Frameless Window"),
@@ -301,6 +302,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "ui_size_up" => "ui scale zoom in larger 界面 缩放 放大 字号 jiemian fangda",
         "ui_size_down" => "ui scale zoom out smaller 界面 缩放 缩小 字号 jiemian suoxiao",
         "ui_size_reset" => "ui scale zoom reset default 界面 缩放 重置 恢复 标准 jiemian huifu",
+        "toggle_portrait_window" => {
+            "手机 竖屏 小窗 还原窗口 phone portrait window shouji shuping xiaochuang"
+        }
         "cycle_window_size" => {
             "window size cycle default custom fullscreen enter ck chuangkou daxiao quanping huiche"
         }

@@ -664,6 +664,7 @@ fn a09_guest_virtual_hls_rolling_context_evolution_rollback_rejection_control_fa
             sess_id,
             &initial_ctx,
             Arc::new(Blob::new(&ledger, "stream-tests", vec![0x5a, 1]).unwrap()),
+            None,
         )
         .unwrap(),
     );
