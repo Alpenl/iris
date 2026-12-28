@@ -1321,6 +1321,17 @@ fn ordinary_open_follows_the_manual_queue_regardless_of_when_the_current_row_was
             app.finish_media_open();
         }
         assert!(app.is_queue_active_for_current());
+        assert!(matches!(app.step_media(1, false, now),
+            StepAction::OpenMediaUri { uri, .. } if uri == next));
+        if !queue_first {
+            // Joining the queue during playback also changes the activity.
+            // Choosing the source again must not reinsert the current item.
+            app.catalog.prepare_native_source(current.clone());
+            app.finish_media_open();
+            assert!(matches!(app.step_media(1, false, now), StepAction::Noop));
+            assert_eq!(app.catalog.queue().items(), saved);
+            app.select_manual_queue();
+        }
         // A plain reopen and a restart both resume the matching list.
         for restart in [false, true] {
             if restart {
@@ -1344,10 +1355,24 @@ fn ordinary_open_follows_the_manual_queue_regardless_of_when_the_current_row_was
             StepAction::OpenMediaUri { uri, .. } if uri == next));
 
         // A confirmed click on that same URI overrides the saved list.
-        app.catalog.prepare_native_source(current);
+        app.catalog.prepare_native_source(current.clone());
         app.finish_media_open();
         assert!(!app.is_queue_active_for_current());
         assert!(matches!(app.step_media(1, false, now), StepAction::Noop));
+        assert_eq!(app.catalog.queue().items(), saved);
+
+        // Selecting the manual row again wins even with an identical target.
+        app.select_manual_queue();
+        let generation = app.begin_local_uri_open(current, crate::LocalOpenIntent::Select);
+        assert!(
+            app.playback
+                .accept_prepared_local_load(generation)
+                .is_some()
+        );
+        app.finish_media_open();
+        assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+        assert!(matches!(app.step_media(1, false, now),
+            StepAction::OpenMediaUri { uri, .. } if uri == next));
         assert_eq!(app.catalog.queue().items(), saved);
         app.shutdown_plugins();
     }

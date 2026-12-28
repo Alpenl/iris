@@ -689,6 +689,11 @@ impl CatalogController {
 
     fn commit_source(&mut self, selected: super::SourceSelection) {
         let same_source = self.selected_source.as_ref().is_some_and(|previous| {
+            // A direct open can join the manual list after admission. Its
+            // old URI then identifies a queue row, even without a new load.
+            if self.queue_return.is_none() && self.is_queue_active(Some(&previous.uri)) {
+                return false;
+            }
             match (previous.origin, selected.origin) {
                 (SourceOrigin::Playlist(a), SourceOrigin::Playlist(b)) => a == b,
                 (SourceOrigin::Playlist(_), _) | (_, SourceOrigin::Playlist(_)) => false,
