@@ -62,7 +62,7 @@ pub fn parse_comments_page(
         .ok_or_else(|| "评论接口返回的数据结构暂未识别（缺少评论列表）".to_owned())?;
 
     let mut entries = Vec::with_capacity(comments.len().min(100));
-    for (index, item) in comments.iter().take(100).enumerate() {
+    for item in comments.iter().take(100) {
         let comment = item.get("review")
             .or_else(|| item.get("comment"))
             .unwrap_or(item);
