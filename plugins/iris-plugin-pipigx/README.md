@@ -2,10 +2,10 @@
 
 面向 Iris 的皮皮搞笑匿名内容浏览与原生媒体播放插件，目标是逐步移植 Android 客户端的公开浏览能力。
 
-## 当前已实现（0.7.0 开发版）
+## 当前已实现（0.8.0 开发版）
 
 - 原生 Iris MediaSource：注册「皮皮搞笑 · 推荐」内容源。
-- 匿名首页推荐：调用 Android 客户端使用的 `POST https://api.ippzone.com/index/recommend`，使用 APK 首页推荐页确认的内容类型与场景参数。
+- 匿名首页推荐：调用 `POST https://api.ippzone.com/index/recommend`；按 APK 的首页 `RecommendListModel` 调用链修正默认 `filter=all`、`tab=推荐`、首页 `c_types`、`scenes_type=10`，并为每个 Iris 窗口维持稳定的 `session_id`，用 `direction=up/down` 翻页。
 - 匿名帖子搜索：调用 `POST https://api.ippzone.com/search/post`，传递关键词和服务端分页游标。
 - 帖子浏览：推荐/搜索结果以帖子目录显示；进入后可浏览视频、图集图片以及评论入口。
 - 图集浏览：多张图片按独立媒体条目列出，可单独打开。
@@ -23,7 +23,7 @@
 - 用户主页更完整的资料区块、关注/粉丝列表和用户帖子分类/排序筛选。
 - 点赞、收藏、关注、发布和评论写入等需要账号的功能。
 
-APK 静态分析确认了首页/搜索、评论回复、话题浏览和用户主页/公开帖子所用的接口路径及主要调用字段。特别是 `/review/flat_sub_reviews` 的 `pid`、`prid`、`next_cb` 来自 Android 客户端请求构造方法。评论列表和话题接口的完整参数、响应 envelope 与翻页行为仍须在真实客户端网络环境中验收；当前开发环境无法直接连接皮皮搞笑服务器。
+APK 静态分析已进一步核对首页真实调用链：默认导航项为 `ename=all`、`name=推荐`，首页使用的 `c_types` 与其他列表页不同，并由客户端会话 ID 控制上下页方向。当前 Iris 插件按窗口维持稳定的会话标识。APK 静态分析也确认了搜索、评论回复、话题浏览和用户主页/公开帖子所用的接口路径及主要调用字段。特别是 `/review/flat_sub_reviews` 的 `pid`、`prid`、`next_cb` 来自 Android 客户端请求构造方法。评论列表和话题接口的完整参数、响应 envelope 与翻页行为仍须在真实客户端网络环境中验收；当前开发环境无法直接连接皮皮搞笑服务器。
 
 ## 技术
 
