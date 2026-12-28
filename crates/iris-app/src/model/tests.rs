@@ -3903,6 +3903,81 @@ fn native_admission_refreshes_a_peer_once_when_the_item_is_confirmed() {
 }
 
 #[test]
+fn directory_turns_use_the_selected_order_through_preparation_admission_and_confirmation() {
+    let now = Instant::now();
+    let mut mismatches = Vec::new();
+    for (source, order, manual) in [
+        (OnEof::Next, QueueOrder::Shuffle, OnEof::Shuffle),
+        (OnEof::Shuffle, QueueOrder::Sequential, OnEof::Next),
+    ] {
+        for delta in [-1, 1] {
+            let dir = TempAppDir::new("directory-step-order");
+            let (mut app, _, store, other) = build_test_app_model(&dir);
+            let folder = dir.join("series");
+            std::fs::create_dir(&folder).unwrap();
+            let [a, b, c] = ["a.mp4", "b.mp4", "c.mp4"].map(|name| {
+                let file = folder.join(name);
+                std::fs::write(&file, b"stub").unwrap();
+                MediaUri::Local(file)
+            });
+            // In the first shuffle round A, C, B, neither A → C nor B → C
+            // crosses a round boundary. Sequential turns move between A and B.
+            let (selected, neighbor) = if delta < 0 { (&b, &a) } else { (&a, &b) };
+            let (expected, opposite) = if source == OnEof::Shuffle {
+                (&c, neighbor)
+            } else {
+                (neighbor, &c)
+            };
+            let other = MediaUri::Local(other);
+            app.set_on_eof(source);
+            for uri in [&other, selected] {
+                assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Same", Kind::Video)));
+            }
+            app.set_queue_order(order);
+            app.select_manual_queue();
+            admit_local_video(&mut app, selected.as_local_path().unwrap(), true);
+            assert_eq!(&app.catalog.play_source_shuffle().order()[..], &[0, 2, 1]);
+            let saved = std::fs::read(store.join("queue.json")).unwrap();
+            let job = app.begin_local_uri_open(selected.clone(), crate::LocalOpenIntent::Select);
+            app.catalog.prepare_native_source(selected.clone());
+            let target = |action| match action {
+                StepAction::OpenCatalogItem(item) => item.uri,
+                other => panic!("expected a directory turn, got {other:?}"),
+            };
+            for admitted in [false, true] {
+                if admitted {
+                    assert!(app.playback.accept_prepared_local_load(job).is_some());
+                    app.playback.session_mut().loaded = false;
+                    app.finish_media_open();
+                }
+                assert_eq!(app.effective_playback_mode(), manual);
+                assert!(app.can_step_media(delta));
+                let actual = target(app.step_media(delta, true, now));
+                if &actual != expected {
+                    mismatches.push((source, delta, admitted, actual, expected.clone()));
+                }
+            }
+            let loaded = app.process_session_updates(vec![SessionEvent::Loaded], false, now);
+            assert!(loaded.media_open_confirmed);
+            assert_eq!(app.effective_playback_mode(), source);
+            assert_eq!(&target(app.step_media(delta, true, now)), expected);
+            // The explicit mode supplied for automatic advance remains authoritative.
+            assert_eq!(
+                &target(app.step_media_with_mode(delta, true, source != OnEof::Shuffle, now)),
+                opposite
+            );
+            app.select_manual_queue();
+            admit_local_video(&mut app, selected.as_local_path().unwrap(), true);
+            assert_eq!(app.effective_playback_mode(), manual);
+            assert!(matches!(app.step_media(delta, true, now),
+                StepAction::OpenMediaUri { uri, .. } if uri == other));
+            assert_eq!(std::fs::read(store.join("queue.json")).unwrap(), saved);
+        }
+    }
+    assert!(mismatches.is_empty(), "wrong pending order: {mismatches:?}");
+}
+
+#[test]
 fn photo_directory_selection_allows_a_turn_before_and_after_admission() {
     let dir = TempAppDir::new("photo-admission");
     let (mut app, ..) = build_test_app_model(&dir);
