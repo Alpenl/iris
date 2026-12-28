@@ -13,6 +13,7 @@ pub(in crate::ui) struct SettingsWindow {
     _subscriptions: Vec<gpui::Subscription>,
     appearance: Option<platform::WindowAppearanceState>,
     pinned: Option<bool>,
+    pub(super) reveal: Option<strings::settings::Setting>,
 }
 
 impl SettingsWindow {
@@ -125,6 +126,7 @@ impl WindowShell {
                     _subscriptions: subscriptions,
                     appearance: None,
                     pinned: Some(pinned),
+                    reveal: None,
                 }
             })
         });
@@ -151,6 +153,9 @@ impl WindowShell {
     }
 
     pub(super) fn settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.back_from_settings_page(window, cx) {
+            return;
+        }
         if self.overlays.dismiss_settings_escape(&mut self.text_inputs)
             == super::state::EscapeStep::CloseSettings
         {
@@ -249,7 +254,12 @@ impl Render for SettingsWindow {
                     m.finish_scrollbar_drag(cx);
                 }),
             )
-            .child(settings::render_settings(&model, window, cx))
+            .child(settings::render_settings(
+                &model,
+                self.reveal.take(),
+                window,
+                cx,
+            ))
             .children(dialogs::render_builtin_dialog(&model, window, cx))
             .children(super::chrome::render_toast_overlay(&model, t, cx))
             .into_any_element()

@@ -1,4 +1,4 @@
-//! File associations & default player section of the General -> Basic settings sub-tab.
+//! File associations & default player section of the General settings.
 //!
 //! Renders platform-appropriate UI via `crate::platform` without OS-specific
 //! `#[cfg]` branches in the UI layer.
@@ -11,9 +11,10 @@ use iris_core::library::media_extensions;
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
+use super::super::kit::form::{setting_row, toggle};
 use super::super::kit::{
-    Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, section_label,
-    surface_card, text_label, tip, vstack,
+    Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, text_label,
+    tip, vstack,
 };
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
@@ -159,70 +160,38 @@ fn render_windows_file_associations(
         .into_any_element()
 }
 
-fn render_macos_file_associations(
-    ext_count: usize,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    vstack(8.)
-        .w_full()
-        .child(
-            hbetween(8.)
-                .w_full()
-                .flex_wrap()
-                .gap_y(px(SPACE_XS))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(TITLE_MIN_W))
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .child(s_str::file_assoc_macos_row_title(loc)),
-                )
-                .child(badge_pill(s_str::file_assoc_macos_badge(loc), false, t, cx)),
-        )
-        .child(text_label(
-            s_str::file_assoc_macos_desc(loc, ext_count),
-            t.text_sm,
-            t.text_faint,
-        ))
-        .child(surface_card(4., t).child(text_label(
-            s_str::file_assoc_macos_guidance(loc),
-            t.text_sm,
-            t.text_muted,
-        )))
-        .into_any_element()
+fn render_macos_file_associations(loc: UiLocale, t: ThemeTokens) -> AnyElement {
+    setting_row(
+        s_str::file_assoc_macos_row_title(loc),
+        s_str::file_assoc_macos_guidance(loc),
+        div(),
+        t,
+    )
+    .into_any_element()
 }
 
 pub(super) fn render_file_associations_section(
+    rows: &mut super::Rows,
     model: &Entity<WindowShell>,
     status: Option<&FileAssociationStatus>,
     thumbnail_status: Option<Status>,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
-) -> AnyElement {
+) {
     let ext_count = media_extensions().count();
     let body = match platform::file_association_support() {
         FileAssociationSupport::Windows => {
             render_windows_file_associations(model, status, ext_count, loc, t, cx)
         }
-        FileAssociationSupport::MacOs => render_macos_file_associations(ext_count, loc, t, cx),
+        FileAssociationSupport::MacOs => render_macos_file_associations(loc, t),
     };
 
-    vstack(10.)
-        .w_full()
-        .child(section_label(s_str::file_assoc_section_title(loc), t))
-        .child(body)
-        .child(render_thumbnails(
-            model,
-            thumbnail_status.unwrap_or(Status::Working),
-            loc,
-            t,
-            cx,
-        ))
-        .into_any_element()
+    rows.push(super::Setting::Files, body);
+    rows.push(
+        super::Setting::Thumbnails,
+        render_thumbnails(model, thumbnail_status.unwrap_or(Status::Working), loc, t),
+    );
 }
 
 impl WindowShell {
@@ -257,7 +226,6 @@ fn render_thumbnails(
     status: Status,
     loc: UiLocale,
     t: ThemeTokens,
-    cx: &App,
 ) -> AnyElement {
     let (badge, action) = match status {
         Status::Working => (s_str::thumb_working(loc), None),
@@ -283,44 +251,78 @@ fn render_thumbnails(
         (_, FileAssociationSupport::Windows) => s_str::thumb_windows(loc),
         (_, FileAssociationSupport::MacOs) => s_str::thumb_mac(loc),
     };
-    vstack(8.)
-        .w_full()
-        .child(
-            hbetween(8.)
-                .w_full()
-                .flex_wrap()
-                .child(section_label(s_str::thumb_title(loc), t))
-                .child(badge_pill(
-                    badge,
-                    matches!(status, Status::Enabled { .. }),
+    let controls = hstack(8.)
+        .flex_wrap()
+        .when(prefer, |row| {
+            row.child(
+                Button::text(
+                    "prefer-thumbnails",
+                    s_str::thumb_prefer(loc),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
                     t,
-                    cx,
-                )),
-        )
-        .child(text_label(desc, t.text_sm, t.text_faint))
-        .children(
-            action
-                .into_iter()
-                .chain(prefer.then_some(Action::Prefer))
-                .map(|action| {
-                    let label = match action {
-                        Action::Enable => s_str::thumb_enable(loc),
-                        Action::Prefer => s_str::thumb_prefer(loc),
-                        Action::Disable => s_str::thumb_disable(loc),
-                        Action::Check => s_str::thumb_retry(loc),
-                    };
-                    let id = if action == Action::Prefer {
-                        "prefer-thumbnails"
-                    } else {
-                        "system-thumbnails"
-                    };
-                    hstack(0.).child(
-                        Button::text(id, label, ButtonVariant::Secondary, ButtonSize::Md, t)
-                            .on_click(model_listener(model, move |this, _, _, cx| {
-                                this.update_thumbnails(action, cx);
-                            })),
-                    )
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    if this.overlays.thumbnail_status == Some(status) {
+                        this.update_thumbnails(Action::Prefer, cx);
+                    }
+                })),
+            )
+        })
+        .when_some(action, |row, action| match action {
+            Action::Disable if status == Status::Inactive => row.child(
+                Button::text(
+                    "remove-stale-thumbnails",
+                    loc.pick("清理注册", "Remove registration"),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    if this.overlays.thumbnail_status == Some(Status::Inactive) {
+                        this.update_thumbnails(Action::Disable, cx);
+                    }
+                })),
+            ),
+            Action::Check => row.child(
+                Button::text(
+                    "retry-thumbnails",
+                    s_str::thumb_retry(loc),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.update_thumbnails(Action::Check, cx)
+                })),
+            ),
+            _ => row.child(toggle(
+                "system-thumbnails",
+                action == Action::Disable,
+                t,
+                None,
+                model_listener(model, move |this, &next, _, cx| {
+                    if this.overlays.thumbnail_status == Some(status) {
+                        this.update_thumbnails(
+                            if next {
+                                Action::Enable
+                            } else {
+                                Action::Disable
+                            },
+                            cx,
+                        );
+                    }
                 }),
-        )
-        .into_any_element()
+            )),
+        });
+    let title = s_str::thumb_title(loc);
+    let hint = if matches!(
+        status,
+        Status::Enabled { partial: false } | Status::Disabled { blocked: false }
+    ) {
+        desc.to_owned()
+    } else {
+        format!("{badge} · {desc}")
+    };
+    setting_row(title, hint, controls, t).into_any_element()
 }

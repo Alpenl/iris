@@ -1,17 +1,17 @@
-//! Software version & auto-update section of the About settings tab:
-//! one status row driven by [`UpdaterState`] plus the auto-update policy selector.
-
-use gpui::{AnyElement, Entity, IntoElement, ParentElement, Styled};
+//! Version and update status on About, update policy on General.
+use gpui::{AnyElement, Entity, IntoElement};
+#[cfg(any(debug_assertions, feature = "devtools"))]
+use gpui::{ParentElement, Styled};
 use iris_app::UpdaterState;
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
 
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
-use super::super::kit::{Button, ButtonSize, ButtonVariant, section_label, vstack};
+use super::super::kit::{Button, ButtonSize, ButtonVariant};
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
-use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
+use crate::platform::reveal_in_file_manager_label;
 use crate::theme::ThemeTokens;
 
 pub(super) fn render_update_section(
@@ -22,7 +22,7 @@ pub(super) fn render_update_section(
     t: ThemeTokens,
 ) -> AnyElement {
     let cur_ver = env!("CARGO_PKG_VERSION");
-    let title = s_str::client_version_title(loc, cur_ver);
+    let title = format!("Iris {cur_ver}");
     let check = |label: &'static str| {
         Button::text(
             "upd-check-btn",
@@ -186,6 +186,20 @@ pub(super) fn render_update_section(
         }
     };
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let action_btn = gpui::div()
+        .relative()
+        .child(action_btn)
+        .child(super::settings_probe(model, 3));
+    setting_row(title, desc, action_btn, t).into_any_element()
+}
+
+pub(super) fn policy(
+    model: &Entity<WindowShell>,
+    auto_update_mode: AutoUpdateMode,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
     let policy = segmented(
         "set-auto-update",
         &s_str::auto_update_options(loc),
@@ -200,20 +214,5 @@ pub(super) fn render_update_section(
     );
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let policy = policy.relative().child(super::settings_probe(model, 2));
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let action_btn = gpui::div()
-        .relative()
-        .child(action_btn)
-        .child(super::settings_probe(model, 3));
-    vstack(10.)
-        .w_full()
-        .child(section_label(s_str::update_section_label(loc), t))
-        .child(setting_row(title, desc, action_btn, t))
-        .child(setting_row(
-            s_str::auto_update_policy_title(loc),
-            s_str::auto_update_policy_hint(loc, IS_MACOS),
-            policy,
-            t,
-        ))
-        .into_any_element()
+    setting_row(s_str::auto_update_policy_title(loc), "", policy, t).into_any_element()
 }

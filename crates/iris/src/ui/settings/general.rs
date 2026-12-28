@@ -1,11 +1,8 @@
-//! General settings tab with account and diagnostics alongside
-//! `Basic` (UI language, startup window state, privacy mode, file associations) and
-//! `Data & Backup` (portable config backup & restore, config/log paths, history cleanup).
-
+//! General preferences and the account, file, backup and history subpages.
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Styled, Window, div,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Styled, div,
     prelude::FluentBuilder, px,
 };
 use iris_core::locale::{AppLocale, UiLocale};
@@ -13,25 +10,19 @@ use iris_core::logging;
 use iris_core::settings::path as settings_path;
 
 use super::super::WindowShell;
-use super::super::kit::form::{segmented, setting_row};
+use super::super::kit::form::{segmented, setting_row, toggle};
 use super::super::kit::{
-    Button, ButtonSize, ButtonVariant, badge_pill, bordered_button, ellipsis_text, hbetween,
-    hstack, section_label, text_label, vstack,
+    Button, ButtonSize, ButtonVariant, bordered_button, ellipsis_text, hbetween, hstack,
+    text_label, vstack,
 };
 use super::super::state::{BuiltinDialog, GeneralView, PortableImportPromptMode};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
-use super::backup::render_backup_section;
+
 use super::file_associations::render_file_associations_section;
-use super::{confirm_button, wb_segmented_row};
+use super::{Rows, Setting, SettingsTarget, confirm_button, subpage_link, wb_segmented_row};
 use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
 use crate::theme::{ThemeFonts, ThemeTokens};
-
-const VIEWS: [GeneralView; 3] = [
-    GeneralView::Basic,
-    GeneralView::Account,
-    GeneralView::DataBackup,
-];
 
 impl WindowShell {
     pub(in crate::ui) fn confirm_prune_missing(&mut self, cx: &mut Context<Self>) {
@@ -59,31 +50,22 @@ impl WindowShell {
 
     pub(super) fn refresh_general_controls(&mut self, cx: &mut Context<Self>) {
         match self.overlays.general_view {
-            GeneralView::Basic => {
+            GeneralView::Files => {
                 self.overlays.file_association_status =
                     Some(crate::platform::file_association_status());
                 self.refresh_thumbnails(cx);
             }
-            GeneralView::DataBackup => self.refresh_portable_import_probe(),
-            GeneralView::Account => {}
+            GeneralView::Backup | GeneralView::BackupAdvanced => {
+                self.refresh_portable_import_probe()
+            }
+            GeneralView::Account => {
+                super::super::window_manager::WindowManager::account_action(
+                    iris_app::account::Action::Restore,
+                    cx,
+                );
+            }
+            GeneralView::Basic | GeneralView::History => {}
         }
-    }
-
-    pub(super) fn show_general_view(
-        &mut self,
-        view: GeneralView,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.overlays.general_view = view;
-        self.refresh_general_controls(cx);
-        if view == GeneralView::Account {
-            super::super::window_manager::WindowManager::account_action(
-                iris_app::account::Action::Restore,
-                cx,
-            );
-        }
-        self.switch_settings_sub_view(window, cx);
     }
 }
 
@@ -113,13 +95,7 @@ fn language_section(
     );
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let language = language.relative().child(super::settings_probe(model, 0));
-    setting_row(
-        s_str::LANGUAGE_ROW_TITLE,
-        s_str::language_row_desc(loc, IS_MACOS),
-        language,
-        t,
-    )
-    .into_any_element()
+    setting_row(s_str::LANGUAGE_ROW_TITLE, "", language, t).into_any_element()
 }
 
 fn startup_window_section(
@@ -131,7 +107,7 @@ fn startup_window_section(
     wb_segmented_row(
         model,
         "set-win-startup",
-        s_str::window_startup_copy(loc),
+        Setting::Startup.label(loc),
         &s_str::window_startup_options(loc),
         remember_window_size,
         t,
@@ -160,37 +136,6 @@ fn clear_recent_button(
             this.clear_recent_and_os_history(cx);
         }
     }))
-}
-
-fn privacy_mode_section(
-    model: &Entity<WindowShell>,
-    privacy_mode: bool,
-    confirm_recent: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> AnyElement {
-    let clear_btn = clear_recent_button(model, "privacy-clear-recent-btn", confirm_recent, loc, t);
-    let (priv_t, priv_h) = s_str::privacy_mode_copy(loc);
-
-    vstack(8.)
-        .w_full()
-        .child(setting_row(
-            priv_t,
-            priv_h,
-            segmented(
-                "set-privacy-mode",
-                &s_str::privacy_mode_options(loc),
-                privacy_mode,
-                t,
-                model,
-                |this, val, w, cx| {
-                    this.set_privacy_mode(val, Some(w), cx);
-                },
-            ),
-            t,
-        ))
-        .child(hstack(6.).w_full().justify_end().child(clear_btn))
-        .into_any_element()
 }
 
 fn reveal_path_row(
@@ -250,26 +195,17 @@ fn reveal_path_row(
         )
 }
 
-fn data_section(
-    model: &Entity<WindowShell>,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    let m = model.read(cx);
-    let confirm_prune = m.is_confirming("prune-missing");
-    let confirm_recent = m.is_confirming("clear-recent");
-    let confirm_progress = m.is_confirming("clear-progress");
-    let portable_import_probe = m.overlays.portable_import_probe.as_ref();
-    let has_deferred_save = m.app.workbench().has_deferred_save();
+pub(super) fn log_rows(rows: &mut Rows, loc: UiLocale, t: ThemeTokens, cx: &App) {
     let log_files = [
         (
+            Setting::Log,
             "reveal-log",
             s_str::runtime_log_title(loc),
             logging::log_path(),
             logging::log_write_status(),
         ),
         (
+            Setting::Events,
             "reveal-events-log",
             s_str::events_log_title(loc),
             logging::events_log_path(),
@@ -277,22 +213,27 @@ fn data_section(
         ),
     ];
 
-    let log_rows = log_files
-        .into_iter()
-        .filter_map(|(id, title, path, status)| {
-            let path = path?;
-            let row = reveal_path_row(id, title, Some(path), true, loc, t, cx);
-            let notice = s_str::log_write_notice(loc, status);
-            Some(row.when_some(notice, |row, message| {
+    for (item, id, title, path, status) in log_files {
+        let row = reveal_path_row(id, title, path, true, loc, t, cx);
+        rows.push(
+            item,
+            row.when_some(s_str::log_write_notice(loc, status), |row, message| {
                 let active = status.is_none_or(|s| s.last_write_failed);
                 row.child(text_label(
                     message,
                     t.text_xs,
                     if active { t.danger } else { t.text_faint },
                 ))
-            }))
-        });
+            }),
+        );
+    }
+}
 
+fn history(rows: &mut Rows, model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens, cx: &App) {
+    let m = model.read(cx);
+    let confirm_prune = m.is_confirming("prune-missing");
+    let confirm_recent = m.is_confirming("clear-recent");
+    let confirm_progress = m.is_confirming("clear-progress");
     let prune_missing = confirm_button(
         "prune-missing-btn",
         s_str::prune_missing_btn(loc),
@@ -335,29 +276,43 @@ fn data_section(
         }
     }));
 
-    let is_portable = iris_base::fs_util::is_portable_mode();
-    let cfg_row = reveal_path_row(
-        "reveal-cfg",
-        s_str::config_dir_title(loc),
-        settings_path(),
-        false,
-        loc,
-        t,
-        cx,
-    )
-    .child(
-        hstack(6.)
-            .flex_wrap()
-            .when(is_portable, |d| {
-                d.child(badge_pill(s_str::portable_mode_badge(loc), true, t, cx))
-            })
-            .child(text_label(
-                s_str::portable_mode_hint(loc, is_portable, IS_MACOS),
-                t.text_xs,
-                if is_portable { t.accent } else { t.text_faint },
-            )),
+    let (rec_t, rec_h) = s_str::recent_history_copy(loc);
+    let (prog_t, prog_h) = s_str::progress_history_copy(loc);
+    rows.push(
+        Setting::Recent,
+        setting_row(
+            rec_t,
+            rec_h,
+            hstack(6.)
+                .flex_wrap()
+                .child(prune_missing)
+                .child(clear_recent),
+            t,
+        ),
     );
+    rows.push(
+        Setting::Progress,
+        setting_row(prog_t, prog_h, clear_progress, t),
+    );
+    rows.push(
+        Setting::Data,
+        reveal_path_row(
+            "reveal-cfg",
+            s_str::config_dir_title(loc),
+            settings_path().and_then(|p| p.parent().map(std::path::Path::to_owned)),
+            false,
+            loc,
+            t,
+            cx,
+        ),
+    );
+}
 
+fn portable(model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens, cx: &App) -> Div {
+    let m = model.read(cx);
+    let is_portable = iris_base::fs_util::is_portable_mode();
+    let portable_import_probe = m.overlays.portable_import_probe.as_ref();
+    let has_deferred_save = m.app.workbench().has_deferred_save();
     let portable_import_row = is_portable
         .then_some(portable_import_probe)
         .flatten()
@@ -398,97 +353,95 @@ fn data_section(
             )
         });
 
-    vstack(14.)
+    vstack(8.)
         .w_full()
-        .child(
-            vstack(10.)
-                .w_full()
-                .pb(px(12.))
-                .border_b_1()
-                .border_color(t.line)
-                .child(section_label(s_str::config_paths_section_label(loc), t))
-                .child(cfg_row)
-                .children(portable_import_row)
-                .children(log_rows),
-        )
-        .child({
-            let (rec_t, rec_h) = s_str::recent_history_copy(loc);
-            let (prog_t, prog_h) = s_str::progress_history_copy(loc);
-            vstack(10.)
-                .w_full()
-                .child(section_label(s_str::history_cleanup_section_label(loc), t))
-                .child(setting_row(
-                    rec_t,
-                    rec_h,
-                    hstack(6.)
-                        .flex_wrap()
-                        .child(prune_missing)
-                        .child(clear_recent),
-                    t,
-                ))
-                .child(setting_row(prog_t, prog_h, clear_progress, t))
-        })
-        .into_any_element()
+        .child(setting_row(
+            s_str::portable_mode_badge(loc),
+            s_str::portable_mode_hint(loc, is_portable, IS_MACOS),
+            div(),
+            t,
+        ))
+        .children(portable_import_row)
 }
 
 pub(super) fn settings_general(
+    rows: &mut Rows,
     model: &Entity<WindowShell>,
     t: ThemeTokens,
     cx: &App,
-) -> impl IntoElement {
+) {
     let m = model.read(cx);
     let loc = m.ui_locale();
     let s = m.settings();
     let view = m.overlays.general_view;
-    let page = match view {
-        GeneralView::Basic => vstack(14.)
-            .w_full()
-            .child(language_section(model, s.locale, loc, t))
-            .child(startup_window_section(
-                model,
-                s.remember_window_size,
-                loc,
-                t,
-            ))
-            .child(privacy_mode_section(
-                model,
-                s.privacy_mode,
-                m.is_confirming("clear-recent"),
-                loc,
-                t,
-            ))
-            .child(render_file_associations_section(
-                model,
-                m.overlays.file_association_status.as_ref(),
-                m.overlays.thumbnail_status,
-                loc,
-                t,
-                cx,
-            ))
-            .into_any_element(),
-        GeneralView::Account => super::account::render(model, t, cx),
-        GeneralView::DataBackup => vstack(14.)
-            .w_full()
-            .child(render_backup_section(model, loc, t))
-            .child(data_section(model, loc, t, cx))
-            .into_any_element(),
-    };
-
-    vstack(14.)
-        .w_full()
-        .child(super::render_sub_view_tabs(
+    if view != GeneralView::Basic {
+        rows.back(model, m.settings_target(), loc, t);
+    }
+    match view {
+        GeneralView::Basic => {
+            rows.push(Setting::Language, language_section(model, s.locale, loc, t));
+            rows.push(
+                Setting::Startup,
+                startup_window_section(model, s.remember_window_size, loc, t),
+            );
+            rows.push(
+                Setting::AutoUpdate,
+                super::updates::policy(model, s.auto_update, loc, t),
+            );
+            let (title, hint) = s_str::privacy_mode_copy(loc);
+            rows.push(
+                Setting::Privacy,
+                setting_row(
+                    title,
+                    hint,
+                    toggle(
+                        "set-privacy-mode",
+                        s.privacy_mode,
+                        t,
+                        None,
+                        model_listener(model, |this, &next, w, cx| {
+                            this.set_privacy_mode(next, Some(w), cx)
+                        }),
+                    ),
+                    t,
+                ),
+            );
+            super::account::preferences(rows, model, t, cx);
+            for view in [
+                GeneralView::Account,
+                GeneralView::Files,
+                GeneralView::Backup,
+                GeneralView::History,
+            ] {
+                rows.plain(subpage_link(model, SettingsTarget::General(view), loc, t));
+            }
+        }
+        GeneralView::Account => rows.push(Setting::Account, super::account::render(model, t, cx)),
+        GeneralView::Files => render_file_associations_section(
+            rows,
             model,
-            super::SubViewTabStrip {
-                id_prefix: "general-view",
-                views: &VIEWS,
-                current: view,
-                view_ix: |v| v as usize,
-                on_select: WindowShell::show_general_view,
-            },
-            |v| s_str::general_view_label(loc, v),
-            |_| None,
+            m.overlays.file_association_status.as_ref(),
+            m.overlays.thumbnail_status,
+            loc,
             t,
             cx,
-        ))
-        .child(page)
+        ),
+        GeneralView::History => history(rows, model, loc, t, cx),
+        GeneralView::Backup | GeneralView::BackupAdvanced => {
+            rows.push(
+                Setting::Backup,
+                super::backup::render_backup_section(model, loc, t, cx),
+            );
+            if rows.disclosure(
+                model,
+                SettingsTarget::General(GeneralView::BackupAdvanced),
+                &[false; 3],
+                t,
+                cx,
+            ) {
+                super::backup::clipboard_actions(rows, model, loc, t, cx);
+                rows.push(Setting::Portable, portable(model, loc, t, cx));
+            }
+        }
+    }
 }

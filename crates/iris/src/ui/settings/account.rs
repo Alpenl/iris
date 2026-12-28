@@ -1,4 +1,4 @@
-//! General → Account & diagnostics. Provider secrets are never part of a view.
+//! Account, telemetry preferences and manual report upload. Provider secrets are never part of a view.
 use gpui::{AnyElement, App, ClipboardItem, Entity, IntoElement, ParentElement, Styled, div};
 use iris_app::account::{Account, AccountError, Action, Provider};
 use iris_app::telemetry::{TelemetryPolicy, UploadStatus};
@@ -7,10 +7,11 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::{chip_button, setting_row, toggle};
-use super::super::kit::{hstack, section_label, text_label, vstack};
+use super::super::kit::{hstack, text_label, vstack};
 use super::super::strings::settings::account as copy;
 use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;
+use super::{Rows, Setting};
 use crate::theme::ThemeTokens;
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -160,29 +161,39 @@ fn account_panel(
             panel = panel.child(text_label(copy::no_packages(loc), t.text_sm, t.text_muted));
         }
         let busy = model.read(cx).plugins().is_github_installing().is_some();
-        for (index, plugin) in plugins.iter().cloned().enumerate() {
+        for plugin in plugins.iter().cloned() {
             let title = format!("{}/{} · {}", plugin.owner(), plugin.repo(), plugin.tag());
             panel = panel.child(setting_row(
                 title,
                 plugin.filename().to_owned(),
-                chip_button(("private-install", index), copy::install(loc), false, t)
-                    .busy_with_tip(busy, copy::downloading(loc))
-                    .on_click(model_listener(model, move |this, _, window, cx| {
-                        let Some(account) = WindowManager::account(cx) else {
-                            return;
-                        };
-                        if this.plugins().is_github_installing().is_some() {
-                            return;
+                chip_button(
+                    format!(
+                        "private-install:{}/{}:{}",
+                        plugin.owner(),
+                        plugin.repo(),
+                        plugin.tag()
+                    ),
+                    copy::install(loc),
+                    false,
+                    t,
+                )
+                .busy_with_tip(busy, copy::downloading(loc))
+                .on_click(model_listener(model, move |this, _, window, cx| {
+                    let Some(account) = WindowManager::account(cx) else {
+                        return;
+                    };
+                    if this.plugins().is_github_installing().is_some() {
+                        return;
+                    }
+                    match account.install(&mut this.app, &plugin) {
+                        Ok(out) => {
+                            let wid = this.window_id;
+                            this.apply_plugin_outcome(out, Some(window), cx);
+                            cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
                         }
-                        match account.install(&mut this.app, &plugin) {
-                            Ok(out) => {
-                                let wid = this.window_id;
-                                this.apply_plugin_outcome(out, Some(window), cx);
-                                cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
-                            }
-                            Err(error) => this.show_error_toast(error, cx),
-                        }
-                    })),
+                        Err(error) => this.show_error_toast(error, cx),
+                    }
+                })),
                 t,
             ));
         }
@@ -193,11 +204,7 @@ fn account_panel(
 pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> AnyElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let settings = m.settings();
-    let enabled = settings.telemetry_enabled;
-    let mut page = vstack(12.)
-        .w_full()
-        .child(section_label(copy::account(loc), t));
+    let mut page = vstack(12.).w_full();
     if let Some(account) = WindowManager::account(cx) {
         page = page.child(account_panel(model, account, t, loc, cx));
     } else {
@@ -208,6 +215,14 @@ pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
         };
         page = page.child(text_label(message, t.text_sm, t.text_muted));
     }
+    page.into_any_element()
+}
+
+pub(super) fn preferences(rows: &mut Rows, model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let settings = m.settings();
+    let enabled = settings.telemetry_enabled;
     let activity = toggle(
         "telemetry",
         enabled,
@@ -234,20 +249,28 @@ pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
     );
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let errors = errors.relative().child(probe(m, 1));
-    page = page
-        .child(section_label(copy::diagnostics(loc), t))
-        .child(setting_row(
+    rows.push(
+        Setting::Telemetry,
+        setting_row(
             copy::allow_telemetry(loc),
             copy::telemetry_hint(loc),
             activity,
             t,
-        ))
-        .child(setting_row(
-            copy::error_summaries(loc),
-            copy::error_hint(loc),
-            errors,
-            t,
-        ));
+        ),
+    );
+    rows.push(
+        Setting::Errors,
+        setting_row(copy::error_summaries(loc), copy::error_hint(loc), errors, t),
+    );
+    if enabled && settings.privacy_mode {
+        rows.plain(text_label(copy::private_mode(loc), t.text_sm, t.text_muted));
+    }
+}
+
+pub(super) fn report(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> AnyElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let mut page = vstack(8.).w_full();
     if m.app.telemetry_policy() == TelemetryPolicy::Diagnostics
         && let Some(sink) = WindowManager::telemetry(cx)
     {
@@ -298,9 +321,20 @@ pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
             }
             UploadStatus::Idle | UploadStatus::Sending => {}
         }
-    }
-    if enabled && settings.privacy_mode {
-        page = page.child(text_label(copy::private_mode(loc), t.text_sm, t.text_muted));
+    } else {
+        let hint = if m.app.is_safe_mode() {
+            copy::safe_mode(loc)
+        } else if m.settings().privacy_mode {
+            copy::private_mode(loc)
+        } else if WindowManager::telemetry(cx).is_none() {
+            copy::unconfigured(loc)
+        } else {
+            loc.pick(
+                "请在常规中开启遥测和错误摘要",
+                "Enable telemetry and error summaries in General",
+            )
+        };
+        page = page.child(setting_row(copy::report_title(loc), hint, div(), t));
     }
     page.into_any_element()
 }

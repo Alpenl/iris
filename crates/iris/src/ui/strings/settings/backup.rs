@@ -7,26 +7,25 @@ use iris_core::portable_import::{PortableImportError, PortableImportReport, Port
 
 l10n! {
     pub(in crate::ui), {
-        backup_section_title => ("配置备份与还原", "Config Backup & Restore");
+        backup_section_title => ("备份哪些内容", "Sections");
         backup_section_hint => ("选择要导出或还原的项目。备份不含凭据、插件密钥和观看历史。", "Choose what to export or restore. Backups exclude credentials, plugin secrets and watch history.");
         settings_label => ("设置", "Settings");
         keymap_label => ("快捷键", "Shortcuts");
-        bookmarks_label => ("常驻书签", "Pinned bookmarks");
-        presets_label => ("自定义预设", "Custom presets");
+        bookmarks_label => ("书签", "Bookmarks");
+        presets_label => ("工作区预设", "Workspace presets");
         keep_one_section => ("请至少选择一项", "Select at least one section");
-        presets_protected => ("预设未能完整读取，已保护原文件。取消勾选“自定义预设”可处理其他项目。", "Iris couldn't load all presets and has protected the original file. Uncheck Custom presets to use the remaining sections.");
-        export_file_btn => ("导出备份文件", "Export Backup");
-        import_file_btn => ("导入备份文件", "Import Backup");
-        copy_bundle_btn => ("复制备份 JSON", "Copy Backup JSON");
-        import_clipboard_btn => ("从剪贴板还原", "Restore Clipboard");
-        import_dialog_prompt => ("选择 Iris 配置备份文件 (.json)", "Select Iris Config Backup (.json)");
+        presets_protected => ("预设未能完整读取，已保护原文件。关闭“工作区预设”可处理其他项目。", "Iris couldn't load all presets and has protected the original file. Turn off Workspace presets to use the remaining sections.");
+        export_file_btn => ("导出备份", "Export Backup");
+        import_file_btn => ("从文件还原", "Restore from File");
+        copy_bundle_btn => ("复制", "Copy");
+        import_dialog_prompt => ("选择 Iris 备份文件", "Select Iris Config Backup (.json)");
         exported_file_toast => ("已导出配置备份文件", "Configuration backup exported");
         read_backup_file_failed => ("读取备份文件失败", "Failed to read backup file");
         write_backup_file_failed => ("保存备份文件失败", "Failed to save backup file");
         open_import_dialog_failed => ("无法打开选择文件对话框", "Could not open file picker");
         portable_import_startup_title => ("发现本机已有 Iris 配置", "Existing Iris Configuration Found");
         portable_import_startup_lead => ("发现本机已有 Iris 配置，是否继承到 portable_data 目录？", "Existing Iris configuration was found on this computer. Import it into portable_data?");
-        portable_import_startup_later_hint => ("若选择不继承，之后仍可随时在「设置 → 常规 → 数据与备份」中手动导入。", "If you start fresh now, you can still import later from Settings → General → Data & Backup.");
+        portable_import_startup_later_hint => ("若选择不继承，之后仍可随时在「设置 → 常规 → 备份与还原 → 高级」中手动导入。", "If you start fresh now, you can still import later from Settings → General → Backup & Restore → Advanced.");
         portable_import_copy_safety_note => ("此操作仅将配置与数据文件复制到 portable_data，绝不会修改或删除本机原目录中的文件。系统凭据与第三方插件包不会自动复制。", "This only copies configuration and data files into portable_data. Original files in the system folder are never modified or deleted. OS credentials and third-party plugin packages are not copied.");
         portable_import_submit_copy => ("继承配置（复制）", "Import Config (Copy)");
         portable_import_decline_fresh => ("保持全新配置（不继承）", "Start Fresh");
@@ -44,8 +43,8 @@ l10n! {
 
 l10n_fmt! {
     confirm_restore_warning_fmt(names: &str) => (
-        "再次点击将用备份中包含的项目覆盖当前的{names}。",
-        "Click again to overwrite {names} where present in the backup."
+        "将覆盖{names}，此操作无法撤销。",
+        "This will overwrite {names}. You cannot undo this action."
     ),
     keymap_override_part(n: usize) => ("快捷键（{n} 项覆写）", "keymap ({n} override(s))"),
     preset_count_part(n: usize) => ("{n} 个自定义预设", "{n} custom preset(s)"),
@@ -129,7 +128,7 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
         BackupError::EmptyBundle => loc.pick("备份文件中没有可还原的配置项", "Backup contains no restorable sections").to_owned(),
         BackupError::InvalidSettings(_) => loc.pick("备份中的设置内容无效", "Invalid settings section in backup").to_owned(),
         BackupError::InvalidKeymap(_) => loc.pick("备份中的快捷键配置无效", "Invalid keymap section in backup").to_owned(),
-        BackupError::InvalidPresets(_) => loc.pick("备份中的预设无效。取消勾选“自定义预设”可还原其他项目。", "Invalid presets in backup. Uncheck Custom presets to restore the remaining sections.").to_owned(),
+        BackupError::InvalidPresets(_) => loc.pick("备份中的预设无效。关闭“工作区预设”可还原其他项目。", "Invalid presets in backup. Turn off Workspace presets to restore the remaining sections.").to_owned(),
         BackupError::InvalidBookmarks(_) => loc.pick("备份中的书签内容无效或包含私密链接", "Invalid bookmarks section or private URI in backup").to_owned(),
         BackupError::WriteBlocked(files) => write_blocked_err(loc, &files.join(loc.pick("、", ", "))),
         BackupError::RollbackIncomplete(files) => rollback_incomplete_err(loc, &files.join(loc.pick("、", ", "))),
@@ -163,8 +162,8 @@ pub(in crate::ui) const fn portable_profile_file_label(
     match file {
         PortableProfileFile::Settings => loc.pick("设置", "Settings"),
         PortableProfileFile::Keymap => loc.pick("快捷键", "Shortcuts"),
-        PortableProfileFile::Presets => loc.pick("自定义预设", "Custom presets"),
-        PortableProfileFile::Bookmarks => loc.pick("常驻书签", "Pinned bookmarks"),
+        PortableProfileFile::Presets => loc.pick("工作区预设", "Workspace presets"),
+        PortableProfileFile::Bookmarks => loc.pick("书签", "Bookmarks"),
         PortableProfileFile::Records => loc.pick("收藏与播放进度", "Favorites & progress"),
         PortableProfileFile::Recent => loc.pick("最近播放", "Recent history"),
         PortableProfileFile::Queue => loc.pick("播放队列", "Playback queue"),

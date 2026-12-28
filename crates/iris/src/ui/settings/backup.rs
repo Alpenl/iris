@@ -1,4 +1,4 @@
-//! Portable configuration backup & restore card in Settings -> General -> Data & Backup.
+//! Settings → General → Backup & Restore.
 //!
 //! Exports and restores selected settings, shortcuts, presets and bookmarks
 //! via JSON files or clipboard while strictly excluding credentials,
@@ -10,24 +10,22 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
-    RenderOnce, Styled, Window, div, prelude::FluentBuilder, px,
+    Styled, Window, prelude::FluentBuilder,
 };
 use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES, write_backup_file};
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
 use super::super::kit::copy::CopyButton;
-use super::super::kit::form::{checkbox, chip_button};
-use super::super::kit::{ButtonSize, hstack, surface_card, text_label, vstack};
+use super::super::kit::form::{chip_button, setting_row, toggle};
+use super::super::kit::{Button, ButtonSize, ButtonVariant, hstack, text_label, vstack};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use super::super::window_manager::{ProfileRequest, WindowManager};
-use super::confirm_button;
+use super::{Rows, Setting};
+
 use crate::platform::prompt_for_save_path;
 use crate::theme::ThemeTokens;
-
-const CONFIRM_IMPORT_FILE_KEY: &str = "backup-import-file";
-const CONFIRM_IMPORT_CLIPBOARD_KEY: &str = "backup-import-clipboard";
 
 fn read_bounded_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
@@ -211,7 +209,7 @@ impl WindowShell {
                 }
             };
             let _ = this.update_in(cx, |this, window, cx| match loaded {
-                Ok(bytes) => this.restore_selected_backup(&bytes, request, window, cx),
+                Ok(bytes) => this.confirm_backup(bytes, request, window, cx),
                 Err(message) => {
                     if WindowManager::profile_imports(cx)
                         .remaining(&request, this.app.workbench())
@@ -224,179 +222,55 @@ impl WindowShell {
         })
         .detach();
     }
-}
 
-#[derive(IntoElement)]
-struct BackupSection {
-    model: Entity<WindowShell>,
-    loc: UiLocale,
-    t: ThemeTokens,
-}
-
-impl RenderOnce for BackupSection {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { model, loc, t } = self;
-        let m = model.read(cx);
-        let selection = m.overlays.backup_selection;
-        let confirm_import_file = m.is_confirming(CONFIRM_IMPORT_FILE_KEY);
-        let confirm_import_clipboard = m.is_confirming(CONFIRM_IMPORT_CLIPBOARD_KEY);
-        let option = |id: &'static str,
-                      label: &'static str,
-                      field: fn(&mut BackupSelection) -> &mut bool| {
-            let mut remaining = selection;
-            let checked = std::mem::take(field(&mut remaining));
-            div().flex_1().min_w(px(0.)).child(checkbox(
-                id,
-                checked,
-                label,
-                t,
-                (!remaining.any()).then(|| s_bk::keep_one_section(loc).into()),
-                model_listener(&model, move |this, &next, _, cx| {
-                    let mut selection = this.overlays.backup_selection;
-                    *field(&mut selection) = next;
-                    if selection.any() && selection != this.overlays.backup_selection {
-                        this.overlays.backup_selection = selection;
-                        this.overlays.clear_pending_confirm();
-                        this.notify_ui(cx);
-                    }
-                }),
-            ))
+    // Confirm the actual validated sections, after the file picker. Keep these
+    // exact bytes and the original request across the asynchronous prompt.
+    fn confirm_backup(
+        &mut self,
+        bytes: Vec<u8>,
+        request: ProfileRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) =
+            WindowManager::profile_imports(cx).remaining(&request, self.app.workbench())
+        else {
+            return;
         };
-
-        let import_file_btn = confirm_button(
-            "backup-import-file",
-            s_bk::import_file_btn(loc),
-            confirm_import_file,
-            ButtonSize::Sm,
-            loc,
-            t,
-        )
-        .on_click(model_listener(&model, |this, _, window, cx| {
-            if !this.confirm_destructive(CONFIRM_IMPORT_FILE_KEY, cx) {
+        let loc = self.ui_locale();
+        let bundle = match iris_core::backup::inspect_selected_backup(&bytes, selection) {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                self.show_error_toast(s_bk::backup_error_message(loc, &err), cx);
                 return;
             }
-            this.prompt_import_backup_file(window, cx);
-        }));
-
-        let import_clipboard_btn = confirm_button(
-            "backup-import-clipboard",
-            s_bk::import_clipboard_btn(loc),
-            confirm_import_clipboard,
-            ButtonSize::Sm,
-            loc,
-            t,
-        )
-        .on_click(model_listener(&model, |this, _, window, cx| {
-            if !this.confirm_destructive(CONFIRM_IMPORT_CLIPBOARD_KEY, cx) {
-                return;
+        };
+        let present = BackupSelection {
+            settings: bundle.settings.is_some(),
+            keymap: bundle.keymap.is_some(),
+            bookmarks: bundle.bookmarks.is_some(),
+            presets: bundle.presets.is_some(),
+        };
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            loc.pick("用这份备份覆盖当前数据？", "Restore this backup?"),
+            Some(&s_bk::confirm_restore_warning(loc, present)),
+            &[
+                gpui::PromptButton::cancel(s_str::cancel_label(loc)),
+                gpui::PromptButton::new(loc.pick("还原", "Restore")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if prompt.await.ok() == Some(1) {
+                let _ = this.update_in(cx, |this, w, cx| {
+                    if this.overlays.backup_selection == request.selected {
+                        this.restore_selected_backup(&bytes, request, w, cx);
+                    }
+                });
             }
-            let cur = this.ui_locale();
-            let Some(raw) = cx.read_from_clipboard().and_then(|c| c.text()) else {
-                this.show_error_toast(s_str::clipboard_no_text(cur), cx);
-                return;
-            };
-            let request = WindowManager::profile_imports(cx)
-                .begin(this.app.workbench(), this.overlays.backup_selection);
-            this.restore_selected_backup(raw.as_bytes(), request, window, cx);
-        }));
-
-        surface_card(10., t)
-            .p(px(12.))
-            .child(
-                vstack(2.)
-                    .w_full()
-                    .child(text_label(
-                        s_bk::backup_section_title(loc),
-                        t.text_md,
-                        t.text,
-                    ))
-                    .child(text_label(
-                        s_bk::backup_section_hint(loc),
-                        t.text_xs,
-                        t.text_faint,
-                    )),
-            )
-            .child(
-                hstack(8.)
-                    .w_full()
-                    .child(option(
-                        "backup-toggle-settings",
-                        s_bk::settings_label(loc),
-                        |s| &mut s.settings,
-                    ))
-                    .child(option(
-                        "backup-toggle-keymap",
-                        s_bk::keymap_label(loc),
-                        |s| &mut s.keymap,
-                    )),
-            )
-            .child(
-                hstack(8.)
-                    .w_full()
-                    .child(option(
-                        "backup-toggle-presets",
-                        s_bk::presets_label(loc),
-                        |s| &mut s.presets,
-                    ))
-                    .child(option(
-                        "backup-toggle-bookmarks",
-                        s_bk::bookmarks_label(loc),
-                        |s| &mut s.bookmarks,
-                    )),
-            )
-            .when(m.app.workbench().is_presets_write_blocked(), |d| {
-                d.child(text_label(
-                    s_bk::presets_protected(loc),
-                    t.text_xs,
-                    t.danger,
-                ))
-            })
-            .child(
-                hstack(6.)
-                    .w_full()
-                    .flex_wrap()
-                    .child(
-                        chip_button("backup-export-file", s_bk::export_file_btn(loc), true, t)
-                            .on_click(model_listener(&model, |this, _, _, cx| {
-                                this.prompt_export_backup_file(cx);
-                            })),
-                    )
-                    .child(import_file_btn)
-                    .child(CopyButton::new(
-                        "backup-copy-json",
-                        s_bk::copy_bundle_btn(loc),
-                        loc,
-                        t,
-                        &model,
-                        |this, cx| {
-                            let sel = this.overlays.backup_selection;
-                            match this
-                                .app
-                                .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
-                            {
-                                Ok(json) => {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(json));
-                                    true
-                                }
-                                Err(err) => {
-                                    this.show_error_toast(
-                                        s_bk::backup_error_message(this.ui_locale(), &err),
-                                        cx,
-                                    );
-                                    false
-                                }
-                            }
-                        },
-                    ))
-                    .child(import_clipboard_btn),
-            )
-            .when(confirm_import_file || confirm_import_clipboard, |d| {
-                d.child(text_label(
-                    s_bk::confirm_restore_warning(loc, selection),
-                    t.text_xs,
-                    t.danger,
-                ))
-            })
+        })
+        .detach();
     }
 }
 
@@ -404,13 +278,183 @@ pub(super) fn render_backup_section(
     model: &Entity<WindowShell>,
     loc: UiLocale,
     t: ThemeTokens,
+    cx: &App,
 ) -> AnyElement {
-    BackupSection {
-        model: model.clone(),
+    let m = model.read(cx);
+    let selection = m.overlays.backup_selection;
+    let protected = m.app.workbench().is_presets_write_blocked();
+    let option =
+        |id: &'static str, label: &'static str, field: fn(&mut BackupSelection) -> &mut bool| {
+            let mut copy = selection;
+            let checked = *field(&mut copy);
+            setting_row(
+                label,
+                "",
+                toggle(
+                    id,
+                    checked,
+                    t,
+                    None,
+                    model_listener(model, move |this, &next, _, cx| {
+                        *field(&mut this.overlays.backup_selection) = next;
+                        this.overlays.clear_pending_confirm();
+                        this.notify_ui(cx);
+                    }),
+                ),
+                t,
+            )
+        };
+    let unavailable = !selection.any() || (protected && selection.presets);
+    let reason = if !selection.any() {
+        s_bk::keep_one_section(loc)
+    } else {
+        s_bk::presets_protected(loc)
+    };
+    vstack(10.)
+        .w_full()
+        .child(text_label(
+            s_bk::backup_section_title(loc),
+            t.text_sm,
+            t.text_dim,
+        ))
+        .child(option(
+            "backup-toggle-settings",
+            s_bk::settings_label(loc),
+            |s| &mut s.settings,
+        ))
+        .child(option(
+            "backup-toggle-keymap",
+            s_bk::keymap_label(loc),
+            |s| &mut s.keymap,
+        ))
+        .child(option(
+            "backup-toggle-presets",
+            s_bk::presets_label(loc),
+            |s| &mut s.presets,
+        ))
+        .when(protected, |d| {
+            d.child(text_label(
+                s_bk::presets_protected(loc),
+                t.text_sm,
+                t.danger,
+            ))
+        })
+        .child(option(
+            "backup-toggle-bookmarks",
+            s_bk::bookmarks_label(loc),
+            |s| &mut s.bookmarks,
+        ))
+        .child(
+            hstack(8.)
+                .flex_wrap()
+                .justify_end()
+                .child(
+                    chip_button("backup-import-file", s_bk::import_file_btn(loc), false, t)
+                        .disabled_with_tip(
+                            unavailable,
+                            reason,
+                            crate::ui::kit::tip_in(t, s_bk::import_file_btn(loc), None),
+                        )
+                        .on_click(model_listener(model, |this, _, w, cx| {
+                            if this.overlays.backup_selection.any() {
+                                this.prompt_import_backup_file(w, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::text(
+                        "backup-export-file",
+                        s_bk::export_file_btn(loc),
+                        ButtonVariant::Primary,
+                        ButtonSize::Md,
+                        t,
+                    )
+                    .disabled_with_tip(
+                        unavailable,
+                        reason,
+                        crate::ui::kit::tip_in(t, s_bk::export_file_btn(loc), None),
+                    )
+                    .on_click(model_listener(model, |this, _, _, cx| {
+                        if this.overlays.backup_selection.any() {
+                            this.prompt_export_backup_file(cx);
+                        }
+                    })),
+                ),
+        )
+        .child(text_label(
+            s_bk::backup_section_hint(loc),
+            t.text_sm,
+            t.text_dim,
+        ))
+        .into_any_element()
+}
+
+pub(super) fn clipboard_actions(
+    rows: &mut Rows,
+    model: &Entity<WindowShell>,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) {
+    let m = model.read(cx);
+    let selection = m.overlays.backup_selection;
+    if !selection.any() || selection.presets && m.app.workbench().is_presets_write_blocked() {
+        let reason = if !selection.any() {
+            s_bk::keep_one_section(loc)
+        } else {
+            s_bk::presets_protected(loc)
+        };
+        for item in [Setting::Clipboard, Setting::Paste] {
+            rows.push(item, setting_row(item.title(loc), reason, gpui::div(), t));
+        }
+        return;
+    }
+    let copy = CopyButton::new(
+        "backup-copy-json",
+        s_bk::copy_bundle_btn(loc),
         loc,
         t,
-    }
-    .into_any_element()
+        model,
+        |this, cx| {
+            let sel = this.overlays.backup_selection;
+            match this
+                .app
+                .export_profile_bundle_json(env!("CARGO_PKG_VERSION"), sel)
+            {
+                Ok(json) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(json));
+                    true
+                }
+                Err(err) => {
+                    this.show_error_toast(s_bk::backup_error_message(this.ui_locale(), &err), cx);
+                    false
+                }
+            }
+        },
+    );
+    let restore = chip_button(
+        "backup-import-clipboard",
+        loc.pick("还原", "Restore"),
+        false,
+        t,
+    )
+    .on_click(model_listener(model, |this, _, w, cx| {
+        let Some(raw) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            this.show_error_toast(s_str::clipboard_no_text(this.ui_locale()), cx);
+            return;
+        };
+        let request = WindowManager::profile_imports(cx)
+            .begin(this.app.workbench(), this.overlays.backup_selection);
+        this.confirm_backup(raw.into_bytes(), request, w, cx);
+    }));
+    rows.push(
+        Setting::Clipboard,
+        setting_row(Setting::Clipboard.title(loc), "", copy, t),
+    );
+    rows.push(
+        Setting::Paste,
+        setting_row(Setting::Paste.title(loc), "", restore, t),
+    );
 }
 
 #[cfg(test)]

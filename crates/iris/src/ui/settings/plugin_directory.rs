@@ -1,6 +1,4 @@
 //! Settings -> Plugins -> Discover. Community directory and registry controls.
-//!
-//! All user-facing copy lives in `ui/strings/settings/workspace.rs` (zero CJK literals here).
 
 use std::collections::BTreeMap;
 
@@ -14,14 +12,14 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, text_label, vstack};
+use super::super::kit::{badge_pill, hbetween, hstack, text_label, vstack};
 use super::super::state::settings_keys;
-use super::super::strings::chrome::capability_label;
+
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use super::plugins::{MIN_COL_MD, PAD_CARD, PAD_COMPACT, danger_pill};
 use crate::assets::Icon;
-use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_SM, ThemeTokens};
 
 const DIR_SEARCH_KEY: &str = settings_keys::PLUGIN_DIR_SEARCH;
 
@@ -33,62 +31,38 @@ fn directory_action_element_id(kind: &str, entry_id: &str) -> SharedString {
 fn render_directory_header(
     model: &Entity<WindowShell>,
     loading: bool,
-    updated_at: Option<&str>,
+    retry: bool,
     loc: UiLocale,
     t: ThemeTokens,
-    cx: &App,
 ) -> Div {
     hbetween(8.)
         .w_full()
-        .child(
-            vstack(2.)
-                .flex_1()
-                .min_w_0()
-                .child(
-                    hstack(6.)
-                        .flex_wrap()
-                        .child(text_label(
-                            s_ws::plugin_directory_title(loc),
-                            t.text_md,
-                            t.text,
-                        ))
-                        .when_some(updated_at, |d, date| {
-                            d.child(badge_pill(
-                                s_ws::plugin_dir_updated_label(loc, date),
-                                false,
-                                t,
-                                cx,
-                            ))
-                        }),
+        .child(text_label(
+            s_ws::plugin_directory_title(loc),
+            t.text_md,
+            t.text,
+        ))
+        .when(loading, |d| {
+            d.child(text_label(
+                s_ws::plugin_dir_loading_hint(loc),
+                t.text_sm,
+                t.text_muted,
+            ))
+        })
+        .when(!loading && retry, |d| {
+            d.child(
+                chip_button(
+                    "refresh-plugin-directory",
+                    loc.pick("重试", "Retry"),
+                    false,
+                    t,
                 )
-                .child(text_label(
-                    s_ws::plugin_directory_hint(loc),
-                    t.text_xs,
-                    t.text_faint,
-                )),
-        )
-        .child(
-            chip_button(
-                "refresh-plugin-directory",
-                s_ws::plugin_dir_refresh_btn(loc, loading),
-                false,
-                t,
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.refresh_directory_on_open(cx);
+                    this.notify_ui(cx);
+                })),
             )
-            .flex_none()
-            .busy_with_tip(loading, s_ws::plugin_dir_refresh_btn(loc, true))
-            .on_click(model_listener(model, |this, _, _, cx| {
-                if this.plugins().plugin_directory().loading {
-                    return;
-                }
-                let wid = this.window_id;
-                super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
-                let _ = this.app.refresh_plugin_directory();
-                cx.defer(move |cx| {
-                    super::super::window_manager::WindowManager::broadcast_github_mirror(wid, cx);
-                });
-                this.notify_ui(cx);
-            })),
-        )
+        })
 }
 
 fn render_directory_filter_row(
@@ -133,7 +107,6 @@ struct DirectoryCardCtx<'a> {
     installed_owners: BTreeMap<&'a str, Option<&'a str>>,
     gh_installing: bool,
     loc: UiLocale,
-    mono_font: SharedString,
     t: ThemeTokens,
 }
 
@@ -229,13 +202,10 @@ fn render_directory_entry_card(
     let summary = entry.display_summary(prefer_en).to_owned();
     let action_el = render_directory_entry_action(model, entry, ctx, cx);
 
-    vstack(6.)
+    vstack(4.)
         .w_full()
-        .px(px(PAD_CARD))
         .py(px(SPACE_SM))
-        .rounded(t.radius_md)
-        .bg(t.card_bg)
-        .border_1()
+        .border_b_1()
         .border_color(t.line)
         .child(
             hbetween(8.)
@@ -274,25 +244,6 @@ fn render_directory_entry_card(
                 t.text_dim,
             )
         }))
-        .child(
-            hstack(0.).w_full().child(
-                ellipsis_text(entry.github_spec.clone())
-                    .flex_1()
-                    .font_family(ctx.mono_font.clone())
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint),
-            ),
-        )
-        .when(!entry.permissions_hint.is_empty(), |d| {
-            d.child(
-                div().flex().flex_wrap().gap(px(SPACE_XS)).children(
-                    entry
-                        .permissions_hint
-                        .iter()
-                        .map(|cap| badge_pill(capability_label(loc, *cap), false, t, cx)),
-                ),
-            )
-        })
         .into_any_element()
 }
 
@@ -310,7 +261,7 @@ pub(super) fn render_plugin_directory(
     let loading = dir.loading;
     let last_error = dir.last_error.clone();
     let active_cat = dir.category_filter;
-    let updated_at = dir.registry.as_ref().and_then(|r| r.updated_at.as_deref());
+
     let has_registry = dir.registry.is_some();
     let entries = m
         .plugins()
@@ -338,7 +289,11 @@ pub(super) fn render_plugin_directory(
     let mut page = vstack(8.)
         .w_full()
         .child(render_directory_header(
-            model, loading, updated_at, loc, t, cx,
+            model,
+            loading,
+            last_error.is_some() || !has_registry,
+            loc,
+            t,
         ))
         .child(render_directory_filter_row(model, active_cat, loc, t))
         .child(search_input);
@@ -359,7 +314,7 @@ pub(super) fn render_plugin_directory(
     }
 
     let empty_hint = if loading && !has_registry {
-        Some(s_ws::plugin_dir_loading_hint(loc))
+        return page.into_any_element();
     } else if !has_registry {
         Some(s_ws::plugin_dir_not_loaded_hint(loc))
     } else if entries.is_empty() {
@@ -397,7 +352,7 @@ pub(super) fn render_plugin_directory(
             .collect(),
         gh_installing: m.plugins().is_github_installing().is_some(),
         loc,
-        mono_font: ThemeFonts::of(cx).mono,
+
         t,
     };
     let entry_cards = entries

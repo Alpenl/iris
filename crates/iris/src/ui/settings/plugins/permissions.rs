@@ -15,7 +15,7 @@ use super::super::super::kit::{
 };
 use super::super::super::strings::settings::workspace as s_ws;
 use super::super::super::views::model_listener;
-use super::{MIN_COL_SM, PAD_CARD, PAD_COMPACT, a11y_action_button, detail_section, rows_card};
+use super::{MIN_COL_SM, PAD_CARD, PAD_COMPACT, a11y_action_button, rows_card};
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
 
 pub(super) fn render_permissions_audit(
@@ -73,13 +73,6 @@ pub(super) fn render_permissions_audit(
                     .flex_wrap()
                     .justify_end()
                     .gap(px(SPACE_XS))
-                    .when(count == 0, |d| {
-                        d.child(text_label(
-                            s_ws::audit_none_label(loc),
-                            t.text_xs,
-                            t.text_faint,
-                        ))
-                    })
                     .children(items),
             )
     };
@@ -87,6 +80,7 @@ pub(super) fn render_permissions_audit(
         .plugins()
         .capability_audit_summary()
         .into_iter()
+        .filter(|b| !b.entries.is_empty())
         .enumerate()
         .map(|(index, bucket)| {
             row(
@@ -109,30 +103,30 @@ pub(super) fn render_permissions_audit(
     ]
     .into_iter()
     .enumerate()
-    .map(|(index, (cap, label))| {
-        let entries = plugins
+    .filter_map(|(index, (cap, label))| {
+        let entries: Vec<_> = plugins
             .iter()
             .filter_map(|info| extended_entry(info, cap))
             .collect();
-        row(index, label, "audit-ext-plugin", entries)
+        (!entries.is_empty()).then(|| row(index, label, "audit-ext-plugin", entries))
     });
-    vstack(12.)
-        .w_full()
-        .child(
-            vstack(10.)
-                .w_full()
-                .child(text_label(
-                    s_ws::capability_audit_hint(loc),
-                    t.text_xs,
-                    t.text_faint,
-                ))
-                .child(rows_card(core, t)),
+    let rows: Vec<_> = core.chain(extended).collect();
+    if rows.is_empty() {
+        return text_label(
+            loc.pick("没有插件使用这些权限", "No plugins use these permissions"),
+            t.text_sm,
+            t.text_dim,
         )
-        .child(detail_section(
-            s_ws::audit_extended_heading(loc),
-            rows_card(extended, t),
-            t,
+        .into_any_element();
+    }
+    vstack(8.)
+        .w_full()
+        .child(text_label(
+            s_ws::capability_audit_hint(loc),
+            t.text_sm,
+            t.text_dim,
         ))
+        .child(rows_card(rows, t))
         .into_any_element()
 }
 

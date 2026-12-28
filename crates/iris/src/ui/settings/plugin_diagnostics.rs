@@ -1,5 +1,5 @@
 //! Diagnostics panel on a plugin's detail page in Settings -> Plugins:
-//! last error detail, live `Ledger` quota usage bars, redacted recent log feed,
+//! last error detail, memory usage, redacted recent log feed,
 //! rate-limit drop counter, copy-report clipboard export, and clear action.
 
 use gpui::{
@@ -10,7 +10,6 @@ use gpui::{
 use iris_api::v2::LogLevel;
 use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_code_label};
 use iris_core::locale::UiLocale;
-use iris_plugin_host::PluginLifecycleSnapshot;
 
 use super::super::WindowShell;
 use super::super::kit::copy::CopyButton;
@@ -24,7 +23,7 @@ const DIAG_LOG_MAX_H: f32 = 180.;
 const DIAG_LOG_GAP: f32 = 3.;
 const DIAG_TILE_W: f32 = 156.;
 const DIAG_TILE_PAD_Y: f32 = 6.;
-const DIAG_TELEMETRY_PAD_Y: f32 = 5.;
+
 const DIAG_BAR_H: f32 = 3.;
 const DIAG_GRID_GAP: f32 = 6.;
 const DIAG_LOG_ROW_PAD_Y: f32 = 3.;
@@ -124,122 +123,6 @@ fn render_quota_tile(
         .into_any_element()
 }
 
-fn render_telemetry_tile(
-    label: &'static str,
-    value: u64,
-    accent: bool,
-    t: ThemeTokens,
-    mono_font: SharedString,
-) -> AnyElement {
-    hbetween(DIAG_GRID_GAP)
-        .w(px(DIAG_TILE_W))
-        .px(px(SPACE_SM))
-        .py(px(DIAG_TELEMETRY_PAD_Y))
-        .rounded(t.radius_sm)
-        .bg(t.panel)
-        .border_1()
-        .border_color(t.line)
-        .child(
-            ellipsis_text(label)
-                .flex_1()
-                .text_size(t.text_xs)
-                .text_color(t.text_dim),
-        )
-        .child(
-            div()
-                .flex_none()
-                .font_family(mono_font)
-                .text_size(t.text_xs)
-                .font_weight(FontWeight::MEDIUM)
-                .whitespace_nowrap()
-                .text_color(if accent { t.accent } else { t.text })
-                .child(value.to_string()),
-        )
-        .into_any_element()
-}
-
-fn render_lifecycle_telemetry(
-    tel: &PluginLifecycleSnapshot,
-    loc: UiLocale,
-    t: ThemeTokens,
-    mono_font: SharedString,
-    cx: &App,
-) -> AnyElement {
-    let tiles = [
-        (
-            s_ws::diag_metric_discovered(loc),
-            tel.discovered_count,
-            false,
-        ),
-        (
-            s_ws::diag_metric_manifest_reads(loc),
-            tel.manifest_reads,
-            false,
-        ),
-        (
-            s_ws::diag_metric_wasm_compiles(loc),
-            tel.wasm_compiles,
-            false,
-        ),
-        (
-            s_ws::diag_metric_cache_hits(loc),
-            tel.module_cache_hits,
-            false,
-        ),
-        (
-            s_ws::diag_metric_instantiations(loc),
-            tel.wasm_instantiations,
-            false,
-        ),
-        (
-            s_ws::diag_metric_guest_calls(loc),
-            tel.guest_entry_calls,
-            false,
-        ),
-        (
-            s_ws::diag_metric_active_instances(loc),
-            tel.active_control_instances,
-            tel.active_control_instances > 0,
-        ),
-        (
-            s_ws::diag_metric_standby_instances(loc),
-            tel.standby_instances,
-            tel.standby_instances > 0,
-        ),
-    ];
-
-    vstack(SPACE_XS)
-        .w_full()
-        .child(
-            hbetween(DIAG_GRID_GAP)
-                .w_full()
-                .flex_wrap()
-                .gap_y(px(SPACE_XS))
-                .child(
-                    text_label(s_ws::diag_lifecycle_heading(loc), t.text_xs, t.text_faint)
-                        .flex_1()
-                        .min_w_0(),
-                )
-                .child(badge_pill(
-                    s_ws::diag_lifecycle_safe_mode_badge(loc, tel.safe_mode_active),
-                    tel.safe_mode_active,
-                    t,
-                    cx,
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .gap(px(DIAG_GRID_GAP))
-                .children(tiles.into_iter().map(|(label, value, accent)| {
-                    render_telemetry_tile(label, value, accent, t, mono_font.clone())
-                })),
-        )
-        .into_any_element()
-}
-
 fn render_log_row(
     entry: &PluginLogEntry,
     loc: UiLocale,
@@ -299,6 +182,35 @@ fn render_log_row(
         .into_any_element()
 }
 
+// The host report includes all quota counters and the bounded, redacted log.
+// Add package details and explicitly distinguish process totals from this plugin.
+fn diagnostic_report(m: &WindowShell, plugin_id: &str) -> Option<String> {
+    let info = m
+        .plugins()
+        .list()
+        .iter()
+        .find(|info| info.id == plugin_id)?;
+    let facts = super::plugins::PluginFacts::new(m, info);
+    let loc = m.ui_locale();
+    let metadata = format!(
+        "version: {}\nauthor: {}\napi: {}\nkind: {}\nruntime: {}\nprocess lifecycle: {:#?}\n",
+        facts.version(),
+        facts.manifest.map_or("", |mf| mf.author.as_str()),
+        facts.api_version().unwrap_or("—"),
+        facts.kind_label(loc),
+        s_ws::plugin_runtime_tag(
+            loc,
+            facts.manifest.is_some_and(|mf| mf.entry.is_none()),
+            facts.has_workbench
+        ),
+        m.plugins().telemetry(),
+    );
+    let mut report = m.plugins().window().format_plugin_diagnostics(plugin_id);
+    report.push('\n');
+    report.push_str(&iris_core::logging::redact_text(&metadata));
+    Some(report)
+}
+
 pub(super) fn render_plugin_diagnostics_panel(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -309,26 +221,13 @@ pub(super) fn render_plugin_diagnostics_panel(
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
     let snap = m.plugins().window().plugin_diagnostics(plugin_id);
-    let telemetry = m.plugins().telemetry();
+
     let pid_copy = plugin_id.to_owned();
     let pid_clear = plugin_id.to_owned();
-    let inst_short = snap.installation_id.as_deref().map(|id| {
-        let short: String = id.chars().take(8).collect();
-        s_ws::diag_instance_badge(loc, &short)
-    });
-
     let header = hbetween(SPACE_SM)
         .w_full()
         .flex_wrap()
         .gap_y(px(DIAG_GRID_GAP))
-        .child(
-            hstack(DIAG_GRID_GAP)
-                .flex_1()
-                .min_w_0()
-                .when_some(inst_short, |d, inst| {
-                    d.child(badge_pill(inst, false, t, cx))
-                }),
-        )
         .child(
             hstack(5.)
                 .flex_shrink_0()
@@ -350,22 +249,34 @@ pub(super) fn render_plugin_diagnostics_panel(
                     move |this, cx| {
                         if this.overlays.plugin_detail.as_deref() != Some(pid_copy.as_str())
                             || !this.is_plugin_diagnostics_open(&pid_copy)
-                            || !this.plugins().list().iter().any(|p| p.id == pid_copy)
                         {
                             return false;
                         }
-                        let report = this.plugins().window().format_plugin_diagnostics(&pid_copy);
+                        let Some(report) = diagnostic_report(this, &pid_copy) else {
+                            return false;
+                        };
                         cx.write_to_clipboard(ClipboardItem::new_string(report));
                         true
                     },
                 ))
                 .child(
-                    chip_button("pl-diag-clear", s_ws::diag_clear_btn(loc), false, t).on_click(
-                        model_listener(model, move |this, _, _, cx| {
-                            this.plugins().window().clear_plugin_diagnostics(&pid_clear);
-                            this.notify_ui(cx);
-                        }),
-                    ),
+                    super::confirm_button(
+                        "pl-diag-clear",
+                        s_ws::diag_clear_btn(loc),
+                        m.is_confirming_parts(&["clear-diag:", plugin_id]),
+                        crate::ui::kit::ButtonSize::Sm,
+                        loc,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if this.overlays.plugin_detail.as_deref() != Some(pid_clear.as_str())
+                            || !this.confirm_destructive(format!("clear-diag:{pid_clear}"), cx)
+                        {
+                            return;
+                        }
+                        this.plugins().window().clear_plugin_diagnostics(&pid_clear);
+                        this.notify_ui(cx);
+                    })),
                 ),
         );
 
@@ -403,6 +314,7 @@ pub(super) fn render_plugin_diagnostics_panel(
     let quota_tiles: Vec<AnyElement> = snap
         .quotas
         .iter()
+        .filter(|q| q.is_bytes)
         .map(|q| render_quota_tile(q, loc, t, mono_font.clone()))
         .collect();
     let log_rows: Vec<AnyElement> = snap
@@ -423,19 +335,12 @@ pub(super) fn render_plugin_diagnostics_panel(
         .border_color(t.line)
         .child(header)
         .when_some(last_error_box, |d, el| d.child(el))
-        .child(render_lifecycle_telemetry(
-            &telemetry,
-            loc,
-            t,
-            mono_font.clone(),
-            cx,
-        ))
         .when(!quota_tiles.is_empty(), |d| {
             d.child(
                 vstack(SPACE_XS)
                     .w_full()
                     .child(text_label(
-                        s_ws::diag_quotas_heading(loc),
+                        loc.pick("内存与字节用量", "Memory and byte usage"),
                         t.text_xs,
                         t.text_faint,
                     ))

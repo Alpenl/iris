@@ -5,9 +5,7 @@ use iris_core::settings::AutoUpdateMode;
 
 // ── Software Version & Auto-Update section ────────────────────────────────────
 
-l10n!(pub(in crate::ui) update_section_label => ("软件版本与自动更新", "Software Version & Auto-Update"););
 l10n_fmt! {
-    client_version_title(ver: &str) => ("客户端版本 · v{ver}", "Client Version · v{ver}"),
     update_up_to_date_desc(ver: &str) => ("当前已是最新正式版本（v{ver}）", "You are up to date (v{ver})"),
 }
 
@@ -191,21 +189,7 @@ pub(in crate::ui) const fn update_retry_btn(loc: UiLocale, has_retry: bool) -> &
     }
 }
 
-l10n!(pub(in crate::ui) auto_update_policy_title => ("自动检查与更新策略", "Auto-Update Policy"););
-
-pub(in crate::ui) const fn auto_update_policy_hint(loc: UiLocale, is_macos: bool) -> &'static str {
-    if is_macos {
-        loc.pick(
-            "后台静默校验更新包并支持原地覆盖替换（自动清理 macOS 隔离属性免输 xattr）",
-            "Verifies updates in the background and applies them in place (clears macOS quarantine automatically)",
-        )
-    } else {
-        loc.pick(
-            "后台静默校验更新包并支持自动安装或便携目录原地替换",
-            "Verifies updates in the background and applies them in place automatically",
-        )
-    }
-}
+l10n!(pub(in crate::ui) auto_update_policy_title => ("自动更新", "Automatic Updates"););
 
 pub(in crate::ui) const fn auto_update_options(
     loc: UiLocale,
@@ -246,15 +230,10 @@ l10n_fmt! {
         "移除文件关联失败 · {err}",
         "Failed to remove file associations · {err}"
     ),
-    file_assoc_macos_desc(ext_count: usize) => (
-        "Iris 应用包已声明 {ext_count} 种音视频与图片格式支持，macOS 由系统访达统一管理默认应用：",
-        "The Iris app bundle declares {ext_count} video, audio, and photo formats. macOS manages default apps in Finder:"
-    ),
 }
 
 l10n! {
     pub(in crate::ui), {
-        file_assoc_section_title => ("文件关联与默认播放器", "File Associations & Default Player");
         file_assoc_win_row_title => ("系统文件关联", "System File Associations");
         file_assoc_registered_badge => ("已注册", "Registered");
         file_assoc_other_path_badge => ("指向其他位置", "Other Location");
@@ -265,22 +244,9 @@ l10n! {
         file_assoc_register_ok_toast => ("已注册文件关联，请在系统默认应用中将 Iris 设为默认播放器", "Registered file associations. Choose Iris in Default Apps.");
         file_assoc_unregister_ok_toast => ("已移除文件关联", "Removed file associations");
         file_assoc_macos_row_title => ("系统默认打开方式", "System Default Handler");
-        file_assoc_macos_badge => ("系统管理", "System Managed");
         file_assoc_macos_guidance => ("访达 → 文件右键显示简介 → 打开方式选择 Iris → 全部更改", "Finder → Right-click file → Get Info → Open with: Iris → Change All");
 
         // ── About tab ─────────────────────────────────────────────────────────────────
-        about_tagline => ("面向视频、音频与图片的跨平台原生桌面播放器", "Cross-platform native desktop media player for video, audio, and photos");
-        about_links_section_label => ("项目与社区链接", "Project & Community Links");
-        about_open_link_btn => ("打开", "Open");
-        about_repo_title => ("GitHub 主仓库", "GitHub Repository");
-        about_repo_desc => ("查看源码、架构文档与开发进度", "Browse source code, architecture docs, and roadmap");
-        about_org_title => ("插件组织（iris-plugins）", "Plugin Organization (iris-plugins)");
-        about_org_desc => ("社区插件仓库、目录索引与插件开发模板", "Community plugins, directory registry, and plugin templates");
-        about_releases_title => ("版本发布与更新日志", "Releases & Changelog");
-        about_releases_desc => ("下载各平台安装包、便携包与对应源码归档", "Download platform installers, portable zips, and source archives");
-        about_issues_title => ("问题反馈与功能建议", "Issues & Feature Requests");
-        about_issues_desc => ("提交 Bug 报告或参与新功能讨论", "Report bugs or suggest improvements on GitHub");
-        about_security_title => ("安全漏洞私密报告", "Report a Security Vulnerability");
         about_security_desc => ("通过 GitHub Security Advisories 私密提交安全问题", "Privately report security issues via GitHub Security Advisories");
     }
 }
@@ -292,7 +258,7 @@ l10n! {
         thumb_off => ("已关闭", "Off");
         thumb_partial => ("部分格式已开启", "On for some formats");
         thumb_inactive => ("注册已失效", "Inactive");
-        thumb_inactive_desc => ("系统已停用或替换了此扩展。关闭可清理 Iris 的剩余注册。", "The system disabled or replaced this extension. Turn it off to remove the remaining Iris registration.");
+        thumb_inactive_desc => ("系统已停用或替换了此扩展。可清理 Iris 的剩余注册。", "The system disabled or replaced this extension. You can remove the remaining Iris registration.");
         thumb_other => ("其他副本", "Other copy");
         thumb_other_desc => ("另一份 Iris 已注册此扩展，请在那份应用中管理。", "Manage this extension in the other copy of Iris that registered it.");
         thumb_blocked => ("已有其他处理器", "Other providers in use");
@@ -304,8 +270,6 @@ l10n! {
         thumb_unavailable => ("不可用", "Unavailable");
         thumb_setup => ("请用新版安装程序安装或修复 Iris，以便卸载时自动恢复缩略图。", "Install or repair Iris with the latest Setup so uninstall can restore thumbnails.");
         thumb_bundle => ("请从安装好的 Iris.app 中使用此功能。", "This feature requires the installed Iris.app bundle.");
-        thumb_enable => ("开启视频缩略图", "Enable video thumbnails");
-        thumb_disable => ("关闭视频缩略图", "Disable video thumbnails");
         thumb_windows => ("为资源管理器生成 MP4、M4V、MOV、MKV 和 WebM 缩略图。跳过已有第三方处理器的格式，不改变默认播放器。", "Generate MP4, M4V, MOV, MKV and WebM thumbnails in Explorer. Formats with third-party providers are skipped. Your default player stays unchanged.");
         thumb_mac => ("向访达提供 MP4、M4V、MOV、MKV 和 WebM 缩略图。由 macOS 选择提供方，其他扩展和默认播放器保持不变。", "Offer MP4, M4V, MOV, MKV and WebM thumbnails in Finder. macOS chooses the provider. Other extensions and your default player stay unchanged.");
     }
