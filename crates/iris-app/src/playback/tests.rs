@@ -2309,6 +2309,142 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
     assert!(!ctrl.deferred_osd.audio && !ctrl.deferred_osd.sub && ctrl.speed_ramp.is_none());
 }
 
+// Delivery boundaries are arbitrary. Compare the observable decisions for every
+// partition of one trace, with a duplicate terminal notification after it.
+#[track_caller]
+fn expect_eof_across_batches<const N: usize>(
+    trace: impl Fn() -> (PlaybackOrchestrator<FakeSession>, [SessionEvent; N]),
+    expected: EofOutcome,
+) {
+    for cuts in 0..(1 << (N - 1)) {
+        let (mut ctrl, events) = trace();
+        let commands = ctrl.session().commands.len();
+        let mut decisions = Vec::new();
+        let mut batch = Vec::new();
+        for (index, event) in events.into_iter().enumerate() {
+            batch.push(event);
+            if index + 1 == N || cuts & (1 << index) != 0 {
+                let report = episode_tick(&mut ctrl, OnEof::Next, std::mem::take(&mut batch));
+                if report.eof_outcome != EofOutcome::None {
+                    decisions.push(report.eof_outcome);
+                }
+            }
+        }
+        assert_eq!(decisions, [expected], "batch cuts {cuts:b}");
+        let late = episode_tick(&mut ctrl, OnEof::Next, vec![SessionEvent::Ended(true)]);
+        assert_eq!(late.eof_outcome, EofOutcome::None);
+        assert_eq!(ctrl.session().commands.len(), commands);
+    }
+}
+
+#[test]
+fn eof_batches_keep_open_pause_does_not_cancel_continuous_playback() {
+    use SessionEvent::*;
+    let next = EofOutcome::SaveAndStepNext {
+        wrap: false,
+        shuffle: false,
+    };
+    for kind in [Kind::Video, Kind::Audio] {
+        for order in [0, 1, 2] {
+            expect_eof_across_batches(
+                || {
+                    let mut ctrl = PlaybackOrchestrator::new(
+                        FakeSession {
+                            kind: Some(kind),
+                            async_pause: true,
+                            ..Default::default()
+                        },
+                        Instant::now(),
+                    );
+                    ctrl.session_mut().state.paused = true;
+                    assert!(ctrl.toggle_pause().claimed_playback);
+                    ctrl.session_mut()
+                        .state
+                        .track_submission(&Command::TogglePlayback, 1);
+                    let mut tail = [Position(179.75), Paused(true), Ended(true)];
+                    match order {
+                        1 => tail.swap(1, 2),
+                        2 => tail.swap(0, 1),
+                        _ => {}
+                    }
+                    let [a, b, c] = tail;
+                    (
+                        ctrl,
+                        [
+                            CommandReply { id: 1, error: 0 },
+                            Paused(false),
+                            Position(41.),
+                            a,
+                            b,
+                            c,
+                        ],
+                    )
+                },
+                next,
+            );
+        }
+    }
+    expect_eof_across_batches(
+        || {
+            let ctrl = PlaybackOrchestrator::new(
+                FakeSession {
+                    overflow_at_eof: true,
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+            (ctrl, [Position(30.), Paused(true), QueueOverflow])
+        },
+        next,
+    );
+}
+
+#[test]
+fn eof_batches_respect_pause_ownership_and_paused_seek() {
+    use SessionEvent::*;
+    for sibling in [false, true] {
+        for pause_first in [false, true] {
+            expect_eof_across_batches(
+                || {
+                    let mut ctrl = PlaybackOrchestrator::new(
+                        FakeSession {
+                            async_pause: true,
+                            ..Default::default()
+                        },
+                        Instant::now(),
+                    );
+                    if sibling {
+                        assert!(ctrl.yield_playback(false));
+                    } else {
+                        assert!(matches!(
+                            ctrl.handle_media_key(MediaKeyInput::Pause),
+                            MediaKeyOutcome::Executed { .. }
+                        ));
+                    }
+                    ctrl.session_mut()
+                        .state
+                        .track_submission(&Command::SetPaused(true), 8);
+                    let mut events = [CommandReply { id: 8, error: 0 }, Paused(true), Ended(true)];
+                    if pause_first {
+                        events.swap(0, 1);
+                    }
+                    (ctrl, events)
+                },
+                EofOutcome::SaveAndSettle,
+            );
+        }
+    }
+    expect_eof_across_batches(
+        || {
+            let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+            ctrl.session_mut().state.paused = true;
+            assert!(ctrl.seek_absolute(180.).repositioned);
+            (ctrl, [Seek, Position(180.), Ended(true)])
+        },
+        EofOutcome::SaveAndSettle,
+    );
+}
+
 #[test]
 fn eof_outcome_covers_all_five_modes_scrub_seek_live_duration_guards_and_replay_current() {
     let t0 = Instant::now();
