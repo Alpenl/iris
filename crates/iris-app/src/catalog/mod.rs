@@ -325,8 +325,17 @@ struct CatalogJobs {
     favorite_scan: SingleFlightSlot<()>,
     capture_sort: taken::CaptureSort,
     remote_load: Option<RemoteLoadCancel>,
+    native_source: Option<MediaUri>,
     remote_work_slot: Arc<futures::lock::Mutex<()>>,
     flush: StoreFlushState,
+}
+
+/// Only a confirmed item owns navigation. Playlist revisions identify a
+/// provider's list even when two lists start with the same target.
+struct SourceSelection {
+    uri: MediaUri,
+    row: Option<Box<MediaUri>>,
+    playlist_revision: Option<u64>,
 }
 
 /// Where playback returns once queued items that cut in (插队) have all played, or when
@@ -400,7 +409,7 @@ pub struct CatalogController {
     catalog_shuffle: ShufflePlan,
     play_source_revision: u64,
     /// Explicit source selection wins over URI membership in the manual queue.
-    selected_source: Option<crate::plugins::SelectedSource>,
+    selected_source: Option<SourceSelection>,
     play_source: Option<PlaySource>,
     queue_return: Option<QueueReturn>,
     queue_played: Vec<PlayedQueueItem>,
@@ -412,7 +421,9 @@ pub struct CatalogController {
     favorite_title_uris: HashSet<MediaUri>,
     jobs: CatalogJobs,
     queue: PlayQueue,
-    queue_before_privacy: Option<PlayQueue>,
+    /// Temporary insertions in this activity. PlayQueue alone owns rows and order.
+    cut_ins: HashSet<MediaUri>,
+    queue_before_privacy: Option<(PlayQueue, HashSet<MediaUri>)>,
     current_media_private: bool,
     queue_store: QueueStore,
     locations: LocationStore,
@@ -472,6 +483,7 @@ impl CatalogController {
             favorite_title_uris: HashSet::new(),
             jobs: CatalogJobs::default(),
             queue,
+            cut_ins: HashSet::new(),
             queue_before_privacy: None,
             current_media_private: false,
             queue_store,

@@ -250,11 +250,9 @@ impl WindowShell {
             self.show_error_toast(message, cx);
             return;
         }
-        if !item.is_folder() && !matches!(item.uri, MediaUri::Plugin { .. }) {
-            self.app
-                .catalog_mut()
-                .select_playlist_source(item.uri.clone());
-        }
+        let generation = self.playback().load_generation();
+        let native_source = (!item.is_folder() && !matches!(item.uri, MediaUri::Plugin { .. }))
+            .then(|| item.uri.clone());
         let variant = item.variants.first().map(|v| v.id.clone());
         match (item.kind, item.uri) {
             (CatalogItemKind::Folder { .. }, MediaUri::Local(path)) => {
@@ -296,6 +294,14 @@ impl WindowShell {
                 None,
                 cx,
             ),
+        }
+        // The open path first cancels older preparations. Associate this
+        // choice with the new request only after it has started.
+        if let Some(uri) = native_source
+            && self.playback().load_generation() != generation
+            && self.media_load_pending()
+        {
+            self.app.catalog_mut().prepare_native_source(uri);
         }
     }
 

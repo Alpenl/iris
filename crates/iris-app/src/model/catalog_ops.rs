@@ -96,25 +96,26 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(crate) fn finish_native_open(&mut self, replay: Option<crate::QueueReplay>) {
-        let queued = self
-            .playback
-            .session()
-            .current_media_uri()
-            .filter(|uri| replay.is_some() || self.catalog.reserve_native_queue_item(uri));
-        self.prepare_opened_media(replay);
-        if let Some(uri) = queued {
-            if !self.playback.session().is_loaded() {
-                self.opening_native_queue =
-                    Some((self.playback.committed_generation(), uri, replay));
-                return;
+        use crate::plugins::{ConfirmedStreamItem, SelectedSource};
+
+        let item = self.playback.session().current_media_uri().map(|uri| {
+            if replay.is_some() || self.catalog.reserve_native_queue_item(&uri) {
+                ConfirmedStreamItem::Queue {
+                    uri,
+                    replay,
+                    entry: None,
+                }
+            } else {
+                ConfirmedStreamItem::Source(SelectedSource { uri, row: None })
             }
-            self.confirm_opened_item(crate::plugins::ConfirmedStreamItem::Queue {
-                uri,
-                replay,
-                entry: None,
-            });
-        } else {
-            self.record_opened_item();
+        });
+        self.prepare_opened_media(replay);
+        match item {
+            Some(item) if !self.playback.session().is_loaded() => {
+                self.opening_native = Some((self.playback.committed_generation(), item));
+            }
+            Some(item) => self.confirm_opened_item(item),
+            None => self.record_opened_item(),
         }
     }
 
@@ -128,13 +129,13 @@ impl<S: SessionPort> AppModel<S> {
     /// Stream admission starts a load. Keep the current history and stop-after-item policy
     /// intact until the backend confirms the target, including across failed variant changes.
     pub(super) fn prepare_opened_media(&mut self, replay: Option<crate::QueueReplay>) {
-        self.opening_native_queue = None;
-        self.catalog.prepare_native_queue_item(None);
+        self.opening_native = None;
         let session = self.playback.session();
         let preserve_source = session
             .current_media_uri()
             .as_ref()
             .is_some_and(|uri| self.catalog.retains_interrupted_source(uri, replay));
+        self.catalog.prepare_native_queue_item(None);
         self.plugins.sync_media_open_state(session, preserve_source);
         if !self.plugins.opening_variant() {
             self.catalog
@@ -177,7 +178,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Stops active media and transitions playback cleanly back to idle/welcome state.
     pub fn stop_to_idle(&mut self) -> Result<()> {
         self.photo_edits.cancel_advance();
-        self.opening_native_queue = None;
+        self.opening_native = None;
         self.catalog.prepare_native_queue_item(None);
         self.plugins.clear_active_stream_meta();
         let result = self.playback.stop_to_idle();
@@ -190,7 +191,7 @@ impl<S: SessionPort> AppModel<S> {
     /// filtered photo on success or reopen the same photo on failure.
     pub fn release_playback_for_trash(&mut self) -> Result<()> {
         self.photo_edits.cancel_advance();
-        self.opening_native_queue = None;
+        self.opening_native = None;
         self.catalog.prepare_native_queue_item(None);
         self.plugins.clear_active_stream_meta();
         self.playback.stop_to_idle()
@@ -284,11 +285,15 @@ impl<S: SessionPort> AppModel<S> {
             let replay = if session.has_scoped_stream() {
                 self.plugins.opening_queue_replay(&uri)
             } else {
-                match &self.opening_native_queue {
-                    Some((generation, target, replay))
-                        if *generation == self.playback.committed_generation()
-                            && target == &uri =>
-                    {
+                match &self.opening_native {
+                    Some((
+                        generation,
+                        crate::plugins::ConfirmedStreamItem::Queue {
+                            uri: target,
+                            replay,
+                            ..
+                        },
+                    )) if *generation == self.playback.committed_generation() && target == &uri => {
                         *replay
                     }
                     _ => None,
