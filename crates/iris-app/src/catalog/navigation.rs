@@ -1070,22 +1070,14 @@ impl CatalogController {
                 if plugins.playlist_position(current).is_some() {
                     return plugins.can_step_playlist(current, delta, shuffle);
                 }
-                if let Some((_, items, Some(_))) = self.play_source_view(current) {
-                    return items.len() > 1;
+                if let Some((_, items, Some(index))) = self.play_source_view(current) {
+                    return IndexedStep::can_open_neighbor(items.len(), Some(index));
                 }
             }
             StepOrigin::Directory => {}
         }
-        match self.playable_count() {
-            0 => false,
-            1 => current.is_some_and(|cur| {
-                self.current_slot(cur)
-                    .and_then(|s| s.playable_pos)
-                    .is_none()
-                    && self.source_gap(cur).is_some()
-            }),
-            _ => true,
-        }
+        let index = current.and_then(|uri| self.current_slot(uri)?.playable_pos);
+        IndexedStep::can_open_neighbor(self.playable_count(), index)
     }
 
     /// When the active directory filter/search excludes the currently playing item from

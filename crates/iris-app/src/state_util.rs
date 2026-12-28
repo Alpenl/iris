@@ -152,6 +152,25 @@ pub(crate) enum IndexedStep {
     End,
 }
 
+impl IndexedStep {
+    /// Empty and single-item lists have a definite result before any shuffle
+    /// or direction is chosen. A missing selection can open the sole item.
+    fn short_list(len: usize, current: Option<usize>, wrap: bool) -> Option<Self> {
+        match (len, current, wrap) {
+            (0, _, _) | (1, Some(_), false) => Some(Self::End),
+            (1, Some(0), true) => Some(Self::Replay),
+            (1, _, _) => Some(Self::Open(0)),
+            _ => None,
+        }
+    }
+
+    /// Manual Previous/Next wraps. With two or more items either direction
+    /// selects a neighbor without having to generate a shuffle round for preview.
+    pub(crate) fn can_open_neighbor(len: usize, current: Option<usize>) -> bool {
+        Self::short_list(len, current, true).is_none_or(|step| matches!(step, Self::Open(_)))
+    }
+}
+
 /// Lazily generated shuffle-round permutation with wrap-boundary repeat avoidance.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShufflePlan {
@@ -232,21 +251,8 @@ impl ShufflePlan {
         wrap: bool,
         shuffle: bool,
     ) -> IndexedStep {
-        if len == 0 {
-            return IndexedStep::End;
-        }
-        if len == 1 {
-            return if wrap {
-                if cur_ix == Some(0) {
-                    IndexedStep::Replay
-                } else {
-                    IndexedStep::Open(0)
-                }
-            } else if cur_ix.is_some() {
-                IndexedStep::End
-            } else {
-                IndexedStep::Open(0)
-            };
+        if let Some(step) = IndexedStep::short_list(len, cur_ix, wrap) {
+            return step;
         }
         let slot = if shuffle {
             self.prepare(len);
