@@ -1,9 +1,9 @@
 {
   "id": "community.pipigx",
   "name": "皮皮搞笑",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "author": "ecco2005",
-  "description": "皮皮搞笑匿名推荐、搜索、图集、只读评论回复、话题、用户资料和公开帖子浏览，媒体交给 Iris 原生播放。",
+  "description": "皮皮搞笑分享链接播放插件：在 Iris 中播放视频、查看单图和多图图集。",
   "protocol": 2,
   "abi": 2,
   "api_version": "0.1.8",
@@ -20,15 +20,6 @@
       443
     ],
     "net_hosts": [
-      {
-        "host": "api.ippzone.com",
-        "schemes": [
-          "https"
-        ],
-        "ports": [
-          443
-        ]
-      },
       {
         "host": "h5.ippzone.com",
         "schemes": [
@@ -79,14 +70,15 @@
     "https://h5.ippzone.com/pp/post/*",
     "https://h5.ippzone.com/spacey/post/*",
     "https://share.ippzone.com/pp/post/*",
+    "https://share.ippzone.com/spacey/post/*",
     "https://h5.pipigx.com/pp/post/*",
     "https://h5.pipigx.com/spacey/post/*"
   ],
   "sources": [
     {
-      "id": "recommend",
-      "name": "皮皮搞笑 · 推荐",
-      "subtitle": "匿名浏览推荐视频、图集和公开帖子",
+      "id": "share",
+      "name": "皮皮搞笑 · 分享播放",
+      "subtitle": "粘贴皮皮搞笑分享链接，播放视频或浏览图集",
       "supports_search": true
     }
   ]
