@@ -56,6 +56,9 @@ jobs:
           import com.github.unidbg.linux.android.dvm.DalvikModule;
           import com.github.unidbg.linux.android.dvm.DvmClass;
           import com.github.unidbg.linux.android.dvm.VM;
+          import com.github.unidbg.linux.android.dvm.BaseVM;
+          import com.github.unidbg.linux.android.dvm.DvmObject;
+          import com.github.unidbg.linux.android.dvm.VaList;
           import com.github.unidbg.linux.android.dvm.array.ByteArray;
           import com.github.unidbg.linux.android.dvm.StringObject;
           import com.github.unidbg.memory.Memory;
@@ -79,8 +82,16 @@ jobs:
                       Memory memory = emulator.getMemory();
                       memory.setLibraryResolver(new AndroidResolver(23));
                       VM vm = emulator.createDalvikVM();
-                      vm.setJni(new AbstractJni() {});
-                      vm.setVerbose(false);
+                      vm.setJni(new AbstractJni() {
+                          @Override
+                          public DvmObject<?> callStaticObjectMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
+                              if ("com/izuiyou/common/base/BaseApplication->getAppContext()Landroid/content/Context;".equals(signature)) {
+                                  return baseVm.resolveClass("android/content/Context").newObject(null);
+                              }
+                              return super.callStaticObjectMethodV(baseVm, dvmClass, signature, vaList);
+                          }
+                      });
+                      vm.setVerbose(true);
                       DvmClass netCrypto = vm.resolveClass("com/izuiyou/network/NetCrypto");
                       DalvikModule dm = vm.loadLibrary(new File("libnet_crypto.so"), false);
                       dm.callJNI_OnLoad(emulator);
