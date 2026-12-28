@@ -596,3 +596,52 @@ fn relay_and_prepare_reject_whitespace_padded_adaptive_manifests_at_64_and_4096_
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger.used(None, Resource::RelayWorker), 0);
 }
+
+#[test]
+fn full_timeline_reads_root_and_selected_audio_attachment_before_playback() {
+    let (factory, _grant, ledger) = factory();
+    let bound = BoundRelay::bind().unwrap();
+    let session = session(factory, bound.authority().unwrap());
+    let samples = (0..96_000_u32).map(|i| match i {
+        0..48_000 => 0_i16,
+        _ if (i / 20) % 2 == 0 => 8_000,
+        _ => -8_000,
+    });
+    let data: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
+    let mut wav = Vec::from(*b"RIFF");
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    for half in [1_u16, 1] {
+        wav.extend(half.to_le_bytes());
+    }
+    for word in [16_000_u32, 32_000] {
+        wav.extend(word.to_le_bytes());
+    }
+    for half in [2_u16, 16] {
+        wav.extend(half.to_le_bytes());
+    }
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+
+    let reader = Arc::new(MemoryReader::new(wav, "stream-tests", &ledger).unwrap());
+    session
+        .commit(session.prepare_reader(reader.clone()).unwrap())
+        .unwrap();
+    let audio = session.add_attachment("audio_test", "bin", reader).unwrap();
+    let relay = bound.start(session.clone()).unwrap();
+    let cancel = iris_base::rt::CancelToken::default();
+    for (url, aid) in [(None, 1), (Some(audio.as_str()), 3)] {
+        let curve = session.loudness_curve(url, aid, 6., &cancel).unwrap();
+        assert!(curve[30] < 0.01 && curve[230] > 0.9);
+    }
+    assert!(
+        session
+            .loudness_curve(Some("file:///not-admitted"), 1, 6., &cancel)
+            .is_none()
+    );
+    cancel.cancel();
+    assert!(session.loudness_curve(None, 1, 6., &cancel).is_none());
+    relay.stop();
+}

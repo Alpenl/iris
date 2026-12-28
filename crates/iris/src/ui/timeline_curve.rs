@@ -86,9 +86,19 @@ impl Drop for ScanJob {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CurveSource {
+    Local(PathBuf, i64),
+    Stream {
+        generation: u64,
+        track: i64,
+        revision: u64,
+    },
+}
+
 #[derive(Default)]
 pub(in crate::ui) struct TimelineCurveState {
-    source: Option<(PathBuf, i64)>,
+    source: Option<CurveSource>,
     curve: Option<Arc<[f32]>>,
     job: Option<ScanJob>,
     /// Most recent last. A silent track is remembered as `None`.
@@ -108,6 +118,9 @@ impl TimelineCurveState {
         self.sprites
             .as_ref()
             .map_or(&[], |entry| entry.peaks.as_slice())
+    }
+    pub(super) fn needs_live_levels(&self) -> bool {
+        self.curve.is_none() && self.job.is_none()
     }
 
     pub(super) fn stream_levels(&mut self, levels: &[f32]) {
@@ -352,7 +365,7 @@ impl WindowShell {
         }));
     }
 
-    fn timeline_curve_source(&self) -> Option<(PathBuf, i64)> {
+    fn timeline_curve_source(&self) -> Option<CurveSource> {
         if !self.settings().timeline_curve
             || self.settings().timeline_visibility == TimelineVisibility::Never
         {
@@ -369,11 +382,15 @@ impl WindowShell {
         {
             return None;
         }
-        // An external track has another file and numbering than the media itself.
-        let track = view
-            .selected_track(TrackKind::Audio)
-            .filter(|track| !track.external)?;
-        Some((view.current()?.to_path_buf(), track.id))
+        let track = view.selected_track(TrackKind::Audio)?;
+        if let Some(path) = view.current() {
+            return (!track.external).then(|| CurveSource::Local(path.to_path_buf(), track.id));
+        }
+        (!self.settings().privacy_mode && self.workbench_seekable()).then(|| CurveSource::Stream {
+            generation: self.playback().committed_generation(),
+            track: track.id,
+            revision: state.audio_track_revision,
+        })
     }
 
     /// Only a drawable plugin curve supersedes live audio sampling.
@@ -410,16 +427,62 @@ impl WindowShell {
             self.timeline_curve.clear_sprites();
             return;
         }
+        let plugin_curve = self.plugin_timeline_curve(duration);
+        let timeline = &mut self.timeline_curve;
+        if plugin_curve.is_some() && matches!(timeline.source, Some(CurveSource::Stream { .. })) {
+            timeline.job = None;
+        }
         // Keep a flat, seekable silhouette while data is pending or absent.
         static FLAT: std::sync::LazyLock<Arc<[f32]>> =
             std::sync::LazyLock::new(|| Arc::from([0., 0.]));
-        let curve = self
-            .plugin_timeline_curve(duration)
+        let curve = plugin_curve
             .or_else(|| self.timeline_curve.curve.clone())
             .or_else(|| self.timeline_curve.stream.clone())
             .unwrap_or_else(|| Arc::clone(&FLAT));
         self.timeline_curve
             .sync_sprites_for_curve(curve, duration, t, scale_factor);
+    }
+
+    fn start_stream_curve(&mut self, source: CurveSource, cx: &mut Context<Self>) {
+        let cancel = CancelToken::default();
+        let signal = cancel.clone();
+        let task = cx.spawn(async move |this, cx| {
+            // Give native metadata a chance to arrive before spending extra bandwidth.
+            cx.background_executor().timer(SETTLE_DELAY).await;
+            let probe = this.update(cx, |shell, _| {
+                let duration = shell.playback_view().state().duration;
+                if signal.is_cancelled()
+                    || shell.timeline_curve_source().as_ref() != Some(&source)
+                    || shell.plugin_timeline_curve(duration).is_some()
+                {
+                    return None;
+                }
+                let track = shell.playback_view().selected_track(TrackKind::Audio)?;
+                shell
+                    .plugins()
+                    .window()
+                    .stream_loudness_probe(track, duration, signal.clone())
+            });
+            let curve = match probe {
+                Ok(Some(probe)) => cx.background_executor().spawn(async move { probe() }).await,
+                _ => None,
+            };
+            let _ = this.update(cx, |shell, cx| {
+                if signal.is_cancelled() || shell.timeline_curve.source.as_ref() != Some(&source) {
+                    return;
+                }
+                shell.timeline_curve.job = None;
+                if shell.timeline_curve_source().as_ref() == Some(&source) {
+                    shell.timeline_curve.curve = curve.map(Into::into);
+                    shell.sync_media_views(cx);
+                    shell.notify_ui(cx);
+                }
+            });
+        });
+        self.timeline_curve.job = Some(ScanJob {
+            cancel,
+            _task: task,
+        });
     }
 
     /// Keeps the scan bound to the current file and audio track.
@@ -430,8 +493,15 @@ impl WindowShell {
         }
         self.timeline_curve.stop();
         self.timeline_curve.source.clone_from(&source);
-        let Some((path, track)) = source else {
-            return;
+        let (path, track) = match source {
+            Some(CurveSource::Local(path, track)) => (path, track),
+            Some(stream @ CurveSource::Stream { .. }) => {
+                self.timeline_curve.stream = None;
+                self.highlights.audio.clear();
+                self.start_stream_curve(stream, cx);
+                return;
+            }
+            None => return,
         };
         let cancel = CancelToken::default();
         let signal = cancel.clone();
@@ -679,7 +749,7 @@ mod tests {
     fn failed_scans_stay_visible_without_poisoning_reselection_or_retrying_in_place() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let key = LoudnessKey::read(&path, 1).unwrap();
-        let source = Some((path, 1));
+        let source = Some(CurveSource::Local(path, 1));
         let mut state = TimelineCurveState {
             source: source.clone(),
             ..Default::default()

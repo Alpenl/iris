@@ -126,7 +126,7 @@ fn validate_scoped_attachments(attachments: &[ScopedAttachment]) -> Result<()> {
 
 const OPAQUE_FORMATS: &str = "mov,matroska,mpegts,mpeg,mpegvideo,avi,flv,ogg,mp3,aac,ac3,eac3,flac,wav,aiff,webvtt,srt,ass,yuv4mpegpipe,jpeg_pipe,png_pipe,webp_pipe,bmp_pipe,tiff_pipe,gif,ico,avif";
 
-fn options(profile: Option<StreamProfile>) -> Vec<(&'static str, String)> {
+pub(super) fn options(profile: Option<StreamProfile>) -> Vec<(&'static str, String)> {
     let (format, protocols, formats, references) = match profile {
         Some(StreamProfile::Hls) => (
             "hls",

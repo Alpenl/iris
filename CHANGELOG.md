@@ -11,11 +11,13 @@ All notable changes to Iris are documented in this file.
 
 ### 播放与插件
 
+- 高能进度条优先显示平台热度或弹幕分布。缺少这些数据时，支持预读的插件点播视频会在后台分析完整音轨，一次显示整条曲线。预读可能增加流量，仅用于时长 5 秒至 15 分钟、已知音轨或合流文件不超过 128 MiB 的视频。无法预读时仍随播放采样，隐私模式下不分析网络音频。
 - 从队列移除正在加载或播放的文件再添加同一路径时，切到下一首不再跳过条目。音轨和字幕轨超出菜单显示范围时，仍可正确循环切换。
 - 修复笔记搜索清空结果后点错时间点的问题。多窗口插件目录会同步更新，即使条目数量和日期没有变化。WebDAV 文件名按播放器的自然顺序排列。
 
 ### English
 
+- When platform heat and comment data are missing, Iris can load the entire highlight curve in the background for plugin videos lasting 5 seconds to 15 minutes with a known audio or combined file size up to 128 MiB. This may use extra bandwidth. Privacy mode disables network audio analysis.
 - Arrow keys now move past plugin controls that share a name and command in the +N and More menus. Focus follows the original control across refreshes. Enter does nothing if that control disappears.
 - Keyboard navigation keeps the selected settings result visible. Pressing Enter after a directory refresh opens the file you selected.
 - Removing and re-adding a loading or playing file no longer skips a queue entry. Audio and subtitle cycling works beyond the visible track list.

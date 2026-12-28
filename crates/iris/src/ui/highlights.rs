@@ -77,6 +77,8 @@ impl WindowShell {
             && self.workbench_seekable()
             && !self.settings().privacy_mode
             && self.playback_view().current().is_none()
+            && self.timeline_curve.needs_live_levels()
+            && self.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never
             && self.plugin_timeline_curve(duration).is_none()
     }
 
