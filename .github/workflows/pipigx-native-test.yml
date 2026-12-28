@@ -1,0 +1,145 @@
+name: Run Pipi native crypto in Android emulator
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-native-test.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract native library
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -p pipigx.apk lib/arm64-v8a/libnet_crypto.so > libnet_crypto.so
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/java/com/izuiyou/network app/src/main/java/com/example/pipitest
+          mv libnet_crypto.so app/src/main/jniLibs/arm64-v8a/
+      - name: Write minimal Android test app
+        shell: bash
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'PipiNativeTest'
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.example.pipitest'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.example.pipitest'
+                  minSdk 26
+                  targetSdk 28
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:theme="@android:style/Theme.Material.Light.NoActionBar" android:label="PipiNativeTest">
+              <activity android:name="com.example.pipitest.MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/izuiyou/network/NetCrypto.java <<'EOF'
+          package com.izuiyou.network;
+          public final class NetCrypto {
+              static {
+                  System.loadLibrary("net_crypto");
+                  native_init();
+              }
+              private static native void native_init();
+              public static native byte[] decodeAES(byte[] b, boolean flag);
+              public static native byte[] encodeAES(byte[] b);
+              public static native String generateSign(byte[] b);
+              public static native String getProtocolKey();
+              public static native boolean registerDID(byte[] b);
+              public static native void setProtocolKey(String s);
+              public static native String sign(String url, byte[] b);
+          }
+          EOF
+          cat > app/src/main/java/com/example/pipitest/MainActivity.java <<'EOF'
+          package com.example.pipitest;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.util.Log;
+          import com.izuiyou.network.NetCrypto;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Locale;
+          public final class MainActivity extends Activity {
+              private static String hex(byte[] b) {
+                  if (b == null) return "null";
+                  StringBuilder s = new StringBuilder();
+                  for (int i=0;i<Math.min(b.length,80);i++) s.append(String.format(Locale.US,"%02x",b[i]&255));
+                  return s.toString();
+              }
+              @Override public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  try {
+                      String did = "pipi-test-android-device-001";
+                      Log.i("PipiNetCrypto", "JNI_LOADED");
+                      Log.i("PipiNetCrypto", "DID_REGISTER=" + NetCrypto.registerDID(did.getBytes(StandardCharsets.UTF_8)));
+                      Log.i("PipiNetCrypto", "PROTO_BEFORE=" + NetCrypto.getProtocolKey());
+                      byte[] body = ("{\\"filter\\":\\"all\\",\\"auto\\":0,\\"direction\\":\\"down\\",\\"c_types\\":[1,2,111,101,103,104],\\"feed_stream_id\\":\\"\\",\\"h_ua\\":\\"Mozilla/5.0\\",\\"manufacturer\\":\\"Google\\",\\"h_av\\":\\"2.99.425\\",\\"h_pipi\\":\\"2.99.425\\",\\"h_dt\\":0,\\"h_os\\":35,\\"h_app\\":\\"zuiyou_lite\\",\\"h_model\\":\\"Pixel\\",\\"youth_mode\\":0,\\"h_did\\":\\""+did+"\\",\\"h_nt\\":9,\\"h_m\\":0,\\"h_ch\\":\\"none\\",\\"h_ts\\":1760000000000,\\"token\\":\\"\\",\\"h_abi\\":\\"arm64-v8a\\",\\"android_id\\":\\"1234567890abcdef\\"}").getBytes(StandardCharsets.UTF_8);
+                      Log.i("PipiNetCrypto", "BODY_LEN=" + body.length);
+                      Log.i("PipiNetCrypto", "GENERATE_SIGN=" + NetCrypto.generateSign(body));
+                      byte[] enc = NetCrypto.encodeAES(body);
+                      Log.i("PipiNetCrypto", "ENC_LEN=" + (enc==null ? -1 : enc.length));
+                      Log.i("PipiNetCrypto", "ENC_HEX=" + hex(enc));
+                      String url = "https://api.ippzone.com/index/recommend";
+                      Log.i("PipiNetCrypto", "PROTO_AFTER_ENCODE=" + NetCrypto.getProtocolKey());
+                      Log.i("PipiNetCrypto", "SIGN=" + NetCrypto.sign(url, enc));
+                      Log.i("PipiNetCrypto", "SIGNED_URL=" + NetCrypto.a_PLACEHOLDER(url, enc));
+                  } catch (Throwable t) {
+                      Log.e("PipiNetCrypto", "NATIVE_ERROR", t);
+                  }
+              }
+          }
+          EOF
+          # Remove the one diagnostic line that would require a helper not present in the test class.
+          sed -i '/a_PLACEHOLDER/d' app/src/main/java/com/example/pipitest/MainActivity.java
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Build and run on ARM64 Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: arm64-v8a
+          profile: pixel_6
+          disable-animations: true
+          script: |
+            gradle --no-daemon assembleDebug
+            adb install -r app/build/outputs/apk/debug/app-debug.apk
+            adb shell am start -n com.example.pipitest/.MainActivity
+            sleep 8
+            adb logcat -d -s PipiNetCrypto:I '*:S'
