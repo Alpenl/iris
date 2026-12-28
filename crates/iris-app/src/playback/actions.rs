@@ -176,6 +176,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// marked an in-flight timed media load to open paused; returns `false` and does nothing
     /// for still photos, idle/failed/ended sessions, or already-paused/already-yielded windows.
     pub fn yield_playback(&mut self, media_load_pending: bool) -> bool {
+        // A sibling can take over between keep-open pause and EOF without
+        // requiring another pause command.
+        self.eof_advance_guard.backend_pause = false;
         let claim = self.playback_claim;
         let should_pause = self.is_timed_media()
             && (!claim.is_effectively_paused(self.session.state()) || claim.is_unpause_pending());
@@ -1239,7 +1242,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let (command, pause_intent) = match key {
             MediaKeyInput::Play if effectively_paused => (Command::SetPaused(false), Some(false)),
             MediaKeyInput::Pause if !effectively_paused => (Command::SetPaused(true), Some(true)),
-            MediaKeyInput::Play | MediaKeyInput::Pause => return MediaKeyOutcome::Ignored,
+            MediaKeyInput::Pause => {
+                self.eof_advance_guard.backend_pause = false;
+                return MediaKeyOutcome::Ignored;
+            }
+            MediaKeyInput::Play => return MediaKeyOutcome::Ignored,
             MediaKeyInput::Toggle => {
                 let (cmd, target) = self.playback_claim.toggle_command(state);
                 (cmd, Some(target))
