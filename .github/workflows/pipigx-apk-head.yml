@@ -1,0 +1,23 @@
+name: Probe Pipi APK download headers
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-head.yml
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check APK response headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL='https://download-apk.ippzone.com/download/zuiyou_lite.latest_b64.yingyongbao.apk'
+          curl --silent --show-error --head --location --max-time 25 \
+            --user-agent 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36' \
+            "$URL" -D response-headers.txt -o /dev/null
+          cat response-headers.txt
