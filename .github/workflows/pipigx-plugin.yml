@@ -1,5 +1,6 @@
 name: Pipi Gaoxiao Iris plugin
 
+# Build and package the share-playback plugin on its development branch.
 on:
   push:
     branches:
