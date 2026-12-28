@@ -226,6 +226,21 @@ jobs:
                           System.out.println("HTTP_CONTENT_TYPE=" + responseContentType);
                           System.out.println("HTTP_PROTO_RES=" + responseProto);
                           byte[] printableResponse = responseBytes;
+                          if (responseProto != null && !responseProto.isEmpty()) {
+                              netCrypto.callStaticJniMethod(
+                                  emulator,
+                                  "setProtocolKey(Ljava/lang/String;)V",
+                                  new StringObject(vm, responseProto)
+                              );
+                              boolean xcp = responseContentType != null && responseContentType.contains("application/xcp");
+                              ByteArray decrypted = netCrypto.callStaticJniMethodObject(
+                                  emulator,
+                                  "decodeAES([BZ)[B",
+                                  new ByteArray(vm, responseBytes),
+                                  xcp
+                              );
+                              if (decrypted != null) printableResponse = decrypted.getValue();
+                          }
                           String responseText = new String(printableResponse, StandardCharsets.UTF_8);
                           System.out.println("HTTP_RESPONSE_BYTES=" + responseBytes.length);
                           System.out.println("HTTP_RESPONSE=" + responseText.substring(0, Math.min(responseText.length(), 24000)));
