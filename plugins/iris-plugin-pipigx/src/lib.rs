@@ -32,6 +32,18 @@ const USER_POSTS_API_URL: &str = "https://api.ippzone.com/user/posts";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 256 * 1024;
 
+fn feed_session_id(window: Id) -> String {
+    // Android uses a process-stable UUID as feed_session_id. Iris exposes a
+    // stable numeric window ID; encode it as a UUID-shaped per-window token.
+    let value = window.0;
+    format!(
+        "{:08x}-0000-4000-8000-{:012x}",
+        (value >> 32) as u32,
+        value & 0x0000_ffff_ffff_ffff
+    )
+}
+
+
 #[derive(Default)]
 pub struct Plugin {
     windows: BTreeMap<Id, WindowState>,
@@ -81,15 +93,7 @@ impl Plugin {
             HostEvent::Window { window, generation, body } => {
                 let state = self.windows.entry(window).or_default();
                 if state.feed_session_id.is_empty() {
-                    // The Android client keeps one UUID-like feed session for its app window.
-                    // Iris supplies a stable numeric window ID, which we encode into a UUID-shaped
-                    // correlation token and reuse for all pages in this window.
-                    let value = window.0;
-                    state.feed_session_id = format!(
-                        "{:08x}-0000-4000-8000-{:012x}",
-                        (value >> 32) as u32,
-                        value & 0x0000_ffff_ffff_ffff
-                    );
+                    state.feed_session_id = feed_session_id(window);
                 }
                 if state.generation != generation {
                     // Iris revokes operations from the old context generation.
@@ -760,3 +764,19 @@ iris_plugin_sdk::export_typed_plugin!(Plugin, |plugin, event| {
     let mut host = iris_plugin_sdk::client::WasmHost;
     plugin.on_event(&mut host, event)
 });
+
+#[cfg(test)]
+mod tests {
+    use super::feed_session_id;
+    use iris_plugin_sdk::api::v2::Id;
+
+    #[test]
+    fn feed_session_id_is_stable_and_unique_per_window() {
+        assert_eq!(
+            feed_session_id(Id(1)),
+            "00000000-0000-4000-8000-000000000001"
+        );
+        assert_ne!(feed_session_id(Id(1)), feed_session_id(Id(2)));
+        assert_eq!(feed_session_id(Id(42)), feed_session_id(Id(42)));
+    }
+}
