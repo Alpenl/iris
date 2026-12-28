@@ -1669,6 +1669,7 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
         cur.as_local_path(),
     );
     assert!(rig.catalog.items().iter().eq(&expected_asc));
+    assert_eq!(rig.catalog.local_photo_count(), 3);
     assert_eq!(
         rig.catalog.photo_uris(),
         &[

@@ -189,9 +189,12 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn matching_photo_count(&self) -> usize {
         if !self.can_cull_photos() {
-            return 0;
+            0
+        } else if self.photo_queue_active() {
+            self.catalog.local_queue_photos().count()
+        } else {
+            self.catalog.local_photo_count()
         }
-        self.iter_filtered_local_photos().count()
     }
 
     pub fn photo_auto_advance(&self) -> bool {

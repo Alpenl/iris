@@ -197,11 +197,6 @@ fn same_occurrence(a: &CatalogItem, b: &CatalogItem) -> bool {
     a.uri == b.uri && a.source_row == b.source_row
 }
 
-fn filmstrip_photo(item: &CatalogItem) -> bool {
-    item.media_kind() == Some(Kind::Photo)
-        && (item.uri.as_local_path().is_some() || item.uri.is_archive())
-}
-
 impl CatalogRows {
     fn new(items: CatalogItems, filter: MediaFilter) -> Self {
         let mut rows = Self {
@@ -214,6 +209,7 @@ impl CatalogRows {
 
     fn reindex(&mut self, filter: MediaFilter) {
         self.photo_indices.clear();
+        self.local_photo_count = 0;
         self.photo_uris.take();
         self.counts = Default::default();
         let indices = &mut self.playable_indices;
@@ -228,7 +224,8 @@ impl CatalogRows {
         let mut seen = HashSet::new();
         for ix in self.items.indices() {
             let item = &self.items.all[ix];
-            match item.media_kind() {
+            let kind = item.media_kind();
+            match kind {
                 Some(Kind::Video) => self.counts.video += 1,
                 Some(Kind::Audio) => self.counts.audio += 1,
                 Some(Kind::Photo) => self.counts.photo += 1,
@@ -238,7 +235,8 @@ impl CatalogRows {
                 && (filter != MediaFilter::FavoritesOnly || seen.insert(&item.uri))
             {
                 indices.push(ix);
-                if filmstrip_photo(item) {
+                if kind == Some(Kind::Photo) && (item.uri.is_local() || item.uri.is_archive()) {
+                    self.local_photo_count += usize::from(item.uri.is_local());
                     self.photo_indices.push(ix);
                 }
             }

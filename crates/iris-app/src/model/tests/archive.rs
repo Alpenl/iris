@@ -166,6 +166,7 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     assert!(!app.can_access_photo_annotations());
     assert!(!app.can_cull_photos());
     assert!(app.filtered_local_photos().is_empty());
+    assert_eq!(app.catalog().local_photo_count(), 0);
     assert_eq!(app.filtered_photos().len(), 4);
     assert!(
         app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 5 }))

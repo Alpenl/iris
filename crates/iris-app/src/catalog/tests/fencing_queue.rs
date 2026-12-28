@@ -2568,6 +2568,7 @@ fn trash_skips_every_favorite_spelling_in_the_album_and_captured_source() {
                 1
             );
             assert_eq!(catalog.playable_count(), catalog.photo_uris().len());
+            assert_eq!(catalog.local_photo_count(), catalog.playable_count());
             if browse_elsewhere {
                 catalog.set_filter(MediaFilter::All, Some(&photo));
                 assert!(catalog.photo_uris().is_empty());

@@ -342,6 +342,7 @@ struct CatalogRows {
     playable_indices: Arc<Vec<usize>>,
     photo_uris: OnceLock<Arc<Vec<MediaUri>>>,
     photo_indices: Vec<usize>,
+    local_photo_count: usize,
     counts: CatalogCounts,
 }
 
@@ -764,6 +765,11 @@ impl CatalogController {
         let rows = self.cache.visible();
         let indices = rows.photo_indices.get(start..).unwrap_or_default();
         indices.iter().map(|&ix| &rows.items.all[ix].uri)
+    }
+
+    /// Local export excludes archive pages even when the filmstrip includes both.
+    pub(crate) fn local_photo_count(&self) -> usize {
+        self.cache.visible().local_photo_count
     }
 
     pub fn photo_uris(&self) -> &[MediaUri] {
