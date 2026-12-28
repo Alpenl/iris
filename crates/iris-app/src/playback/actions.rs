@@ -173,8 +173,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// sibling window without showing any OSD.
     ///
     /// Returns `true` when this window paused an active/opening/unpausing timed session or
-    /// marked an in-flight timed media load to open paused; returns `false` and does nothing
-    /// for still photos, idle/failed/ended sessions, or already-paused/already-yielded windows.
+    /// marked an in-flight timed media load to open paused. Already-paused windows
+    /// surrender automatic advance without sending another command.
     pub fn yield_playback(&mut self, media_load_pending: bool) -> bool {
         // A sibling can take over between keep-open pause and EOF without
         // requiring another pause command.

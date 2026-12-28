@@ -532,10 +532,6 @@ impl EofAdvanceGuard {
         }
     }
 
-    pub(super) const fn suppresses_eof_auto_advance(&self, state: &PlaybackState) -> bool {
-        self.is_active() || state.pause_receipt.is_some() || (state.paused && !self.backend_pause)
-    }
-
     pub(super) fn on_eof_absorbed(&mut self, scrub_seeking: bool) {
         self.reset();
         self.scrub_seek_pending = scrub_seeking;
