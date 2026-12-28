@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+## [v0.0.66] — 2026-12-28
+
 ### 菜单与键盘操作
 
 - 在插件的「+N」和「更多」菜单中，方向键能逐项经过同名、同命令的控件。菜单刷新后焦点跟随原控件，控件消失时按回车不会触发另一项。
