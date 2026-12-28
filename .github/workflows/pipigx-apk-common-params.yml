@@ -1,0 +1,47 @@
+name: Inspect Pipi common request parameters
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-common-params.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        run: |
+          curl --fail --location --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile specific classes
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -uo pipefail
+          mkdir -p review
+          jadx/bin/jadx -r -j 8 --single-class d1.a --single-class-output review/d1-a.java pipigx.apk || true
+          jadx/bin/jadx -r -j 8 --single-class com.izuiyou.network.custom.a.c --single-class-output review/network-interceptor.java pipigx.apk || true
+          jadx/bin/jadx -r -j 8 --single-class cn.xiaochuankeji.zuiyouLite.ui.home.FragmentHome --single-class-output review/FragmentHome.java pipigx.apk || true
+          jadx/bin/jadx -r -j 8 --single-class cn.xiaochuankeji.zuiyouLite.ui.home.FollowPostModel --single-class-output review/FollowPostModel.java pipigx.apk || true
+          jadx/bin/jadx -r -j 8 --single-class cn.xiaochuankeji.zuiyouLite.ui.home.featured.FeaturedFeedViewModel --single-class-output review/FeaturedFeedViewModel.java pipigx.apk || true
+          find review -type f -maxdepth 2 -print -exec wc -c {} \;
+          for f in review/*.java; do echo "===== $f ====="; sed -n '1,300p' "$f"; done
+          tar -czf pipigx-common-params.tar.gz review
+      - name: Upload sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-common-params
+          path: pipigx-common-params.tar.gz
+          retention-days: 2
