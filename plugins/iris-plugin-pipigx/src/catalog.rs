@@ -209,6 +209,19 @@ pub fn parse_user_profile_page(
     if let Some(value) = likes { summary.push(format!("{value} 获赞")); }
     if !signature.is_empty() { summary.push(clip(&signature, 120)); }
 
+    // MemberDetailJson contains topicInfoBeanList and tagBeanList; topic cards
+    // expose topicID/topicName and UserTagBean exposes a text field in the APK.
+    let mut user_tags = Vec::new();
+    if let Some(tags) = profile.get("tagBeanList").or_else(|| profile.get("tag_bean_list")).and_then(Value::as_array) {
+        for tag in tags.iter().take(12) {
+            let label = first_text(tag, &["text", "name", "tagName"]);
+            if !label.is_empty() { user_tags.push(clip(&label, 32)); }
+        }
+    }
+    if !user_tags.is_empty() {
+        summary.push(format!("标签：{}", user_tags.join("、")));
+    }
+
     let posts_folder = format!("userposts:{member_id}");
     let mut entries = vec![SourceEntry {
         playback_id: None,
@@ -228,6 +241,17 @@ pub fn parse_user_profile_page(
         actions: Vec::new(),
         playable_folder: false,
     }];
+
+    if let Some(topics) = profile.get("topicInfoBeanList")
+        .or_else(|| profile.get("topic_info_bean_list"))
+        .and_then(Value::as_array)
+    {
+        for topic in topics.iter().take(30) {
+            if let Some(entry) = parse_topic_card(topic) {
+                entries.push(entry);
+            }
+        }
+    }
 
     let inline_posts = profile.pointer("/postListInfo/postList")
         .or_else(|| profile.pointer("/post_list_info/post_list"))
@@ -398,7 +422,7 @@ fn topic_square_entry() -> SourceEntry {
 }
 
 fn parse_topic_card(card: &Value) -> Option<SourceEntry> {
-    let id = first_id(card, &["id", "tid", "topicId", "topic_id"])?;
+    let id = first_id(card, &["id", "tid", "topicID", "topicId", "topic_id"])?;
     let name = first_text(card, &["topicName", "topic_name", "tName", "name", "title"]);
     if name.is_empty() {
         return None;
@@ -822,6 +846,13 @@ mod tests {
                     "likeCount": 456,
                     "userSign": "分享日常"
                 },
+                "tagBeanList": [
+                    { "text": "摄影" },
+                    { "text": "日常" }
+                ],
+                "topicInfoBeanList": [
+                    { "topicID": 777, "topicName": "猫猫日常" }
+                ],
                 "postListInfo": { "total": 88 }
             }
         });
@@ -829,6 +860,9 @@ mod tests {
         assert_eq!(page.title, "皮友甲 的主页");
         assert!(page.auth_hint.as_deref().unwrap().contains("1.2万 粉丝"));
         assert_eq!(page.entries[0].id, "userposts:42");
+        assert!(page.auth_hint.as_deref().unwrap().contains("标签：摄影、日常"));
+        assert_eq!(page.entries[1].id, "topic:777");
+        assert_eq!(page.entries[1].name, "猫猫日常");
 
         let posts = json!({
             "code": 0,
