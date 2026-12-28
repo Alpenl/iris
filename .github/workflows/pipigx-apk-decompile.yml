@@ -1,0 +1,66 @@
+name: Decompile Pipi APK protocol classes
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-decompile.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download APK artifact from previous run
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 \
+            https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip \
+            -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+          jadx/bin/jadx --version
+      - name: Decompile and collect protocol classes
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -euo pipefail
+          unzip -q pipigx-apk-inspection.zip -d app
+          mkdir -p decompiled review
+          jadx/bin/jadx --show-bad-code -d decompiled app/pipigx.apk
+          echo 'APK metadata candidates:'
+          grep -RInE 'versionName|versionCode|package=' decompiled/resources/AndroidManifest.xml 2>/dev/null | head -30 || true
+          echo '--- Relevant Java/Kotlin source file paths ---'
+          grep -RIlE 'index/recommend|RecommendPostListJson|generateSign|class NetCrypto|api\.ippzone\.com|c_types|h_av|PostRecommendQueryList|recommend' decompiled/sources \
+            | head -250 > review/relevant-files.txt || true
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            mkdir -p "review/sources/$(dirname "$f" | sed 's#^decompiled/sources/##')"
+            cp "$f" "review/sources/$(dirname "$f" | sed 's#^decompiled/sources/##')/"
+          done < review/relevant-files.txt
+          echo '--- Context matches ---' > review/context.txt
+          grep -RInE 'index/recommend|RecommendPostListJson|generateSign|class NetCrypto|api\.ippzone\.com|c_types|h_av|PostRecommendQueryList|sign=' decompiled/sources \
+            | head -1200 >> review/context.txt || true
+          echo '--- NetCrypto source ---' >> review/context.txt
+          find decompiled/sources -type f -iname '*NetCrypto*' -print >> review/context.txt
+          echo '--- Native library references ---' >> review/context.txt
+          grep -RIn 'libnet_crypto.so' decompiled/sources | head -100 >> review/context.txt || true
+          du -sh decompiled review
+          tar -czf pipigx-protocol-review.tar.gz review
+      - name: Upload decompilation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-protocol-review
+          path: pipigx-protocol-review.tar.gz
+          retention-days: 2
