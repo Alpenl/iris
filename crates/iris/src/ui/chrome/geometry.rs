@@ -902,8 +902,6 @@ impl WindowGeometryState {
                 }
                 let ratio = open.preference.pixel_scale().expect("scaled variant");
                 self.fit.open_size_applied_generation = Some(generation);
-                self.fit.snap_generation = None;
-
                 self.revoke_stale_media_bounds(fit);
                 let exited_music_bounds = self.exit_music_fit_state();
                 let effective_current = exited_music_bounds
@@ -919,18 +917,12 @@ impl WindowGeometryState {
                     effective_current,
                     insets,
                 );
-                let target_insets = insets(target.w, target.h);
-                let desired_lock = self.record_explicit_video_target(
-                    target,
-                    target_insets,
-                    fit.enabled,
-                    Some(video),
-                    true,
-                );
-                OpenWindowSizePlan::Handled(self.finish_bounds_plan(
+                OpenWindowSizePlan::Handled(self.plan_video_scale(
                     fit.actual_bounds,
-                    Some(BoundsRequest::Media(target, video.key)),
-                    desired_lock,
+                    target,
+                    insets(target.w, target.h),
+                    fit.enabled,
+                    video,
                 ))
             }
         }
@@ -1229,6 +1221,23 @@ impl WindowGeometryState {
         }
     }
 
+    /// Both open sizing and manual scaling consumed this video's dimensions,
+    /// even when continuous fit is disabled.
+    pub(super) fn plan_video_scale(
+        &mut self,
+        current: WindowRect,
+        target: WindowRect,
+        insets: (f32, f32),
+        fit_enabled: bool,
+        video: ActiveVideoFit,
+    ) -> WindowFitPlan {
+        self.clear_pending_startup();
+        self.fit.snap_generation = None;
+        let lock =
+            self.record_explicit_video_target(target, insets, fit_enabled, Some(video), true);
+        self.finish_bounds_plan(current, Some(BoundsRequest::Media(target, video.key)), lock)
+    }
+
     fn record_explicit_video_target(
         &mut self,
         target: WindowRect,
@@ -1452,9 +1461,9 @@ impl WindowGeometryState {
                     h,
                 }
             };
-        let target = if input.fit_enabled
-            && let Some(video) = input.active_video
-        {
+        // A fixed size has no media owner unless we actually fit it to video.
+        let fitted_video = input.active_video.filter(|_| input.fit_enabled);
+        let target = if let Some(video) = fitted_video {
             let desired_video = ((w - cw).max(1.0), (h - ch).max(1.0));
             compute_fitted_window_rect(
                 video.size,
@@ -1472,7 +1481,7 @@ impl WindowGeometryState {
             target,
             (cw, ch),
             input.fit_enabled,
-            input.active_video,
+            fitted_video,
             !input.fullscreen && !input.maximized,
         );
 
@@ -1488,8 +1497,7 @@ impl WindowGeometryState {
 
         self.clear_pending_startup();
 
-        // Scale shortcuts share the preset path and expire with the active video.
-        let request = if let Some(video) = input.active_video {
+        let request = if let Some(video) = fitted_video {
             BoundsRequest::Media(target, video.key)
         } else {
             BoundsRequest::Explicit(target)
@@ -2464,20 +2472,24 @@ mod tests {
         let display = macos_desktop_display();
         for active_video in [None, Some(media(1, 1280., 720.))] {
             let mut geom = WindowGeometryState::new(2., initial_normal(), false);
-            let plan = geom.plan_window_resize_with_min(
-                PresetResizeInput {
-                    desired: (640., 360.),
-                    fullscreen: false,
-                    maximized: false,
-                    bounds,
-                    raw_display: display,
-                    fit_enabled: false,
-                    active_video,
-                    chrome_insets: (0., 0.),
-                },
-                MIN_WINDOW_SIZE,
-                now,
-            );
+            let plan = if let Some(video) = active_video {
+                geom.plan_video_scale(bounds, rect(280., 190., 640., 360.), (0., 0.), false, video)
+            } else {
+                geom.plan_window_resize_with_min(
+                    PresetResizeInput {
+                        desired: (640., 360.),
+                        fullscreen: false,
+                        maximized: false,
+                        bounds,
+                        raw_display: display,
+                        fit_enabled: false,
+                        active_video,
+                        chrome_insets: (0., 0.),
+                    },
+                    MIN_WINDOW_SIZE,
+                    now,
+                )
+            };
             let seq = geom.register_bounds_apply_target(plan.schedule_bounds.unwrap());
             geom.plan_window_fit(fit_at(bounds), || display, None, now);
             assert_eq!(geom.claim_bounds_apply(seq), active_video.is_none());
@@ -2887,10 +2899,10 @@ mod tests {
             (480., 300.),
             t0 + Duration::from_millis(10),
         );
-        let fitted = fit_plan
-            .schedule_bounds
-            .expect("fitted preset target")
-            .rect();
+        let request = fit_plan.schedule_bounds.expect("fitted preset target");
+        assert!(request.matches_media(Some(video)));
+        assert!(!request.matches_media(Some(media(8, 1920., 1080.))));
+        let fitted = request.rect();
         assert!((fitted.w - 640.).abs() <= 2.0);
         assert!((fitted.h - 360.).abs() <= 2.0);
         let followup = geom.plan_window_fit(

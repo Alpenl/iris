@@ -1321,6 +1321,10 @@ impl WindowShell {
     }
 
     fn active_video_with_key(&self) -> Option<ActiveVideoFit> {
+        // A pending load can still display its predecessor's video dimensions.
+        if self.media_load_pending() || self.playback_view().is_failed() {
+            return None;
+        }
         self.active_video_display_size().map(|size| ActiveVideoFit {
             size,
             key: self.fit_video_key(size),
@@ -1438,28 +1442,46 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(video) = self.resizable_video_size(window) else {
+        let Some(video) = self.active_video_with_key() else {
             return;
         };
-        let work = self
-            .chrome
-            .geometry
-            .effective_windowed_display(
-                active_display_work_bounds(window, cx),
-                false,
-                Instant::now(),
-            )
-            .usable_work_rect();
-        let target = video_window_target(
-            scale,
-            video,
-            window.scale_factor(),
-            work,
-            bounds_to_window_rect(window.bounds()),
-            self.fit_insets_resolver(cx),
-        );
-        self.fit_image(cx);
-        self.apply_preset_window_resize((target.w, target.h), Some(window), cx);
+        self.on_player_window(Some(window), cx, move |this, window, cx| {
+            if this.shutdown.is_done()
+                || this.playback().load_generation() != video.key.0
+                || this.resizable_video_size(window) != Some(video.size)
+            {
+                return;
+            }
+            let work = this
+                .chrome
+                .geometry
+                .effective_windowed_display(
+                    active_display_work_bounds(window, cx),
+                    false,
+                    Instant::now(),
+                )
+                .usable_work_rect();
+            let current = bounds_to_window_rect(window.bounds());
+            let insets = this.fit_insets_resolver(cx);
+            let target = video_window_target(
+                scale,
+                video.size,
+                window.scale_factor(),
+                work,
+                current,
+                &insets,
+            );
+            this.fit_image(cx);
+            let enabled = this.fit_window_to_video_active();
+            let plan = this.chrome.geometry.plan_video_scale(
+                current,
+                target,
+                insets(target.w, target.h),
+                enabled,
+                video,
+            );
+            this.apply_window_fit_plan(plan, window, cx);
+        });
     }
 
     pub(in crate::ui) fn apply_preset_window_resize(
