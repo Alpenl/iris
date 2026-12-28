@@ -62,7 +62,7 @@ impl Block {
     }
 }
 
-use crate::ui::kit::text_buffer::markdown::{time_link, valid_digest};
+use crate::ui::kit::text_buffer::markdown::{compact_timestamp, time_link, valid_digest};
 fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
     let mut blocks = Vec::new();
     if !parse_into(text, timed, dir, Blocks::Preview(&mut blocks)) {
@@ -278,7 +278,9 @@ fn parse_into(
                 style = stack.pop().unwrap_or_default();
             }
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
-                if current.image.is_none() || s.as_ref() != "视频帧" {
+                if link.is_some() && matches!(blocks, Blocks::Preview(_)) {
+                    current.push(&compact_timestamp(&s), style);
+                } else if current.image.is_none() || s.as_ref() != "视频帧" {
                     current.push(&s, style);
                 }
             }
@@ -315,6 +317,7 @@ pub(super) fn render(
 ) -> AnyElement {
     let shell = model.read(cx);
     let t = ThemeTokens::of(cx);
+    let loc = shell.ui_locale();
     let session = d.info.id;
     let revision = d.revision(shell);
     let mut cache = d.preview.cache.borrow_mut();
@@ -341,7 +344,8 @@ pub(super) fn render(
         .py(px(6.))
         .overflow_y_scroll()
         .when(blocks.is_empty(), |s| {
-            s.text_color(t.text_dim).child("暂无内容")
+            s.text_color(t.text_dim)
+                .child(loc.pick("还没写内容", "Nothing written yet"))
         });
     let rich_text = |b: &Block, i: usize, col: usize| {
         let styled =
@@ -415,7 +419,11 @@ pub(super) fn render(
                     img.ok_or_else(|| gpui::ImageCacheError::Asset("Frame unavailable".into()))
                 })
             })
-            .with_fallback(|| div().child("图片不可用").into_any_element())
+            .with_fallback(move || {
+                div()
+                    .child(loc.pick("图片不见了", "Image unavailable"))
+                    .into_any_element()
+            })
             .object_fit(gpui::ObjectFit::Contain)
             .w_full()
             .rounded(px(6.))
@@ -490,6 +498,12 @@ pub(super) fn excerpts(text: &str) -> Vec<Excerpt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_compacts_only_timestamp_links_and_keeps_exact_targets() {
+        let blocks = parse("[00:11:40.250](#t=700250) 00:11:40.250", true, None);
+        assert_eq!(blocks[0].text, "11:40 00:11:40.250");
+        assert_eq!(blocks[0].links, vec![(0..5, 700250, None)]);
+    }
     #[test]
     fn reading_excerpts_use_real_links_and_preserve_chinese_quotes() {
         assert_eq!(

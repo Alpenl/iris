@@ -21,7 +21,9 @@ use iris_api::{PluginModal, RemoteResource};
 
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
-use super::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, text_label, vstack};
+use super::kit::{
+    Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, text_label, tip, vstack,
+};
 use super::state::InlinePluginForm;
 use super::views::model_listener;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
@@ -96,6 +98,12 @@ fn render_widgets_with_thumbs(
     nodes
 }
 
+fn loading_lines(t: ThemeTokens) -> Div {
+    vstack(18.).w_full().p(px(10.)).children(
+        [0.62, 0.42, 0.72].map(|fraction| div().h(px(8.)).w(gpui::relative(fraction)).bg(t.hover)),
+    )
+}
+
 fn render_panel_contents(
     model: &Entity<WindowShell>,
     m: &panels::PanelMount,
@@ -136,7 +144,7 @@ fn render_panel_contents(
     };
     if let Some(doc) = primary {
         let extra = if footer_group { children.pop() } else { None };
-        children.extend(panels::documents::footer(model, doc, extra, cx));
+        children.extend(panels::documents::footer(model, doc, extra, window, cx));
     }
     // A list scrolls itself and leaves the widgets around it in place.
     let lists = m.plugin.is_none()
@@ -158,7 +166,9 @@ fn render_panel_contents(
             }
         })
         .children(children)
-        .when(m.revision.0 == 0, |d| d.child("正在载入…"))
+        .when(m.revision.0 == 0 && m.widgets.is_empty(), |d| {
+            d.child(loading_lines(t))
+        })
         .into_any_element()
 }
 
@@ -174,7 +184,6 @@ fn ensure_svg_frame_budget(model: &Entity<WindowShell>, m: &WindowShell, window:
 }
 
 const PAD_TIGHT: f32 = 2.;
-const PAD_CRUMB: f32 = 3.;
 const GAP_CHIP: f32 = 5.;
 const PAD_COMPACT: f32 = 6.;
 const PAD_PANEL: f32 = 10.;
@@ -363,29 +372,6 @@ pub(in crate::ui) fn render_plugin_sidebar(
                 .flex()
                 .flex_col()
                 .gap(px(GAP_SECTION))
-                .when(panel_el.is_none(), |d| {
-                    d.child(
-                        vstack(SPACE_XS)
-                            .px(px(SPACE_XS))
-                            .py(px(SPACE_SM))
-                            .child(text_label(
-                                loc.pick(
-                                    "该插件当前没有面板内容",
-                                    "This plugin has no panel content right now",
-                                ),
-                                t.text_md,
-                                t.text_dim,
-                            ))
-                            .child(text_label(
-                                loc.pick(
-                                    "在 设置 → 插件 中启用或添加外部插件",
-                                    "Enable or add plugins in Settings → Plugins",
-                                ),
-                                t.text_sm,
-                                t.text_faint,
-                            )),
-                    )
-                })
                 .children(panel_el),
         )
 }
@@ -486,49 +472,31 @@ fn render_inline_form_header(
     model: &Entity<WindowShell>,
     inline: Option<&InlinePluginForm>,
     cancel: ModalCallback<WindowShell>,
-    exclusive: bool,
     hide_dividers: bool,
     loc: iris_core::locale::UiLocale,
     t: ThemeTokens,
 ) -> Div {
-    let mut crumbs = hstack(4.).flex_1().min_w_0().when(!exclusive, |d| {
-        d.child(super::sidebar::home_crumb(model, loc, t))
-    });
+    let mut title = hstack(4.).flex_1().min_w_0().child(
+        Button::ghost("inline-form-back", t)
+            .child("‹")
+            .text_size(t.text_lg)
+            .tooltip(tip(loc.pick("返回", "Back"), None))
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                cancel(this, w, cx)
+            })),
+    );
     if let Some(form) = inline {
-        if let Some((_, source_name)) = &form.editing_source {
-            let name = source_name.clone();
-            crumbs = crumbs
-                .child(
-                    div()
-                        .id("sb-inline-form-crumb-src")
-                        .min_w_0()
-                        .px(px(PAD_CRUMB))
-                        .rounded(t.radius_sm)
-                        .cursor_pointer()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                        .child(ellipsis_text(name))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            cancel(this, w, cx)
-                        })),
-                )
-                .child(text_label("/", t.text_xs, t.text_faint))
-                .child(text_label(loc.pick("编辑", "Edit"), t.text_sm, t.text).flex_none());
+        let label = if let Some((_, name)) = &form.editing_source {
+            format!("{} {name}", loc.pick("编辑", "Edit"))
         } else {
-            crumbs = crumbs
-                .child(
-                    text_label(loc.pick("添加位置", "Add Location"), t.text_sm, t.text_dim)
-                        .flex_none(),
-                )
-                .child(text_label("/", t.text_xs, t.text_faint))
-                .child(
-                    ellipsis_text(form.add_label.clone())
-                        .text_size(t.text_sm)
-                        .text_color(t.text),
-                );
-        }
+            format!("{} {}", loc.pick("添加", "Add"), form.add_label)
+        };
+        title = title.child(
+            ellipsis_text(label)
+                .flex_1()
+                .text_size(t.text_sm)
+                .text_color(t.text),
+        );
     }
 
     div()
@@ -539,7 +507,7 @@ fn render_inline_form_header(
         .flex()
         .items_center()
         .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-        .child(crumbs)
+        .child(title)
 }
 
 struct PreparedPluginModal {
@@ -650,28 +618,12 @@ fn render_inline_form_active_body(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let loc = m.ui_locale();
     let sb_w = m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
     let prep = PreparedPluginModal::prepare(model, m, active, (sb_w, true), window, t, cx);
-    let error_banner = prep.modal_error.map(|err| {
-        hstack(6.)
-            .w_full()
-            .items_start()
-            .p(px(SPACE_SM))
-            .rounded(t.radius_md)
-            .bg(t.card_bg)
-            .border_1()
-            .border_color(t.danger)
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(SPACE_XS))
-                    .size(px(PAD_COMPACT))
-                    .rounded_full()
-                    .bg(t.danger),
-            )
-            .child(text_label(err, t.text_xs, t.danger).flex_1().min_w_0())
-    });
+    // A modal error has no field id. Keep it directly below the inputs.
+    let error_banner = prep
+        .modal_error
+        .map(|err| text_label(err, t.text_sm, t.danger).w_full());
     let status_line = prep.status.map(|(text, color)| {
         div()
             .text_size(t.text_xs)
@@ -687,23 +639,7 @@ fn render_inline_form_active_body(
                 hstack(PAD_COMPACT)
                     .w_full()
                     .flex_wrap()
-                    .child(
-                        Button::text(
-                            "inline-form-submit",
-                            prep.submit_label,
-                            ButtonVariant::Primary,
-                            ButtonSize::Sm,
-                            t,
-                        )
-                        .busy_with_tip(prep.is_submitting, loc.pick("连接中…", "Connecting…"))
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, w, cx| {
-                                submit_cb(this, w, cx);
-                            },
-                        )),
-                    )
-                    .children(prep.secondary_buttons)
+                    .justify_end()
                     .child(
                         Button::text(
                             "inline-form-cancel",
@@ -715,6 +651,23 @@ fn render_inline_form_active_body(
                         .on_click(model_listener(model, move |this, _, w, cx| {
                             cancel(this, w, cx)
                         })),
+                    )
+                    .children(prep.secondary_buttons)
+                    .child(
+                        Button::text(
+                            "inline-form-submit",
+                            prep.submit_label,
+                            ButtonVariant::Primary,
+                            ButtonSize::Sm,
+                            t,
+                        )
+                        .busy(prep.is_submitting)
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                submit_cb(this, w, cx);
+                            },
+                        )),
                     ),
             )
             .children(status_line)
@@ -743,7 +696,7 @@ fn render_inline_form_active_body(
         .into_any_element()
 }
 
-/// Inline sidebar form page (`首页 / 添加位置 / <Provider>` or `首页 / <server> / 编辑`)
+/// Inline sidebar form with a single back action and title,
 /// backed by the active plugin's declarative [`iris_api::PluginModal`].
 pub(in crate::ui) fn render_inline_plugin_form(
     model: &Entity<WindowShell>,
@@ -754,7 +707,6 @@ pub(in crate::ui) fn render_inline_plugin_form(
     ensure_svg_frame_budget(model, m, window);
     let t = ThemeTokens::of(cx);
     let loc = m.ui_locale();
-    let exclusive = m.app.exclusive_sidebar_plugin().is_some();
     let hide_dividers = m.hide_shell_dividers();
     let inline = m.catalog_ui.inline_form.clone();
     let active = m
@@ -767,7 +719,6 @@ pub(in crate::ui) fn render_inline_plugin_form(
         model,
         inline.as_ref(),
         cancel.clone(),
-        exclusive,
         hide_dividers,
         loc,
         t,
@@ -780,25 +731,7 @@ pub(in crate::ui) fn render_inline_plugin_form(
             .w_full()
             .flex_1()
             .p(px(SPACE_MD))
-            .child(text_label(
-                loc.pick("正在加载表单…", "Loading form…"),
-                t.text_sm,
-                t.text_dim,
-            ))
-            .child(
-                div().child(
-                    Button::text(
-                        "inline-form-loading-cancel",
-                        loc.pick("取消", "Cancel"),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        cancel(this, w, cx)
-                    })),
-                ),
-            )
+            .child(loading_lines(t))
             .into_any_element()
     };
 

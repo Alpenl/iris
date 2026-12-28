@@ -1,8 +1,5 @@
 use super::*;
-use crate::ui::kit::text_buffer::{
-    SelectionAnchor,
-    markdown::{Align, Crop, Format, image_bytes, read_jpeg},
-};
+use crate::ui::kit::text_buffer::markdown::{Align, Crop, Format, image_bytes, read_jpeg};
 
 #[derive(Clone)]
 pub(super) struct SelectionTarget {
@@ -14,10 +11,9 @@ impl SelectionTarget {
     fn matches(&self, field: &TextInputState) -> bool {
         field.selected_range == self.range
             && field.marked_range.is_none()
-            && field
-                .area
-                .as_ref()
-                .is_some_and(|a| !a.source_mode && !a.read_only && a.version() == self.version)
+            && field.area.as_ref().is_some_and(|a| {
+                a.markdown && !a.source_mode && !a.read_only && a.version() == self.version
+            })
     }
 }
 
@@ -25,7 +21,7 @@ impl SelectionTarget {
 enum Action {
     Format(Format),
     Resize(u8),
-    Align(Align),
+    More,
     Reset,
     Crop,
     Apply,
@@ -40,17 +36,91 @@ enum Action {
     Delete,
 }
 
-fn placement(anchor: SelectionAnchor, count: usize, cell: f32, height: f32) -> (f32, f32, f32) {
-    let width = (count as f32 * cell + 8.).min(anchor.width);
-    let left = (anchor.center - width / 2.).clamp(0., (anchor.width - width).max(0.));
-    let top = if anchor.top >= height + 6. {
-        anchor.top - height - 6.
-    } else if anchor.bottom + 6. + height <= anchor.height {
-        anchor.bottom + 6.
-    } else {
-        (anchor.height - height).max(0.)
+fn target(field: &TextInputState) -> Option<SelectionTarget> {
+    let target = SelectionTarget {
+        version: field.area.as_ref()?.version(),
+        range: field.selected_range.clone(),
     };
-    (left, top, width)
+    (!target.range.is_empty() && target.matches(field)).then_some(target)
+}
+
+pub(super) fn image_menu(
+    model: &Entity<WindowShell>,
+    d: &Document,
+    field: &TextInputState,
+    cx: &App,
+) -> Option<AnyElement> {
+    let frame = field.selected_frame()?;
+    let target = target(field)?;
+    let t = ThemeTokens::of(cx);
+    let loc = model.read(cx).ui_locale();
+    let id = d.info.id;
+    let mut menu = vstack(1.).w_full().flex_none().p(px(4.));
+    let replay = field.area.as_ref()?.time_links && field.timestamp_at(frame.offset).is_some();
+    for (key, label, icon, action) in [
+        (
+            "replay",
+            loc.pick("回到截图的时间", "Go to frame time"),
+            Icon::Play,
+            Action::Replay,
+        ),
+        (
+            "image",
+            loc.pick("复制图片", "Copy image"),
+            Icon::CopyImage,
+            Action::Image,
+        ),
+        (
+            "copy",
+            loc.pick("复制引用", "Copy reference"),
+            Icon::Link,
+            Action::Copy,
+        ),
+        (
+            "reveal",
+            loc.pick("在文件管理器中显示", "Show in file manager"),
+            Icon::FolderOpen,
+            Action::Reveal,
+        ),
+        (
+            "path",
+            loc.pick("复制路径", "Copy path"),
+            Icon::FilePath,
+            Action::Path,
+        ),
+        (
+            "reset",
+            loc.pick("恢复原图", "Reset image"),
+            Icon::Refresh,
+            Action::Reset,
+        ),
+        (
+            "remove",
+            loc.pick("删除图片", "Delete image"),
+            Icon::DeleteImage,
+            Action::Delete,
+        ),
+    ] {
+        if matches!(action, Action::Replay) && !replay {
+            continue;
+        }
+        let color = if matches!(action, Action::Delete) {
+            t.danger
+        } else {
+            t.text_muted
+        };
+        let button = Button::ghost(format!("image-{}-{key}", id.0), t)
+            .w_full()
+            .justify_start()
+            .h(px(30.))
+            .gap(px(8.))
+            .px(px(8.))
+            .text_color(color)
+            .child(icon_px(icon, px(15.), color))
+            .child(label);
+        menu = menu.child(bind(model, button, id, target.clone(), action));
+    }
+    Some(menu.into_any_element())
 }
 
 pub(super) fn toolbar(
@@ -61,146 +131,162 @@ pub(super) fn toolbar(
 ) -> Option<AnyElement> {
     let shell = model.read(cx);
     let ti = &shell.text_inputs;
-    if ti.active_form_key() == Some(&d.caption_key()) {
-        return Some(caption_bar(model, d, window, cx));
-    }
-    if ti.active_form_key() != Some(&d.key)
+    if d.caption_target.is_some()
+        || ti.active_form_key() != Some(&d.key)
         || ti.is_dragging()
         || !ti.form_focus.is_focused(window)
         || d.searching(shell)
-        || d.view_options
     {
         return None;
     }
     let input = ti.form_fields.get(&d.key)?;
     let area = input.area.as_ref()?;
-    if area.source_mode
-        || area.read_only
-        || input.marked_range.is_some()
-        || input.selected_range.is_empty()
-    {
-        return None;
-    }
-    let anchor = area.scroll.anchor.get()?;
+    let target = target(input)?;
+    let frame = input.selected_frame();
     let t = ThemeTokens::of(cx);
     let session = d.info.id;
-    let frame = input.selected_frame();
+    let loc = shell.ui_locale();
     let mut items = vec![];
     if let Some(frame) = frame {
         if area.crop.is_some_and(|(offset, _)| offset == frame.offset) {
             items.extend([
-                ("保存", "保存裁剪 · Enter", Action::Apply),
-                ("全图", "恢复完整取景", Action::Full),
-                ("取消", "取消裁剪 · Esc", Action::Cancel),
+                (
+                    loc.pick("取消", "Cancel"),
+                    loc.pick("取消裁剪", "Cancel crop"),
+                    Action::Cancel,
+                ),
+                (
+                    loc.pick("恢复完整画面", "Full image"),
+                    loc.pick("恢复完整画面", "Full image"),
+                    Action::Full,
+                ),
+                (
+                    loc.pick("完成", "Done"),
+                    loc.pick("完成裁剪", "Apply crop"),
+                    Action::Apply,
+                ),
             ]);
         } else {
-            if area.time_links && input.timestamp_at(frame.offset).is_some() {
-                items.push(("回看", "回到截图时间", Action::Replay));
-            }
-            for (label, scale) in [("25%", 25), ("50%", 50), ("75%", 75), ("100%", 100)] {
-                items.push((label, label, Action::Resize(scale)));
-            }
-            items.push(("复制", "复制图片", Action::Image));
-            items.push(("引用", "复制 Markdown 引用", Action::Copy));
-            items.push(("删除", "删除图片", Action::Delete));
             items.extend([
-                ("裁剪", "裁剪图片", Action::Crop),
-                ("重置", "重置大小、裁剪与对齐", Action::Reset),
-                ("图注", "编辑图片描述", Action::Caption),
-                ("左", "左对齐", Action::Align(Align::Left)),
-                ("中", "居中对齐", Action::Align(Align::Center)),
-                ("右", "右对齐", Action::Align(Align::Right)),
-                ("路径", "复制原图路径", Action::Path),
-                ("目录", "在文件管理器中显示原图", Action::Reveal),
+                (
+                    loc.pick("半宽", "Half"),
+                    loc.pick("半宽", "Half width"),
+                    Action::Resize(50),
+                ),
+                (
+                    loc.pick("全宽", "Full"),
+                    loc.pick("全宽", "Full width"),
+                    Action::Resize(100),
+                ),
+                (
+                    loc.pick("图注", "Caption"),
+                    loc.pick("图注", "Caption"),
+                    Action::Caption,
+                ),
+                (
+                    loc.pick("裁剪", "Crop"),
+                    loc.pick("裁剪", "Crop"),
+                    Action::Crop,
+                ),
+                (
+                    "…",
+                    loc.pick("图片的更多操作", "More image actions"),
+                    Action::More,
+                ),
             ]);
         }
     } else {
         use Format::*;
         for (label, hint, format) in [
-            ("B", "粗体", Bold),
-            ("I", "斜体", Italic),
-            ("S", "删除线", Strike),
-            ("<>", "行内代码", Code),
-            ("链接", "链接", Link),
-            ("H2", "标题", Heading),
-            ("❝", "引用", Quote),
-            ("☐", "待办", Task),
+            ("B", loc.pick("粗体", "Bold"), Bold),
+            ("I", loc.pick("斜体", "Italic"), Italic),
+            ("S", loc.pick("删除线", "Strikethrough"), Strike),
+            ("</>", loc.pick("行内代码", "Inline code"), Code),
+            ("H", loc.pick("标题", "Heading"), Heading),
+            ("❝", loc.pick("引用", "Quote"), Quote),
+            ("✓", loc.pick("待办", "Task"), Task),
+            ("", loc.pick("链接", "Link"), Link),
         ] {
             items.push((label, hint, Action::Format(format)));
         }
     }
-    let cell = if frame.is_some() { 36. } else { 32. };
-    let cols = (((anchor.width - 8.) / cell).floor() as usize)
-        .max(1)
-        .min(items.len());
-    let h = items.len().div_ceil(cols) as f32 * f32::from(t.control_h_sm) + 8.;
-    let (x, y, width) = placement(anchor, cols, cell, h);
     let mut row = hstack(0.)
-        .absolute()
-        .left(px(x + 8.))
-        .top(px(y + 6.))
-        .w(px(width))
-        .p(px(3.))
+        .relative()
+        .w_full()
+        .flex_none()
         .flex_wrap()
-        .rounded(px(8.))
-        .bg(t.panel)
-        .border_1()
-        .border_color(t.line_strong)
-        .shadow_md()
-        .occlude()
+        .py(px(4.))
+        .border_t_1()
+        .border_color(t.line)
+        .justify_between()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     for (i, (label, hint, action)) in items.into_iter().enumerate() {
-        let selected = frame.is_some_and(|f| match action {
-            Action::Resize(n) => f.picture.percent == n,
-            Action::Align(a) => f.picture.align == a,
+        let on = match action {
+            Action::Resize(scale) => frame.is_some_and(|f| f.picture.percent == scale),
+            Action::More => d.menu == Some(Menu::Image),
             _ => false,
-        });
-        let target = SelectionTarget {
-            version: area.version(),
-            range: input.selected_range.clone(),
         };
         let glyph = match action {
-            Action::Align(Align::Left) => Some(Icon::AlignLeft),
-            Action::Align(Align::Center) => Some(Icon::AlignCenter),
-            Action::Align(Align::Right) => Some(Icon::AlignRight),
-            Action::Replay => Some(Icon::Play),
-            Action::Crop => Some(Icon::Crop),
-            Action::Caption => Some(Icon::Subtitles),
-            Action::Reset => Some(Icon::Refresh),
-            Action::Copy => Some(Icon::Link),
-            Action::Image => Some(Icon::CopyImage),
-            Action::Path => Some(Icon::FilePath),
-            Action::Reveal => Some(Icon::FolderOpen),
-            Action::Delete => Some(Icon::DeleteImage),
+            Action::Format(Format::Link) => Some(Icon::Link),
+            Action::More => Some(Icon::More),
             _ => None,
         };
         let button = Button::ghost(format!("sel-{}-{i}", session.0), t)
-            .w(px(cell))
-            .min_w_0()
+            .min_w(px(24.))
             .h(t.control_h_sm)
+            .px(px(4.))
             .text_size(t.text_sm)
+            .when(frame.is_none(), |v| v.flex_1())
             .text_color(t.text)
-            .rounded(px(5.))
-            .selected(selected)
+            .selected(on)
             .tooltip(tip(hint, None))
-            .when(matches!(action, Action::Format(Format::Bold)), |b| {
-                b.font_weight(gpui::FontWeight::BOLD)
+            .when(matches!(action, Action::Format(Format::Bold)), |v| {
+                v.font_weight(gpui::FontWeight::BOLD)
             })
-            .when(matches!(action, Action::Format(Format::Italic)), |b| {
-                b.italic()
+            .when(matches!(action, Action::Format(Format::Italic)), |v| {
+                v.italic()
             })
-            .when(matches!(action, Action::Format(Format::Strike)), |b| {
-                b.line_through()
+            .when(matches!(action, Action::Format(Format::Strike)), |v| {
+                v.line_through()
             })
-            .when_some(glyph, |b, g| {
-                b.child(icon_px(
-                    g,
-                    px(15.),
-                    if selected { t.accent } else { t.text_muted },
-                ))
-            })
-            .when(glyph.is_none(), |b| b.child(label));
-        row = row.child(button.on_click(model_listener(model, move |s, _, w, cx| {
+            .when_some(glyph, |v, g| v.child(icon_px(g, px(15.), t.text_muted)))
+            .when(glyph.is_none(), |v| v.child(label));
+        row = row.child(bind(model, button, session, target.clone(), action));
+    }
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    {
+        let probe = d.toolbar.clone();
+        row = row.child(
+            gpui::canvas(
+                move |b, _, _| {
+                    probe.set([
+                        b.origin.x.into(),
+                        b.origin.y.into(),
+                        b.size.width.into(),
+                        b.size.height.into(),
+                    ]);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        );
+    }
+    Some(row.into_any_element())
+}
+
+fn bind(
+    model: &Entity<WindowShell>,
+    button: Button,
+    session: Id,
+    target: SelectionTarget,
+    action: Action,
+) -> AnyElement {
+    button
+        .stop_mouse_down(MouseButton::Left)
+        .on_click(model_listener(model, move |s, _, w, cx| {
+            let loc = s.ui_locale();
             let Some(doc) = s.panels.docs.get_mut(&session) else {
                 return;
             };
@@ -208,16 +294,28 @@ pub(super) fn toolbar(
             let Some(field) = s.text_inputs.form_fields.get_mut(&key) else {
                 return;
             };
-            if !target.matches(field) {
+            if doc.orphan
+                || doc.preview.show
+                || doc.tab() != reading::Tab::Body
+                || !target.matches(field)
+            {
                 return;
             }
+            if doc.menu.take().is_some() {
+                cx.notify();
+            }
             match action {
+                Action::More => {
+                    doc.menu = Some(Menu::Image);
+                    s.notify_ui(cx);
+                    return;
+                }
                 Action::Format(fmt) => field.format_markdown(fmt),
                 Action::Resize(n) => {
-                    field.edit_frame(|f| f.picture.percent = n);
-                }
-                Action::Align(side) => {
-                    field.edit_frame(|f| f.picture.align = side);
+                    field.edit_frame(|f| {
+                        f.picture.percent = n;
+                        f.picture.align = if n == 50 { Align::Left } else { Align::Center };
+                    });
                 }
                 Action::Reset => {
                     field.edit_frame(|f| f.picture = Default::default());
@@ -247,7 +345,13 @@ pub(super) fn toolbar(
                     };
                     let mut input = TextInputState::with_text(frame.caption.clone());
                     input.select_all();
-                    doc.caption_target = Some(target.clone());
+                    let y = field
+                        .area
+                        .as_ref()
+                        .and_then(|a| a.scroll.anchor.get())
+                        .map(|a| a.bottom.clamp(0., (a.height - 36.).max(0.)))
+                        .unwrap_or_default();
+                    doc.caption_target = Some((target.clone(), y));
                     let caption = doc.caption_key();
                     s.text_inputs.form_fields.insert(caption.clone(), input);
                     s.focus_form_field(caption, None, false, w, cx);
@@ -263,7 +367,10 @@ pub(super) fn toolbar(
                     };
                     let path = dir.join(format!("{}.jpg", frame.digest));
                     let Some(bytes) = read_jpeg(&path, &frame.digest) else {
-                        s.show_error_toast("原图不可用", cx);
+                        s.show_error_toast(
+                            loc.pick("找不到原图", "Original image unavailable"),
+                            cx,
+                        );
                         return;
                     };
                     match action {
@@ -275,7 +382,10 @@ pub(super) fn toolbar(
                             if let Some(image) = image_bytes(bytes, frame.picture.crop) {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
                             } else {
-                                s.show_error_toast("无法复制图片", cx)
+                                s.show_error_toast(
+                                    loc.pick("没复制成功", "Couldn’t copy image"),
+                                    cx,
+                                )
                             }
                         }
                     }
@@ -301,34 +411,7 @@ pub(super) fn toolbar(
             w.notify_text_input_changed(&s.text_inputs.form_focus);
             s.document_edited(cx);
             s.notify_ui(cx);
-        })));
-    }
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    {
-        let probe = d.toolbar.clone();
-        let live_anchor = area.scroll.anchor.clone();
-        row = row.child(
-            gpui::canvas(
-                move |b, _, _| {
-                    // Only publish bounds if the document paint in this frame
-                    // did not move the anchor out from under this toolbar.
-                    if live_anchor.get() == Some(anchor) {
-                        probe.set([
-                            b.origin.x.into(),
-                            b.origin.y.into(),
-                            b.size.width.into(),
-                            b.size.height.into(),
-                        ]);
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        );
-    }
-    Some(row.into_any_element())
+        }))
 }
 
 impl Document {
@@ -346,26 +429,57 @@ impl WindowShell {
         let Some(key) = self.text_inputs.active_form_key().map(str::to_owned) else {
             return false;
         };
-        let Some(d) = self
+        let Some((&id, _)) = self
             .panels
             .docs
-            .values_mut()
-            .find(|d| d.caption_key() == key)
+            .iter()
+            .find(|(_, d)| d.caption_target.is_some() && d.caption_key() == key)
         else {
             return false;
         };
+        self.finish_caption_for(id, save, Some(w), cx);
+        true
+    }
+
+    // Focus may already have moved away from the caption when the user
+    // clicks Done, switches notes or closes the panel.
+    pub(super) fn finish_caption_for(
+        &mut self,
+        id: Id,
+        save: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(d) = self.panels.docs.get_mut(&id) else {
+            return false;
+        };
+        if d.caption_target.is_none() {
+            return true;
+        }
         let editor = d.key.clone();
+        let key = d.caption_key();
         if save {
             let Some(caption) = self.text_inputs.form_fields.get(&key) else {
                 return false;
             };
             if caption.marked_range.is_some() {
-                return true;
+                self.show_error_toast(
+                    self.ui_locale()
+                        .pick("请先结束图注组字", "Finish composing the caption first"),
+                    cx,
+                );
+                return false;
             }
             let value = caption.text().trim().to_string();
             if value.contains(['\r', '\n']) || value.chars().count() > 256 || value == "视频帧" {
-                self.show_error_toast("请输入 256 字以内的单行图注，清空可移除", cx);
-                return true;
+                self.show_error_toast(
+                    self.ui_locale().pick(
+                        "请输入 256 字以内的单行图注，清空可移除",
+                        "Use a single line up to 256 characters, or clear the caption",
+                    ),
+                    cx,
+                );
+                return false;
             }
             let saved = self
                 .text_inputs
@@ -374,32 +488,51 @@ impl WindowShell {
                 .is_some_and(|input| {
                     d.caption_target
                         .as_ref()
-                        .is_some_and(|target| target.matches(input))
+                        .is_some_and(|(target, _)| target.matches(input))
                         && input.edit_frame(|f| f.caption = value)
                 });
             if !saved {
-                self.show_error_toast("选区已变更或图注超过容量", cx);
-                return true;
+                self.show_error_toast(
+                    self.ui_locale().pick(
+                        "选区已变更或图注超过容量",
+                        "Selection changed or caption too long",
+                    ),
+                    cx,
+                );
+                return false;
             }
         }
         d.caption_target = None;
         self.text_inputs.form_fields.remove(&key);
-        self.focus_form_field(editor, None, false, w, cx);
-        w.notify_text_input_changed(&self.text_inputs.form_focus);
+        if self.text_inputs.active_form_key() == Some(&key) {
+            self.text_inputs.clear_active_form();
+        }
+        if let Some(w) = window {
+            self.focus_form_field(editor, None, false, w, cx);
+            w.notify_text_input_changed(&self.text_inputs.form_focus);
+        }
         if save {
-            self.document_edited(cx);
+            self.update_limits();
+            self.schedule_change(id, cx);
         }
         self.notify_ui(cx);
         true
     }
 }
-fn caption_bar(model: &Entity<WindowShell>, d: &Document, w: &Window, cx: &App) -> AnyElement {
+pub(super) fn caption_bar(
+    model: &Entity<WindowShell>,
+    d: &Document,
+    w: &Window,
+    cx: &App,
+) -> AnyElement {
     use crate::ui::kit::text_field::{TextFieldSpec, render_text_field};
     let t = ThemeTokens::of(cx);
+    let loc = model.read(cx).ui_locale();
+    let id = d.info.id;
     let spec = TextFieldSpec::form(
         d.caption_key(),
         None,
-        "输入图注",
+        loc.pick("输入图注", "Caption"),
         false,
         Some(std::rc::Rc::new(|s, w, cx| {
             s.finish_caption(true, w, cx);
@@ -407,7 +540,7 @@ fn caption_bar(model: &Entity<WindowShell>, d: &Document, w: &Window, cx: &App) 
     );
     let mut row = hstack(3.)
         .absolute()
-        .top(px(5.))
+        .top(px(d.caption_target.as_ref().map_or(0., |(_, y)| *y)))
         .left(px(5.))
         .right(px(5.))
         .bg(t.panel)
@@ -420,11 +553,14 @@ fn caption_bar(model: &Entity<WindowShell>, d: &Document, w: &Window, cx: &App) 
                 .min_w_0()
                 .child(render_text_field(model, spec, Some(w), cx)),
         );
-    for (save, label) in [(true, "保存"), (false, "取消")] {
+    for (save, label) in [
+        (true, loc.pick("完成", "Done")),
+        (false, loc.pick("取消", "Cancel")),
+    ] {
         row = row.child(
             tool(format!("caption-{}-{save}", d.info.id.0), label, false, t).on_click(
                 model_listener(model, move |s, _, w, cx| {
-                    s.finish_caption(save, w, cx);
+                    s.finish_caption_for(id, save, Some(w), cx);
                 }),
             ),
         );
@@ -460,20 +596,16 @@ mod tests {
     }
 
     #[test]
-    fn bar_stays_in_editor_and_flips_below_first_line() {
-        let mut a = SelectionAnchor {
-            center: 1.,
-            top: 0.,
-            bottom: 23.,
-            width: 316.,
-            height: 460.,
-        };
-        assert_eq!(placement(a, 8, 32., 32.), (0., 29., 264.));
-        a.center = 315.;
-        a.top = 400.;
-        a.bottom = 423.;
-        assert_eq!(placement(a, 8, 32., 32.), (52., 362., 264.));
-        a.width = 184.;
-        assert_eq!(placement(a, 4, 40., 56.), (16., 338., 168.));
+    fn selection_actions_ignore_preedit_and_source_mode() {
+        let mut field = TextInputState::document("text".into(), false, 64);
+        field.area.as_mut().unwrap().markdown = true;
+        assert!(target(&field).is_none());
+        field.select_all();
+        let original = target(&field).unwrap();
+        field.area.as_mut().unwrap().source_mode = true;
+        assert!(target(&field).is_none());
+        field.area.as_mut().unwrap().source_mode = false;
+        field.replace_and_mark_utf16(None, "pin", None);
+        assert!(!original.matches(&field));
     }
 }

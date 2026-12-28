@@ -18,13 +18,13 @@ use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::FormEnterCallback;
 use super::super::kit::{
-    Button, ellipsis_text, hbetween, hstack, stable_element_id, stable_ui_hash, surface_card,
-    text_label, tip_in, vstack,
+    Button, ellipsis_text, hbetween, hstack, stable_element_id, stable_ui_hash, text_label, tip_in,
+    vstack,
 };
 use super::super::views::model_listener;
 use super::overlay::resolve_overlay_color;
 use super::plugin_icon_svg;
-use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_LG, SPACE_XS, ThemeFonts, ThemeTokens};
 
 const PILL_BTN_GAP: f32 = 6.;
 const PILL_BTN_PAD_X: f32 = 9.;
@@ -264,15 +264,18 @@ fn trunc_txt(s: impl Into<SharedString>, size: Pixels, col: Rgba) -> Div {
     ellipsis_text(s).text_size(size).text_color(col)
 }
 
-fn row_box(id: impl Into<ElementId>, bg: Rgba, border: Rgba, t: ThemeTokens) -> Stateful<Div> {
+fn row_box(id: impl Into<ElementId>, active: bool, t: ThemeTokens) -> Stateful<Div> {
     hbetween(8.)
         .w_full()
         .id(id)
-        .rounded(t.radius_md)
         .cursor_pointer()
-        .bg(bg)
-        .border_1()
-        .border_color(border)
+        .border_l_2()
+        .border_color(if active {
+            t.accent
+        } else {
+            Rgba { a: 0., ..t.panel }
+        })
+        .when(active, |v| v.bg(t.selected))
         .hover(|s| s.bg(t.hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
@@ -436,8 +439,8 @@ fn icon_pill_button(
         tooltip,
     } = style;
     let border_col = color.unwrap_or(if hi { t.accent } else { t.line_strong });
-    let text_col = color.unwrap_or(if hi { t.text } else { t.text_muted });
-    let icon_col = color.unwrap_or(if hi { t.accent } else { t.text_dim });
+    let text_col = color.unwrap_or(if hi { t.accent_text } else { t.text });
+    let icon_col = color.unwrap_or(if hi { t.accent_text } else { t.text_dim });
     let tooltip = tooltip.filter(|s| !s.trim().is_empty()).or_else(|| {
         disabled.then(|| {
             loc.pick("插件已停用此操作", "This action is disabled by the plugin")
@@ -454,7 +457,6 @@ fn icon_pill_button(
         None,
         t,
     )
-    .selected(hi)
     .disabled(disabled)
     .flex()
     .items_center()
@@ -466,7 +468,11 @@ fn icon_pill_button(
     .rounded(t.radius_md)
     .border_1()
     .border_color(border_col)
-    .bg(rest_bg)
+    .bg(if hi && color.is_none() {
+        t.accent
+    } else {
+        rest_bg
+    })
     .text_size(t.text_sm)
     .text_color(text_col)
     .when_some(tooltip, |d, tip_str| d.tooltip(tip_in(t, tip_str, None)))
@@ -659,7 +665,7 @@ fn render_pixel_grid_widget(
             .child(sheet)
     });
 
-    surface_card(8., t)
+    vstack(8.)
         .w_full()
         .when(!label.is_empty(), |d| {
             d.child(text_label(label, t.text_sm, t.text_muted))
@@ -850,7 +856,6 @@ pub(super) fn render_plugin_widget(
 
 fn render_label_widget(
     widget: Widget,
-    boxed_modal_root: bool,
     inline_sidebar_modal: bool,
     fonts: &ThemeFonts,
     t: ThemeTokens,
@@ -886,13 +891,6 @@ fn render_label_widget(
             fonts.ui.clone()
         })
         .when(bold, |d| d.font_weight(FontWeight::BOLD))
-        .when(boxed_modal_root, |d| {
-            d.p(px(SPACE_SM))
-                .rounded(t.radius_md)
-                .bg(t.window_bg)
-                .border_1()
-                .border_color(t.line)
-        })
         .into_any_element()
 }
 
@@ -1128,13 +1126,7 @@ pub(super) fn render_widget_node(
             super::collection::render(rctx.model, rctx.pid, panel, &id, follow)
         }
         area @ Widget::TextArea { .. } => ctx.text_area(area, rctx),
-        label @ Widget::Label { .. } => render_label_widget(
-            label,
-            is_modal && !inline_sidebar_modal && depth == 0 && row_mode == RowMode::Stacked,
-            inline_sidebar_modal,
-            &fonts,
-            t,
-        ),
+        label @ Widget::Label { .. } => render_label_widget(label, inline_sidebar_modal, &fonts, t),
         Widget::Stat {
             label,
             value,
@@ -1248,7 +1240,7 @@ pub(super) fn render_widget_node(
             .when(!toolbar, |w| w.w_full())
             .map(|w| {
                 if fill {
-                    w.flex_1().min_h(px(94.))
+                    w.flex_1().min_h(px(94.)).flex().flex_col()
                 } else {
                     w.flex_none()
                 }

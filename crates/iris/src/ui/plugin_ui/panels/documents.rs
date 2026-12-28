@@ -1,8 +1,12 @@
 mod find;
+mod menu;
+use crate::ui::kit::{ButtonSize, ButtonVariant};
+use iris_core::locale::UiLocale;
+pub(super) use menu::Menu;
 mod local;
 mod reading;
 use local::DocumentInfo;
-pub(in crate::ui::plugin_ui) use reading::native_contents;
+pub(in crate::ui::plugin_ui) use reading::{history_list, native_contents};
 mod selection;
 fn tool(
     id: impl Into<gpui::ElementId>,
@@ -62,11 +66,45 @@ impl DraftPrompt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryError {
+    Conflict,
+    Save,
+    Privacy,
+    Rejected,
+    Unknown,
+    Busy,
+}
+impl DeliveryError {
+    fn label(self, loc: UiLocale) -> &'static str {
+        match self {
+            Self::Conflict => loc.pick("这篇笔记在别处改过", "This note changed elsewhere"),
+            Self::Save => loc.pick(
+                "没保存成功，内容还在",
+                "Couldn’t save. Your edits are here.",
+            ),
+            Self::Privacy => loc.pick(
+                "隐私模式下暂停保存媒体笔记",
+                "Media note saving is paused in private mode",
+            ),
+            Self::Rejected => loc.pick(
+                "没有提交成功，内容还在",
+                "Submission rejected. Your edits are here.",
+            ),
+            Self::Unknown => loc.pick(
+                "结果未知，请先核对再提交",
+                "Check the result before resubmitting",
+            ),
+            Self::Busy => loc.pick("提交繁忙，请重试", "Busy. Try again."),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Delivery {
     accepted: u64,
     flight: Option<(Id, u64)>,
-    error: Option<&'static str>,
+    error: Option<DeliveryError>,
     queued: Option<(u64, Cause)>,
     first: Option<Instant>,
     timer: Option<gpui::Task<()>>,
@@ -87,6 +125,12 @@ fn ready_revision(field: &TextInputState) -> Option<u64> {
 }
 
 impl Delivery {
+    fn debounce(&mut self, now: Instant) -> Duration {
+        let first = *self.first.get_or_insert(now);
+        Duration::from_millis(500)
+            .min((first + Duration::from_secs(3)).saturating_duration_since(now))
+    }
+
     // A second explicit save applies only to the revision the user requested.
     // Automatic edits are debounced separately once the active request ends.
     fn defer(&mut self, revision: u64, cause: Cause) -> bool {
@@ -114,8 +158,8 @@ impl Delivery {
         let queued = self.queued.take();
         self.error = match outcome {
             Some(TextSubmitOutcome::Accepted) => None,
-            Some(TextSubmitOutcome::Rejected) => Some("提交失败"),
-            None => Some("结果未知"),
+            Some(TextSubmitOutcome::Rejected) => Some(DeliveryError::Rejected),
+            None => Some(DeliveryError::Unknown),
         };
         if self.error.is_some() {
             return Receipt::Failed;
@@ -139,13 +183,12 @@ pub(in crate::ui::plugin_ui) struct Document {
     delivery: Delivery,
     orphan: bool,
     selection: Option<Range<usize>>,
-    caption_target: Option<selection::SelectionTarget>,
-    view_options: bool,
+    caption_target: Option<(selection::SelectionTarget, f32)>,
+    pub(super) menu: Option<Menu>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     toolbar: std::rc::Rc<std::cell::Cell<[f32; 4]>>,
     focus_mode: bool,
     preview: markdown::Preview,
-    // A narrow preview can keep the document and search bar without mounting the editor.
     editor_mounted: std::cell::Cell<bool>,
     notebook: notebook::Notebook,
 }
@@ -158,7 +201,7 @@ impl Document {
             orphan: false,
             selection: None,
             caption_target: None,
-            view_options: false,
+            menu: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             toolbar: Default::default(),
             focus_mode: false,
@@ -167,23 +210,31 @@ impl Document {
             notebook: Default::default(),
         }
     }
-    fn show_editor(&self, width: f32) -> bool {
-        !self.preview.show || width >= 640.
+    fn show_editor(&self) -> bool {
+        !self.preview.show
     }
     fn owns_editor_field(&self, key: &str) -> bool {
         self.key == key || (self.caption_target.is_some() && self.caption_key() == key)
     }
     fn visible_field(&self, key: &str, shell: &WindowShell) -> bool {
+        if self.info.local.is_some() && self.history_key() == key {
+            return self.menu == Some(Menu::Notes) || shell.page_lists_notes(self.info.id);
+        }
         if self.tab() != reading::Tab::Body {
             return self.reader_key() == key;
         }
         if self.editor_mounted.get() && self.owns_editor_field(key) {
-            // A caption bar disappears when focus moves to another field.
-            // An overlay can temporarily clear the form slot and restore it.
-            let active = shell.text_inputs.active_form_key();
-            return self.key == key || active.is_none_or(|active| active == key);
+            return true;
         }
         self.searching(shell) && self.search_keys().iter().any(|k| k == key)
+    }
+    fn confirming_resend(&self, shell: &WindowShell) -> bool {
+        self.delivery.error == Some(DeliveryError::Unknown)
+            && shell.is_confirming(&format!(
+                "resend-doc:{}:{}",
+                self.info.id.0,
+                self.revision(shell)
+            ))
     }
     fn automatic(&self) -> bool {
         matches!(
@@ -209,6 +260,9 @@ impl Document {
             .map_or(0, |a| a.revision)
     }
     pub fn dirty(&self, shell: &WindowShell) -> bool {
+        self.caption_target.is_some() || self.body_dirty(shell)
+    }
+    fn body_dirty(&self, shell: &WindowShell) -> bool {
         matches!(self.info.content, Content::Editor { .. })
             && (self.revision(shell) > self.delivery.accepted
                 || shell
@@ -220,8 +274,9 @@ impl Document {
 }
 // A plugin can switch the same live document back to plain text.
 // Dismiss Markdown tools without replacing its editor buffer or selection.
-fn dismiss_markdown_tools(inputs: &mut TextInputBuffers, editor: &str, caption: &str) {
-    inputs.form_fields.remove(caption);
+fn dismiss_markdown_tools(inputs: &mut TextInputBuffers, editor: &str) {
+    // If the plugin drops Markdown support mid-edit, keep the pending
+    // caption visible for copying or cancellation.
     if let Some(area) = inputs
         .form_fields
         .get_mut(editor)
@@ -376,11 +431,11 @@ impl WindowShell {
                 && d.info.markdown != info.markdown
             {
                 d.info.markdown = info.markdown;
+                d.menu = None;
                 d.preview = Default::default();
                 d.notebook = Default::default();
                 if info.markdown.is_none() {
-                    d.caption_target = None;
-                    dismiss_markdown_tools(&mut self.text_inputs, &d.key, &d.caption_key());
+                    dismiss_markdown_tools(&mut self.text_inputs, &d.key);
                     self.drop_hidden_field();
                 }
             }
@@ -495,11 +550,12 @@ impl WindowShell {
             .confirm
             .take_if(|request| request.document == id);
         if let Some(d) = self.panels.docs.remove(&id) {
-            for key in d
-                .search_keys()
-                .into_iter()
-                .chain([d.caption_key(), d.reader_key(), d.key])
-            {
+            for key in d.search_keys().into_iter().chain([
+                d.caption_key(),
+                d.reader_key(),
+                d.history_key(),
+                d.key,
+            ]) {
                 self.text_inputs.form_fields.remove(&key);
                 if self.text_inputs.active_form_key() == Some(&key) {
                     self.text_inputs.clear_active_form();
@@ -522,7 +578,10 @@ impl WindowShell {
     // Preview links and pending edits belong to the document even when its
     // text field is absent from the dispatch tree.
     fn visible_document_panel(&self, d: &Document) -> Option<PanelKey> {
-        if self.panel_input_blocked() || d.orphan || d.revision(self) == 0 {
+        if self.panel_input_blocked()
+            || d.orphan
+            || (d.revision(self) == 0 && d.info.local.is_none())
+        {
             return None;
         }
         match d.mount() {
@@ -540,6 +599,9 @@ impl WindowShell {
                 .docs
                 .values()
                 .find(|d| d.visible_field(key, self))?;
+            if d.revision(self) == 0 && d.history_key() != key {
+                return None;
+            }
             return self.visible_document_panel(d);
         }
         if !key.starts_with("dock:") || self.panel_input_blocked() {
@@ -575,6 +637,9 @@ impl WindowShell {
         let Some((&id, _)) = self.panels.docs.iter().find(|(_, d)| d.key == key) else {
             return;
         };
+        if let Some(d) = self.panels.docs.get_mut(&id) {
+            d.menu = None;
+        }
         self.update_limits();
         self.schedule_change(id, cx);
     }
@@ -587,25 +652,29 @@ impl WindowShell {
         let Some(d) = self.panels.docs.get(&id) else {
             return;
         };
-        if !d.automatic()
-            || !d.dirty(self)
+        let local = d.info.local.is_some();
+        if !d.body_dirty(self)
+            || d.orphan
             || d.delivery.flight.is_some()
-            || d.delivery.error.is_some()
-            || self.visible_document_panel(d).is_none()
+            || d.delivery.error == Some(DeliveryError::Conflict)
+            || (!local
+                && (!d.automatic()
+                    || d.delivery.error.is_some()
+                    || self.visible_document_panel(d).is_none()))
             || self.text_inputs.form_fields[&d.key].marked_range.is_some()
         {
             return;
         }
+        let revision = d.revision(self);
         let d = self.panels.docs.get_mut(&id).unwrap();
-        let now = Instant::now();
-        let first = *d.delivery.first.get_or_insert(now);
-        let wait = Duration::from_millis(500)
-            .min((first + Duration::from_secs(3)).saturating_duration_since(now));
+        let wait = d.delivery.debounce(Instant::now());
         d.delivery.timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |shell, cx| {
                 if let Some(d) = shell.panels.docs.get(&id)
-                    && shell.visible_document_panel(d).is_some()
+                    && d.revision(shell) == revision
+                    && d.body_dirty(shell)
+                    && (d.info.local.is_some() || shell.visible_document_panel(d).is_some())
                 {
                     shell.submit_document(id, Cause::Change, cx);
                 }
@@ -613,6 +682,9 @@ impl WindowShell {
         }));
     }
     pub(in crate::ui) fn submit_document(&mut self, id: Id, cause: Cause, cx: &mut Context<Self>) {
+        if cause != Cause::Change && !self.finish_caption_for(id, true, None, cx) {
+            return;
+        }
         let Some(d) = self.panels.docs.get_mut(&id).filter(|d| !d.orphan) else {
             return;
         };
@@ -626,9 +698,16 @@ impl WindowShell {
             return;
         }
         if d.info.local.is_some() {
-            self.save_note(id, revision, cx);
+            self.save_note(id, revision, cause == Cause::Change, cx);
             return;
         }
+        if d.delivery.error == Some(DeliveryError::Unknown)
+            && (cause == Cause::Change
+                || !self.confirm_destructive(format!("resend-doc:{}:{revision}", id.0), cx))
+        {
+            return;
+        }
+        let f = &self.text_inputs.form_fields[&self.panels.docs[&id].key];
         let result = self
             .plugins()
             .window()
@@ -648,7 +727,7 @@ impl WindowShell {
                 });
             }));
         } else {
-            state.error = Some("提交繁忙")
+            state.error = Some(DeliveryError::Busy)
         }
         self.notify_ui(cx);
     }
@@ -744,8 +823,61 @@ impl WindowShell {
         self.panels.confirm = Some(Rc::new(CloseRequest { document, panel }));
     }
 
+    // Window close, app quit, updater restart and the panel close button all use
+    // the same synchronous check. Only local files may be written by a close.
+    fn flush_notes(&mut self, mount: Option<Id>, cx: &mut Context<Self>) -> bool {
+        let captions: Vec<_> = self
+            .panels
+            .docs
+            .iter()
+            .filter_map(|(&id, d)| {
+                (d.caption_target.is_some()
+                    && !d.orphan
+                    && mount.is_none_or(|m| self.owns_note(m, d)))
+                .then_some(id)
+            })
+            .collect();
+        for id in captions {
+            if !self.finish_caption_for(id, true, None, cx) {
+                return false;
+            }
+        }
+        let dirty = self
+            .panels
+            .docs
+            .iter()
+            .filter(|(_, d)| {
+                d.info.local.is_some()
+                    && mount.is_none_or(|id| self.owns_note(id, d))
+                    && d.dirty(self)
+            })
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        for id in dirty {
+            let d = &self.panels.docs[&id];
+            let Some(revision) = ready_revision(&self.text_inputs.form_fields[&d.key]) else {
+                self.show_error_toast(
+                    self.ui_locale()
+                        .pick("请先结束输入法组字", "Finish composing before closing"),
+                    cx,
+                );
+                return false;
+            };
+            self.save_note(id, revision, false, cx);
+            if self.panels.docs.get(&id).is_some_and(|d| d.dirty(self)) {
+                if self.panels.deck.get(Mounted(id)).is_none() {
+                    self.activate_note(id, cx);
+                }
+                self.ask_document_close(id, mount.map(|_| id));
+                self.notify_ui(cx);
+                return false;
+            }
+        }
+        true
+    }
+
     pub(in crate::ui) fn guard_documents(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.has_document_confirmation() {
+        if self.has_document_confirmation() || !self.flush_notes(None, cx) {
             return true;
         }
         if let Some(id) = self.unsaved_document() {
@@ -757,6 +889,9 @@ impl WindowShell {
         }
     }
     pub(super) fn request_panel_close(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.has_document_confirmation() || !self.flush_notes(Some(id), cx) {
+            return;
+        }
         if let Some((&doc, _)) = self
             .panels
             .docs
@@ -849,7 +984,16 @@ impl WindowShell {
         let id = request.document;
         if let Some(d) = self.panels.docs.get_mut(&id) {
             if d.info.local.is_some() {
+                let next = self.panels.docs.iter().find_map(|(&other, doc)| {
+                    (other != id && self.owns_note(id, doc) && doc.dirty(self)).then_some(other)
+                });
                 self.close_note(id, cx);
+                if let Some(next) = next {
+                    self.activate_note(next, cx);
+                    if request.panel.is_some() {
+                        self.request_panel_close(next, cx);
+                    }
+                }
             } else if d.orphan {
                 self.remove_document(id);
             } else {
@@ -910,12 +1054,96 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
         })
     };
     let t = ThemeTokens::of(cx);
-    let title = if d.orphan {
-        "文档已失效，请复制保留草稿"
+    let loc = shell.ui_locale();
+    let local = d.info.local.is_some();
+    let count = shell.text_inputs.form_fields[&d.key]
+        .text()
+        .graphemes(true)
+        .count();
+    let (title, message) = if d.orphan {
+        let name = shell.app.plugins().display_name(&d.info.owner);
+        if loc.is_zh() {
+            (
+                format!("「{name}」已无法接收草稿"),
+                format!("未提交的 {count} 个字留不住，需要的话先复制。"),
+            )
+        } else {
+            (
+                format!("{name} can no longer receive this draft"),
+                format!("Copy the {count} unsent characters before discarding."),
+            )
+        }
+    } else if local {
+        (
+            loc.pick("这篇笔记还没保存成功", "Couldn’t save this note")
+                .to_owned(),
+            loc.pick(
+                "现在关闭，刚写的内容会丢。",
+                "Closing now will lose your changes.",
+            )
+            .to_owned(),
+        )
     } else {
-        "有尚未保存的编辑"
+        (
+            loc.pick("还有未提交的内容", "Unsubmitted changes")
+                .to_owned(),
+            shell.app.plugins().display_name(&d.info.owner),
+        )
     };
-    let key = d.key.clone();
+    let actions = hstack(8.)
+        .w_full()
+        .flex_wrap()
+        .justify_end()
+        .child(
+            tool("draft-copy", loc.pick("复制全文", "Copy all"), false, t)
+                .on_click(guarded(|s, id, _, cx| s.copy_document(id, cx))),
+        )
+        .when(!d.orphan, |row| {
+            row.child(
+                Button::text(
+                    "draft-cancel",
+                    loc.pick("继续编辑", "Keep editing"),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(guarded(|s, _, w, cx| s.cancel_document_close(w, cx))),
+            )
+        })
+        .child(
+            Button::text(
+                "draft-discard",
+                if local {
+                    loc.pick("不保存并关闭", "Close without saving")
+                } else {
+                    loc.pick("丢掉草稿", "Discard draft")
+                },
+                ButtonVariant::Danger,
+                ButtonSize::Sm,
+                t,
+            )
+            .disabled(d.delivery.flight.is_some())
+            .on_click(guarded(|s, _, _, cx| s.discard_document(cx))),
+        )
+        .when(!local && !d.orphan, |row| {
+            row.child(
+                Button::text(
+                    "draft-submit",
+                    if d.confirming_resend(shell) {
+                        loc.pick("确认再次提交", "Confirm resubmission")
+                    } else {
+                        loc.pick("提交", "Submit")
+                    },
+                    ButtonVariant::Primary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .busy(d.delivery.flight.is_some())
+                .on_click(guarded(|s, id, _, cx| {
+                    s.submit_document(id, Cause::Save, cx)
+                })),
+            )
+        });
     Some(
         div()
             .absolute()
@@ -927,58 +1155,46 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
             .justify_center()
             .child(
                 vstack(12.)
-                    .w(px(376.))
+                    .w(px(440.))
                     .max_w_full()
                     .rounded(t.radius_md)
                     .bg(t.panel)
-                    .p(px(16.))
+                    .p(px(18.))
                     .text_color(t.text)
-                    .child(title)
-                    .child(format!(
-                        "{} / {} · {} B",
-                        d.info.owner.as_str(),
-                        d.info.field,
-                        shell.text_inputs.form_fields[&key].text().len()
-                    ))
+                    .child(div().text_size(t.text_lg).child(title))
                     .child(
-                        hstack(5.)
-                            .flex_wrap()
-                            .child(
-                                chip_button("draft-copy", "复制", false, t).on_click(guarded(
-                                    |s, id, _, cx| {
-                                        if let Some(f) =
-                                            s.text_inputs.form_fields.get(&s.panels.docs[&id].key)
-                                        {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                f.text().into(),
-                                            ));
-                                        }
-                                    },
-                                )),
-                            )
-                            .child(
-                                chip_button("draft-discard", "放弃", false, t)
-                                    .on_click(guarded(|s, _, _, cx| s.discard_document(cx))),
-                            )
-                            .when(!d.orphan, |row| {
-                                row.child(
-                                    chip_button("draft-cancel", "继续编辑", false, t).on_click(
-                                        guarded(|s, _, window, cx| {
-                                            s.cancel_document_close(window, cx)
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    chip_button("draft-submit", "保存", true, t).on_click(guarded(
-                                        |s, id, _, cx| s.submit_document(id, Cause::Save, cx),
-                                    )),
-                                )
-                            }),
+                        div()
+                            .text_size(t.text_sm)
+                            .text_color(t.text_muted)
+                            .child(message),
                     )
-                    .when_some(d.delivery.error, |el, msg| el.child(msg)),
+                    .when_some(d.delivery.error, |el, err| {
+                        el.child(
+                            div()
+                                .text_size(t.text_sm)
+                                .text_color(t.danger)
+                                .child(err.label(loc)),
+                        )
+                    })
+                    .child(actions),
             )
             .into_any_element(),
     )
+}
+
+impl WindowShell {
+    fn copy_document(&self, id: Id, cx: &mut Context<Self>) {
+        if let Some(d) = self.panels.docs.get(&id)
+            && let Some(f) = self.text_inputs.form_fields.get(&d.key)
+        {
+            let mut text = f.text().to_owned();
+            if let Some(caption) = self.text_inputs.form_fields.get(&d.caption_key()) {
+                text.push_str("\n\n");
+                text.push_str(caption.text());
+            }
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
 }
 
 /// The Markdown editor that fills a panel on its own.
@@ -1002,153 +1218,152 @@ pub(in crate::ui::plugin_ui) fn primary(shell: &WindowShell, mount: Id) -> Optio
     let m = shell.panels.mounts.get(&mount)?;
     let id = filling_document(m)?;
     shell.panels.docs.values().find(|d| {
-        !d.orphan && d.mount() == Some(mount) && d.info.field == *id && d.revision(shell) > 0
+        !d.orphan
+            && d.mount() == Some(mount)
+            && d.info.field == *id
+            && (d.revision(shell) > 0 || d.info.local.is_some())
     })
 }
 pub(in crate::ui::plugin_ui) fn footer(
     model: &Entity<WindowShell>,
     d: &Document,
     extra: Option<AnyElement>,
+    window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
-    notebook::tools(model, d, extra, cx)
+    let s = model.read(cx);
+    let id = d.info.id;
+    if d.revision(s) == 0 {
+        return extra;
+    }
+    let local = d.info.local.is_some();
+    let loc = s.ui_locale();
+    let t = ThemeTokens::of(cx);
+    let mut section = vstack(4.).w_full().flex_none();
+    let mut visible = false;
+    if !d.preview.show || d.notebook.busy() {
+        let selection = (d.tab() == reading::Tab::Body && !d.notebook.busy())
+            .then(|| selection::toolbar(model, d, window, cx))
+            .flatten();
+        if let Some(tools) = selection.or_else(|| notebook::tools(model, d, cx)) {
+            section = section.child(tools);
+            visible = true;
+        }
+    }
+    if !local
+        && matches!(d.info.content, Content::Editor { .. })
+        && (!d.automatic() || d.delivery.error.is_some())
+    {
+        let busy = d.delivery.flight.is_some();
+        let label = if busy {
+            loc.pick("提交中", "Submitting")
+        } else if d.confirming_resend(s) {
+            loc.pick("确认再次提交", "Confirm resubmission")
+        } else if d.delivery.error.is_some() {
+            loc.pick("再次提交", "Resubmit")
+        } else {
+            loc.pick("提交", "Submit")
+        };
+        let field = &s.text_inputs.form_fields[&d.key];
+        section = section.child(
+            hstack(6.)
+                .w_full()
+                .text_size(t.text_xs)
+                .text_color(t.text_dim)
+                .child(div().flex_1().when(d.dirty(s) && !busy, |v| {
+                    v.child(loc.pick("还没提交", "Not submitted"))
+                }))
+                .child(
+                    Button::text(
+                        ("submit", id.0),
+                        label,
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .disabled(field.marked_range.is_some())
+                    .busy(busy)
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        s.submit_document(id, Cause::Submit, cx)
+                    })),
+                ),
+        );
+        visible = true;
+    }
+    if let Some(group) = extra {
+        section = section.child(group);
+        visible = true;
+    }
+    visible.then(|| section.into_any_element())
 }
+
 pub(super) fn document_actions(
-    mut header: gpui::Div,
+    header: gpui::Div,
     model: &Entity<WindowShell>,
     d: &Document,
-    width: f32,
+    _width: f32,
     cx: &App,
 ) -> gpui::Div {
+    menu::header(header, model, d, cx)
+}
+
+fn error_bar(model: &Entity<WindowShell>, d: &Document, cx: &App) -> Option<AnyElement> {
+    let error = d.delivery.error?;
     let shell = model.read(cx);
+    let loc = shell.ui_locale();
     let t = ThemeTokens::of(cx);
-    if d.tab() != reading::Tab::Body {
-        return header;
+    let id = d.info.id;
+    let revision = d.revision(shell);
+    let conflict = error == DeliveryError::Conflict;
+    let mut row = hstack(4.)
+        .w_full()
+        .flex_none()
+        .flex_wrap()
+        .text_size(t.text_sm)
+        .child(div().size(px(6.)).bg(t.danger))
+        .child(div().flex_1().min_w_0().child(error.label(loc)));
+    if d.info.local.is_some() && !conflict {
+        row = row.child(
+            tool(("retry-note", id.0), loc.pick("重试", "Retry"), false, t).on_click(
+                model_listener(model, move |s, _, _, cx| {
+                    s.save_note(id, revision, false, cx)
+                }),
+            ),
+        );
     }
-    let markdown = d.info.markdown.is_some();
-    let session = d.info.id;
-    if matches!(d.info.content, Content::Editor { .. }) {
-        let status = if d.delivery.flight.is_some() {
-            "提交中"
-        } else if let Some(e) = d.delivery.error {
-            e
-        } else if d.dirty(shell) {
-            if d.info.local.is_some() {
-                "未保存"
-            } else {
-                "未提交"
-            }
-        } else if d.delivery.accepted > 1 {
-            if d.info.local.is_some() {
-                "已保存"
-            } else {
-                "已提交"
-            }
+    let copy = if conflict {
+        loc.pick("复制我的", "Copy mine")
+    } else {
+        loc.pick("复制全文", "Copy all")
+    };
+    row = row.child(
+        tool(("copy-note", id.0), copy, false, t)
+            .on_click(model_listener(model, move |s, _, _, cx| {
+                s.copy_document(id, cx)
+            })),
+    );
+    if conflict {
+        let armed = shell.is_confirming(&format!("reopen-note:{}:{revision}", id.0));
+        let label = if armed {
+            loc.pick("确认载入磁盘版本", "Use disk version")
         } else {
-            ""
+            loc.pick("重新打开", "Reopen")
         };
-        header = header.when(
-            !markdown || width >= 280. || d.delivery.error.is_some(),
-            |h| {
-                h.child(
-                    div()
-                        .max_w(px(80.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(status),
-                )
-            },
-        );
-    }
-    if d.info.markdown.is_some() {
-        let preview = d.preview.show;
-        if !preview && width >= 240. && matches!(d.info.content, Content::Editor { .. }) {
-            header = header.child(
-                Button::compact_icon(format!("md-find-{}", session.0), Icon::Search, t)
-                    .selected(d.searching(shell))
-                    .tooltip(tip("查找", None))
-                    .on_click(model_listener(model, move |s, _, w, cx| {
-                        if let Some(doc) = s.panels.docs.get(&session) {
-                            let key = doc.key.clone();
-                            s.open_note_find(&key, w, cx);
-                        }
-                    })),
-            );
-        }
-        if matches!(d.info.content, Content::Editor { .. }) && d.show_editor(width) {
-            header = header.child(
-                tool(
-                    format!("view-options-{}", session.0),
-                    "Aa",
-                    d.view_options,
-                    t,
-                )
-                .tooltip(tip("阅读与源码", None))
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    if let Some(d) = s.panels.docs.get_mut(&session) {
-                        d.view_options = !d.view_options;
-                        s.notify_ui(cx);
-                    }
-                })),
-            );
-        }
-        header = header.child(
-            Button::compact_icon(format!("md-preview-{}", session.0), Icon::Preview, t)
-                .selected(preview)
-                .tooltip(tip(if preview { "原文" } else { "预览" }, None))
-                .on_click(model_listener(model, move |shell, _, window, cx| {
-                    if let Some(doc) = shell.panels.docs.get_mut(&session) {
-                        if shell.text_inputs.form_fields[&doc.key]
-                            .marked_range
-                            .is_some()
-                        {
-                            return;
-                        }
-                        doc.preview.show = !doc.preview.show;
-                        if !doc.show_editor(width)
-                            && shell
-                                .text_inputs
-                                .active_form_key()
-                                .is_some_and(|key| doc.owns_editor_field(key))
-                        {
-                            shell.text_inputs.clear_active_form();
-                            shell.focus.focus(window, cx);
-                        }
-                        shell.notify_ui(cx);
-                    }
-                })),
-        );
-    }
-    if matches!(d.info.content, Content::Editor { .. }) {
-        let save = if markdown {
-            Button::ghost(format!("submit-{}", session.0), t)
-                .h(t.control_h_sm)
-                .min_w(t.control_h_sm)
-                .rounded(px(6.))
-                .when(d.dirty(shell), |b| b.bg(t.hover))
-                .child(icon_px(
-                    Icon::Check,
-                    px(16.),
-                    if d.dirty(shell) { t.text } else { t.text_dim },
-                ))
+        row = row.child(
+            tool(("reopen-note", id.0), label, armed, t)
                 .tooltip(tip(
-                    if d.info.local.is_some() {
-                        "保存笔记"
-                    } else {
-                        "提交笔记"
-                    },
+                    loc.pick(
+                        "载入磁盘版本，可撤销恢复草稿",
+                        "Load disk version. Undo restores your draft.",
+                    ),
                     None,
                 ))
-        } else {
-            chip_button(format!("submit-{}", session.0), "提交", true, t)
-        };
-        header = header.child(save.on_click(model_listener(model, move |s, _, _, cx| {
-            s.submit_document(session, Cause::Submit, cx)
-        })));
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.reload_note(id, revision, cx)
+                })),
+        );
     }
-    header
+    Some(row.into_any_element())
 }
 
 pub(in crate::ui) fn text_area(
@@ -1174,6 +1389,7 @@ pub(in crate::ui) fn text_area(
     };
     let shell = model.read(cx);
     let t = ThemeTokens::of(cx);
+    let loc = shell.ui_locale();
     let doc = shell.panels.docs.values().find(|d| {
         !matches!(content, Content::Form { .. })
             && !d.orphan
@@ -1211,17 +1427,23 @@ pub(in crate::ui) fn text_area(
         format!("modal:{owner}:{}:{id}", m.id)
     } else {
         let Some(d) = doc else {
-            return header.child("文档不可用").into_any_element();
+            return header
+                .child(loc.pick("文档不可用", "Document unavailable"))
+                .into_any_element();
         };
         let session = d.info.id;
         if d.revision(shell) == 0 {
             return header
                 .child(
-                    chip_button(format!("retry-{}", session.0), "重试载入", false, t).on_click(
-                        model_listener(model, move |s, _, _, _| {
-                            let _ = s.plugins().window().retry_text(session);
-                        }),
-                    ),
+                    chip_button(
+                        format!("retry-{}", session.0),
+                        loc.pick("重新读取", "Reload"),
+                        false,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |s, _, _, _| {
+                        let _ = s.plugins().window().retry_text(session);
+                    })),
                 )
                 .into_any_element();
         }
@@ -1237,12 +1459,16 @@ pub(in crate::ui) fn text_area(
         {
             let scroll = a.scroll.clone();
             header = header.child(
-                chip_button(format!("tail-{}", session.0), "回到底部", false, t).on_click(
-                    model_listener(model, move |s, _, _, cx| {
-                        scroll.y.set(scroll.max.get());
-                        s.notify_ui(cx);
-                    }),
-                ),
+                chip_button(
+                    format!("tail-{}", session.0),
+                    loc.pick("回到底部", "Back to bottom"),
+                    false,
+                    t,
+                )
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    scroll.y.set(scroll.max.get());
+                    s.notify_ui(cx);
+                })),
             );
         }
         d.key.clone()
@@ -1254,13 +1480,14 @@ pub(in crate::ui) fn text_area(
         .and_then(|f| f.area.as_ref())
         .is_some_and(|a| a.overflow);
     let fill = matches!(height, iris_api::TextAreaHeight::Fill);
-    let slash = (shell.text_inputs.active_form_key() == Some(&key))
-        .then(|| shell.text_inputs.form_fields.get(&key)?.slash_menu())
-        .flatten();
     let mut spec = TextFieldSpec::form(
         key,
         None,
-        placeholder.clone().unwrap_or_default(),
+        if doc.is_some_and(|d| d.info.local.is_some()) {
+            loc.pick("写点什么", "Write something").into()
+        } else {
+            placeholder.clone().unwrap_or_default()
+        },
         false,
         submit,
     );
@@ -1272,174 +1499,69 @@ pub(in crate::ui) fn text_area(
         _ => px(0.),
     };
     let size = spec.height;
-    let show_editor = doc.is_none_or(|d| d.show_editor(width));
     if let Some(d) = doc {
         #[cfg(any(debug_assertions, feature = "devtools"))]
         d.toolbar.set([0.; 4]);
-        d.editor_mounted.set(show_editor);
+        d.editor_mounted.set(d.show_editor());
     }
-    let editor = || {
-        let field = render_text_field(model, spec, Some(window), cx);
-        if !markdown {
-            return field;
-        }
-        div()
-            .relative()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .when(fill, |v| v.flex_1().min_h(px(54.)))
-            .when(!fill, |v| v.h(size))
-            .child(field)
-            .children(doc.and_then(|d| selection::toolbar(model, d, window, cx)))
-            .into_any_element()
-    };
-    let body = if let Some(doc) = doc.filter(|d| d.preview.show && d.info.markdown.is_some()) {
-        let preview =
-            markdown::render(model, doc, if show_editor { width / 2. } else { width }, cx);
-        hstack(8.)
+    let body = if let Some(d) = doc.filter(|d| d.preview.show && markdown) {
+        hstack(0.)
             .w_full()
             .min_w_0()
             .min_h_0()
-            .when(fill, |b| b.flex_1())
-            .when(!fill, |b| b.h(size))
-            .when(show_editor, |b| {
-                b.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(editor()),
-                )
-            })
-            .child(preview)
+            .when(fill, |v| v.flex_1())
+            .when(!fill, |v| v.h(size))
+            .child(markdown::render(model, d, width, cx))
             .into_any_element()
     } else {
-        editor()
+        render_text_field(model, spec, Some(window), cx)
     };
     vstack(5.)
+        .relative()
         .w_full()
         .min_w_0()
         .text_size(t.text_sm)
         .text_color(t.text)
-        .when(fill, |d| d.h_full().min_h(px(92.)))
+        .when(fill, |d| d.flex_1().min_h(px(54.)))
         .when(!merged, |v| v.child(header))
-        .children(
-            doc.filter(|d| d.searching(shell))
-                .map(|d| find::bar(model, d, window, cx)),
-        )
+        .children(doc.and_then(|d| error_bar(model, d, cx)))
         .when_some(doc.filter(|d| d.automatic()), |v, d| {
-            v.child(format!("编辑内容会自动发给 {}", d.info.owner))
+            let name = shell.app.plugins().display_name(&d.info.owner);
+            let label = if loc.is_zh() {
+                format!("写的内容会自动发给「{name}」")
+            } else {
+                format!("Your edits are sent to {name} automatically")
+            };
+            v.child(
+                div()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_muted)
+                    .child(label),
+            )
         })
         .children(
-            doc.filter(|d| {
-                (d.view_options || slash.is_some()) && d.info.markdown.is_some() && show_editor
-            })
-            .map(|d| {
-                use crate::ui::kit::text_buffer::markdown::FORMATS;
-                let session = d.info.id;
-                let mut row = hstack(2.).w_full().flex_wrap();
-                if let Some(selected) = slash {
-                    for (index, (label, action)) in FORMATS.into_iter().enumerate() {
-                        row = row.child(
-                            tool(
-                                format!("md-{}-{label}", session.0),
-                                label,
-                                selected == index,
-                                t,
-                            )
-                            .tooltip(crate::ui::kit::tip(label, None))
-                            .on_click(model_listener(
-                                model,
-                                move |s, _, w, cx| {
-                                    let Some(doc) = s.panels.docs.get(&session) else {
-                                        return;
-                                    };
-                                    let key = doc.key.clone();
-                                    let Some(input) = s.text_inputs.form_fields.get_mut(&key)
-                                    else {
-                                        return;
-                                    };
-                                    if input.marked_range.is_some() {
-                                        return;
-                                    }
-                                    input.format_markdown(action);
-                                    s.focus_form_field(key, None, false, w, cx);
-                                    w.notify_text_input_changed(&s.text_inputs.form_focus);
-                                    s.document_edited(cx);
-                                    s.notify_ui(cx);
-                                },
-                            )),
-                        );
-                    }
-                } else if let Some(a) = shell.text_inputs.form_fields[&d.key].area.as_ref() {
-                    #[derive(Clone, Copy)]
-                    enum Mode {
-                        Source,
-                        Focus,
-                        Dim,
-                        Center,
-                        Zoom(i8),
-                    }
-
-                    for (label, mode, active) in [
-                        ("源码", Mode::Source, a.source_mode),
-                        ("专注", Mode::Focus, d.focus_mode),
-                        ("段落", Mode::Dim, a.paragraph_focus),
-                        ("打字机", Mode::Center, a.typewriter),
-                        ("A−", Mode::Zoom(-1), false),
-                        ("A+", Mode::Zoom(1), false),
-                    ] {
-                        row = row.child(
-                            tool(format!("view-{}-{label}", session.0), label, active, t).on_click(
-                                model_listener(model, move |s, _, w, cx| {
-                                    let Some(doc) = s.panels.docs.get_mut(&session) else {
-                                        return;
-                                    };
-                                    let key = doc.key.clone();
-                                    let Some(input) = s.text_inputs.form_fields.get_mut(&key)
-                                    else {
-                                        return;
-                                    };
-                                    if input.marked_range.is_some() {
-                                        return;
-                                    }
-                                    let Some(area) = input.area.as_mut() else {
-                                        return;
-                                    };
-                                    match mode {
-                                        Mode::Source => {
-                                            area.clear_frame_selection();
-                                            area.source_mode = !area.source_mode;
-                                        }
-                                        Mode::Focus => {
-                                            doc.focus_mode = !doc.focus_mode;
-                                            doc.view_options = false;
-                                        }
-                                        Mode::Dim => area.paragraph_focus = !area.paragraph_focus,
-                                        Mode::Center => area.typewriter = !area.typewriter,
-                                        Mode::Zoom(by) => area.zoom = (area.zoom + by).clamp(-2, 6),
-                                    }
-                                    area.scroll.reveal.set(true);
-                                    s.focus_form_field(key, None, false, w, cx);
-                                    s.notify_ui(cx);
-                                }),
-                            ),
-                        );
-                    }
-                }
-                row
-            }),
+            doc.filter(|d| d.searching(shell) && !d.preview.show)
+                .map(|d| find::bar(model, d, window, cx)),
         )
         .child(body)
         .children(
-            doc.filter(|_| !merged)
-                .and_then(|d| notebook::tools(model, d, None, cx)),
+            doc.filter(|d| d.caption_target.is_some() && d.show_editor())
+                .map(|d| selection::caption_bar(model, d, window, cx)),
         )
-        .when(error, |v| v.child("超过文本容量，本次输入未写入"))
+        .children(
+            doc.filter(|_| !merged)
+                .and_then(|d| footer(model, d, None, window, cx)),
+        )
+        .when(error, |v| {
+            v.child(loc.pick(
+                "超过文本容量，本次输入未写入",
+                "Input too long. Nothing was inserted.",
+            ))
+        })
+        .children(
+            doc.filter(|d| d.info.local.is_none())
+                .and_then(|d| menu::overlay(model, d, window, cx)),
+        )
         .into_any_element()
 }
 
@@ -1490,8 +1612,8 @@ mod tests {
         inputs
             .form_fields
             .insert("doc:1:caption".into(), TextInputState::with_text("草稿"));
-        dismiss_markdown_tools(&mut inputs, "doc:1", "doc:1:caption");
-        assert!(!inputs.form_fields.contains_key("doc:1:caption"));
+        dismiss_markdown_tools(&mut inputs, "doc:1");
+        assert_eq!(inputs.form_fields["doc:1:caption"].text(), "草稿");
         let editor = &inputs.form_fields["doc:1"];
         assert_eq!(editor.text(), "正文");
         assert_eq!(editor.selected_range, 0.."正文".len());
@@ -1518,6 +1640,40 @@ mod tests {
         assert!(!prompt.current(Some(&request), 2, Some((Id(7), 2))));
         assert!(!prompt.current(None, 2, None));
         assert!(!prompt.current(Some(&open()), 2, None));
+    }
+
+    #[test]
+    fn autosave_waits_for_a_pause_but_bounds_continuous_typing() {
+        let mut state = Delivery::default();
+        let start = Instant::now();
+        assert_eq!(state.debounce(start), Duration::from_millis(500));
+        assert_eq!(
+            state.debounce(start + Duration::from_millis(2800)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            state.debounce(start + Duration::from_secs(4)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn unknown_receipt_does_not_authorize_a_queued_resubmission() {
+        let mut state = Delivery {
+            flight: Some((Id(10), 3)),
+            accepted: 2,
+            ..Default::default()
+        };
+        assert!(state.defer(4, Cause::Save));
+        assert_eq!(state.resolve(Id(10), 3, None, Some(4)), Receipt::Failed);
+        assert_eq!(state.error, Some(DeliveryError::Unknown));
+        assert_eq!(state.accepted, 2);
+        assert!(state.queued.is_none());
+        assert_eq!(
+            state.resolve(Id(10), 3, Some(TextSubmitOutcome::Accepted), Some(4)),
+            Receipt::Stale
+        );
+        assert_eq!(state.error, Some(DeliveryError::Unknown));
     }
 
     #[test]

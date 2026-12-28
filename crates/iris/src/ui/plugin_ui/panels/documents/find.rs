@@ -102,7 +102,13 @@ impl WindowShell {
             return;
         };
         if !f.find_text(&query, replace_all.then_some(replace.as_str()), back) {
-            self.show_error_toast("未找到文字或替换后超过容量", cx);
+            self.show_error_toast(
+                self.ui_locale().pick(
+                    "未找到文字或替换后超过容量",
+                    "No match or replacement too long",
+                ),
+                cx,
+            );
         } else if replace_all {
             self.update_limits();
             self.schedule_change(id, cx);
@@ -113,6 +119,7 @@ impl WindowShell {
 pub(super) fn bar(model: &Entity<WindowShell>, doc: &Document, w: &Window, cx: &App) -> AnyElement {
     let id = doc.info.id;
     let t = ThemeTokens::of(cx);
+    let loc = model.read(cx).ui_locale();
     let [find, replace] = doc.search_keys();
     let input = |key, label| {
         let spec = TextFieldSpec::form(
@@ -132,7 +139,7 @@ pub(super) fn bar(model: &Entity<WindowShell>, doc: &Document, w: &Window, cx: &
         .child(
             hstack(4.)
                 .w_full()
-                .child(input(find, "查找文字"))
+                .child(input(find, loc.pick("查找", "Find")))
                 .child(
                     tool(format!("prev-{}", id.0), "↑", false, t)
                         .on_click(model_listener(model, move |s, _, _, cx| {
@@ -144,15 +151,33 @@ pub(super) fn bar(model: &Entity<WindowShell>, doc: &Document, w: &Window, cx: &
                         .on_click(model_listener(model, move |s, _, _, cx| {
                             s.search_note(id, false, false, cx)
                         })),
+                )
+                .child(
+                    Button::compact_icon(("end-find", id.0), Icon::Close, t)
+                        .tooltip(tip(loc.pick("关闭查找", "Close find"), None))
+                        .on_click(model_listener(model, move |s, _, w, cx| {
+                            if let Some(d) = s.panels.docs.get(&id).filter(|d| d.searching(s)) {
+                                let key = d.key.clone();
+                                s.open_note_find(&key, w, cx);
+                            }
+                        })),
                 ),
         )
         .child(
-            hstack(4.).w_full().child(input(replace, "替换为")).child(
-                tool(format!("all-{}", id.0), "全部替换", false, t)
+            hstack(4.)
+                .w_full()
+                .child(input(replace, loc.pick("替换为", "Replace with")))
+                .child(
+                    tool(
+                        format!("all-{}", id.0),
+                        loc.pick("全部替换", "Replace all"),
+                        false,
+                        t,
+                    )
                     .on_click(model_listener(model, move |s, _, _, cx| {
                         s.search_note(id, false, true, cx)
                     })),
-            ),
+                ),
         )
         .into_any_element()
 }
