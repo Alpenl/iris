@@ -21,7 +21,6 @@ mod mp3;
 mod mp4;
 mod pcm;
 
-use crate::fs_util;
 use anyhow::{Context, Result, bail, ensure};
 use iris_base::rt::CancelToken;
 use iris_mpv::{EndReason, Event, Format, Mpv};
@@ -40,7 +39,7 @@ const SPARSE_SAMPLE_RATE: u32 = 4_000;
 const RESAMPLE_FILTER_SIZE: u32 = 4;
 const SPARSE_WINDOW_SAMPLES: u32 = 1_024;
 const LINEAR_SCAN_MAX_BYTES: u64 = 32 * 1024 * 1024;
-const LINEAR_SCAN_MAX_SECS: f64 = 15. * 60.;
+const LOCAL_LINEAR_SCAN_MAX_SECS: f64 = 15. * 60.;
 const LINEAR_FALLBACK_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const SPARSE_MIN_DURATION_SECS: f64 = 60.;
 const SPARSE_MIN_PROBES: usize = 32;
@@ -97,6 +96,38 @@ enum ScanMode {
     },
 }
 
+enum ScanInput {
+    File(LoudnessKey),
+    Relay { url: String, track: i64, bytes: u64 },
+}
+
+impl ScanInput {
+    fn can_retry_linearly(&self) -> bool {
+        matches!(self, Self::File(key) if key.bytes <= LINEAR_FALLBACK_MAX_BYTES)
+    }
+
+    fn load(&self, player: &Mpv) -> Result<(i64, String)> {
+        let (source, track, options) = match self {
+            Self::File(key) => {
+                ensure!(
+                    key.path.is_absolute() && key.path.is_file(),
+                    "invalid loudness file"
+                );
+                (
+                    key.path.to_str().context("invalid path")?,
+                    key.track,
+                    Vec::new(),
+                )
+            }
+            Self::Relay { url, track, .. } => (url.as_str(), *track, super::scoped::options(None)),
+        };
+        let aid = track.to_string();
+        let mut opts: Vec<_> = options.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        opts.push(("aid", aid.as_str()));
+        Ok((player.loadfile_with_options(source, "replace", &opts)?, aid))
+    }
+}
+
 struct SparseSession {
     player: Mpv,
     entry: i64,
@@ -105,7 +136,7 @@ struct SparseSession {
 
 /// Incremental scan. Call [`Self::step`] off the UI thread until it returns `true`.
 pub struct LoudnessScan {
-    key: LoudnessKey,
+    input: ScanInput,
     duration: f64,
     mode: ScanMode,
     tried_fast_path: bool,
@@ -116,20 +147,77 @@ pub struct LoudnessScan {
 
 impl LoudnessScan {
     pub fn new(key: LoudnessKey, duration: f64) -> Option<Self> {
-        (duration.is_finite() && (MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&duration)).then(
-            || {
-                let mode = choose_scan_mode(key.bytes, duration);
-                Self {
-                    key,
-                    duration,
-                    mode,
-                    tried_fast_path: false,
-                    sparse_session: None,
-                    energy: vec![(0., 0); CURVE_POINTS],
-                    done: false,
-                }
+        if !(MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&duration) {
+            return None;
+        }
+        let mode = choose_scan_mode(key.bytes, duration);
+        Some(Self::start(ScanInput::File(key), duration, mode))
+    }
+
+    fn start(input: ScanInput, duration: f64, mode: ScanMode) -> Self {
+        Self {
+            input,
+            duration,
+            mode,
+            tried_fast_path: false,
+            sparse_session: None,
+            energy: vec![(0., 0); CURVE_POINTS],
+            done: false,
+        }
+    }
+
+    /// Large relays require bounded range reads even when the media is short.
+    /// For long, highly compressed audio, bound the temporary PCM output too.
+    pub fn relay_needs_probes(bytes: u64, duration: f64) -> bool {
+        let pcm_bytes = duration * f64::from(linear_sample_rate(duration)) * 2.;
+        bytes > LINEAR_SCAN_MAX_BYTES || pcm_bytes > LINEAR_SCAN_MAX_BYTES as f64
+    }
+
+    /// Only host-issued opaque loopback resources are decoded. Both scan modes
+    /// apply the same demuxer policy as foreground playback. A failed remote
+    /// seek must never cause an unbounded linear retry.
+    pub fn relay_curve(
+        url: &str,
+        track: i64,
+        duration: f64,
+        bytes: u64,
+        cancel: &CancelToken,
+    ) -> Option<Vec<f32>> {
+        let parsed = url::Url::parse(url).ok()?;
+        if parsed.scheme() != "http"
+            || parsed.host_str() != Some("127.0.0.1")
+            || !parsed.path().starts_with("/v2/")
+            || !duration.is_finite()
+            || duration < MIN_DURATION_SECS
+            || track <= 0
+            || bytes == 0
+            || cancel.is_cancelled()
+        {
+            return None;
+        }
+        let mode = if Self::relay_needs_probes(bytes, duration) {
+            ScanMode::Sparse {
+                total_probes: sparse_probe_count(duration).min(64),
+                next_probe: 0,
+                probe_hits: 0,
+            }
+        } else {
+            ScanMode::Linear
+        };
+        let mut scan = Self::start(
+            ScanInput::Relay {
+                url: url.to_owned(),
+                track,
+                bytes,
             },
-        )
+            duration,
+            mode,
+        );
+        loop {
+            if scan.step(cancel).ok()? {
+                return scan.curve();
+            }
+        }
     }
 
     /// Runs the next bounded slice of the scan and reports whether the whole
@@ -138,15 +226,13 @@ impl LoudnessScan {
         ensure!(!self.done, "loudness scan already finished");
         ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
 
-        if !self.tried_fast_path {
+        if !self.tried_fast_path
+            && let ScanInput::File(key) = &self.input
+        {
             self.tried_fast_path = true;
-            if let Some(energy) = try_fast_scan(
-                &self.key.path,
-                self.key.bytes,
-                self.key.track,
-                self.duration,
-                cancel,
-            ) {
+            if let Some(energy) =
+                try_fast_scan(&key.path, key.bytes, key.track, self.duration, cancel)
+            {
                 ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
                 self.energy = energy;
                 self.done = true;
@@ -169,15 +255,8 @@ impl LoudnessScan {
 
     fn run_linear(&mut self, cancel: &CancelToken) -> Result<bool> {
         let sample_rate = linear_sample_rate(self.duration);
-        let pcm = decode_linear_pcm(
-            LinearSource::File(&self.key.path),
-            self.key.track,
-            self.duration,
-            sample_rate,
-            cancel,
-        )
-        .context("linear loudness decode")?;
-        self.energy = pcm_energy(&pcm, sample_rate, self.duration);
+        self.energy = decode_linear_energy(&self.input, self.duration, sample_rate, cancel)
+            .context("linear loudness decode")?;
         self.done = true;
         Ok(true)
     }
@@ -186,11 +265,11 @@ impl LoudnessScan {
         if self.sparse_session.is_some() {
             return Ok(true);
         }
-        let (session, seekable) = open_sparse_session(&self.key.path, self.key.track, cancel)
-            .context("open sparse loudness decoder")?;
+        let (session, seekable) =
+            open_sparse_session(&self.input, cancel).context("open sparse loudness decoder")?;
         if !seekable {
             drop(session);
-            if self.key.bytes <= LINEAR_FALLBACK_MAX_BYTES {
+            if self.input.can_retry_linearly() {
                 self.mode = ScanMode::Linear;
                 return Ok(false);
             }
@@ -277,7 +356,7 @@ impl LoudnessScan {
         cancel: &CancelToken,
     ) -> Result<bool> {
         self.sparse_session = None;
-        if probe_hits == 0 && self.key.bytes <= LINEAR_FALLBACK_MAX_BYTES {
+        if probe_hits == 0 && self.input.can_retry_linearly() {
             self.mode = ScanMode::Linear;
             self.energy.fill((0., 0));
             return self.run_linear(cancel);
@@ -285,6 +364,16 @@ impl LoudnessScan {
         // Only successful scans may extend the last sample to the end and enter the UI cache.
         result?;
         ensure!(probe_hits > 0, "loudness seek probes failed");
+        if matches!(self.input, ScanInput::Relay { .. }) {
+            // An upstream server may ignore ranges or terminate a seek early.
+            // Never stretch one opening sample across the rest of a movie.
+            ensure!(
+                self.energy
+                    .chunks(CURVE_POINTS / 8)
+                    .all(|part| part.iter().any(|&(_, n)| n > 0)),
+                "incomplete relay scan"
+            );
+        }
         self.done = true;
         Ok(true)
     }
@@ -352,7 +441,7 @@ pub(super) fn sparse_probe_count(duration: f64) -> usize {
 
 fn choose_scan_mode(bytes: u64, duration: f64) -> ScanMode {
     if duration >= SPARSE_MIN_DURATION_SECS
-        && (bytes > LINEAR_SCAN_MAX_BYTES || duration > LINEAR_SCAN_MAX_SECS)
+        && (bytes > LINEAR_SCAN_MAX_BYTES || duration > LOCAL_LINEAR_SCAN_MAX_SECS)
     {
         ScanMode::Sparse {
             total_probes: sparse_probe_count(duration),
@@ -424,72 +513,13 @@ fn normalized_curve(energy: &[(f64, u64)], done: bool) -> Option<Vec<f32>> {
     Some(curve)
 }
 
-fn pcm_energy(pcm: &[u8], sample_rate: u32, duration: f64) -> Vec<(f64, u64)> {
-    let mut energy = vec![(0., 0); CURVE_POINTS];
-    let sample_rate_f = f64::from(sample_rate);
-    for (index, sample) in pcm.as_chunks::<2>().0.iter().enumerate() {
-        let at = (index as f64 / sample_rate_f / duration).clamp(0., 1.);
-        let bucket = ((at * CURVE_POINTS as f64) as usize).min(CURVE_POINTS - 1);
-        let value = f64::from(i16::from_le_bytes(*sample)) / 32768.;
-        energy[bucket].0 += value * value;
-        energy[bucket].1 += 1;
-    }
-    // Linear PCM covers consecutive buckets from zero. A selected track
-    // can end before the video, leaving no audio to interpolate beyond it.
-    energy.truncate(energy.partition_point(|&(_, count)| count != 0));
-    energy
-}
-
-enum LinearSource<'a> {
-    File(&'a Path),
-    Relay(&'a str),
-}
-
-impl LoudnessScan {
-    /// Decode only a host-issued opaque loopback resource with the same
-    /// demuxer restrictions as foreground playback.
-    pub fn relay_curve(
-        url: &str,
-        track: i64,
-        duration: f64,
-        cancel: &CancelToken,
-    ) -> Option<Vec<f32>> {
-        let parsed = url::Url::parse(url).ok()?;
-        if parsed.scheme() != "http"
-            || parsed.host_str() != Some("127.0.0.1")
-            || !parsed.path().starts_with("/v2/")
-            || !(MIN_DURATION_SECS..=LINEAR_SCAN_MAX_SECS).contains(&duration)
-        {
-            return None;
-        }
-        let rate = linear_sample_rate(duration);
-        let pcm =
-            decode_linear_pcm(LinearSource::Relay(url), track, duration, rate, cancel).ok()?;
-        normalized_curve(&pcm_energy(&pcm, rate, duration), true)
-    }
-}
-
-fn decode_linear_pcm(
-    input: LinearSource<'_>,
-    track: i64,
+fn decode_linear_energy(
+    input: &ScanInput,
     duration: f64,
     sample_rate: u32,
     cancel: &CancelToken,
-) -> Result<Vec<u8>> {
-    ensure!(
-        track > 0 && !cancel.is_cancelled(),
-        "invalid loudness source"
-    );
-    let (source, mut options) = match input {
-        LinearSource::File(path) => {
-            ensure!(
-                path.is_absolute() && path.is_file(),
-                "invalid loudness file"
-            );
-            (path.to_str().context("invalid path")?, Vec::new())
-        }
-        LinearSource::Relay(url) => (url, super::scoped::options(None)),
-    };
+) -> Result<Vec<(f64, u64)>> {
+    ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
     let output = tempfile::NamedTempFile::new()?;
     let swr_opts = format!("filter_size={RESAMPLE_FILTER_SIZE},linear_interp=1");
 
@@ -502,15 +532,19 @@ fn decode_linear_pcm(
     ] {
         player.set_option(key, value)?;
     }
+    if let ScanInput::Relay { bytes, .. } = input {
+        // Fragmented MP4 may seek to the end for its index and then rewind.
+        // Keep the bounded compressed stream available across those seeks.
+        let buffer = (*bytes).clamp(128 << 10, LINEAR_SCAN_MAX_BYTES);
+        player.set_option("stream-buffer-size", &buffer.to_string())?;
+    }
     super::backend::initialize_pcm_output(&mut player, output.path(), sample_rate)?;
 
-    let track_str = track.to_string();
-    options.push(("aid", track_str.clone()));
-    let opts: Vec<_> = options.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let entry = player.loadfile_with_options(source, "replace", &opts)?;
+    let (entry, track_str) = input.load(&player)?;
     let started = Instant::now();
     let mut selected = false;
-    let exact_bytes = (duration * f64::from(sample_rate)).round() as usize * 2;
+    let expected_samples = (duration * f64::from(sample_rate)).round() as usize;
+    let exact_bytes = expected_samples * 2;
     let max_bytes = ((exact_bytes as f64 * 1.15).ceil() as usize).saturating_add(65_536);
 
     loop {
@@ -547,28 +581,37 @@ fn decode_linear_pcm(
     }
     drop(player);
 
-    let mut pcm = fs_util::read_regular_file_bounded(output.path(), max_bytes)?
-        .context("missing loudness pcm")?;
-    if !pcm.len().is_multiple_of(2) {
-        pcm.pop();
-    }
+    // The PCM driver opens its own handle. Read the original temporary file
+    // in bounded blocks, even for a feature-length track.
+    let mut file = output.as_file();
+    let len = file.metadata()?.len();
     ensure!(
-        !cancel.is_cancelled() && !pcm.is_empty(),
-        "empty loudness pcm"
+        len >= 2 && len <= max_bytes as u64,
+        "invalid loudness pcm size"
     );
-    Ok(pcm)
+    let mut energy = vec![(0., 0); CURVE_POINTS];
+    let mut buf = vec![0; 64 << 10];
+    let total = len as usize / 2;
+    let mut offset = 0;
+    while offset < total {
+        ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
+        let n = (total - offset).min(buf.len() / 2);
+        file.read_exact(&mut buf[..2 * n])?;
+        for (i, sample) in buf[..2 * n].as_chunks::<2>().0.iter().enumerate() {
+            let bucket = ((offset + i) * CURVE_POINTS / expected_samples).min(CURVE_POINTS - 1);
+            let value = f64::from(i16::from_le_bytes(*sample)) / 32768.;
+            energy[bucket].0 += value * value;
+            energy[bucket].1 += 1;
+        }
+        offset += n;
+    }
+    // A selected track can end before the video. Don't interpolate past it.
+    energy.truncate(energy.partition_point(|&(_, count)| count != 0));
+    Ok(energy)
 }
 
-fn open_sparse_session(
-    path: &Path,
-    track: i64,
-    cancel: &CancelToken,
-) -> Result<(SparseSession, bool)> {
-    ensure!(
-        path.is_absolute() && path.is_file() && track > 0 && !cancel.is_cancelled(),
-        "invalid loudness source"
-    );
-    let source = path.to_str().context("invalid path")?;
+fn open_sparse_session(input: &ScanInput, cancel: &CancelToken) -> Result<(SparseSession, bool)> {
+    ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
     let af = sparse_lavfi_graph();
 
     let mut player = Mpv::create()?;
@@ -585,11 +628,16 @@ fn open_sparse_session(
     ] {
         player.set_option(key, value)?;
     }
+    if matches!(input, ScanInput::Relay { .. }) {
+        // libavformat's default multi-second stream analysis can exhaust
+        // the first range before the first seek (e.g. 48 kHz PCM). The
+        // foreground player already identified this track and its duration.
+        player.set_option("demuxer-lavf-analyzeduration", "1")?;
+    }
     player.initialize()?;
     player.observe_property(AF_META_PROP_ID, "af-metadata/loud", Format::Str)?;
 
-    let track_str = track.to_string();
-    let entry = player.loadfile_with_options(source, "replace", &[("aid", track_str.as_str())])?;
+    let (entry, track_str) = input.load(&player)?;
     let started = Instant::now();
     while started.elapsed() < OPEN_TIMEOUT {
         ensure!(!cancel.is_cancelled(), "loudness scan cancelled");
@@ -999,6 +1047,47 @@ mod tests {
         assert!((rms - 0.1).abs() < 1e-4, "{rms}");
         assert_eq!(parse_af_metadata_rms(r#"{}"#), None);
         assert_eq!(parse_af_metadata_rms("not json"), None);
+    }
+
+    #[test]
+    fn relay_scan_cost_depends_on_transfer_and_pcm_size() {
+        for duration in [899., 900., 901., 1643.] {
+            assert!(!LoudnessScan::relay_needs_probes(24 << 20, duration));
+        }
+        assert!(LoudnessScan::relay_needs_probes(1 << 30, 600.));
+        assert!(LoudnessScan::relay_needs_probes(24 << 20, 7200.));
+        let cancel = CancelToken::default();
+        for url in [
+            "file:///clip",
+            "https://example.org/v2/a",
+            "http://127.0.0.1/a",
+        ] {
+            assert!(LoudnessScan::relay_curve(url, 1, 1643., 1000, &cancel).is_none());
+        }
+    }
+
+    #[test]
+    fn incomplete_relay_probes_never_become_a_full_curve_or_a_linear_retry() {
+        let cancel = CancelToken::default();
+        let mut scan = LoudnessScan::start(
+            ScanInput::Relay {
+                url: "http://127.0.0.1/v2/test".into(),
+                track: 1,
+                bytes: 150 << 20,
+            },
+            7200.,
+            ScanMode::Sparse {
+                total_probes: 64,
+                next_probe: 0,
+                probe_hits: 0,
+            },
+        );
+        assert!(!scan.input.can_retry_linearly());
+        // Even a clean EOF halfway through must not paint over the unvisited tail.
+        scan.energy[..CURVE_POINTS / 2].fill((0.5, 1));
+        assert!(scan.finish_or_fallback_sparse(32, Ok(()), &cancel).is_err());
+        assert!(!scan.done);
+        assert_eq!(*scan.curve().unwrap().last().unwrap(), 0.);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 use super::{
     guest::StreamStore,
     manifest::{self, Profile},
+    range::Range,
     reader::{MemoryReader, Reader},
     remote::RemoteFactory,
 };
@@ -12,14 +13,15 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iris_api::v2::{ErrorCode, Generation, Id, stream::*};
 use iris_base::net::http_client::HttpCancel;
+use iris_core::player::LoudnessScan;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -82,14 +84,55 @@ pub(crate) struct Prepared {
     expected: Id,
     snapshot: Arc<Snapshot>,
 }
+
+const PROBE_BUDGET: u64 = 64 << 20;
+const PROBE_RANGE: u64 = 256 << 10;
+
+/// Short-lived alias for the selected entry. Closing the analysis cancels
+/// only its HTTP reads, including ranges already queued by the demuxer.
+struct AudioProbe {
+    key: String,
+    entry: Arc<Entry>,
+    cancel: HttpCancel,
+    remaining: AtomicU64,
+    max_range: u64,
+}
+
 pub(crate) struct Access {
     pub reader: Arc<dyn Reader>,
     pub cancel: HttpCancel,
     pub profile: Option<Profile>,
     entry: Arc<Entry>,
+    probe: Option<Arc<AudioProbe>>,
     _activity: ActivityLease,
 }
 impl Access {
+    /// An open-ended range must not stream the rest of a large video on
+    /// each seek. Limit the response *before* requesting bytes upstream.
+    /// Charging a minimum of one probe window also bounds the request count.
+    pub(super) fn bound_probe_range(&self, range: &mut Range) -> Result<(), ErrorCode> {
+        let Some(probe) = &self.probe else {
+            return Ok(());
+        };
+        let len = range.len.as_mut().ok_or(ErrorCode::RangeInvalid)?;
+        if range.partial {
+            *len = (*len).min(probe.max_range);
+        }
+        let charge = (*len).max(PROBE_RANGE);
+        if *len > probe.max_range
+            || probe
+                .remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_sub(charge)
+                })
+                .is_err()
+        {
+            probe.cancel.cancel();
+            return Err(ErrorCode::Cancelled);
+        }
+        Ok(())
+    }
+
     pub(super) fn is_unsized_remote_segment(&self) -> bool {
         matches!(
             self.entry.definition,
@@ -132,6 +175,7 @@ pub(crate) struct StreamSession {
     authority_str: String,
     prefix: String,
     state: Mutex<Arc<Snapshot>>,
+    audio_probe: Mutex<Weak<AudioProbe>>,
     cancel: HttpCancel,
     stamp: Id,
     activity: Activity,
@@ -180,6 +224,7 @@ impl StreamSession {
                 tokens: BTreeMap::new(),
             })),
             cancel: HttpCancel::default(),
+            audio_probe: Mutex::default(),
             stamp: Id(next_id()?),
             activity: Activity::default(),
             guest_manifest_updates: AtomicBool::new(false),
@@ -251,17 +296,33 @@ impl StreamSession {
             }
             (entry, track)
         };
-        // A separate pass over a muxed file can also transfer video. Bound that
-        // cost and leave unknown-length or large resources to live metering.
-        let probe = entry.cancel.child().ok()?;
-        cancel.link(&probe).ok()?;
-        let bytes = entry.reader.size(&probe).ok()??;
-        if !(1..=128 * 1024 * 1024).contains(&bytes) || probe.is_cancelled() {
-            return None;
+        let signal = entry.cancel.child().ok()?;
+        cancel.link(&signal).ok()?;
+        let bytes = entry.reader.size(&signal).ok()??;
+        let token = token().ok()?;
+        let probe = Arc::new(AudioProbe {
+            key: format!("{token}.{}", entry.extension),
+            entry: entry.clone(),
+            cancel: signal,
+            remaining: AtomicU64::new(PROBE_BUDGET),
+            max_range: if LoudnessScan::relay_needs_probes(bytes, duration) {
+                PROBE_RANGE
+            } else {
+                bytes
+            },
+        });
+        {
+            let mut active = self.audio_probe.lock().unwrap_or_else(|e| e.into_inner());
+            if probe.cancel.is_cancelled() {
+                return None;
+            }
+            *active = Arc::downgrade(&probe);
         }
-        let url = self.url(&entry.token, &entry.extension);
-        iris_core::player::LoudnessScan::relay_curve(&url, aid, duration, &probe)
-            .filter(|_| !probe.is_cancelled())
+        let url = self.url(&token, &entry.extension);
+        let curve = LoudnessScan::relay_curve(&url, aid, duration, bytes, &probe.cancel)
+            .filter(|_| !probe.cancel.is_cancelled());
+        probe.cancel.cancel();
+        curve
     }
     pub(crate) fn root_url(&self) -> Result<String, ErrorCode> {
         let state = self.snapshot();
@@ -313,12 +374,20 @@ impl StreamSession {
             }
         }
         let state = if refreshed { self.snapshot() } else { state };
-        let entry = state
-            .tokens
-            .get(key)
-            .cloned()
-            .ok_or(ErrorCode::StaleHandle)?;
-        let cancel = entry.cancel.child().map_err(|_| ErrorCode::Cancelled)?;
+        let (entry, probe, cancel) = if let Some(entry) = state.tokens.get(key) {
+            (entry.clone(), None, entry.cancel.child())
+        } else {
+            let probe = self
+                .audio_probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upgrade()
+                .filter(|probe| probe.key == key)
+                .ok_or(ErrorCode::StaleHandle)?;
+            let signal = probe.cancel.child();
+            (probe.entry.clone(), Some(probe), signal)
+        };
+        let cancel = cancel.map_err(|_| ErrorCode::Cancelled)?;
         if let SessionBackend::Guest { seek_cancel, .. } = &self.backend {
             seek_cancel
                 .lock()
@@ -338,6 +407,7 @@ impl StreamSession {
             cancel,
             profile,
             entry,
+            probe,
             _activity: activity,
         })
     }

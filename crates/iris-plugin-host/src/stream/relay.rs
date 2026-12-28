@@ -357,6 +357,9 @@ fn serve(
             return Err(error);
         }
     };
+    if !head {
+        access.bound_probe_range(&mut range)?;
+    }
     if !access.is_probed() && (head || range.offset > 0) {
         super::prepare::ensure_non_adaptive_prefix(&access.reader, &access.cancel)?;
         access.mark_probed();

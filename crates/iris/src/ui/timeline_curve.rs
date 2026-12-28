@@ -13,6 +13,7 @@ use iris_core::player::{CURVE_POINTS, LoudnessKey, LoudnessScan, TrackKind, smoo
 use iris_core::settings::TimelineVisibility;
 
 use super::WindowShell;
+use super::highlights::AudienceCurve;
 use super::state::LiveImageSet;
 use crate::theme::ThemeTokens;
 
@@ -39,7 +40,7 @@ pub(in crate::ui) struct CurveSprites {
 struct CurveCache<T> {
     samples: Vec<T>,
     duration_bits: u64,
-    curve: Option<Arc<[f32]>>,
+    curve: Option<AudienceCurve>,
 }
 
 impl<T: Copy + Eq> CurveCache<T> {
@@ -47,8 +48,8 @@ impl<T: Copy + Eq> CurveCache<T> {
         &mut self,
         duration: f64,
         samples: impl Iterator<Item = T> + Clone,
-        build: impl FnOnce() -> Option<Arc<[f32]>>,
-    ) -> Option<Arc<[f32]>> {
+        build: impl FnOnce() -> Option<AudienceCurve>,
+    ) -> Option<AudienceCurve> {
         if self.duration_bits != duration.to_bits()
             || self.samples.iter().copied().ne(samples.clone())
         {
@@ -63,6 +64,12 @@ impl<T: Copy + Eq> CurveCache<T> {
         }
         self.curve.clone()
     }
+}
+
+struct MixedCurve {
+    audience: Arc<[f32]>,
+    audio: Arc<[f32]>,
+    samples: Arc<[f32]>,
 }
 
 struct CachedCurveSprites {
@@ -105,7 +112,9 @@ pub(in crate::ui) struct TimelineCurveState {
     finished: VecDeque<(LoudnessKey, Option<Arc<[f32]>>)>,
     heat_cache: CurveCache<(u64, u64, u8)>,
     activity_cache: CurveCache<(u64, u32, u32)>,
+    stream_levels: Vec<f32>,
     stream: Option<Arc<[f32]>>,
+    mixed: Option<MixedCurve>,
     thumbnails: VecDeque<(f64, Arc<RenderImage>)>,
     capture: Option<Task<()>>,
     last_capture: Option<std::time::Instant>,
@@ -119,16 +128,64 @@ impl TimelineCurveState {
             .as_ref()
             .map_or(&[], |entry| entry.peaks.as_slice())
     }
-    pub(super) fn needs_live_levels(&self) -> bool {
-        self.curve.is_none() && self.job.is_none()
+
+    pub(super) fn analyzing_stream(&self) -> bool {
+        matches!(self.source, Some(CurveSource::Stream { .. })) && self.job.is_some()
     }
 
-    pub(super) fn stream_levels(&mut self, levels: &[f32]) {
-        self.stream = Some(smooth_curve(levels).into());
+    pub(super) fn needs_live_levels(&self) -> bool {
+        matches!(self.source, Some(CurveSource::Stream { .. }))
+            && self.curve.is_none()
+            && self.job.is_none()
     }
+
+    pub(super) fn record_stream_level(&mut self, i: usize, value: f32) {
+        self.stream_levels.resize(CURVE_POINTS, 0.);
+        if value > self.stream_levels[i] {
+            self.stream_levels[i] = value;
+            self.stream = Some(smooth_curve(&self.stream_levels).into());
+        }
+    }
+
+    /// Keep the shape used for painting, scrubbing and peak navigation identical.
+    /// A comment lifts the local level into the remaining headroom. Empty
+    /// stretches reproduce the measured audio exactly, without boosting noise.
+    fn displayed_curve(&mut self, audience: Option<AudienceCurve>) -> Arc<[f32]> {
+        static FLAT: std::sync::LazyLock<Arc<[f32]>> =
+            std::sync::LazyLock::new(|| Arc::from([0., 0.]));
+        let audio = self.curve.as_ref().or(self.stream.as_ref());
+        let Some(audience) = audience else {
+            self.mixed = None;
+            return audio.cloned().unwrap_or_else(|| Arc::clone(&FLAT));
+        };
+        let Some(audio) = audio.filter(|_| !audience.complete) else {
+            self.mixed = None;
+            return audience.samples;
+        };
+        if let Some(mix) = &self.mixed
+            && Arc::ptr_eq(&mix.audio, audio)
+            && Arc::ptr_eq(&mix.audience, &audience.samples)
+        {
+            return mix.samples.clone();
+        }
+        let samples: Arc<[f32]> = audio
+            .iter()
+            .zip(audience.samples.iter())
+            .map(|(&level, &heat)| level + (1. - level) * heat)
+            .collect();
+        self.mixed = Some(MixedCurve {
+            audience: audience.samples,
+            audio: audio.clone(),
+            samples: samples.clone(),
+        });
+        samples
+    }
+
     pub(super) fn reset_stream(&mut self) {
         self.clear_peak_frames();
+        self.stream_levels.clear();
         self.stream = None;
+        self.mixed = None;
         self.activity_cache = CurveCache::default();
         self.clear_sprites();
     }
@@ -162,12 +219,11 @@ impl TimelineCurveState {
         self.source = None;
         self.curve = None;
         self.job = None;
-        self.clear_sprites();
+        self.reset_stream();
     }
 
     pub(in crate::ui) fn clear(&mut self) {
         self.stop();
-        self.reset_stream();
         self.finished.clear();
         self.heat_cache = CurveCache::default();
     }
@@ -178,7 +234,7 @@ impl TimelineCurveState {
         }
     }
 
-    fn memoized_heat_curve(&mut self, heat: &[HeatRange], duration: f64) -> Option<Arc<[f32]>> {
+    fn memoized_heat_curve(&mut self, heat: &[HeatRange], duration: f64) -> Option<AudienceCurve> {
         self.heat_cache.resolve(
             duration,
             heat.iter().map(|h| (h.start_ms.0, h.end_ms.0, h.intensity)),
@@ -365,7 +421,7 @@ impl WindowShell {
         }));
     }
 
-    fn timeline_curve_source(&self) -> Option<CurveSource> {
+    fn timeline_curve_source(&mut self) -> Option<CurveSource> {
         if !self.settings().timeline_curve
             || self.settings().timeline_visibility == TimelineVisibility::Never
         {
@@ -382,19 +438,29 @@ impl WindowShell {
         {
             return None;
         }
+        let duration = state.duration;
         let track = view.selected_track(TrackKind::Audio)?;
-        if let Some(path) = view.current() {
-            return (!track.external).then(|| CurveSource::Local(path.to_path_buf(), track.id));
+        let source = if let Some(path) = view.current() {
+            (!track.external).then(|| CurveSource::Local(path.to_path_buf(), track.id))?
+        } else {
+            (!self.settings().privacy_mode && self.workbench_seekable()).then(|| {
+                CurveSource::Stream {
+                    generation: self.playback().committed_generation(),
+                    track: track.id,
+                    revision: state.audio_track_revision,
+                }
+            })?
+        };
+        if self
+            .plugin_timeline_curve(duration)
+            .is_some_and(|c| c.complete)
+        {
+            return None;
         }
-        (!self.settings().privacy_mode && self.workbench_seekable()).then(|| CurveSource::Stream {
-            generation: self.playback().committed_generation(),
-            track: track.id,
-            revision: state.audio_track_revision,
-        })
+        Some(source)
     }
 
-    /// Only a drawable plugin curve supersedes live audio sampling.
-    pub(super) fn plugin_timeline_curve(&mut self, duration: f64) -> Option<Arc<[f32]>> {
+    fn plugin_timeline_curve(&mut self, duration: f64) -> Option<AudienceCurve> {
         let plugins = self.app.plugins();
         let timeline = &mut self.timeline_curve;
         let heat = plugins.timeline_ranges().map_or(&[][..], |(heat, _)| heat);
@@ -407,7 +473,7 @@ impl WindowShell {
         timeline.activity_cache.resolve(
             duration,
             activity.iter().map(|s| (s.start_ms.0, s.count, s.likes)),
-            || super::highlights::density(activity, duration).map(Into::into),
+            || super::highlights::density(activity, duration),
         )
     }
 
@@ -428,17 +494,7 @@ impl WindowShell {
             return;
         }
         let plugin_curve = self.plugin_timeline_curve(duration);
-        let timeline = &mut self.timeline_curve;
-        if plugin_curve.is_some() && matches!(timeline.source, Some(CurveSource::Stream { .. })) {
-            timeline.job = None;
-        }
-        // Keep a flat, seekable silhouette while data is pending or absent.
-        static FLAT: std::sync::LazyLock<Arc<[f32]>> =
-            std::sync::LazyLock::new(|| Arc::from([0., 0.]));
-        let curve = plugin_curve
-            .or_else(|| self.timeline_curve.curve.clone())
-            .or_else(|| self.timeline_curve.stream.clone())
-            .unwrap_or_else(|| Arc::clone(&FLAT));
+        let curve = self.timeline_curve.displayed_curve(plugin_curve);
         self.timeline_curve
             .sync_sprites_for_curve(curve, duration, t, scale_factor);
     }
@@ -451,9 +507,7 @@ impl WindowShell {
             cx.background_executor().timer(SETTLE_DELAY).await;
             let probe = this.update(cx, |shell, _| {
                 let duration = shell.playback_view().state().duration;
-                if signal.is_cancelled()
-                    || shell.timeline_curve_source().as_ref() != Some(&source)
-                    || shell.plugin_timeline_curve(duration).is_some()
+                if signal.is_cancelled() || shell.timeline_curve_source().as_ref() != Some(&source)
                 {
                     return None;
                 }
@@ -496,8 +550,6 @@ impl WindowShell {
         let (path, track) = match source {
             Some(CurveSource::Local(path, track)) => (path, track),
             Some(stream @ CurveSource::Stream { .. }) => {
-                self.timeline_curve.stream = None;
-                self.highlights.audio.clear();
                 self.start_stream_curve(stream, cx);
                 return;
             }
@@ -565,7 +617,10 @@ impl WindowShell {
 }
 
 /// Samples plugin heat onto the shared curve. Gaps between ranges stay at zero.
-fn heat_curve(heat: &[HeatRange], duration: f64) -> Option<Arc<[f32]>> {
+fn heat_curve(heat: &[HeatRange], duration: f64) -> Option<AudienceCurve> {
+    // The host validates non-overlapping intervals. An explicit zero is
+    // measured heat too, even when it covers a long quiet passage.
+    let mut covered = 0.;
     let mut samples = vec![0_f32; CURVE_POINTS];
     let slot = |ms: u64| (ms as f64 / 1000. / duration).clamp(0., 1.) * CURVE_POINTS as f64;
     for range in heat {
@@ -573,6 +628,7 @@ fn heat_curve(heat: &[HeatRange], duration: f64) -> Option<Arc<[f32]>> {
         if end <= start {
             continue;
         }
+        covered += end - start;
         let level = f32::from(range.intensity) / 100.;
         for sample in &mut samples[start.floor() as usize..end.ceil() as usize] {
             *sample = sample.max(level);
@@ -581,7 +637,7 @@ fn heat_curve(heat: &[HeatRange], duration: f64) -> Option<Arc<[f32]>> {
     samples
         .iter()
         .any(|sample| *sample > 0.)
-        .then(|| smooth_curve(&samples).into())
+        .then(|| AudienceCurve::new(smooth_curve(&samples), covered))
 }
 
 fn rgba_to_bgra(rgba: Rgba) -> [u8; 4] {
@@ -625,7 +681,8 @@ fn eval_curve_spline(curve: &[f32], u: f32) -> f32 {
 
 /// Share the display transform between the thumb and the rasterized silhouette.
 fn curve_height(curve: &[f32], ratio: f32) -> f32 {
-    let u = ratio.clamp(0., 1.) * (curve.len() - 1) as f32;
+    // RMS, activity and navigation all refer to the centre of each time bin.
+    let u = ratio.clamp(0., 1.) * curve.len() as f32 - 0.5;
     let amp = eval_curve_spline(curve, u).clamp(0., 1.);
     CURVE_BASE_H + (CURVE_MAX_H - CURVE_BASE_H) * amp.powf(0.8)
 }
@@ -714,6 +771,8 @@ mod tests {
             intensity,
         };
         let curve = heat_curve(&[range(0, 50_000, 40), range(50_000, 75_000, 100)], 100.).unwrap();
+        assert!(!curve.complete);
+        let curve = curve.samples;
         assert_eq!(curve.len(), CURVE_POINTS);
         assert!((curve[60] - 0.4).abs() < 1e-3);
         assert!((curve[160] - 1.).abs() < 1e-3);
@@ -722,6 +781,84 @@ mod tests {
         assert!(heat_curve(&[range(10_000, 10_010, 80)], 100.).is_some());
         assert!(heat_curve(&[range(200_000, 300_000, 80)], 100.).is_none());
         assert!(heat_curve(&[], 100.).is_none());
+    }
+
+    #[test]
+    fn sparse_comments_leave_audio_visible_through_the_end_and_peaks_use_the_same_bins() {
+        use iris_api::v2::enhance::ActivitySample;
+        let duration = 1643.;
+        let comments = [(0, 10), (4, 1), (5, 1), (32, 2)].map(|(i, count)| ActivitySample {
+            start_ms: WireU64(i * 12836),
+            count,
+            likes: 0,
+            preview: String::new(),
+        });
+        let heat = super::super::highlights::density(&comments, duration).unwrap();
+        assert!(!heat.complete);
+        let mut audio = vec![0.15; CURVE_POINTS];
+        audio[128] = 0.8;
+        audio[245] = 0.95;
+        let mut state = TimelineCurveState::default();
+        // Late audio augments the existing comments even when paused.
+        assert!(Arc::ptr_eq(
+            &state.displayed_curve(Some(heat.clone())),
+            &heat.samples
+        ));
+        state.curve = Some(audio.clone().into());
+        let mixed = state.displayed_curve(Some(heat.clone()));
+        assert_eq!(mixed[0], 1.);
+        assert!(mixed[8] > audio[8] && mixed[8] < mixed[0]);
+        assert_eq!(&mixed[80..], &audio[80..]);
+        assert!(Arc::ptr_eq(&state.displayed_curve(Some(heat)), &mixed));
+        state.sync_sprites_for_curve(mixed, duration, ThemeTokens::default(), 2.);
+        for bin in [128, 245] {
+            let time = (bin as f64 + 0.5) * duration / CURVE_POINTS as f64;
+            assert!(state.peaks().contains(&time));
+            let crest = |offset: f32| {
+                state
+                    .crest_height((bin as f32 + 0.5 + offset) / CURVE_POINTS as f32)
+                    .unwrap()
+            };
+            assert!(crest(0.) > crest(-0.25) && crest(0.) > crest(0.25));
+        }
+        // Disabling the mode or changing track must drop old live and mixed samples.
+        state.stop();
+        assert!(state.peaks().is_empty());
+        assert!(state.displayed_curve(None).iter().all(|&v| v == 0.));
+    }
+
+    #[test]
+    fn complete_platform_heat_including_quiet_ranges_supersedes_audio() {
+        let range = |start, end, intensity| HeatRange {
+            start_ms: WireU64(start),
+            end_ms: WireU64(end),
+            intensity,
+        };
+        let mut state = TimelineCurveState {
+            source: Some(CurveSource::Stream {
+                generation: 1,
+                track: 2,
+                revision: 1,
+            }),
+            ..Default::default()
+        };
+        assert!(state.needs_live_levels());
+        state.record_stream_level(200, 1.);
+        let heat = [range(0, 30_000, 80), range(30_000, 100_000, 0)];
+        let sparse = state.memoized_heat_curve(&heat[..1], 100.).unwrap();
+        let mixed = state.displayed_curve(Some(sparse));
+        assert!((mixed[15] - 0.8).abs() < 1e-3);
+        assert!(mixed[200] > 0.);
+        let full = state.memoized_heat_curve(&heat, 100.).unwrap();
+        assert!(full.complete);
+        let displayed = state.displayed_curve(Some(full.clone()));
+        assert!(Arc::ptr_eq(&displayed, &full.samples));
+        assert_eq!(displayed[200], 0.);
+        assert!(state.mixed.is_none());
+        state.stop();
+        assert!(!state.needs_live_levels());
+        assert!(state.stream_levels.is_empty());
+        assert!(state.displayed_curve(None).iter().all(|&v| v == 0.));
     }
 
     #[test]
@@ -825,8 +962,8 @@ mod tests {
             end_ms: WireU64(50_000),
             intensity: 80,
         }];
-        let first = state.memoized_heat_curve(&range, 100.).unwrap();
-        let second = state.memoized_heat_curve(&range, 100.).unwrap();
+        let first = state.memoized_heat_curve(&range, 100.).unwrap().samples;
+        let second = state.memoized_heat_curve(&range, 100.).unwrap().samples;
         assert!(Arc::ptr_eq(&first, &second));
 
         let t = ThemeTokens::default();

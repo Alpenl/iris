@@ -311,7 +311,7 @@ l10n! {
 
 l10n_copy! {
     timeline_visibility_copy => ("进度条显示", "Timeline Visibility"; "选择进度条跟随悬停、始终显示或完全隐藏", "Show the timeline on hover, always, or never"),
-    timeline_curve_copy => ("进度条样式", "Timeline style"; "高能模式用曲线显示热度或响度，着色部分表示看过的片段", "Highlights shows heat or loudness. Tinted sections mark watched intervals."),
+    timeline_curve_copy => ("进度条样式", "Timeline style"; "高能模式用音轨响度补全稀疏的热度曲线，在线分析会消耗额外流量。着色表示看过的片段", "Highlights fills gaps in activity with loudness. Online analysis uses extra data. Tint marks watched sections."),
     dock_precision_controls_copy => ("控制栏精修工具", "Dock Precision Controls"; "在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮", "Show frame-step (-1f / +1f) and A-B loop buttons on the dock"),
     always_on_top_copy => ("窗口置顶", "Always on Top"; "选择窗口置顶的时机", "Choose when the window stays above other apps"),
     sidebar_side_copy => ("面板默认停靠侧", "Default Panel Side"; "全屏时将鼠标移到这一侧的屏幕边缘可展开侧栏，移回画面可收起", "Move the cursor to this screen edge in fullscreen to reveal the sidebar"),
