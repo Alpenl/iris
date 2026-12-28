@@ -26,7 +26,7 @@ pub fn parse_comments_page(
     raw: &Value,
     post_id: &str,
     folder_id: &str,
-    cursor: Option<&str>,
+    _cursor: Option<&str>,
 ) -> Result<SourcePage, String> {
     let code = raw.get("code").and_then(Value::as_i64).unwrap_or(0);
     if code != 0 {
@@ -166,7 +166,8 @@ mod tests {
         assert_eq!(value["next_cb"], "");
         let next = comments_request("123", Some("cursor"), &["99".to_owned()]);
         let value: serde_json::Value = serde_json::from_str(&next).unwrap();
-        assert_eq!(value["next_cb"], "cursor");\n        assert_eq!(value["rids"][0], "99");
+        assert_eq!(value["next_cb"], "cursor");
+        assert_eq!(value["rids"][0], "99");
     }
 
     #[test]
