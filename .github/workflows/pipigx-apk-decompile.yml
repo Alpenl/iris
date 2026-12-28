@@ -36,8 +36,9 @@ jobs:
           JAVA_OPTS: -Xms512M -Xmx4G
         run: |
           set -euo pipefail
-          unzip -q pipigx-apk-inspection.zip -d app
-          mkdir -p decompiled review
+          test -s pipigx.apk
+          mkdir -p app decompiled review
+          mv pipigx.apk app/pipigx.apk
           jadx/bin/jadx --show-bad-code -d decompiled app/pipigx.apk
           echo 'APK metadata candidates:'
           grep -RInE 'versionName|versionCode|package=' decompiled/resources/AndroidManifest.xml 2>/dev/null | head -30 || true
