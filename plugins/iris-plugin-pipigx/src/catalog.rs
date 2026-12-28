@@ -693,14 +693,17 @@ mod tests {
             }}
         });
         let page = parse_post_detail_page(&raw, "123", "post:123:42").unwrap();
-        assert_eq!(page.entries.len(), 3);
+        assert_eq!(page.entries.len(), 4);
         assert_eq!(page.entries[0].id, "asset:123:42:9001:0");
         assert_eq!(page.entries[1].id, "asset:123:42:9002:1");
         assert_eq!(page.entries[0].kind, SourceEntryKind::Photo);
         assert_eq!(page.entries[1].kind, SourceEntryKind::Video);
         assert_eq!(page.entries[0].subtitle.as_deref(), Some("皮友"));
-        assert_eq!(page.entries[2].id, "comments:123:42");
+        assert_eq!(page.entries[2].id, "user:42:123");
+        assert_eq!(page.entries[2].name, "作者主页");
         assert_eq!(page.entries[2].kind, SourceEntryKind::Folder);
+        assert_eq!(page.entries[3].id, "comments:123:42");
+        assert_eq!(page.entries[3].kind, SourceEntryKind::Folder);
     }
 
     #[test]
