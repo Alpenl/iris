@@ -85,6 +85,11 @@ jobs:
                       VM vm = emulator.createDalvikVM(new File("pipigx.apk"));
                       vm.setJni(new AbstractJni() {
                           @Override
+                          public boolean callStaticBooleanMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
+                              if ("android/os/Debug->isDebuggerConnected()Z".equals(signature)) return false;
+                              return super.callStaticBooleanMethodV(baseVm, dvmClass, signature, vaList);
+                          }
+                          @Override
                           public DvmObject<?> callStaticObjectMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
                               if ("com/izuiyou/common/base/BaseApplication->getAppContext()Landroid/content/Context;".equals(signature)) {
                                   return baseVm.resolveClass("com/izuiyou/common/base/BaseApplication").newObject(null);
@@ -123,11 +128,11 @@ jobs:
                                   return new StringObject(baseVm, "cn.xiaochuankeji.zuiyouLite");
                               }
                               if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getClass()Ljava/lang/Class;".equals(signature)) {
-                                  return baseVm.resolveClass("android/content/Context");
+                                  return baseVm.resolveClass("com/izuiyou/common/base/BaseApplication");
                               }
                               if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
                                   String className = ((DvmClass) object).getName();
-                                  int separator = className.lastIndexOf('/');
+                                  int separator = Math.max(className.lastIndexOf('/'), className.lastIndexOf('.'));
                                   return new StringObject(baseVm, separator >= 0 ? className.substring(separator + 1) : className);
                               }
                               if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
