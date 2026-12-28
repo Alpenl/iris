@@ -96,7 +96,7 @@ pub(super) enum WindowCycleTarget {
 /// A pending music restore also owns the normal geometry saved on shutdown.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BoundsRequest {
-    Media(WindowRect),
+    Media(WindowRect, (u64, u32, u32)),
     Explicit(WindowRect),
     MusicRestore(WindowRect),
 }
@@ -104,9 +104,24 @@ pub(super) enum BoundsRequest {
 impl BoundsRequest {
     pub(super) fn rect(self) -> WindowRect {
         match self {
-            Self::Media(rect) | Self::Explicit(rect) | Self::MusicRestore(rect) => rect,
+            Self::Media(rect, _) | Self::Explicit(rect) | Self::MusicRestore(rect) => rect,
         }
     }
+
+    fn matches_media(self, active: Option<ActiveVideoFit>) -> bool {
+        match self {
+            Self::Media(_, key) => active.is_some_and(|media| media.key == key),
+            Self::Explicit(_) | Self::MusicRestore(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BoundsCompletion {
+    Superseded,
+    Unconfirmed,
+    Confirmed,
+    Recovered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,6 +513,49 @@ pub(super) struct WindowSnapshotInput {
     pub(super) chrome_insets: (f32, f32),
 }
 
+/// Sampled on the original window at scheduling, before the native call and
+/// on return. A closed window has no sample. A pending load has no generation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BoundsApplyInput {
+    pub(super) frame: WindowSnapshotInput,
+    pub(super) generation: Option<u64>,
+    pub(super) media: Option<ActiveVideoFit>,
+    pub(super) scale: f32,
+    pub(super) dragging: bool,
+}
+
+impl BoundsApplyInput {
+    fn live(self, request: BoundsRequest, current: Option<Self>) -> Option<Self> {
+        current.filter(|now| {
+            !self.dragging
+                && !now.dragging
+                && !now.frame.fullscreen
+                && now.scale == self.scale
+                && request.matches_media(self.media)
+                && request.matches_media(now.media)
+        })
+    }
+
+    pub(super) fn can_apply(self, request: BoundsRequest, current: Option<Self>) -> bool {
+        self.live(request, current).is_some_and(|now| {
+            now.frame.maximized == self.frame.maximized
+                && rect_approx_eq_within(now.frame.bounds, self.frame.bounds, 1.)
+                && (!matches!(request, BoundsRequest::Media(..))
+                    || (now.frame.fit_enabled == self.frame.fit_enabled
+                        && now.frame.chrome_insets == self.frame.chrome_insets))
+        })
+    }
+
+    pub(super) fn receipt(
+        self,
+        request: BoundsRequest,
+        current: Option<Self>,
+    ) -> Option<WindowSnapshotInput> {
+        let now = self.live(request, current)?;
+        (self.generation.is_some() && now.generation == self.generation).then_some(now.frame)
+    }
+}
+
 /// Side effect emitted by [`WindowGeometryState::plan_window_cycle`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum WindowCyclePlan {
@@ -846,6 +904,7 @@ impl WindowGeometryState {
                 self.fit.open_size_applied_generation = Some(generation);
                 self.fit.snap_generation = None;
 
+                self.revoke_stale_media_bounds(fit);
                 let exited_music_bounds = self.exit_music_fit_state();
                 let effective_current = exited_music_bounds
                     .or(self.fit.pending_bounds.map(BoundsRequest::rect))
@@ -870,7 +929,7 @@ impl WindowGeometryState {
                 );
                 OpenWindowSizePlan::Handled(self.finish_bounds_plan(
                     fit.actual_bounds,
-                    Some(BoundsRequest::Media(target)),
+                    Some(BoundsRequest::Media(target, video.key)),
                     desired_lock,
                 ))
             }
@@ -886,6 +945,7 @@ impl WindowGeometryState {
         snap_insets: Option<&dyn Fn(f32, f32) -> (f32, f32)>,
         now: Instant,
     ) -> WindowFitPlan {
+        self.revoke_stale_media_bounds(input);
         let pending_mode = self.is_pending_startup();
         let (chrome_w, chrome_h) = input.chrome_insets;
         let snap = snap_insets.is_some();
@@ -996,7 +1056,7 @@ impl WindowGeometryState {
             self.fit.music_last_rect = target.or(Some(effective_current));
             return self.finish_bounds_plan(
                 input.actual_bounds,
-                target.map(BoundsRequest::Media),
+                target.map(|rect| BoundsRequest::Media(rect, cover.key)),
                 desired_lock,
             );
         }
@@ -1037,7 +1097,7 @@ impl WindowGeometryState {
             // A same-frame fit pass follows fullscreen exit, even when idle. It must
             // leave explicit window changes and music restoration to their owners.
             if (turned_off || input.active_video.is_none())
-                && matches!(self.fit.pending_bounds, Some(BoundsRequest::Media(_)))
+                && matches!(self.fit.pending_bounds, Some(BoundsRequest::Media(..)))
             {
                 self.cancel_pending_bounds_apply();
             }
@@ -1152,7 +1212,7 @@ impl WindowGeometryState {
         }
         self.finish_bounds_plan(
             input.actual_bounds,
-            target.map(BoundsRequest::Media),
+            target.map(|rect| BoundsRequest::Media(rect, video_key)),
             desired_lock,
         )
     }
@@ -1224,11 +1284,34 @@ impl WindowGeometryState {
         }
     }
 
-    pub(super) fn cancel_pending_bounds_apply(&mut self) {
-        self.fit.bounds_apply_seq = self.fit.bounds_apply_seq.wrapping_add(1);
-        if self.fit.pending_bounds.take().is_some() {
+    // A pending frame participates in the next fit calculation. Revoke it before
+    // using it as a center or a desired size, even if both loads have the same aspect.
+    fn revoke_stale_media_bounds(&mut self, input: WindowFitInput) {
+        if self
+            .fit
+            .pending_bounds
+            .is_some_and(|request| !request.matches_media(input.active_video.or(input.music.cover)))
+        {
+            self.cancel_pending_bounds_apply();
+        }
+    }
+
+    fn consume_pending_bounds(&mut self) -> bool {
+        let Some(request) = self.fit.pending_bounds.take() else {
+            return false;
+        };
+        // A later load may already own the next gesture.
+        if let BoundsRequest::Media(_, (generation, ..)) = request
+            && self.fit.snap_generation == Some(generation)
+        {
             self.fit.snap_generation = None;
         }
+        true
+    }
+
+    pub(super) fn cancel_pending_bounds_apply(&mut self) {
+        self.fit.bounds_apply_seq = self.fit.bounds_apply_seq.wrapping_add(1);
+        self.consume_pending_bounds();
         self.fit.bounds_apply_task = None;
     }
 
@@ -1270,17 +1353,60 @@ impl WindowGeometryState {
     }
 
     pub(super) fn claim_bounds_apply(&mut self, seq: u64) -> bool {
-        if self.fit.bounds_apply_seq != seq || self.fit.pending_bounds.take().is_none() {
-            return false;
-        }
-        self.fit.snap_generation = None;
-        true
+        self.fit.bounds_apply_seq == seq && self.consume_pending_bounds()
     }
 
-    pub(super) fn finish_bounds_apply_task(&mut self, seq: u64) {
-        if self.fit.bounds_apply_seq == seq {
-            self.fit.bounds_apply_task = None;
+    // The native setter returns no success flag. A matching live client frame is
+    // the only receipt. Repair a missed bounds notification once, in restore
+    // coordinates, without interpreting it as a user gesture or issuing a resize.
+    pub(super) fn finish_bounds_apply_task(
+        &mut self,
+        seq: u64,
+        target: WindowRect,
+        observed: Option<WindowSnapshotInput>,
+    ) -> BoundsCompletion {
+        if self.fit.bounds_apply_seq != seq || self.fit.pending_bounds.is_some() {
+            return BoundsCompletion::Superseded;
         }
+        self.fit.bounds_apply_seq = seq.wrapping_add(1);
+        self.fit.bounds_apply_task = None;
+        let Some(frame) = observed else {
+            return BoundsCompletion::Unconfirmed;
+        };
+        if frame.fullscreen
+            || frame.maximized
+            || self.is_pending_startup()
+            || self.has_pending_exit_bounds()
+            || !rect_approx_eq_within(frame.bounds, target, 1.)
+        {
+            return BoundsCompletion::Unconfirmed;
+        }
+        // Music and compact workbenches do not own the normal restore frame.
+        let rect = frame.restore_bounds;
+        if self.fit.in_music_fit || !rect_is_valid(target) {
+            return BoundsCompletion::Confirmed;
+        }
+        if !rect_is_valid(rect)
+            || (rect.w - frame.bounds.w).abs() > 1.
+            || (rect.h - frame.bounds.h).abs() > 1.
+        {
+            return BoundsCompletion::Unconfirmed;
+        }
+        let matches = |state: &Self| {
+            state.last_window_origin == Some((rect.x, rect.y))
+                && state.last_window_size() == Some((rect.w, rect.h))
+        };
+        if matches(self) {
+            return BoundsCompletion::Confirmed;
+        }
+        self.remember_normal_frame(rect);
+        debug_assert!(matches(self));
+        BoundsCompletion::Recovered
+    }
+
+    fn remember_normal_frame(&mut self, rect: WindowRect) {
+        self.last_window_origin = Some((rect.x, rect.y));
+        self.last_window_size = Some((rect.w, rect.h));
     }
 
     /// Plans a preset or custom-workbench window resize with an explicit minimum size floor
@@ -1363,8 +1489,8 @@ impl WindowGeometryState {
         self.clear_pending_startup();
 
         // Scale shortcuts share the preset path and expire with the active video.
-        let request = if input.active_video.is_some() {
-            BoundsRequest::Media(target)
+        let request = if let Some(video) = input.active_video {
+            BoundsRequest::Media(target, video.key)
         } else {
             BoundsRequest::Explicit(target)
         };
@@ -1487,11 +1613,9 @@ impl WindowGeometryState {
                         prev.map(|r| (r.x, r.y)),
                     )
                 } else {
-                    (
-                        rect,
-                        self.last_window_size.replace((rect.w, rect.h)),
-                        self.last_window_origin.replace((rect.x, rect.y)),
-                    )
+                    let previous = (rect, self.last_window_size, self.last_window_origin);
+                    self.remember_normal_frame(rect);
+                    previous
                 };
                 if !programmatic {
                     user_resized_now = prev_size
@@ -1528,8 +1652,7 @@ impl WindowGeometryState {
         } else if self.last_window_size.is_none() {
             let rect = input.restore_bounds;
             if rect_is_valid(rect) {
-                self.last_window_size = Some((rect.w, rect.h));
-                self.last_window_origin = Some((rect.x, rect.y));
+                self.remember_normal_frame(rect);
                 if self.custom_window_bounds.is_none() {
                     let display = resolve_windowed_display_bounds(
                         raw_display(),
@@ -1643,12 +1766,12 @@ mod tests {
     use iris_core::settings::{DEFAULT_WINDOW_SIZE, OpenWindowSize};
 
     use super::{
-        ActiveVideoFit, BoundsRequest, CurrentWindowPresentation, CustomWindowBounds,
-        FullscreenExitContext, FullscreenTransitionAction, MUSIC_COVER_TARGET_SIDE,
-        MusicCoverFitInput, PresetResizeInput, WindowBoundsApplyAction, WindowCyclePlan,
-        WindowCycleTarget, WindowFitInput, WindowFitPlan, WindowGeometryState, WindowRect,
-        WindowSnapshotInput, centered_rect_in_display, next_window_cycle_target,
-        rect_has_positive_geometry, rect_is_valid, resolve_custom_rect,
+        ActiveVideoFit, BoundsApplyInput, BoundsCompletion, BoundsRequest,
+        CurrentWindowPresentation, CustomWindowBounds, FullscreenExitContext,
+        FullscreenTransitionAction, MUSIC_COVER_TARGET_SIDE, MusicCoverFitInput, PresetResizeInput,
+        WindowBoundsApplyAction, WindowCyclePlan, WindowCycleTarget, WindowFitInput, WindowFitPlan,
+        WindowGeometryState, WindowRect, WindowSnapshotInput, centered_rect_in_display,
+        next_window_cycle_target, rect_has_positive_geometry, rect_is_valid, resolve_custom_rect,
         resolve_custom_rect_for_fit, resolve_window_bounds_apply, resolve_windowed_display_bounds,
     };
     use super::{OpenWindowSizeInput, OpenWindowSizePlan};
@@ -1985,16 +2108,17 @@ mod tests {
             h: 540.,
             ..actual
         };
+        let request = |rect| BoundsRequest::Media(rect, (1, 1280, 720));
         assert_eq!(
-            resolve_window_bounds_apply(actual, Some(BoundsRequest::Media(target)), false),
-            WindowBoundsApplyAction::Schedule(BoundsRequest::Media(target))
+            resolve_window_bounds_apply(actual, Some(request(target)), false),
+            WindowBoundsApplyAction::Schedule(request(target))
         );
         assert_eq!(
-            resolve_window_bounds_apply(actual, Some(BoundsRequest::Media(actual)), true),
+            resolve_window_bounds_apply(actual, Some(request(actual)), true),
             WindowBoundsApplyAction::CancelPending
         );
         assert_eq!(
-            resolve_window_bounds_apply(actual, Some(BoundsRequest::Media(actual)), false),
+            resolve_window_bounds_apply(actual, Some(request(actual)), false),
             WindowBoundsApplyAction::Keep
         );
         assert_eq!(
@@ -2063,6 +2187,11 @@ mod tests {
             assert!(next_fit.schedule_bounds.is_none());
             assert_eq!(geom.claim_bounds_apply(seq), accepted, "{first} -> {next}");
             assert!(!geom.claim_bounds_apply(seq));
+            // A new gesture can arrive before the old task is consumed or cancelled.
+            geom.register_bounds_apply_target(request);
+            geom.request_video_snap(Some(next));
+            geom.cancel_pending_bounds_apply();
+            assert_eq!(geom.video_snap_ready(Some(next), input(next)), !accepted);
         }
     }
 
@@ -2090,7 +2219,15 @@ mod tests {
                 geom.last_window_size(),
                 Some(if notified { (800., 560.) } else { (960., 600.) })
             );
-            geom.finish_bounds_apply_task(seq);
+            let outcome = geom.finish_bounds_apply_task(seq, target, Some(observed));
+            assert_eq!(
+                outcome,
+                if notified {
+                    BoundsCompletion::Confirmed
+                } else {
+                    BoundsCompletion::Recovered
+                }
+            );
             let plan =
                 geom.plan_window_fit(fit_at(observed.bounds), macos_desktop_display, None, now);
             assert!(plan.schedule_bounds.is_none(), "never resend the resize");
@@ -2105,6 +2242,164 @@ mod tests {
                 Some(CustomWindowBounds::from_rect(custom))
             );
         }
+    }
+
+    #[test]
+    fn bounds_lifecycle_checks_the_live_window_before_and_after_the_native_call() {
+        let bounds = rect(100., 100., 960., 600.);
+        let target = rect(40., 70., 1080., 660.);
+        let original = media(3, 1280., 720.);
+        let request = BoundsRequest::Media(target, original.key);
+        let source = BoundsApplyInput {
+            frame: snapshot_at(bounds),
+            generation: Some(3),
+            media: Some(original),
+            scale: 1.,
+            dragging: false,
+        };
+        let changed = |frame| Some(BoundsApplyInput { frame, ..source });
+        assert!(source.can_apply(request, Some(source)));
+        let landed = changed(snapshot_at(target));
+        assert!(
+            !source.can_apply(request, landed),
+            "the user already moved it"
+        );
+        assert_eq!(source.receipt(request, landed).unwrap().bounds, target);
+        for live in [
+            None, // closed window
+            Some(BoundsApplyInput {
+                dragging: true,
+                ..source
+            }),
+            Some(BoundsApplyInput {
+                scale: 2.,
+                ..source
+            }),
+            Some(BoundsApplyInput {
+                generation: None,
+                media: None,
+                ..source
+            }),
+            Some(BoundsApplyInput {
+                generation: Some(4),
+                media: Some(media(4, 1280., 720.)),
+                ..source
+            }),
+            Some(BoundsApplyInput {
+                media: Some(media(3, 720., 1280.)),
+                ..source
+            }),
+            changed(WindowSnapshotInput {
+                fullscreen: true,
+                ..source.frame
+            }),
+        ] {
+            assert!(!source.can_apply(request, live), "{live:?}");
+            assert!(source.receipt(request, live).is_none(), "{live:?}");
+        }
+        for frame in [
+            WindowSnapshotInput {
+                maximized: true,
+                ..source.frame
+            },
+            WindowSnapshotInput {
+                chrome_insets: (170., 42.),
+                ..source.frame
+            },
+            WindowSnapshotInput {
+                fit_enabled: true,
+                ..source.frame
+            },
+        ] {
+            assert!(!source.can_apply(request, changed(frame)), "{frame:?}");
+        }
+        // An explicit window operation keeps its own authority across media changes.
+        // Its old callback has no authority to repair the new load's cached frame.
+        let explicit = BoundsRequest::Explicit(target);
+        let replaced = Some(BoundsApplyInput {
+            generation: Some(5),
+            media: None,
+            ..source
+        });
+        assert!(source.can_apply(explicit, replaced));
+        assert!(source.receipt(explicit, replaced).is_none());
+    }
+
+    #[test]
+    fn bounds_lifecycle_rejects_late_cancelled_duplicate_and_unconfirmed_receipts() {
+        let original = rect(100., 100., 960., 600.);
+        let target = rect(40., 70., 1080., 660.);
+        let request = BoundsRequest::Explicit(target);
+        let landed = snapshot_at(target);
+        let mut geom = WindowGeometryState::new(1., initial_normal(), false);
+        geom.record_window_snapshot(snapshot_at(original), macos_desktop_display, Instant::now());
+        for observed in [
+            None,
+            Some(snapshot_at(original)),
+            Some(WindowSnapshotInput {
+                maximized: true,
+                ..landed
+            }),
+            Some(WindowSnapshotInput {
+                fullscreen: true,
+                ..landed
+            }),
+            Some(WindowSnapshotInput {
+                restore_bounds: original,
+                ..landed
+            }),
+            Some(WindowSnapshotInput {
+                restore_bounds: WindowRect {
+                    x: f32::NAN,
+                    ..target
+                },
+                ..landed
+            }),
+        ] {
+            let seq = geom.register_bounds_apply_target(request);
+            assert!(geom.claim_bounds_apply(seq));
+            assert_eq!(
+                geom.finish_bounds_apply_task(seq, target, observed),
+                BoundsCompletion::Unconfirmed
+            );
+            assert_eq!(
+                geom.finish_bounds_apply_task(seq, target, Some(landed)),
+                BoundsCompletion::Superseded
+            );
+            assert_eq!(geom.last_window_size(), Some((960., 600.)));
+        }
+        let cancelled = geom.register_bounds_apply_target(request);
+        assert!(geom.claim_bounds_apply(cancelled));
+        geom.cancel_pending_bounds_apply();
+        assert_eq!(
+            geom.finish_bounds_apply_task(cancelled, target, Some(landed)),
+            BoundsCompletion::Superseded
+        );
+
+        let old = geom.register_bounds_apply_target(request);
+        assert!(geom.claim_bounds_apply(old));
+        let new = geom.register_bounds_apply_target(request);
+        assert_eq!(
+            geom.finish_bounds_apply_task(old, target, Some(landed)),
+            BoundsCompletion::Superseded
+        );
+        assert_eq!(geom.last_window_size(), Some((960., 600.)));
+        assert!(geom.claim_bounds_apply(new));
+        assert_eq!(
+            geom.finish_bounds_apply_task(new, target, Some(landed)),
+            BoundsCompletion::Recovered
+        );
+        for repeated in [old, new] {
+            assert_eq!(
+                geom.finish_bounds_apply_task(repeated, original, Some(snapshot_at(original))),
+                BoundsCompletion::Superseded
+            );
+        }
+        assert_eq!(geom.last_window_size(), Some((1080., 660.)));
+        assert_eq!(
+            geom.custom_window_bounds,
+            Some(CustomWindowBounds::from_rect(original))
+        );
     }
 
     #[test]
@@ -2338,7 +2633,7 @@ mod tests {
         let closing = geom.register_bounds_apply_target(closing_request);
         assert!(!geom.claim_bounds_apply(opening));
         assert!(geom.claim_bounds_apply(closing));
-        geom.finish_bounds_apply_task(closing);
+        geom.finish_bounds_apply_task(closing, target, Some(snapshot_at(target)));
 
         input.actual_bounds = target;
         for _ in 0..3 {
