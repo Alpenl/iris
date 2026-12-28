@@ -6,7 +6,7 @@ use iris_plugin_sdk::{
 
 use crate::catalog::RECOMMEND_SOURCE_ID;
 
-pub fn comments_request(post_id: &str, cursor: Option<&str>, rids: &[String]) -> String {
+pub fn comments_request(post_id: &str, cursor: Option<&str>) -> String {
     iris_plugin_sdk::serde_json::json!({
         "pid": post_id.parse::<u64>().unwrap_or(0),
         "page": 0,
@@ -17,9 +17,21 @@ pub fn comments_request(post_id: &str, cursor: Option<&str>, rids: &[String]) ->
         "jump_to_rid": 0,
         "scenes_type": 3,
         "action": "fullplayer",
-        "audio": 1,
-        "rids": rids
+        "audio": 1
     }).to_string()
+}
+
+/// The Android client uses this endpoint for a comment's flat reply list.
+/// Its request builder writes exactly pid, prid, and (when non-empty) next_cb.
+pub fn sub_comments_request(post_id: &str, parent_review_id: &str, cursor: Option<&str>) -> String {
+    let mut request = iris_plugin_sdk::serde_json::json!({
+        "pid": post_id.parse::<u64>().unwrap_or(0),
+        "prid": parent_review_id.parse::<u64>().unwrap_or(0)
+    });
+    if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
+        request["next_cb"] = iris_plugin_sdk::serde_json::Value::String(cursor.to_owned());
+    }
+    request.to_string()
 }
 
 pub fn parse_comments_page(
@@ -42,16 +54,22 @@ pub fn parse_comments_page(
     let comments = data.get("list")
         .or_else(|| data.get("commentList"))
         .or_else(|| data.get("comment_list"))
+        .or_else(|| data.get("reviews"))
+        .or_else(|| data.get("review_list"))
+        .or_else(|| data.get("sub_reviews"))
+        .or_else(|| data.get("subReviews"))
         .and_then(Value::as_array)
-        .ok_or_else(|| "评论接口返回的数据结构暂未识别（缺少 list）".to_owned())?;
+        .ok_or_else(|| "评论接口返回的数据结构暂未识别（缺少评论列表）".to_owned())?;
 
     let mut entries = Vec::with_capacity(comments.len().min(100));
     for (index, item) in comments.iter().take(100).enumerate() {
         let comment = item.get("review")
             .or_else(|| item.get("comment"))
             .unwrap_or(item);
-        let id = first_id(comment, &["id", "_id", "comment_id", "commentId"])
-            .unwrap_or_else(|| format!("item-{index}"));
+        // A comment without a numeric server ID cannot be opened as a reply folder.
+        let Some(id) = first_id(comment, &["id", "_id", "comment_id", "commentId"]) else {
+            continue;
+        };
         let content = first_text(comment, &["review", "content", "review_content"]);
         let author = first_text(comment, &["mname", "nick_name", "nickName", "name"]);
         let author = if author.is_empty() { "匿名皮友".to_owned() } else { author };
@@ -153,21 +171,36 @@ fn clip(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{comments_request, parse_comments_page};
+    use super::{comments_request, parse_comments_page, sub_comments_request};
     use iris_plugin_sdk::serde_json::{self, json};
 
     #[test]
     fn builds_anonymous_comment_list_request() {
-        let request = comments_request("123", None, &[]);
+        let request = comments_request("123", None);
         let value: serde_json::Value = serde_json::from_str(&request).unwrap();
         assert_eq!(value["pid"], 123);
         assert_eq!(value["scenes_type"], 3);
         assert_eq!(value["action"], "fullplayer");
         assert_eq!(value["next_cb"], "");
-        let next = comments_request("123", Some("cursor"), &["99".to_owned()]);
+        let next = comments_request("123", Some("cursor"));
         let value: serde_json::Value = serde_json::from_str(&next).unwrap();
         assert_eq!(value["next_cb"], "cursor");
-        assert_eq!(value["rids"][0], "99");
+        assert!(value.get("rids").is_none());
+    }
+
+    #[test]
+    fn builds_flat_reply_request_with_android_client_fields() {
+        let first = sub_comments_request("123", "99", None);
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(value["pid"], 123);
+        assert_eq!(value["prid"], 99);
+        assert!(value.get("next_cb").is_none());
+
+        let next = sub_comments_request("123", "99", Some("reply-cursor"));
+        let value: serde_json::Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(value["pid"], 123);
+        assert_eq!(value["prid"], 99);
+        assert_eq!(value["next_cb"], "reply-cursor");
     }
 
     #[test]
