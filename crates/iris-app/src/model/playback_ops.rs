@@ -1293,16 +1293,11 @@ impl<S: SessionPort> AppModel<S> {
             self.opening_native = None;
         } else if report.changes.loaded
             && self.playback.session().is_loaded()
-            && let Some((generation, item)) = self.opening_native.take()
+            && let Some((generation, uri, item)) = self.opening_native.take()
             && generation == self.playback.committed_generation()
+            && self.playback.session().current_media_uri().as_ref() == Some(&uri)
         {
-            let uri = match &item {
-                crate::plugins::ConfirmedStreamItem::Source(source) => &source.uri,
-                crate::plugins::ConfirmedStreamItem::Queue { uri, .. } => uri,
-            };
-            if self.playback.session().current_media_uri().as_ref() == Some(uri) {
-                self.confirm_opened_item(item);
-            }
+            self.confirm_native_open(uri, item);
         }
         if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
             self.sync_subtitle_track_revisions_to_plugins();

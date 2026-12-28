@@ -1302,6 +1302,58 @@ fn private_arrangements_do_not_reauthorize_saved_public_rows() {
 }
 
 #[test]
+fn ordinary_open_follows_the_manual_queue_regardless_of_when_the_current_row_was_added() {
+    use iris_core::player::SessionEvent;
+
+    for queue_first in [true, false] {
+        let (_dir, data, locations, mut app) = CatalogRig::new_app_model("queue-current");
+        let now = Instant::now();
+        let [current, next] = ["a.mp4", "b.mp4"].map(|id| MediaUri::Local(data.join(id)));
+        app.playback.session_mut().uri = Some(current.clone());
+        if !queue_first {
+            app.finish_media_open();
+        }
+        for uri in [&current, &next] {
+            assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Same", Kind::Video)));
+        }
+        let saved = app.catalog.queue_items_snapshot();
+        if queue_first {
+            app.finish_media_open();
+        }
+        assert!(app.is_queue_active_for_current());
+        // A plain reopen and a restart both resume the matching list.
+        for restart in [false, true] {
+            if restart {
+                app.catalog = super::open_catalog(&locations, &data);
+            }
+            app.finish_media_open();
+            assert!(matches!(app.step_media(1, false, now),
+                StepAction::OpenMediaUri { uri, .. } if uri == next));
+            assert!(app.catalog.queue_return_anchor().is_none());
+            assert_eq!(app.catalog.queue().items(), saved);
+        }
+
+        // Failed source selection must not turn a plain retry into a source click.
+        app.catalog.prepare_native_source(current.clone());
+        app.playback.session_mut().loaded = false;
+        app.finish_media_open();
+        app.process_session_updates(vec![SessionEvent::Error(-13)], false, now);
+        app.playback.session_mut().simulate_loaded();
+        app.finish_media_open();
+        assert!(matches!(app.step_media(1, false, now),
+            StepAction::OpenMediaUri { uri, .. } if uri == next));
+
+        // A confirmed click on that same URI overrides the saved list.
+        app.catalog.prepare_native_source(current);
+        app.finish_media_open();
+        assert!(!app.is_queue_active_for_current());
+        assert!(matches!(app.step_media(1, false, now), StepAction::Noop));
+        assert_eq!(app.catalog.queue().items(), saved);
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
 fn native_source_admission_cannot_steal_an_interruption_until_loaded() {
     use iris_core::player::SessionEvent;
 

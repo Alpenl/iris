@@ -14,7 +14,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::RemoteMediaRequest;
 use iris_core::settings::Settings;
 
-use super::{CatalogController, PlaySourceOrigin, ReturnSource};
+use super::{CatalogController, NativeOpen, PlaySourceOrigin, ReturnSource, SourceOrigin};
 use crate::playback::QueueReplay;
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
@@ -676,23 +676,27 @@ impl CatalogController {
     }
 
     pub(crate) fn select_playlist_source(&mut self, uri: MediaUri) {
+        self.select_source(uri, SourceOrigin::Catalog);
+    }
+
+    pub(crate) fn select_source(&mut self, uri: MediaUri, origin: SourceOrigin) {
         self.commit_source(super::SourceSelection {
             uri,
             row: None,
-            playlist_revision: None,
+            origin,
         });
     }
 
     fn commit_source(&mut self, selected: super::SourceSelection) {
         let same_source = self.selected_source.as_ref().is_some_and(|previous| {
-            match (previous.playlist_revision, selected.playlist_revision) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => {
+            match (previous.origin, selected.origin) {
+                (SourceOrigin::Playlist(a), SourceOrigin::Playlist(b)) => a == b,
+                (SourceOrigin::Playlist(_), _) | (_, SourceOrigin::Playlist(_)) => false,
+                _ => {
                     previous.uri == selected.uri
                         || (self.play_source_position(&previous.uri).is_some()
                             && self.play_source_position(&selected.uri).is_some())
                 }
-                _ => false,
             }
         });
         // Items arranged before the first open belong to that first activity.
@@ -749,15 +753,31 @@ impl CatalogController {
         self.queue.prepare_selection(uri);
     }
 
-    pub(crate) fn reserve_native_queue_item(&mut self, uri: &MediaUri) -> bool {
-        if self.jobs.native_source.as_ref() == Some(uri) {
-            return false;
+    fn explicitly_selected(&self, uri: &MediaUri) -> bool {
+        self.queue_return.is_none()
+            && self.selected_source.as_ref().is_some_and(|source| {
+                &source.uri == uri && !matches!(source.origin, SourceOrigin::Direct)
+            })
+    }
+
+    pub(crate) fn reserve_native_item(
+        &mut self,
+        uri: &MediaUri,
+        replay: Option<QueueReplay>,
+    ) -> NativeOpen {
+        if replay.is_some() {
+            return NativeOpen::Queue(replay);
         }
-        if self.queue_return.is_some() {
-            return self.is_queue_active(Some(uri));
+        if self.jobs.native_source.as_ref() == Some(uri) || self.explicitly_selected(uri) {
+            return NativeOpen::Source(SourceOrigin::Catalog);
         }
-        self.selected_source.as_ref().is_none_or(|s| &s.uri != uri)
-            && (self.queue.select_prepared(uri) || self.is_queue_active(Some(uri)))
+        if (self.queue_return.is_none() && self.queue.select_prepared(uri))
+            || self.is_queue_active(Some(uri))
+        {
+            NativeOpen::Queue(None)
+        } else {
+            NativeOpen::Source(SourceOrigin::Direct)
+        }
     }
 
     fn queue_replay_matches(&self, uri: &MediaUri, target: QueueReplay) -> bool {
@@ -800,13 +820,15 @@ impl CatalogController {
 
         match item {
             ConfirmedStreamItem::Source(selected) => {
-                let playlist_revision = plugins
-                    .playlist_position(Some(&selected.uri))
-                    .map(|_| plugins.playlist_revision());
+                let origin = if plugins.playlist_position(Some(&selected.uri)).is_some() {
+                    SourceOrigin::Playlist(plugins.playlist_revision())
+                } else {
+                    SourceOrigin::Catalog
+                };
                 self.commit_source(super::SourceSelection {
                     uri: selected.uri,
                     row: selected.row,
-                    playlist_revision,
+                    origin,
                 });
             }
             ConfirmedStreamItem::Queue { uri, replay, entry } => {
@@ -846,10 +868,7 @@ impl CatalogController {
         let Some(uri) = current else {
             return (!self.queue.is_empty(), None);
         };
-        if self.queue.is_empty()
-            || (self.queue_return.is_none()
-                && self.selected_source.as_ref().is_some_and(|s| &s.uri == uri))
-        {
+        if self.queue.is_empty() || self.explicitly_selected(uri) {
             return (false, None);
         }
         let cursor = self.queue.cursor();
@@ -1161,14 +1180,11 @@ impl CatalogController {
             .as_ref()
             .is_none_or(|s| s.uri != back.anchor)
         {
-            self.commit_source(super::SourceSelection {
-                uri: back.anchor.clone(),
-                row: None,
-                playlist_revision: match back.source {
-                    ReturnSource::Plugin { revision, .. } => Some(revision),
-                    _ => None,
-                },
-            });
+            let origin = match back.source {
+                ReturnSource::Plugin { revision, .. } => SourceOrigin::Playlist(revision),
+                _ => SourceOrigin::Catalog,
+            };
+            self.select_source(back.anchor.clone(), origin);
         }
         match back.source {
             ReturnSource::Plugin { index, .. } => {
