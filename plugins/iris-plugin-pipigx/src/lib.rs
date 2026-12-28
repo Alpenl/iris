@@ -628,12 +628,17 @@ mod tests {
     }
 
     #[test]
-    fn builds_an_empty_landing_page_without_treating_it_as_an_error() {
+    fn builds_an_empty_landing_page_with_visible_usage_guidance() {
         let page = build_prompt_page();
         assert_eq!(page.source_id, "share");
         assert!(page.entries.is_empty());
         assert_eq!(page.title, "皮皮搞笑分享播放");
-        assert!(page.auth_hint.as_deref().is_some_and(|hint| hint.contains("按 Enter")));
+        assert!(page.auth_hint.is_none());
+        assert!(
+            page.breadcrumbs
+                .iter()
+                .any(|crumb| crumb.label.contains("按 Enter"))
+        );
     }
 
     #[test]
