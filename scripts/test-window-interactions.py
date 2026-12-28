@@ -187,6 +187,19 @@ def video_rect(session):
     return json.loads(match[1]) if match else None
 
 
+def check_playlist_end(session, x, last, queue, expected):
+    # Double-click plays the last row while the source is active. Let the file reach EOF
+    # naturally, then verify the manual queue did not become a cut-in.
+    reply(session, f"double-click {x} 256")
+    wait(lambda: session.media_is_ready(last), bool, "manual queue double-click playback")
+    check(reply(session, "mpv seek 99 absolute+exact").endswith(" ok"), "seek near end")
+    check(reply(session, "mpv set pause no").endswith(" ok"), "resume queue playback")
+    wait(lambda: session.get_prop("eof-reached"), lambda value: value == "yes", "natural queue end")
+    wait(lambda: session.query_ui_line(), lambda line: f"queue={len(expected)} " in line, "preserved manual queue")
+    check([item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]] == expected,
+          "last row removed at EOF")
+
+
 def check_playlist_drop(session, movie):
     """Drop from keyboard modality into the standard 1080x680 playlist layout."""
     focus_test_window(session)
@@ -286,17 +299,8 @@ def check_playlist_drop(session, movie):
     wait(lambda: interaction(session),
          lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
          "selection advanced after delete")
-    # Double-click plays the last row while the source is active. Let the file reach EOF
-    # naturally, then verify the manual queue did not become a cut-in.
-    reply(session, f"double-click {x} 256")
     last = session.private_dir / expected[-1]
-    wait(lambda: session.media_is_ready(last), bool, "manual queue double-click playback")
-    check(reply(session, "mpv seek 99 absolute+exact").endswith(" ok"), "seek near end")
-    check(reply(session, "mpv set pause no").endswith(" ok"), "resume queue playback")
-    wait(lambda: session.get_prop("eof-reached"), lambda value: value == "yes", "natural queue end")
-    wait(lambda: session.query_ui_line(), lambda line: f"queue={len(expected)} " in line, "preserved manual queue")
-    check([item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]] == expected,
-          "last row removed at EOF")
+    check_playlist_end(session, x, last, queue, expected)
     # Deleting the currently playing last row works cleanly and retreats selection to the previous item.
     # NowPlaying section collapses once the manual queue owns playback, so row 1 ("third clip.mp4") is at y=192.
     reply(session, f"click {x} 192")
