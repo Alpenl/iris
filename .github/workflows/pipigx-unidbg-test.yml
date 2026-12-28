@@ -126,7 +126,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          mvn -B -DskipTests exec:java 2>&1 | tee unidbg-output.txt
+          mvn -B -DskipTests compile exec:java 2>&1 | tee unidbg-output.txt
       - name: Upload native probe output
         if: always()
         uses: actions/upload-artifact@v4
