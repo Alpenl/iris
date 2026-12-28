@@ -82,7 +82,7 @@ jobs:
                   try {
                       Memory memory = emulator.getMemory();
                       memory.setLibraryResolver(new AndroidResolver(23));
-                      VM vm = emulator.createDalvikVM();
+                      VM vm = emulator.createDalvikVM(new File("pipigx.apk"));
                       vm.setJni(new AbstractJni() {
                           @Override
                           public DvmObject<?> callStaticObjectMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
