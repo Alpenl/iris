@@ -90,6 +90,16 @@ jobs:
                               }
                               return super.callStaticObjectMethodV(baseVm, dvmClass, signature, vaList);
                           }
+                          @Override
+                          public DvmObject<?> callObjectMethodV(BaseVM baseVm, DvmObject<?> object, String signature, VaList vaList) {
+                              if ("android/content/Context->getPackageName()Ljava/lang/String;".equals(signature)) {
+                                  return new StringObject(baseVm, "cn.xiaochuankeji.zuiyouLite");
+                              }
+                              if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature)) {
+                                  return object;
+                              }
+                              return super.callObjectMethodV(baseVm, object, signature, vaList);
+                          }
                       });
                       vm.setVerbose(true);
                       DvmClass netCrypto = vm.resolveClass("com/izuiyou/network/NetCrypto");
