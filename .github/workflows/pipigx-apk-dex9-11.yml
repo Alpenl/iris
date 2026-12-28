@@ -1,0 +1,55 @@
+name: Decompile Pipi network and recommendation DEX
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-dex9-11.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  dex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download APK artifact from previous run
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 \
+            https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile selected DEX files
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -euo pipefail
+          unzip -p pipigx.apk classes9.dex > classes9.dex
+          unzip -p pipigx.apk classes11.dex > classes11.dex
+          mkdir -p decompiled9 decompiled11 review
+          jadx/bin/jadx -r -j 8 -d decompiled9 classes9.dex
+          jadx/bin/jadx -r -j 8 -d decompiled11 classes11.dex
+          grep -RInE 'index/recommend|recommend|c_types|RecommendPostListJson|filter|offset|direction|tab' decompiled9/sources \
+            > review/recommend-hits.txt || true
+          grep -RInE 'generateSign|class NetCrypto|h_av|h_did|h_ts|token|sign=|ippzone' decompiled11/sources \
+            > review/network-hits.txt || true
+          echo '--- Candidate files ---' > review/candidate-files.txt
+          grep -RIlE 'index/recommend|RecommendPostListJson|c_types|generateSign|class NetCrypto|h_av|h_did|h_ts|ippzone' decompiled9/sources decompiled11/sources \
+            >> review/candidate-files.txt || true
+          tar -czf pipigx-dex-review.tar.gz review decompiled9/sources decompiled11/sources
+      - name: Upload selected DEX decompilation
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-dex-review
+          path: pipigx-dex-review.tar.gz
+          retention-days: 2
