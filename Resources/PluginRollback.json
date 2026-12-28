@@ -59,6 +59,13 @@
     },
     {
       "id": "iris.webdav",
+      "version": "0.0.13",
+      "file": "iris.webdav.irisplugin",
+      "sha256": "3934fadbc5e397c260788dce5ae7eaeac2ae5deb12b12c6d34024ce77ab77249",
+      "content_sha256": "0e12c4de5631b4ae30857c183b6c74f21a42723a4473ce4a8941c34fcd1099b6"
+    },
+    {
+      "id": "iris.webdav",
       "version": "0.0.12",
       "file": "iris.webdav.irisplugin",
       "sha256": "6fa2838bb3faf33345d1486d14cfa90b7707ba20f0a0b12dc84e09d2a2b0e09c",
