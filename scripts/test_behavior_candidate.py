@@ -174,6 +174,17 @@ class CandidateTests(unittest.TestCase):
         self.command()
         self.assertFalse(self.out.exists())
 
+    def test_matching_picture_with_wrong_index_is_not_a_reversal_candidate(self):
+        def wrong_index(steps):
+            result = trial(steps)
+            result["frames"] = result["frames"][:3]
+            result["frames"][-1]["index"] = 1
+            return result
+
+        self.publish("bad", self.repo, wrong_index)
+        self.assertEqual(self.command()["reason"], "not-displayed-content")
+        self.assertFalse(self.out.exists())
+
     def test_ambiguous_changes_keep_the_observation_and_never_propose_a_patch(self):
         (self.repo / "other").write_text("dirty")
         data = self.command()

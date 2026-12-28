@@ -989,6 +989,23 @@ class CullingAndBundle(unittest.TestCase):
         digest = evidence.write_json(path, dict(raw, shortest=[]))
         evidence.write_json(sidecar, dict(json.loads(sidecar.read_bytes()), result_sha256=digest))
         rejected("invalid")
+        for action, changed, check, label in (
+            ("click-1", dict(index=2), "committed-index", "index"),
+            ("guard", dict(generation=2), "media-reloaded", "generation"),
+        ):
+            def wrong_state(steps):
+                trial = walk_trial(steps)
+                if action in steps:
+                    trial["frames"] = trial["frames"][:steps.index(action) + 1]
+                    trial["frames"][-1].update(changed)
+                return trial
+
+            with self.subTest(check=check):
+                self.publish_walk(wrong_state)
+                failed = rejected("failed")
+                self.assertEqual(failed["observations"]["failure"]["check"], check)
+                self.assertIn(label, failed["summary"])
+                self.assertNotIn("displayed card", failed["summary"])
         self.publish_walk(timeout)
         self.assertEqual(rejected("skipped")["summary"], "timeout")
         with self.assertRaises(InterruptedError), evidence.record_run(self.root, {walk.KIND: path}):

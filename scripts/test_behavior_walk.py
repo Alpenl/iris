@@ -45,8 +45,9 @@ class WalkTests(unittest.TestCase):
             expected = walk.targets(steps)
             self.assertEqual(expected[:2], [3, 1])
             self.assertEqual(expected[-1], 1)
-            self.assertEqual(steps.count("guard"), 2)
-            self.assertEqual(steps.count("resume"), 2)
+            self.assertEqual(steps[-2:], ["guard", "resume"])
+            self.assertEqual(steps.count("guard"), 3)
+            self.assertEqual(steps.count("resume"), 3)
             for route in ({"left", "right"}, {"click-0", "click-1", "click-2"}):
                 self.assertEqual({(expected[i-1], expected[i]) for i, s in enumerate(steps) if s in route},
                                  {(1, 0), (0, 1), (1, 2), (2, 1)})
@@ -57,6 +58,45 @@ class WalkTests(unittest.TestCase):
             self.assertEqual(raw["control"]["check"], "displayed-content")
             walk.verify_observations(raw, "macos")
         self.assertGreater(len(plans), 8)
+
+    def test_final_peer_visit_is_required_even_after_a_successful_round_trip(self):
+        raw = with_inputs(walk.exercise(17, "macos", trial))
+        primary = raw["trials"][0]
+        last_turn = max(i for i, action in enumerate(primary["steps"]) if action not in ("guard", "resume"))
+        for key in ("steps", "frames"):
+            del primary[key][last_turn + 1:]
+        with self.assertRaises(ValueError):
+            walk.verify_observations(raw, "macos")
+
+    def test_matching_pixels_do_not_hide_a_wrong_index_or_an_unrequested_reload(self):
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.proc.wait.return_value = 0
+        self.enterContext(patch.dict(walk.UI, IrisHarnessSession=lambda *a, **kw: session,
+                                     focus_test_window=lambda _: None))
+        steps = walk.schedule(17)
+        for action, change, check, expected, actual in (
+            ("click-1", dict(index=2), "committed-index", 1, 2),
+            ("guard", dict(generation=2), "media-reloaded", 1, 2),
+        ):
+            frames = trial(steps)["frames"]
+            end = steps.index(action) + 1
+            frames[end - 1].update(change)
+            with (self.subTest(action=action), patch.object(walk, "dispatch", return_value=(11, 0)) as dispatch,
+                  patch.object(walk, "visible", side_effect=frames)):
+                observed = walk.play(None, [], steps)
+                self.assertEqual(dispatch.call_count, end)
+                self.assertEqual(observed["frames"], frames[:end])
+                fault = walk.judge(steps, observed, "macos")
+                self.assertEqual((fault["check"], fault["expected"], fault["actual"]), (check, expected, actual))
+
+    def test_stale_resume_cannot_confirm_a_wrong_picture(self):
+        steps = walk.schedule(17)
+        result = trial(steps)
+        result["frames"] = result["frames"][:steps.index("resume") + 1]
+        result["frames"][-1].update(generation=1, samples=[sample(0), sample(0)])
+        with self.assertRaises(ValueError):
+            walk.judge(steps, result, "macos")
 
     def test_independent_png_and_unknown_pixels(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -80,7 +120,7 @@ class WalkTests(unittest.TestCase):
         line = "video_rect=Some([0, 0, 960, 640]) dock=None win=(960,640) capture=own-window visibility=visible"
         self.enterContext(patch.object(walk, "interaction", return_value=state))
         self.enterContext(patch.object(walk, "reply", return_value=line))
-        sequence = iter([0, 1, 0, 0])
+        sequence = iter([0, 1, 0, 0, 1, 1])
 
         def snap(path):
             self.assertFalse(path.exists())
@@ -90,6 +130,9 @@ class WalkTests(unittest.TestCase):
         session.snap.side_effect = snap
         self.assertEqual(walk.visible(session, 11, 4, 1)["samples"], [sample(1)])
         self.assertEqual(walk.visible(session, 11, 4, 1)["samples"], [sample(0), sample(0)])
+        unsettled = dict(state, photo_ready_index=2, photo_committed_index=2, photo_target_index=2)
+        with patch.object(walk, "interaction", side_effect=[unsettled, state, state, state]):
+            self.assertEqual(walk.visible(session, 11, 4, 1)["index"], 1)
 
     def test_click_reacquires_the_moving_strip_and_waits_for_hover_paint(self):
         session, click = MagicMock(), MagicMock()
