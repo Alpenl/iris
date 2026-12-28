@@ -49,6 +49,13 @@ class DisplayTests(unittest.TestCase):
                          ["open", "f12", "console-right", "console-escape", "right",
                           "f12", "console-left", "console-escape", "left"])
 
+    def test_one_pixel_console_cannot_pass_a_complete_walk(self):
+        raw = trial()
+        for frame in raw["steps"]:
+            if console := frame["console"]:
+                console.update(outer=[400, 300, 401, 301], client=[400, 300, 401, 301])
+        self.assertEqual(display.judge(raw), dict(status="failed", step=2, reason="console-size"))
+
     def test_confirmed_wrong_results_fail_at_the_affected_step(self):
         for index, reason, alter in (
             (1, "wrong-monitor", lambda s: s["player"].update(monitor=41)),
