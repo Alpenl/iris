@@ -1406,9 +1406,11 @@ def check_toolbar(session):
         if not expected:
             # The guest acknowledges a selection by renaming its first button.
             # Read that reply back on the dock after making room for it.
-            session.resize(960, 700)
+            session.resize(1120, 700)
             session.reveal_dock()
-        reply_frame = wait(visible_dock, lambda s: picked(s, expected + 1), "overflow plugin reply")
+        reply_frame = wait(visible_dock, lambda s: (
+            picked(s, expected + 1) and (expected or len(s["plugins"]["toolbar_buttons"]) == 2)
+        ), "overflow plugin reply")
         if not expected:
             # Avoid accepting the last narrow case's acknowledgement again.
             click(session, reply_frame["plugins"]["toolbar_buttons"][1]["bounds"])

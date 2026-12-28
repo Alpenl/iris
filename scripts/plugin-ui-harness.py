@@ -74,7 +74,6 @@ from plugin_ui_validators import (  # noqa: E402
     _is_non_negative_int,
     _is_real_number,
     _linearize_srgb,
-    _toolbar_cap,
     _validate_toolbar,
     bounds_overlap,
     bounds_within_rect,
