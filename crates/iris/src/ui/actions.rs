@@ -13,9 +13,58 @@ use iris_core::locale::UiLocale;
 use iris_core::player::SubtitleSlot;
 
 use super::WindowShell;
-use super::content_control::ContentIntent;
 use super::views::model_listener;
 use crate::platform;
+
+/// The two explicit list commands stay separate. A generic step button chooses
+/// which one to offer. A document owns the viewport's list keys while open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ContentIntent {
+    StepMedia(isize),
+    StepPhoto(isize),
+    Pause,
+    PhotoAdvance,
+    Slideshow,
+}
+
+impl ContentIntent {
+    pub(super) fn for_action(id: &str) -> Option<Self> {
+        CONTENT_ACTIONS
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, intent)| *intent)
+    }
+
+    /// Raw navigation is lower priority than any bound command, including
+    /// commands the companion window cannot execute.
+    pub(super) fn document_key(keys: &Keymap, key: &str) -> Option<Self> {
+        let intent = match key {
+            "left" => Self::StepMedia(-1),
+            "right" => Self::StepMedia(1),
+            "pageup" if !keys.is_overridden("open_prev") => Self::StepMedia(-1),
+            "pagedown" if !keys.is_overridden("open_next") => Self::StepMedia(1),
+            _ => return None,
+        };
+        let claimed = keys
+            .overrides
+            .keys()
+            .chain(keys.extra_bindings.keys())
+            .any(|id| {
+                keys.effective_keys_in_scope(id, keymap::SCOPE_DOCUMENT)
+                    .iter()
+                    .any(|binding| binding == key)
+            });
+        (!claimed).then_some(intent)
+    }
+
+    pub(super) fn id(self) -> &'static str {
+        CONTENT_ACTIONS
+            .iter()
+            .find(|(_, intent)| *intent == self)
+            .expect("registered content action")
+            .0
+    }
+}
 
 macro_rules! unit_keymap_actions {
     (content { $( $id:literal => $action:ident : $intent:expr ),+ $(,)? } $($rest:tt)*) => {

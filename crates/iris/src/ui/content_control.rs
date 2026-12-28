@@ -2,14 +2,10 @@
 //! relevant collection. A blocked operation never tries another collection.
 use gpui::{Context, ElementId, ImageId, Window};
 use iris_app::PhotoFilter;
-use iris_core::{
-    keymap::{Keymap, SCOPE_DOCUMENT},
-    library::Kind,
-    locale::UiLocale,
-};
+use iris_core::{library::Kind, locale::UiLocale};
 
 use super::WindowShell;
-use super::actions::{CONTENT_ACTIONS, PhotoPrimaryAction, photo_primary_action};
+use super::actions::{ContentIntent, PhotoPrimaryAction, photo_primary_action};
 use super::kit::stable_element_id;
 use super::strings::feedback;
 
@@ -30,56 +26,6 @@ pub(super) const fn step_button_mode(
         StepButtonMode::Photo
     } else {
         StepButtonMode::Media
-    }
-}
-
-/// The two explicit list commands stay separate. A generic step button chooses
-/// which one to offer. A document owns the viewport's list keys while open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum ContentIntent {
-    StepMedia(isize),
-    StepPhoto(isize),
-    Pause,
-    PhotoAdvance,
-    Slideshow,
-}
-
-impl ContentIntent {
-    pub(super) fn for_action(id: &str) -> Option<Self> {
-        CONTENT_ACTIONS
-            .iter()
-            .find(|(key, _)| *key == id)
-            .map(|(_, intent)| *intent)
-    }
-
-    /// Raw navigation is lower priority than any bound command, including
-    /// commands the companion window cannot execute.
-    pub(super) fn document_key(keys: &Keymap, key: &str) -> Option<Self> {
-        let intent = match key {
-            "left" => Self::StepMedia(-1),
-            "right" => Self::StepMedia(1),
-            "pageup" if !keys.is_overridden("open_prev") => Self::StepMedia(-1),
-            "pagedown" if !keys.is_overridden("open_next") => Self::StepMedia(1),
-            _ => return None,
-        };
-        let claimed = keys
-            .overrides
-            .keys()
-            .chain(keys.extra_bindings.keys())
-            .any(|id| {
-                keys.effective_keys_in_scope(id, SCOPE_DOCUMENT)
-                    .iter()
-                    .any(|binding| binding == key)
-            });
-        (!claimed).then_some(intent)
-    }
-
-    fn id(self) -> &'static str {
-        CONTENT_ACTIONS
-            .iter()
-            .find(|(_, intent)| *intent == self)
-            .expect("registered content action")
-            .0
     }
 }
 
@@ -411,7 +357,7 @@ mod tests {
     use super::super::presenter_control::{PresenterNavKey, presenter_nav_key};
     use super::*;
     use gpui::Keystroke;
-    use iris_core::keymap::{SCOPE_AUDIO, SCOPE_IMAGE, SCOPE_VIDEO};
+    use iris_core::keymap::{Keymap, SCOPE_AUDIO, SCOPE_DOCUMENT, SCOPE_IMAGE, SCOPE_VIDEO};
 
     fn page(index: usize) -> Content {
         Content::Document {

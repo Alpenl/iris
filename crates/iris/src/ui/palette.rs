@@ -19,8 +19,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::{Chapter, format_time};
 use iris_core::store::Annotations;
 
-use super::actions::{MenuPluginCommand, ShortcutTrigger, shortcut_trigger};
-use super::content_control::ContentIntent;
+use super::actions::{ContentIntent, MenuPluginCommand, ShortcutTrigger, shortcut_trigger};
 use super::kit::list_row::{reveal_menu_row, sync_menu_rows, with_kb_focus_ring};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, ellipsis_text, hstack, stable_element_id};
