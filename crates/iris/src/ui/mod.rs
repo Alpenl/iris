@@ -23,6 +23,7 @@ mod action_view;
 mod actions;
 mod audio_card;
 mod chrome;
+mod content_control;
 mod context_menu;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 mod control_preview;

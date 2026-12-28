@@ -63,7 +63,7 @@ impl WindowShell {
         self.apply_workbench_changes(wb, None, cx);
     }
 
-    fn apply_playback_action_inner(
+    pub(super) fn apply_playback_action_inner(
         &mut self,
         outcome: PlaybackActionOutcome,
         show_osd: bool,
@@ -105,25 +105,6 @@ impl WindowShell {
 
     pub(super) fn clear_ab_loop(&mut self, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().clear_ab_loop();
-        self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        // Explicit pause/play supersedes any pending 200ms single-click viewport debounce.
-        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
-        #[cfg(any(debug_assertions, feature = "devtools"))]
-        {
-            self.pause_dispatches += 1;
-        }
-        if self.document_viewer.is_open() {
-            self.toggle_document_playback(cx);
-            return;
-        }
-        if self.photo_animated() {
-            self.toggle_photo_animation(cx);
-            return;
-        }
-        let out = self.app.playback_mut().toggle_pause();
         self.apply_playback_action(out, cx);
     }
 
@@ -585,22 +566,6 @@ impl WindowShell {
     pub(super) fn step_chapter(&mut self, next: bool, cx: &mut Context<Self>) {
         let out = self.app.step_chapter(next);
         self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn next_item(&mut self, cx: &mut Context<Self>) {
-        if self.document_viewer.is_open() {
-            self.next_document_page(cx);
-        } else {
-            self.step(1, true, cx);
-        }
-    }
-
-    pub(super) fn prev_item(&mut self, cx: &mut Context<Self>) {
-        if self.document_viewer.is_open() {
-            self.previous_document_page(cx);
-        } else {
-            self.step(-1, true, cx);
-        }
     }
 }
 

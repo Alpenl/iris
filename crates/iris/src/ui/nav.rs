@@ -9,6 +9,7 @@ use iris_app::{CatalogController, DirRow};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
+use super::content_control::ContentIntent;
 use super::kit::list_row::drag_scrollbar;
 use super::kit::text_field::TextFieldKind;
 use super::sidebar::{PlaylistNavKey, initial_playlist_focus, step_playlist_focus};
@@ -413,11 +414,18 @@ impl WindowShell {
                     self.handle_sidebar_workspace_key(key, window, cx)
                 } else if self.document_viewer.is_open() {
                     match key {
-                        "left" | "pageup" => self.previous_document_page(cx),
-                        "right" | "pagedown" => self.next_document_page(cx),
                         "home" => self.first_document_page(cx),
                         "end" => self.last_document_page(cx),
-                        _ => return,
+                        _ => {
+                            let Some(intent) =
+                                ContentIntent::document_key(&self.live_keymap(), key)
+                            else {
+                                return;
+                            };
+                            if !ev.is_held {
+                                self.run_content(intent, true, cx);
+                            }
+                        }
                     }
                     true
                 } else {

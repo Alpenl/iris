@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::WindowShell;
+use super::content_control::{Content, ContentControl, ContentIntent};
 use super::kit::{
     Button, ButtonSize, ButtonVariant, hstack,
     text_field::{TextFieldSpec, render_text_field},
@@ -51,6 +52,32 @@ impl DocumentViewerState {
 
     pub(super) fn is_open(&self) -> bool {
         self.source.is_some()
+    }
+
+    pub(super) fn playing(&self) -> bool {
+        self.autoplay.is_some()
+    }
+
+    pub(super) fn position_label(&self) -> Option<String> {
+        self.page
+            .as_ref()
+            .map(|page| format!("{} / {}", page.index + 1, page.count))
+    }
+
+    pub(super) fn controls(&self) -> Option<Content> {
+        self.is_open().then(|| Content::Document {
+            index: self.index(),
+            count: self.count(),
+            loading: self.loading,
+            playing: self.playing(),
+        })
+    }
+
+    pub(super) fn title(&self) -> Option<String> {
+        self.source
+            .as_deref()?
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
     }
 
     pub(super) fn image(&self) -> Option<&Arc<gpui::RenderImage>> {
@@ -144,14 +171,6 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn next_document_page(&mut self, cx: &mut Context<Self>) {
-        self.select_document_page(self.document_viewer.index() + 1, cx);
-    }
-
-    pub(super) fn previous_document_page(&mut self, cx: &mut Context<Self>) {
-        self.select_document_page(self.document_viewer.index().saturating_sub(1), cx);
-    }
-
     pub(super) fn first_document_page(&mut self, cx: &mut Context<Self>) {
         self.select_document_page(0, cx);
     }
@@ -160,7 +179,7 @@ impl WindowShell {
         self.select_document_page(self.document_viewer.count().saturating_sub(1), cx);
     }
 
-    fn select_document_page(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn select_document_page(&mut self, index: usize, cx: &mut Context<Self>) {
         let doc = &mut self.document_viewer;
         doc.pause();
         if index < doc.count() && index != doc.index() && !doc.loading {
@@ -285,7 +304,7 @@ impl WindowShell {
 
     pub(super) fn toggle_document_playback(&mut self, cx: &mut Context<Self>) {
         let doc = &mut self.document_viewer;
-        if doc.autoplay.take().is_none() && doc.count() > 1 && !doc.loading {
+        if doc.autoplay.take().is_none() {
             if doc.index() + 1 == doc.count() {
                 self.load_document_page(0, cx);
             }
@@ -326,16 +345,13 @@ pub(super) fn render_overlay(
 
     let document = &shell.document_viewer;
     let locale = shell.ui_locale();
-    let title = document
-        .source
-        .as_deref()
-        .and_then(|p| p.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let index = document.index();
+    let title = document.title().unwrap_or_default();
+    let previous = shell.content_step(-1);
+    let next = shell.content_step(1);
+    let play = shell.content_control(ContentIntent::Pause);
     let count = document.count();
     let loading = document.loading;
-    let playing = document.autoplay.is_some();
+    let playing = !play.paused(shell);
     let controls_hidden = document.controls_hidden;
     type Action = fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>);
     let button = |id: &'static str, label: SharedString, variant, disabled, action: Action| {
@@ -344,6 +360,20 @@ pub(super) fn render_overlay(
             .on_click(model_listener(model, move |this, _, window, cx| {
                 action(this, window, cx)
             }))
+    };
+    let control_button = |id, label: &'static str, variant, control: ContentControl| {
+        Button::text(
+            control.element_id(id),
+            label,
+            variant,
+            ButtonSize::Sm,
+            theme,
+        )
+        .disabled(!control.enabled())
+        .tooltip(shell.act_tip(label, control.hint_id()))
+        .on_click(model_listener(model, move |this, _, window, cx| {
+            this.activate_control(control, window, true, cx);
+        }))
     };
     let show_hide = |label: &'static str| {
         button(
@@ -410,7 +440,7 @@ pub(super) fn render_overlay(
         })
         .child(
             div()
-                .id("document-page")
+                .id(next.element_id("document-page"))
                 .flex_1()
                 .min_h(px(0.))
                 .flex()
@@ -418,19 +448,22 @@ pub(super) fn render_overlay(
                 .justify_center()
                 .px(px(16.))
                 .py(px(10.))
-                .on_click(model_listener(model, |this, _, _, cx| {
+                .on_click(model_listener(model, move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.next_document_page(cx);
+                    this.activate_control(next, window, true, cx);
                 }))
-                .on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
-                    let delta = ev.delta.pixel_delta(px(20.)).y;
-                    if delta < px(0.) {
-                        this.next_document_page(cx);
-                    } else if delta > px(0.) {
-                        this.previous_document_page(cx);
-                    }
-                    cx.stop_propagation();
-                }))
+                .on_scroll(model_listener(
+                    model,
+                    move |this, ev: &ScrollEvent, window, cx| {
+                        let delta = ev.delta.pixel_delta(px(20.)).y;
+                        if delta < px(0.) {
+                            this.activate_control(next, window, true, cx);
+                        } else if delta > px(0.) {
+                            this.activate_control(previous, window, true, cx);
+                        }
+                        cx.stop_propagation();
+                    },
+                ))
                 .when_some(document.image().cloned(), |d, image| {
                     d.child(img(image).size_full().object_fit(ObjectFit::Contain))
                 })
@@ -456,8 +489,8 @@ pub(super) fn render_overlay(
                 }),
         )
         .when(!controls_hidden && count > 0, |d| {
-            let first = loading || index == 0;
-            let last = loading || index + 1 >= count;
+            let first = !previous.enabled();
+            let last = !next.enabled();
             let play_label = if playing {
                 locale.pick("暂停", "Pause")
             } else {
@@ -478,26 +511,18 @@ pub(super) fn render_overlay(
                         first,
                         |this, _, cx| this.first_document_page(cx),
                     ))
-                    .child(button(
+                    .child(control_button(
                         "document-previous",
-                        locale.pick("上一页", "Previous").into(),
+                        locale.pick("上一页", "Previous"),
                         Secondary,
-                        first,
-                        |this, _, cx| this.previous_document_page(cx),
+                        previous,
                     ))
-                    .child(button(
-                        "document-play",
-                        play_label.into(),
-                        Primary,
-                        count < 2 || (loading && !playing),
-                        |this, _, cx| this.toggle_document_playback(cx),
-                    ))
-                    .child(button(
+                    .child(control_button("document-play", play_label, Primary, play))
+                    .child(control_button(
                         "document-next",
-                        locale.pick("下一页", "Next").into(),
+                        locale.pick("下一页", "Next"),
                         Secondary,
-                        last,
-                        |this, _, cx| this.next_document_page(cx),
+                        next,
                     ))
                     .child(button(
                         "document-last",
@@ -543,7 +568,7 @@ pub(super) fn render_overlay(
                             .min_w(px(74.))
                             .text_size(theme.text_sm)
                             .text_color(theme.text_dim)
-                            .child(format!("{} / {count}", index + 1)),
+                            .child(document.position_label().unwrap_or_default()),
                     ),
             )
         })

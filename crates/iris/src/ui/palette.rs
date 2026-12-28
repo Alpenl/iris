@@ -20,6 +20,7 @@ use iris_core::player::{Chapter, format_time};
 use iris_core::store::Annotations;
 
 use super::actions::{MenuPluginCommand, ShortcutTrigger, shortcut_trigger};
+use super::content_control::ContentIntent;
 use super::kit::list_row::{reveal_menu_row, sync_menu_rows, with_kb_focus_ring};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, ellipsis_text, hstack, stable_element_id};
@@ -52,6 +53,7 @@ fn format_zh_prefix_label(prefix: &str, label: &str, suffix: &str) -> String {
 #[derive(Clone, Debug, Hash)]
 enum PaletteTarget {
     Action(&'static str),
+    Control(&'static str, ElementId),
     Host(&'static str),
     Theme(String),
     UiSize(iris_core::settings::UiSize),
@@ -368,15 +370,6 @@ impl WindowShell {
 
     fn palette_target_available(&self, id: &str) -> bool {
         match id {
-            "photo_prev" => self.can_step_photo(-1),
-            "photo_next" => self.can_step_photo(1),
-            "open_prev" => self.document_viewer.is_open() || self.app.can_step_media(-1),
-            "open_next" => self.document_viewer.is_open() || self.app.can_step_media(1),
-            "photo_advance" => {
-                self.catalog_ui.slideshow.is_active()
-                    || (self.photo_animated() && self.photo_ready())
-                    || self.can_step_photo(1)
-            }
             "toggle_favorite" => {
                 self.app.current_favorite_target().is_some()
                     && self.playback_view().may_share_current_identity()
@@ -391,7 +384,6 @@ impl WindowShell {
                 .app
                 .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
             "toggle_filmstrip" => self.photo_filmstrip_available(),
-            "toggle_slideshow" => self.catalog_ui.slideshow.is_active() || self.can_step_photo(1),
             "photo_reject" => self.photo_interactive() && self.app.can_cull_photos(),
             id if keymap::PHOTO_RATING_ACTIONS.contains(&id) => {
                 self.photo_interactive() && self.app.can_access_photo_annotations()
@@ -438,9 +430,21 @@ impl WindowShell {
         };
         let capabilities = self.palette_capabilities(window, cx);
         let action_entry = |action: &keymap::ActionEntry| {
-            palette_action_entry(loc, action, capabilities)
-                .filter(|_| self.palette_target_available(action.id))
-                .map(|entry| entry.keys(hint(action.id)))
+            let mut entry = palette_action_entry(loc, action, capabilities)?;
+            if let Some(intent) = ContentIntent::for_action(action.id) {
+                let control = self.content_control(intent);
+                if !control.enabled() {
+                    return None;
+                }
+                if self.document_viewer.is_open() && matches!(intent, ContentIntent::StepMedia(_)) {
+                    entry.title = control.step_label(loc).to_owned();
+                }
+                entry.target =
+                    PaletteTarget::Control(action.id, control.element_id("palette-control"));
+            } else if !self.palette_target_available(action.id) {
+                return None;
+            }
+            Some(entry.keys(hint(action.id)))
         };
 
         let mut primary = Vec::with_capacity(72);
@@ -997,7 +1001,7 @@ impl WindowShell {
         self.notify_ui(cx);
 
         match target {
-            PaletteTarget::Action(action_id) => {
+            PaletteTarget::Action(action_id) | PaletteTarget::Control(action_id, _) => {
                 if keymap::find_action(action_id).is_none_or(|action| {
                     self.palette_capabilities(window, cx).supports(action)
                         && self.palette_target_available(action.id)
