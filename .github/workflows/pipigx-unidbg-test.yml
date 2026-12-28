@@ -30,7 +30,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: maven
       - name: Create unidbg harness
         shell: bash
         run: |
