@@ -143,6 +143,7 @@ def run(args, report):
             and good["executable_sha256"] != bad["executable_sha256"], "incomparable-runs")
     platform, arch = evidence.host()
     report.update(platform=platform, arch=arch, input_modes=walk.INPUTS, fixtures=fixtures, good=good, bad=bad)
+    require(bad["failure"]["check"] == "displayed-content", "not-displayed-content")
     patch = reverse_diff(args.repo, good["source_commit"], bad["source_commit"])
     report.update(patch_sha256=hashlib.sha256(patch).hexdigest())
     proposal = json.dumps(dict(report, status="review-required"), sort_keys=True, indent=2) + "\n"

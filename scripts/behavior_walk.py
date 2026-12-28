@@ -62,7 +62,8 @@ def schedule(seed):
     # Follow the second restoration with a cross-entry round trip.
     outward, back = rng.choice([("left", "click-1"), ("right", "click-1"),
                                  ("click-0", "right"), ("click-2", "left")])
-    return steps + [outward, back]
+    # Confirm the last turn did not also change the other window.
+    return steps + [outward, back, "guard", "resume"]
 
 
 def targets(steps):
@@ -127,22 +128,30 @@ def visible(session, window_id, after, target):
     path = session.private_dir / "sample.png"
     previous = None
 
-    def read():
-        nonlocal previous
+    def ready():
         state = active_player(session, window_id)
         if not state:
             return None
         generation = state["photo_generation"]
-        if not (state["media_ready"] and state["photo_native"]
+        if (state["media_ready"] and state["photo_native"]
                 and not state["photo_upgrading"] and generation > after
                 and state["photo_viewport_scene"] == [generation, True]
                 and state["photo_ready_index"] is not None
                 and state["photo_ready_index"] == state["photo_committed_index"] == state["photo_target_index"]):
+            return state
+
+    def read():
+        nonlocal previous
+        state = ready()
+        if not state:
+            previous = None
             return None
+        generation, index = state["photo_generation"], state["photo_ready_index"]
         line = reply(session, "state")
         rect, width = frames.video_rect(line), frames.window_width(line)
         backend = re.search(r"\bcapture=([a-z-]+) visibility=(visible|shown)\b", line)
         if not (backend and width and rect and len(rect) == 4 and min(rect[2:]) > 0):
+            previous = None
             return None
         path.unlink(missing_ok=True)
         if not session.snap(path):
@@ -150,19 +159,19 @@ def visible(session, window_id, after, target):
         samples = frames.quadrants(load_image_rgb(path), rect, width)
         rgb = [list(samples[k]) for k in frames.CORNERS]
         actual = identify(rgb)
-        fresh = interaction(session)
-        if (actual is None or not fresh["active"] or not fresh["viewport_focus"]
-                or (fresh["window_id"], fresh["photo_generation"]) != (window_id, generation)):
+        fresh = ready()
+        if (actual is None or not fresh
+                or (fresh["photo_generation"], fresh["photo_ready_index"]) != (generation, index)):
             previous = None
             return None
         # One outdated compositor frame during handoff is inconclusive.
         shots = [rgb]
         if actual != target:
-            if not previous or previous[:2] != (generation, actual):
-                previous = (generation, actual, rgb)
+            if not previous or previous[:3] != (generation, index, actual):
+                previous = (generation, index, actual, rgb)
                 return None
-            shots.insert(0, previous[2])
-        return dict(window_id=window_id, generation=generation, index=state["photo_ready_index"],
+            shots.insert(0, previous[3])
+        return dict(window_id=window_id, generation=generation, index=index,
                     capture=backend[1], visibility=backend[2], active=fresh["active"],
                     viewport_focus=fresh["viewport_focus"], samples=shots)
 
@@ -218,6 +227,31 @@ def dispatch(session, windows, paths, action, target):
     return owner, -1 if action in ("guard", "resume") else state["photo_generation"]
 
 
+def check_step(action, target, frame, generations, *, delivered):
+    """Check the visible card and the state to preserve before sending another input."""
+    shots = frame["samples"]
+    if not isinstance(shots, list) or len(shots) not in (1, 2):
+        raise ValueError("missing capture")
+    actual = identify(shots[-1])
+    if actual is None or any(identify(shot) != actual for shot in shots[:-1]):
+        raise ValueError("unidentified or unstable frame")
+    if actual != delivered and len(shots) != 2:
+        raise ValueError("unconfirmed compositor handoff")
+    owner, generation = frame["window_id"], frame["generation"]
+    previous = generations.get(owner, -1)
+    restoring = action in ("guard", "resume")
+    if generation < previous or (not restoring and generation == previous):
+        raise ValueError("stale generation")
+    generations[owner] = generation
+    if actual != target:
+        return dict(check="displayed-content", expected=target, actual=actual)
+    if restoring and generation != previous:
+        return dict(check="media-reloaded", expected=previous, actual=generation)
+    index = 0 if target == 3 else target
+    if frame["index"] != index:
+        return dict(check="committed-index", expected=index, actual=frame["index"])
+
+
 def play(binary, paths, steps):
     """Every invocation, including minimization probes, starts from a fresh profile."""
     trial = dict(steps=steps, frames=[], exit_code=None)
@@ -230,14 +264,14 @@ def play(binary, paths, steps):
                 encoding="utf-8")
             with UI["IrisHarnessSession"](binary, profile=profile) as session:
                 UI["focus_test_window"](session)
-                windows = {}
+                windows, generations = {}, {}
                 for action, target in zip(steps, targets(steps), strict=True):
                     stage = "dispatch"
                     owner, after = dispatch(session, windows, paths, action, target)
                     stage = "observe"
                     frame = visible(session, owner, after, target)
                     trial["frames"].append(frame)
-                    if identify(frame["samples"][-1]) != target:
+                    if check_step(action, target, frame, generations, delivered=target):
                         break
                 stage = "shutdown"
                 session.send("quit")
@@ -245,7 +279,7 @@ def play(binary, paths, steps):
                 if trial["exit_code"] != 0:
                     trial.update(reason="process-failed", stage=stage)
     except (OSError, subprocess.SubprocessError, RuntimeError, AssertionError, ValueError,
-            KeyError, TypeError, IndexError) as exc:
+            KeyError, TypeError, IndexError, StopIteration) as exc:
         trial.update(reason=evidence.failure_reason(exc), stage=stage)
     return trial
 
@@ -277,26 +311,10 @@ def judge(intent, trial, platform):
                 or frame["active"] is not True or frame["viewport_focus"] is not True
                 or windows.setdefault(peer, owner) != owner or len(set(windows.values())) != len(windows)):
             raise ValueError("invalid window observation")
-        shots = frame["samples"]
-        if not isinstance(shots, list) or len(shots) not in (1, 2):
-            raise ValueError("missing capture")
-        actual = identify(shots[-1])
-        if actual is None or any(identify(shot) != actual for shot in shots):
-            raise ValueError("unidentified or unstable frame")
-        if actual != delivered[i] and len(shots) != 2:
-            raise ValueError("unconfirmed compositor handoff")
-        if action not in ("guard", "resume") and generation <= generations.get(peer, -1):
-            raise ValueError("stale generation")
-        if actual != target:
+        if fault := check_step(action, target, frame, generations, delivered=delivered[i]):
             if i != len(observed) - 1:
                 raise ValueError("continued after violation")
-            return dict(check="displayed-content", action=action, before=expected[i-1] if i else None,
-                        expected=target, actual=actual)
-        if action in ("guard", "resume") and generations[peer] != generation:
-            raise ValueError("window content was reloaded")
-        generations[peer] = generation
-        if frame["index"] != (0 if peer else target):
-            raise ValueError("committed index disagrees with display")
+            return dict(fault, action=action, before=expected[i-1] if i else None)
     if len(observed) != len(intent):
         raise ValueError("missing observation")
     return None
