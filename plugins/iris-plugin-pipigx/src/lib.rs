@@ -578,7 +578,7 @@ iris_plugin_sdk::export_typed_plugin!(Plugin, |plugin, event| {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_share_page, canonical_referer, share_request_body};
+    use super::{build_prompt_page, build_share_page, canonical_referer, share_request_body};
     use crate::parser::{MediaItem, MediaKind, ParsedPost};
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, Value}};
     
@@ -595,6 +595,15 @@ mod tests {
         let body = share_request_body("123", referer);
         let value: Value = serde_json::from_str(&body).unwrap();
         assert!(value["mid"].is_null());
+    }
+
+    #[test]
+    fn builds_an_empty_landing_page_without_treating_it_as_an_error() {
+        let page = build_prompt_page();
+        assert_eq!(page.source_id, "share");
+        assert!(page.entries.is_empty());
+        assert_eq!(page.title, "皮皮搞笑分享播放");
+        assert!(page.auth_hint.as_deref().is_some_and(|hint| hint.contains("按 Enter")));
     }
 
     #[test]
