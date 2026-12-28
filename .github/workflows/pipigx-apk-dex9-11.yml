@@ -37,8 +37,8 @@ jobs:
           unzip -p pipigx.apk classes9.dex > classes9.dex
           unzip -p pipigx.apk classes11.dex > classes11.dex
           mkdir -p decompiled9 decompiled11 review
-          jadx/bin/jadx -r -j 8 -d decompiled9 classes9.dex
-          jadx/bin/jadx -r -j 8 -d decompiled11 classes11.dex
+          jadx/bin/jadx --show-bad-code -r -j 8 -d decompiled9 classes9.dex || true
+          jadx/bin/jadx --show-bad-code -r -j 8 -d decompiled11 classes11.dex || true
           grep -RInE 'index/recommend|recommend|c_types|RecommendPostListJson|filter|offset|direction|tab' decompiled9/sources \
             > review/recommend-hits.txt || true
           grep -RInE 'generateSign|class NetCrypto|h_av|h_did|h_ts|token|sign=|ippzone' decompiled11/sources \
@@ -46,6 +46,9 @@ jobs:
           echo '--- Candidate files ---' > review/candidate-files.txt
           grep -RIlE 'index/recommend|RecommendPostListJson|c_types|generateSign|class NetCrypto|h_av|h_did|h_ts|ippzone' decompiled9/sources decompiled11/sources \
             >> review/candidate-files.txt || true
+          echo '--- Dex file source counts ---'
+          find decompiled9/sources -name '*.java' | wc -l
+          find decompiled11/sources -name '*.java' | wc -l
           tar -czf pipigx-dex-review.tar.gz review decompiled9/sources decompiled11/sources
       - name: Upload selected DEX decompilation
         uses: actions/upload-artifact@v4
