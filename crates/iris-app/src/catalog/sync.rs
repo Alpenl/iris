@@ -203,16 +203,16 @@ fn filmstrip_photo(item: &CatalogItem) -> bool {
 }
 
 impl CatalogRows {
-    fn new(items: CatalogItems) -> Self {
+    fn new(items: CatalogItems, filter: MediaFilter) -> Self {
         let mut rows = Self {
             items,
             ..Default::default()
         };
-        rows.reindex();
+        rows.reindex(filter);
         rows
     }
 
-    fn reindex(&mut self) {
+    fn reindex(&mut self, filter: MediaFilter) {
         self.photo_indices.clear();
         self.photo_uris.take();
         self.counts = Default::default();
@@ -223,6 +223,9 @@ impl CatalogRows {
         let indices = Arc::make_mut(indices);
         indices.clear();
         indices.reserve(self.items.len());
+        // Favorites are keyed by their saved strings. Two different spellings
+        // can refer to one URI, which must have only one navigation position.
+        let mut seen = HashSet::new();
         for ix in self.items.indices() {
             let item = &self.items.all[ix];
             match item.media_kind() {
@@ -231,7 +234,9 @@ impl CatalogRows {
                 Some(Kind::Photo) => self.counts.photo += 1,
                 None => continue,
             }
-            if item.is_playable() {
+            if item.is_playable()
+                && (filter != MediaFilter::FavoritesOnly || seen.insert(&item.uri))
+            {
                 indices.push(ix);
                 if filmstrip_photo(item) {
                     self.photo_indices.push(ix);
@@ -270,7 +275,7 @@ impl CatalogController {
         }
         sort(Arc::make_mut(&mut items.all).as_mut_slice());
         items.by_row.take();
-        source.reindex();
+        source.reindex(MediaFilter::All);
         self.catalog_shuffle.clear();
     }
 
@@ -549,7 +554,7 @@ impl CatalogController {
             }
         }
 
-        self.cache.source = CatalogRows::new(CatalogItems::new(source_items));
+        self.cache.source = CatalogRows::new(CatalogItems::new(source_items), MediaFilter::All);
         self.catalog_shuffle.clear();
     }
 
@@ -640,7 +645,10 @@ impl CatalogController {
             let mut kept = Vec::with_capacity(cap.max(prefix));
             kept.extend(source.indices().take(prefix));
             kept.extend(rest.filter(matches));
-            Some(Arc::new(CatalogRows::new(source.subset(Arc::new(kept)))))
+            Some(Arc::new(CatalogRows::new(
+                source.subset(Arc::new(kept)),
+                self.filter,
+            )))
         } else {
             base.cloned()
         }
@@ -1013,7 +1021,7 @@ impl CatalogController {
         if Arc::ptr_eq(rows, &self.favorite_rows.items.all) {
             return false;
         }
-        self.favorite_rows = Arc::new(CatalogRows::new(favorites));
+        self.favorite_rows = Arc::new(CatalogRows::new(favorites, MediaFilter::FavoritesOnly));
         true
     }
 
@@ -1107,8 +1115,6 @@ impl CatalogController {
             });
         }
 
-        // Distinct favorite keys can point at the same path. Skip every
-        // spelling of the trashed photo in both the visible and captured lists.
         let neighbors = |pos: usize, len| (pos + 1..len).chain((0..pos).rev());
         if let Some(pos) = self.photo_index(uri) {
             return neighbors(pos, self.photos_from(0).len())
@@ -1212,7 +1218,7 @@ impl CatalogController {
                         item.unavailable = true;
                     }
                 }
-                self.favorite_rows = Arc::new(CatalogRows::new(items));
+                self.favorite_rows = Arc::new(CatalogRows::new(items, MediaFilter::FavoritesOnly));
                 if self.filter == MediaFilter::FavoritesOnly {
                     self.cache.built_rows_key = None;
                 }

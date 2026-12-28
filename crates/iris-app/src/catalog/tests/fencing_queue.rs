@@ -2547,10 +2547,27 @@ fn trash_skips_every_favorite_spelling_in_the_album_and_captured_source() {
             catalog.set_filter(MediaFilter::FavoritesOnly, Some(&photo));
             let scan = catalog.begin_favorite_scan().unwrap().run();
             assert!(catalog.finish_favorite_scan(scan, Some(&photo)));
+            // Both saved records stay editable. Neither direction of the
+            // filmstrip can turn to the other spelling of this same image.
+            assert_eq!(catalog.items().iter().filter(|i| i.uri == photo).count(), 2);
+            for current in [&photo, &alias] {
+                let next = catalog
+                    .photo_step_target(current, 1)
+                    .map(|step| match step {
+                        StepAction::OpenMediaUri { uri, .. } => uri,
+                        _ => panic!("favorite photo step must open the next local file"),
+                    });
+                assert_eq!(next.as_ref(), expected);
+                assert!(!matches!(
+                    catalog.photo_step_target(current, -1),
+                    Some(StepAction::OpenMediaUri { uri, .. }) if uri == photo
+                ));
+            }
             assert_eq!(
                 catalog.photo_uris().iter().filter(|&u| u == &photo).count(),
-                2
+                1
             );
+            assert_eq!(catalog.playable_count(), catalog.photo_uris().len());
             if browse_elsewhere {
                 catalog.set_filter(MediaFilter::All, Some(&photo));
                 assert!(catalog.photo_uris().is_empty());
