@@ -984,6 +984,7 @@ class CullingAndBundle(unittest.TestCase):
         path = self.publish_walk(mismatch)
         failed = rejected("failed")
         self.assertEqual(failed["observations"]["shortest"], walk.schedule(17)[:3])
+        self.assertIn("Replay reproduced", failed["summary"])
         sidecar = evidence.evidence_path(path)
         raw = json.loads(path.read_bytes())
         digest = evidence.write_json(path, dict(raw, shortest=[]))
@@ -1012,6 +1013,29 @@ class CullingAndBundle(unittest.TestCase):
             raise InterruptedError("private")
         self.assertFalse(path.exists())
         self.assertEqual(rejected("skipped")["summary"], "interrupted")
+
+    def test_walk_report_keeps_the_first_failure_and_distinguishes_replay_outcomes(self):
+        self.enterContext(patch.object(evidence, "host", return_value=("macos", "arm64")))
+        for replay, label in (("pass", "Replay passed"), ("timeout", "Replay incomplete"),
+                              ("different", "Replay differed")):
+            def attempt(steps):
+                result = walk_trial(steps)
+                if len(steps) == 18 or replay == "different":
+                    result["frames"] = result["frames"][:3]
+                    source = 1 if len(steps) == 18 else 0
+                    result["frames"][-1]["samples"] = result["frames"][source]["samples"] * 2
+                elif replay == "timeout":
+                    result.update(reason="timeout", stage="observe", frames=[], exit_code=None)
+                return result
+
+            with self.subTest(replay=replay):
+                self.publish_walk(attempt)
+                self.assertEqual(dev.main(["report", "--require-behavior", "--output", str(self.output)]), 1)
+                row = json.loads(self.output.read_bytes())["records"][walk.KIND]
+                self.assertEqual(row["status"], "failed")
+                self.assertEqual(row["observations"]["failure"]["actual"], 1)
+                self.assertIsNone(row["observations"]["shortest"])
+                self.assertIn(label, row["summary"])
 
     def test_real_receipt_and_synthetic_cards_round_trip_without_plugin_or_photo_mode_credit(self):
         self.assertEqual(dev.main(["report", "--require-culling"]), 1)
