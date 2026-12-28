@@ -13,12 +13,13 @@ use iris_core::catalog::{MediaFilter, QueueItem, QueueOrder};
 use iris_core::library::{Entry, Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{Prepared, RemoteMediaRequest, Session, UnreadablePhoto};
+use iris_core::settings::OnEof;
 
 use super::AppModel;
 use crate::catalog::{
     BookmarkAction, CompletedCaptureSort, CompletedFavoriteScan, LocalRefreshOutcome,
-    LocalRefreshTicket, NativeOpen, PlaylistImportOutcome, StepAction, StoreFlushIntent,
-    TrashedPhotoOutcome, default_playlist_export_dir,
+    LocalRefreshTicket, NativeOpen, PlaylistImportOutcome, StepAction, StepOptions,
+    StoreFlushIntent, TrashedPhotoOutcome, default_playlist_export_dir,
 };
 use crate::playback::{LocalOpenIntent, NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::{DialCancelReason, PluginBatchOutcome};
@@ -269,8 +270,23 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn step_media(&mut self, delta: isize, wrap: bool, now: Instant) -> StepAction {
-        let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
-        self.step_media_with_mode(delta, wrap, shuffle, now)
+        let (current, opts) = self.manual_navigation(delta, wrap);
+        self.step_from(current.as_ref(), opts, now)
+    }
+
+    /// A still-loading directory choice can share its URI with the playing
+    /// queue row. Derive the order from the same selection as the destination.
+    fn manual_navigation(&self, delta: isize, wrap: bool) -> (Option<MediaUri>, StepOptions) {
+        let current = self.navigation_uri();
+        let mode = self.playback_mode_for(|| {
+            current
+                .as_ref()
+                .is_some_and(|uri| self.catalog.navigates_queue(uri))
+        });
+        (
+            current,
+            self.source_step_options(delta, wrap, mode == OnEof::Shuffle),
+        )
     }
 
     fn navigation_uri(&self) -> Option<MediaUri> {
@@ -318,19 +334,20 @@ impl<S: SessionPort> AppModel<S> {
         Some(uri)
     }
 
-    fn source_step_mode(&self, wrap: bool, shuffle: bool) -> (bool, bool) {
+    fn source_step_options(&self, delta: isize, wrap: bool, shuffle: bool) -> StepOptions {
+        let mut opts = StepOptions {
+            delta,
+            wrap,
+            shuffle,
+        };
         // An interrupted source has its own mode. The explicit queue's order
         // decides only which queued item goes next, never the source's round.
         if self.catalog.queue_return_anchor().is_some() {
-            use iris_core::settings::OnEof;
             let mode = self.workbench.settings.on_eof;
-            (
-                wrap || matches!(mode, OnEof::Shuffle | OnEof::RepeatAll),
-                mode == OnEof::Shuffle,
-            )
-        } else {
-            (wrap, shuffle)
+            opts.wrap |= matches!(mode, OnEof::Shuffle | OnEof::RepeatAll);
+            opts.shuffle = mode == OnEof::Shuffle;
         }
+        opts
     }
 
     pub fn step_media_with_mode(
@@ -340,19 +357,23 @@ impl<S: SessionPort> AppModel<S> {
         shuffle: bool,
         now: Instant,
     ) -> StepAction {
-        let cur = self.navigation_uri();
+        let opts = self.source_step_options(delta, wrap, shuffle);
+        self.step_from(self.navigation_uri().as_ref(), opts, now)
+    }
+
+    fn step_from(
+        &mut self,
+        current: Option<&MediaUri>,
+        opts: StepOptions,
+        now: Instant,
+    ) -> StepAction {
         let queue_revision = self.catalog.queue().revision();
-        let (wrap, shuffle) = self.source_step_mode(wrap, shuffle);
         let mut action = self.catalog.step(
             &mut self.plugins,
             self.playback.session_mut(),
             &self.workbench.settings,
-            cur.as_ref(),
-            crate::catalog::StepOptions {
-                delta,
-                wrap,
-                shuffle,
-            },
+            current,
+            opts,
             now,
         );
         // A restored occurrence can replace an alias without changing the length.
@@ -444,11 +465,9 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn can_step_media(&self, delta: isize) -> bool {
-        let cur = self.navigation_uri();
-        let shuffle = self.effective_playback_mode() == iris_core::settings::OnEof::Shuffle;
-        let (_, shuffle) = self.source_step_mode(true, shuffle);
+        let (current, opts) = self.manual_navigation(delta, true);
         self.catalog
-            .can_step_media(&self.plugins, cur.as_ref(), delta, shuffle)
+            .can_step_media(&self.plugins, current.as_ref(), opts.delta, opts.shuffle)
     }
 
     pub fn cycle_sort(&mut self) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
