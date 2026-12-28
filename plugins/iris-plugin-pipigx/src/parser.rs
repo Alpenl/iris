@@ -27,7 +27,9 @@ pub struct ParsedPost {
 
 pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>), String> {
     let parsed = Url::parse(shared_url).map_err(|_| "分享链接格式无效".to_owned())?;
-    if !matches!(parsed.scheme(), "http" | "https") { return Err("分享链接协议无效".to_owned()); }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("分享链接协议无效".to_owned());
+    }
     let host = parsed.host_str().ok_or_else(|| "分享链接缺少域名".to_owned())?;
     if !(host == "ippzone.com"
         || host.ends_with(".ippzone.com")
@@ -37,21 +39,25 @@ pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>
         return Err("这不是皮皮搞笑分享链接".to_owned());
     }
 
+    let path_pid = parsed.path_segments().and_then(|parts| {
+        let parts: Vec<_> = parts.collect();
+        let pos = parts.iter().position(|p| *p == "post")?;
+        let valid_prefix = pos > 0 && matches!(parts[pos - 1], "pp" | "spacey");
+        if !valid_prefix {
+            return None;
+        }
+        parts.get(pos + 1).map(|s| (*s).to_owned())
+    }).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+
     let query_pid = parsed.query_pairs().find_map(|(k, v)| {
-        (k == "pid" && v.chars().all(|c| c.is_ascii_digit())).then(|| v.into_owned())
+        (k == "pid" && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| v.into_owned())
     });
-    let path_pid = parsed
-        .path_segments()
-        .and_then(|parts| {
-            let parts: Vec<_> = parts.collect();
-            let pos = parts.iter().position(|p| *p == "post")?;
-            parts.get(pos + 1).map(|s| (*s).to_owned())
-        })
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
     let pid = query_pid.or(path_pid).ok_or_else(|| "分享链接中找不到帖子 ID".to_owned())?;
 
     let mid = parsed.query_pairs().find_map(|(k, v)| {
-        (k == "mid" && v.chars().all(|c| c.is_ascii_digit())).then(|| v.into_owned())
+        (k == "mid" && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| v.into_owned())
     });
     Ok((pid, mid))
 }
@@ -108,12 +114,15 @@ pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPos
             continue;
         }
         let is_video = img.get("video").is_some_and(|v| {
-            v.as_bool() == Some(true) || v.as_i64() == Some(1) || v.as_str() == Some("1")
-        });
+            v.as_bool() == Some(true)
+                || v.as_i64() == Some(1)
+                || v.as_str() == Some("1")
+                || v.is_object()
+        }) || img.get("type").and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case("video"));
 
         if is_video {
-            let video = videos
-                .and_then(|v| v.get(&id))
+            let video = video_for_id(videos, &id)
                 .ok_or_else(|| "帖子标记为视频，但视频数据缺失".to_owned())?;
             let url = ["url", "urlsrc", "urlext", "h5url", "urlwm"]
                 .iter()
@@ -121,12 +130,14 @@ pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPos
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "帖子中没有可用的视频地址".to_owned())?;
             validate_media_url(url)?;
-            let cover = cover_url(&id);
+            let thumb_id = video.get("thumb").map(value_as_id)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| id.clone());
             media.push(MediaItem {
                 kind: MediaKind::Video,
                 id,
                 url: url.to_owned(),
-                cover,
+                cover: cover_url(&thumb_id),
             });
         } else if let Some(url) = image_url(img, &id) {
             if validate_media_url(&url).is_ok() {
@@ -149,12 +160,22 @@ pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPos
     })
 }
 
+fn video_for_id<'a>(videos: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    let videos = videos?;
+    videos.get(id).or_else(|| {
+        videos.as_array()?.iter().find(|video| {
+            video.get("id").map(value_as_id).as_deref() == Some(id)
+        })
+    })
+}
+
 fn api_error(raw: &Value) -> Option<String> {
-    raw.get("message")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| raw.pointer("/data/message").and_then(Value::as_str).map(str::to_owned))
+    ["message", "msg"].iter()
+        .find_map(|key| raw.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+        .or_else(|| {
+            ["/data/message", "/data/msg"].iter()
+                .find_map(|path| raw.pointer(path).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+        })
 }
 
 fn value_as_id(value: &Value) -> String {
@@ -170,9 +191,15 @@ fn image_url(img: &Value, id: &str) -> Option<String> {
                 .and_then(Value::as_array)
                 .and_then(|a| a.first())
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             {
                 return Some(url.to_owned());
             }
+        }
+    }
+    for key in ["url", "urlsrc", "url_origin", "urlwm"] {
+        if let Some(url) = img.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Some(url.to_owned());
         }
     }
     Some(format!("https://file.ippzone.com/img/view/id/{id}"))
@@ -184,7 +211,11 @@ fn cover_url(id: &str) -> Option<String> {
 
 fn validate_media_url(raw: &str) -> Result<(), String> {
     let parsed = Url::parse(raw).map_err(|_| "媒体地址格式无效".to_owned())?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return Err("拒绝不安全的媒体地址".to_owned());
     }
     Ok(())
@@ -205,10 +236,11 @@ mod tests {
             extract_post_identity("https://h5.ippzone.com/spacey/post/456?pid=456&mid=789").unwrap(),
             ("456".to_owned(), Some("789".to_owned()))
         );
+        assert!(extract_post_identity("https://h5.ippzone.com/user/post/456?pid=456").is_err());
     }
 
     #[test]
-    fn parses_video_post_and_prefers_clean_video_url() {
+    fn parses_video_post_and_uses_api_thumb_for_cover() {
         let data = json!({
             "data": { "post": {
                 "id": 123,
@@ -217,14 +249,34 @@ mod tests {
                 "imgs": [{ "id": 9001, "video": 1 }],
                 "videos": { "9001": {
                     "url": "https://alfile.ippzone.com/video/test.mp4",
-                    "urlwm": "https://alfile.ippzone.com/video/watermark.mp4"
+                    "urlwm": "https://alfile.ippzone.com/video/watermark.mp4",
+                    "thumb": 7001
                 }}
             }}
         });
         let parsed = parse_share_response(&data, "123").unwrap();
         assert_eq!(parsed.media[0].kind, MediaKind::Video);
         assert!(parsed.media[0].url.ends_with("test.mp4"));
+        assert_eq!(parsed.media[0].cover.as_deref(), Some("https://file.ippzone.com/img/frame/id/7001"));
         assert_eq!(parsed.author.as_deref(), Some("皮友"));
+    }
+
+    #[test]
+    fn parses_video_array_response_and_direct_image_url() {
+        let data = json!({
+            "data": { "post": {
+                "id": 123,
+                "imgs": [
+                    { "id": 9001, "video": true },
+                    { "id": 9002, "url": "https://file.ippzone.com/images/9002.jpg" }
+                ],
+                "videos": [{ "id": 9001, "url": "https://cdn.ippzone.com/a.mp4" }]
+            }}
+        });
+        let parsed = parse_share_response(&data, "123").unwrap();
+        assert_eq!(parsed.media.len(), 2);
+        assert_eq!(parsed.media[0].kind, MediaKind::Video);
+        assert_eq!(parsed.media[1].url, "https://file.ippzone.com/images/9002.jpg");
     }
 
     #[test]
@@ -251,6 +303,12 @@ mod tests {
         assert_eq!(parsed.media[0].url, "https://file.ippzone.com/original/8001.jpg");
         assert_eq!(parsed.media[1].kind, MediaKind::Image);
         assert_eq!(parsed.media[1].url, "https://file.ippzone.com/img/view/id/8002");
+    }
+
+    #[test]
+    fn surfaces_api_error_message() {
+        let data = json!({ "code": 1, "msg": "帖子不存在" });
+        assert_eq!(parse_share_response(&data, "123").unwrap_err(), "帖子不存在");
     }
 
     #[test]
