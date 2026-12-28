@@ -641,7 +641,7 @@ python3 -B scripts/dev.py report --require-matrix
 
 [`test-photo-mode.py`](../scripts/test-photo-mode.py) 在原图适应窗口时用 `=` 和 `-` 逐步缩放。普通 PNG 走原生照片管线。脚本从 `interaction.photo_view` 读取缩放和平移量，缩放上限为 6，下限为 −4，单位为以 2 为底的对数。到界后再点同向按钮或按键应保持原值。反向点击一步应回退 0.25，等控件重绘后再点回边界，最后恢复居中适应窗口。
 
-脚本使用独立配置和临时图册。普通窗口要等原生照片加载完成并核对当前路径。隐私窗口从空白状态开始，以加载代次变化和照片就绪为准，另查路径比对请求确实被拒绝。脚本连续发出 `4` 和 `→`，等下一张打开后再查原图的评分。回到原图清除评分，原有色标和时间标记都要保留，`rejected` 必须显式保存为 `false`。用另一个隐私配置重新打开同一张照片，对照详情面板高度，确认评分被拒绝且标记文件逐字节不变。另测缩略图条、菜单、窗口大小、混合媒体翻页和幻灯片。
+脚本使用独立配置和临时图册。普通窗口要等原生照片加载完成并核对当前路径。隐私窗口从空白状态开始，以加载代次变化和照片就绪为准，另查路径比对请求确实被拒绝。脚本连续发出 `4` 和 `→`，等下一张打开后再查原图的评分。回到原图清除评分，原有色标和时间标记都要保留，`rejected` 必须显式保存为 `false`。用另一个隐私配置重新打开同一张照片，对照详情面板高度，确认评分被拒绝且标记文件逐字节不变。另测胶片条、菜单、窗口大小、混合媒体翻页和幻灯片。
 
 图册里有三张尺寸相同、四角色块排列不同的 3600 × 2400 图片。脚本核对首次显示、评分翻页、返回原图、幻灯片停止后连按 `→ → ←` 的实际窗口截图。报告保留每帧左上、右上、左下、右下的 RGB 读数，复核时会拒绝黑屏、错位和上一帧残影。截图只在临时配置目录中使用。
 
@@ -688,7 +688,7 @@ python3 scripts/icc-report.py out/
 
 - **主题对比度与示例主题无损回归**（`crates/iris/src/theme/{mod,contrast}.rs`）：六套内置主题的 `text` / `text_muted` / `text_dim` / `text_faint` 在 `window_bg`、`panel`、`hover`、`selected` 与 `overlay` 合成背景上全部 ≥ 4.5:1，且四档亮度严格保序；直接解析 5 套示例主题（`examples/plugins/{cinema-ui,daylight-studio,nordic-glass,pot-studio,slate-minimal}/plugin.json`）喂入 `ThemeTokens::resolve_scaled()`，断言 `danger` 保持红相（`r > g && r > b`）、`accent` 保色相不被洗成灰白/纯黑、前景亮度单调保序、`cinema-ui` / `nordic-glass` / `slate-minimal` 保留半透明 `dock_bg`（`0.78..0.99`），以及 `slate-minimal` 的无边框透明线 `#00000000`、零圆角与 `UiShellSpec` 字段完整生效；并断言空 `UiThemeSpec::default()` 覆写默认 `"graphite"` 时 `accent` / `danger` / `text_dim` / `text_faint` 100% 无损。
 - **插件宿主主题与槽位契约**（`crates/iris-plugin-host/src/ui/tests.rs`、`tests/plugin_v2_examples.rs`）：断言非选中插件 `SetTheme` 产生 `dirty.theme == false`；选中插件 `SetTheme { theme: None }` 进入 `Cleared` 返回 `None`（不回滚至 `manifest.theme`）；未授 `Capability::UiTheme` 调用 `select_theme` 返回 `Err(ErrorCode::Denied)`；多插件并发（2 主题 + 3 工具栏共 6 钮 + 2 状态 + 2 叠层）槽位与含 `plugin_id` 稳定元素 ID 一致。
-- **壳层布局、叠层与配置 Fail-Closed 契约**（`crates/iris/src/ui/contract_tests.rs`、`controls/fields/tests.rs`、`plugin_ui/mod.rs`、`assets.rs`、`crates/iris-app/src/plugins/tests/`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `MoreMenu` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 2 种控制栏 `Standard`/`Floating`）、宽度响应式插件槽位上限（`UiStatus` `2..=6`、`UiToolbar` `2/4/8/12`）、`ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及 `settings.conf` 单一现行 schema 严格校验与损坏/非法文件 Fail-Closed 写回保护（保留磁盘原件不覆盖）。
+- **壳层布局、叠层与配置 Fail-Closed 契约**（`crates/iris/src/ui/contract_tests.rs`、`popover/menus.rs`、`plugin_ui/mod.rs`、`assets.rs`、`crates/iris-app/src/plugins/tests/`、`crates/iris-core/src/settings/{mod,parse}.rs`）：覆盖分隔线首尾/连续自动折叠、`DockVisibility::for_width` + `overflow_controls` 窄窗溢出完备性（`480/600/960/1440` × `Video/Audio/Photo` × 2 种控制栏 `Standard`/`Floating`）、各档缩放和媒体类型在临界宽度两侧的控制栏与「更多」分配、`ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件、大小写不敏感 `<SVG>...</SVG>` 图标解析，以及 `settings.conf` 单一现行 schema 严格校验与损坏/非法文件 Fail-Closed 写回保护（保留磁盘原件不覆盖）。
 
 ### Layer 2 · 实窗几何与视觉回归（`debug_cmd.rs` + `scripts/plugin-ui-harness.py`）
 
@@ -738,7 +738,7 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --close-f
 - 先让本机 HTTP 服务暂缓发送视频首字节，关闭持续贴合，进入无边框并收起停靠侧栏。确认视频还没就绪，再放行字节。视频应填满窗口，画面比例为 16∶9，持续贴合仍保持关闭。
 - 以 `1080×480` 窗口播放 16∶9 测试视频，打开停靠侧栏，点击顶栏边框按钮。分别核对停靠与收起后的 `video_rect`。在上沿唤出顶栏，依次实点工作区、设置、侧栏，检查画面没有移动，收起两次的尺寸相同。手动改为 `480×320` 后，开关底部抽屉应保持窗口大小，点击边框按钮应恢复标准模式。
 - 在命令面板键入 `p`，执行 `refresh-plugin-modal` 模拟发现插件时刷新空弹窗，再输入空格和 `a`。核对焦点、缓冲区和暂停命令计数。退出面板后按两次空格，播放器应各收到一次切换，实际暂停状态先关再开。
-- `scripts/tests/toolbar_fixture.py` 编译只有工具栏和状态权限的测试插件。底栏实宽 1440 时，四档字号应分别容纳 8、4、4、2 个按钮。宽 960、标准字号时应为 2 个。逐组点击最后一个内联按钮和第一个溢出项，核对插件回传的动作编号。再把窗口从 960 缩到 700，检查独立状态按钮移到「更多」、不在工具栏的 +N 菜单中重复显示，并点击核对插件回执。独立的快照反例见 `scripts/test_plugin_ui_harness.py`。`TOOLBAR_BASELINE_BUTTONS` 只用于估算可收回的宽度。
+- `scripts/tests/toolbar_fixture.py` 编译只有工具栏和状态权限的测试插件。控制栏实宽 760 时，标准字号应显示两个按钮，大号和特大号都不显示。宽 560 时标准字号也应全部收起。逐组点击常驻按钮和「更多 → 插件」的第一项，核对插件回传的动作编号。再用键盘经过同名按钮，点击仅在插件面板显示的状态操作，确认各自只触发一次。快照反例见 `scripts/test_plugin_ui_harness.py`。
 - 两个窗口各自保留音量、暂停状态和预览。把临时保存目标改成目录，开启隐私模式，确认两窗运行时生效且显示待保存。打开设置，点击「重试保存」，验证写入仍失败时保留提示。恢复原路径后再次点击，核对文件已保存隐私选择，两窗都解除待保存状态。关掉隐私模式再读一次文件。每次切换都应使各窗的旧预览失效一次，当前视频仍可生成新帧。另用 `iris-app` 的双窗测试导入两份隐私选项相反的备份，重复投递同一快照，核对旧任务不会回填或改写公共队列。
 - `interaction` 仅在调试或 `devtools` 构建可用。观察实际绘制的悬停图像 ID 和时间桶、滚动区域内已绘制的目录封面以及缓存项数。只有命中目标桶的画面才算通过。相邻桶占位、请求已发出、仅仅进入缓存都不够。
 
@@ -797,7 +797,7 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 | `Floating` 避让侧栏与自动隐藏 | `Floating` 下收起侧栏支持顶缘悬浮唤醒与底栏静置自动隐藏（字幕安全区同步）；展开侧栏自动切换顶部常规停靠，窗控与侧栏无遮挡 | 未执行（以 CI 为准） | 通过（v0.0.29 历史实窗基线） |
 | 窄窗溢出与分隔线折叠 | 缩窄窗口至 `560×320` / `480px`，验证底栏无 `\| \|` 冗余分隔线、隐藏控件完整收纳进 `MoreMenu` 顶部且弹窗坐标不偏移 | 未执行（以 CI 为准） | 通过（v0.0.29 历史实窗基线） |
 | 主题对比度、字体与叠层护栏 | 5 套示例主题下 `danger` 保持红相、`cinema-ui`/`nordic-glass`/`slate-minimal` 保留半透明底栏、全局字体受 `ThemeFonts` 控制、`iris.guides` 斜线参考线正常，且 `ResetAppearance` 清空全部静/动态叠层并自动禁用大面积不透明遮罩循环插件 | 未执行（以 CI 为准） | 部分通过（v0.0.29 色彩/对比度/无边框壳层通过；本机桌面会话 `snap` 返回 `0x80070005`，未执行像素差对拍） |
-| 多插件槽位封顶与零空转 | 并发挂载多插件时 `UiStatus` 宽度响应式 `2..=6`、`UiToolbar` 宽度响应式 `2/4/8/12` + `+N` 溢出浮层正常；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行（以 CI 为准） | 部分通过（v0.0.29 隐藏侧栏静置 2.0s `renders` 增量为 `0`；未构建 `watch-stats` Wasm 槽位压测） |
+| 多插件槽位封顶与零空转 | 并发挂载多插件时控制栏最多显示两个插件按钮，其余按钮和全部状态进入「更多 → 插件」；隐藏插件侧栏静置 2s `renders` 增量为 `0` | 未执行（以 CI 为准） | 部分通过（v0.0.29 隐藏侧栏静置 2.0s `renders` 增量为 `0`；未构建 `watch-stats` Wasm 槽位压测） |
 | Fail-Closed 保护、`ResetAppearance` 与便携备份 | 损坏或含非法键的 `settings.conf` 触发 Fail-Closed 且零覆盖写回；`⌘⌥⇧R` / `Ctrl+Alt+Shift+R` 一键恢复默认外观；便携备份只打包选中的设置、快捷键、预设和书签，排除凭据与记录 | 未执行（以 CI 为准） | 通过（v0.0.29 `Ctrl+Alt+Shift+R` 恢复 + 损坏 `settings.conf` Fail-Closed 字节零改写） |
 
 ## 解析器语料回放与回环 Relay 合成吞吐基线（R-01）
@@ -851,7 +851,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows 跨显示器移动窗口时后台 ICC 配置文件自动更新且播放不中断 | #1 | `R-10` | —（Windows 专属） | 未执行 |
 | Windows D3D11 视频层 / ICC / 设备重置 | Windows D3D11 设备重置（`DXGI_ERROR_DEVICE_REMOVED`）/ 锁屏唤醒后视频与照片画面正常恢复，DirectComposition 叠层正常 | #1、#15 | `R-10`、`R-12` | —（Windows 专属） | 未执行 |
 | 原生视频层与停机契约 | 正常关窗、`⌘Q` / `Alt+F4` 与退出路径严格先销毁 `VideoSurface` 再执行 `Session::shutdown()`，退出码 `0` 且不卡死 | #36、#38 | `R-10`、`R-12` | 未执行（以 CI 为准） | 通过（v0.0.29 多轮实窗退出码 `0`、0 残留） |
-| WIC 缩略图与 EXIF | 照片缩略图条（`G`）解码（Windows 走原生 WIC，macOS 走平台图像管线），JPEG/HEIC/PNG 含 EXIF 方向（1/3/6/8）方向与色彩正常 | #1 | `R-11` | 未执行 | 未执行 |
+| WIC 缩略图与 EXIF | 照片胶片条（`G`）解码（Windows 走原生 WIC，macOS 走平台图像管线），JPEG/HEIC/PNG 含 EXIF 方向（1/3/6/8）方向与色彩正常 | #1 | `R-11` | 未执行 | 未执行 |
 | 中文 IME / 浮层 / 置顶 / 防休眠 | 目录虚拟滚动、拖拽调宽、搜索栏与命令面板中文 IME 组合输入、两段式 `Esc`、剪贴板粘贴及文本框按键隔离（`!TextInput`）正常 | #1 | `R-11`、`R-12` | 未执行 | 未执行 |
 | 中文 IME / 浮层 / 置顶 / 防休眠 | 右键上下文菜单、锚定浮层互斥、窗口置顶（`T`）与活跃视频播放期间防休眠（暂停/停止释放）正常 | #1 | `R-10`、`R-12` | 未执行 | 未执行 |
 | Wasm 插件启停与增强/网络流 | Wasm 插件（`pulley64` 沙箱，含官方 `iris.guides` / `iris.webdav` 与示例插件）加载、启停与退出正常（Windows 无控制台弹窗，退出后零残留线程/私有临时目录） | #1（替代表征）、#13 | `R-08`、`R-09`、`R-12`、`R-13` | 未执行（以 CI 为准） | 通过（v0.0.29 内置 `iris.guides`/`iris.webdav` + 5 示例主题加载、退出 0 残留） |
@@ -958,7 +958,7 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workben
 | 测试主题 | 核心契约与验证套件 | Linux 无头自动化状态 | 原生平台 / 实机状态 |
 |---|---|---|---|
 | 1. API `0.0.3` 声明式工作台、本地化与规范校验一致 | `iris-api`（`workbench_view`、`i18n`、`svg`、`v2/{manifest,wire,source,enhance}`）、`iris-plugin-sdk`（`workbench_view` 构建器与 `crates/iris-plugin-sdk/examples/validate-manifest.rs`）、`iris-plugin-host`（单一复用 `iris-api` 校验器与 `check_archive_bytes_with_options`）、`iris --check-plugin-archive [--allow-official]`、`scripts/test_iris_plugin_cli.py`（`check`/`pack`/`preview`/`--template workbench` 与 `UNVERIFIED` 语义）、`scripts/build-official-plugins.py --check --output Resources/Plugins`、4 个新示例包（`example.amber-dial`、`example.amber-dial-marks`、`example.deep-cinema`、`example.subtitle-translator`） | 已实测通过（`iris-api` 38、`iris-plugin-sdk` 18、官方与示例包 13/13 归档校验通过、`test_iris_plugin_cli.py` 26/26） | 需 macOS / Windows CI 全量重跑 |
-| 2. 安全模式零插件运行与单实例 / Fail-Closed 保护 | `iris-core::safe_mode`（`StartupHealthStore` 2 次崩溃循环、零 PII、Fail-Closed 损坏保护）、`iris-plugin-host::tests::lifecycle_and_safe_mode`（零 `Hub`/`RuntimeEngine`/`IoPool`/`PluginCoordinator`/Wasm 断言、只读 `SafeModeInventory`、安全卸载与 `begin_host_annotation` 可用性）、`iris-app` 安全模式编排、`crates/iris/src/{main,instance,platform,ui/settings/plugins,ui/window_manager}.rs`（`--safe-mode`、Shift/弹窗/单实例冲突守卫、安全退出刷盘后重启与跨窗禁用同步） | 已合入并通过严格 Clippy / `check-project`；`iris-core`/`iris-plugin-host`/`iris-app`/`iris` 含 `libmpv`/GUI 的测试二进制待双平台 CI 链接执行 | 需 macOS (`NSAlert`/`CGEventSourceFlagsState`) 与 Windows (`MessageBoxW`/`GetAsyncKeyState`/命名管道互斥) 实机点验 |
+| 2. 安全模式零插件运行与单实例 / Fail-Closed 保护 | `iris-core::safe_mode`（`StartupHealthStore` 2 次崩溃循环、零 PII、Fail-Closed 损坏保护）、`iris-plugin-host::tests::lifecycle_and_safe_mode`（零 `Hub`/`RuntimeEngine`/`IoPool`/`PluginCoordinator`/Wasm 断言、只读 `SafeModeInventory`、安全卸载与 `begin_host_annotation` 可用性）、`iris-app` 安全模式编排、`crates/iris/src/{main,instance,platform,ui/settings/plugins,ui/window_manager}.rs`（`--safe-mode`、Shift/弹窗/单实例冲突守卫、安全退出刷盘后重启与跨窗禁用同步） | 已合入并通过严格 Clippy / `check-project`；`iris-core`/`iris-plugin-host`/`iris-app`/`iris` 含 `libmpv`/GUI 的测试二进制待双平台 CI 链接执行 | 需 macOS (`CGEventSourceFlagsState`) 与 Windows (`GetAsyncKeyState`/命名管道互斥) 实机点验 |
 | 3. 按需懒激活、多插件零编译启动与 30s 待机安全回收 | `iris-plugin-host::tests::lifecycle_and_safe_mode`（50 个启用 Wasm 插件静态发现零编译/实例化、多窗并发激活合并、依赖归零后 `STANDBY_TTL` 回收且保留 `Module` 缓存、活跃流与增强附件存在时绝不回收）、`iris-plugin-webdav`（20/20 单测含 `PublishSourceSummaries`） | 已合入并通过严格 Clippy；`iris-plugin-webdav` 20/20 实测通过，`iris-plugin-host` 单测待双平台 CI 链接执行 | 需 macOS / Windows CI 全量重跑 |
 | 4. 可归因故障隔离与 `PendingFirstUse` 更新提交边界 | `iris-plugin-host::tests::lifecycle_and_safe_mode`（版本+摘要 2 次可归因初始化失败持久化挂起、非可归因失败不计次、多窗共享失败计 1 次、更新候选 `PendingFirstUse` 1 次失败丢弃暂存数据并仅合规回滚、不覆写新确认数据、不复活已撤销权限）、`crates/iris/src/ui/settings/{plugins,plugin_diagnostics}.rs`（`RuntimeState` 透明展示、`FaultSuspended` 重试与生命周期遥测抽屉） | 已合入并通过严格 Clippy；`iris-plugin-host` 单测待双平台 CI 链接执行 | 需 macOS / Windows CI 全量重跑 |
 | 5. 宿主中介受限字幕翻译防火墙 | `iris-core`（`Track::is_readable_text_subtitle()` 排除位图字幕与有界 `sub-text` 观测）、`iris-plugin-host::tests::subtitle_transfer_e2e`（`SubtitleTranslate` 与原始网络能力互斥、`LocalOnly`/`HostMediated` 回环验证、固定公网 IP Server A 单次投递且 Server B 接收 0 字节、普通 seek 容忍、轨道修订变更/切集/撤销/重放/摘要变更均 0 交付、日志与诊断零明文）、`example.subtitle-translator`（5/5 单测）与 `crates/iris/src/ui/workbench_view/`（固定 `"graphite"` 授权弹窗与代次绑定） | 已合入并通过严格 Clippy；`iris-example-subtitle-translator` 5/5 实测通过，宿主端到端单测待双平台 CI 链接执行 | 需 macOS / Windows CI 与真实媒体字幕轨联调 |
