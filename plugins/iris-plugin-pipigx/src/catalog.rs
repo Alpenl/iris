@@ -585,11 +585,14 @@ mod tests {
             }
         });
         let page = parse_recommend_page(&raw, None).unwrap();
-        assert_eq!(page.entries.len(), 1);
-        assert_eq!(page.entries[0].id, "post:123:42");
-        assert_eq!(page.entries[0].name, "测试推荐帖子");
-        assert_eq!(page.next_page.as_deref(), Some("down:opaque-cursor"));
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].id, TOPICS_FOLDER_ID);
+        assert_eq!(page.entries[0].name, "话题广场");
         assert_eq!(page.entries[0].kind, iris_plugin_sdk::api::SourceEntryKind::Folder);
+        assert_eq!(page.entries[1].id, "post:123:42");
+        assert_eq!(page.entries[1].name, "测试推荐帖子");
+        assert_eq!(page.next_page.as_deref(), Some("down:opaque-cursor"));
+        assert_eq!(page.entries[1].kind, iris_plugin_sdk::api::SourceEntryKind::Folder);
     }
 
     #[test]
