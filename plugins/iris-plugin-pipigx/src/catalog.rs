@@ -227,6 +227,15 @@ pub fn parse_user_profile_page(
             if !label.is_empty() { user_tags.push(clip(&label, 32)); }
         }
     }
+    if let Some(tags) = member.get("userTagList").or_else(|| member.get("user_tag_list")).and_then(Value::as_array) {
+        for tag in tags.iter().take(12) {
+            let label = first_text(tag, &["text", "name", "tagName"]);
+            let label = clip(&label, 32);
+            if !label.is_empty() && !user_tags.contains(&label) {
+                user_tags.push(label);
+            }
+        }
+    }
     if !user_tags.is_empty() {
         summary.push(format!("标签：{}", user_tags.join("、")));
     }
@@ -851,6 +860,7 @@ mod tests {
                     "nickName": "皮友甲",
                     "avatarId": 123456,
                     "gender": 1,
+                    "userTagList": [{ "text": "摄影" }, { "text": "旅行" }],
                     "fansCount": 12000,
                     "followCount": 33,
                     "likeCount": 456,
@@ -874,7 +884,7 @@ mod tests {
             page.entries[0].thumbnail.as_ref().map(|resource| resource.url.as_str()),
             Some("https://file.ippzone.com/account/avatar/id/123456")
         );
-        assert!(page.auth_hint.as_deref().unwrap().contains("标签：摄影、日常"));
+        assert!(page.auth_hint.as_deref().unwrap().contains("标签：摄影、日常、旅行"));
         assert_eq!(page.entries[1].id, "topic:777");
         assert_eq!(page.entries[1].name, "猫猫日常");
 
