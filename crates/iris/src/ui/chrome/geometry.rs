@@ -2038,6 +2038,76 @@ mod tests {
     }
 
     #[test]
+    fn bounds_lifecycle_does_not_transfer_an_open_resize_to_identical_new_media() {
+        let now = Instant::now();
+        let bounds = rect(100., 100., 960., 600.);
+        let input = |generation| WindowFitInput {
+            active_video: Some(media(generation, 1280., 720.)),
+            ..fit_at(bounds)
+        };
+        for (first, next, accepted) in [(7, 7, true), (7, 8, false), (8, 7, false)] {
+            let mut geom = WindowGeometryState::new(1., initial_normal(), false);
+            let OpenWindowSizePlan::Handled(plan) = geom.plan_open_window_size(
+                open_input(OpenWindowSize::Scale100, first),
+                input(first),
+                macos_desktop_display,
+                &|_, _| (0., 0.),
+                now,
+            ) else {
+                panic!("first media should request its open size");
+            };
+            let request = plan.schedule_bounds.unwrap();
+            assert_eq!((request.rect().w, request.rect().h), (1280., 720.));
+            let seq = geom.register_bounds_apply_target(request);
+            let next_fit = geom.plan_window_fit(input(next), macos_desktop_display, None, now);
+            assert!(next_fit.schedule_bounds.is_none());
+            assert_eq!(geom.claim_bounds_apply(seq), accepted, "{first} -> {next}");
+            assert!(!geom.claim_bounds_apply(seq));
+        }
+    }
+
+    #[test]
+    fn bounds_lifecycle_recovers_a_missing_normal_frame_notification() {
+        let now = Instant::now();
+        let mut geom = WindowGeometryState::new(1., initial_normal(), false);
+        let custom = rect(60., 80., 960., 600.);
+        let target = rect(140., 100., 800., 560.);
+        let observed = WindowSnapshotInput {
+            // The restore frame and client origin need not coincide.
+            restore_bounds: WindowRect { y: 104., ..target },
+            ..snapshot_at(target)
+        };
+        for notified in [true, false] {
+            geom.record_window_snapshot(snapshot_at(custom), macos_desktop_display, now);
+            geom.begin_bounds_apply(now, false);
+            let seq = geom.register_bounds_apply_target(BoundsRequest::Explicit(target));
+            assert!(geom.claim_bounds_apply(seq));
+            if notified {
+                geom.record_window_snapshot(observed, macos_desktop_display, now);
+            }
+            // Before completion the missing callback leaves the old preset size visible.
+            assert_eq!(
+                geom.last_window_size(),
+                Some(if notified { (800., 560.) } else { (960., 600.) })
+            );
+            geom.finish_bounds_apply_task(seq);
+            let plan =
+                geom.plan_window_fit(fit_at(observed.bounds), macos_desktop_display, None, now);
+            assert!(plan.schedule_bounds.is_none(), "never resend the resize");
+            assert_eq!(
+                geom.last_window_size(),
+                Some((800., 560.)),
+                "notified={notified}"
+            );
+            assert_eq!(geom.shutdown_snapshot().normal_origin, Some((140., 104.)));
+            assert_eq!(
+                geom.custom_window_bounds,
+                Some(CustomWindowBounds::from_rect(custom))
+            );
+        }
+    }
+
+    #[test]
     fn idle_fit_preserves_window_resizes_but_revokes_video_scaling() {
         let now = Instant::now();
         let bounds = rect(120., 100., 960., 540.);
