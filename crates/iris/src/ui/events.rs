@@ -42,6 +42,9 @@ impl WindowShell {
         let mut tick_dirty = false;
         let mut stats_refreshed = false;
 
+        if report.media_open_confirmed {
+            self.publish_confirmed_open(cx);
+        }
         if changes.seeked {
             self.advance_plugin_seek(cx);
         }
@@ -351,8 +354,16 @@ impl WindowShell {
         dismissed_modal
     }
 
-    /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
-    /// already committed a media open.
+    /// Both immediate and deferred opens publish the selected row and new history once.
+    fn publish_confirmed_open(&self, cx: &mut Context<Self>) {
+        self.scroll_directory_to_current();
+        let wid = self.window_id;
+        if !self.catalog().store().playback_progress_suppressed() {
+            cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+        }
+    }
+
+    /// Reset window-local media UI as soon as the session accepts the request.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
         self.close_document(cx);
         let current_uri = self.playback_view().current_media_uri();
@@ -384,7 +395,6 @@ impl WindowShell {
         self.reset_ui_for_media_stop_or_change(false, cx);
         self.sync_favorite_scan_handle();
         self.scan_visible_favorites(cx);
-        self.scroll_directory_to_current();
         self.sync_photo_load_ui(cx);
         let wid = self.window_id;
         if self.app.should_claim_playback_after_open() {
@@ -392,10 +402,7 @@ impl WindowShell {
         }
         self.sync_now_playing(true, cx);
         self.announce_plugin_media_if_loaded(cx);
-        cx.defer(move |cx| {
-            WindowManager::broadcast_store_sync(wid, cx);
-            WindowManager::maybe_flush_deferred_github_updates(cx);
-        });
+        cx.defer(WindowManager::maybe_flush_deferred_github_updates);
         if self.overlays.stats_overlay_open() {
             self.app
                 .playback_mut()
@@ -480,9 +487,13 @@ impl WindowShell {
                 self.photos.set_reusable(reusable);
             }
             MediaOpenCommit::Opened {
+                media_open_confirmed,
                 queued_count,
                 flush_idle_subtitles,
             } => {
+                if media_open_confirmed {
+                    self.publish_confirmed_open(cx);
+                }
                 if previous.is_some() {
                     self.app.playback_mut().take_pending_photo_actual();
                 }

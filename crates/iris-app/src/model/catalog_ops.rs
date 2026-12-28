@@ -31,8 +31,10 @@ pub enum MediaOpenCommit {
     StaleGeneration,
     /// The current native photo now uses mpv with the same identity and view.
     PhotoRecovered,
-    /// Media opened and catalog/plugin state synchronized (`queued_count` set for multi-queue opens).
+    /// The session accepted the request. A decoder may still have to confirm the item.
     Opened {
+        /// Already confirmed here, so no later event will publish this open.
+        media_open_confirmed: bool,
         queued_count: Option<usize>,
         flush_idle_subtitles: bool,
     },
@@ -103,7 +105,11 @@ impl<S: SessionPort> AppModel<S> {
         self.prepare_opened_media(replay);
         match item {
             Some((uri, item)) if !self.playback.session().is_loaded() => {
-                self.opening_native = Some((self.playback.committed_generation(), uri, item));
+                self.catalog
+                    .admit_native(self.playback.committed_generation(), uri, item);
+                // The installed directory is browsable even if decoding later fails.
+                // The admitted selection keeps the previous playback source until Loaded.
+                self.rebuild_directory_rows();
             }
             Some((uri, item)) => self.confirm_native_open(uri, item),
             None => self.record_opened_item(),
@@ -136,13 +142,12 @@ impl<S: SessionPort> AppModel<S> {
     /// Stream admission starts a load. Keep the current history and stop-after-item policy
     /// intact until the backend confirms the target, including across failed variant changes.
     pub(super) fn prepare_opened_media(&mut self, replay: Option<crate::QueueReplay>) {
-        self.opening_native = None;
         let session = self.playback.session();
         let preserve_source = session
             .current_media_uri()
             .as_ref()
             .is_some_and(|uri| self.catalog.retains_interrupted_source(uri, replay));
-        self.catalog.prepare_native_queue_item(None);
+        self.catalog.clear_native_open();
         self.plugins.sync_media_open_state(session, preserve_source);
         if !self.plugins.opening_variant() {
             self.catalog
@@ -185,8 +190,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Stops active media and transitions playback cleanly back to idle/welcome state.
     pub fn stop_to_idle(&mut self) -> Result<()> {
         self.photo_edits.cancel_advance();
-        self.opening_native = None;
-        self.catalog.prepare_native_queue_item(None);
+        self.catalog.clear_native_open();
         self.plugins.clear_active_stream_meta();
         let result = self.playback.stop_to_idle();
         self.rebuild_directory_rows();
@@ -198,8 +202,7 @@ impl<S: SessionPort> AppModel<S> {
     /// filtered photo on success or reopen the same photo on failure.
     pub fn release_playback_for_trash(&mut self) -> Result<()> {
         self.photo_edits.cancel_advance();
-        self.opening_native = None;
-        self.catalog.prepare_native_queue_item(None);
+        self.catalog.clear_native_open();
         self.plugins.clear_active_stream_meta();
         self.playback.stop_to_idle()
     }
@@ -292,7 +295,7 @@ impl<S: SessionPort> AppModel<S> {
             let replay = if session.has_scoped_stream() {
                 self.plugins.opening_queue_replay(&uri)
             } else {
-                match &self.opening_native {
+                match self.catalog.opening_native() {
                     Some((generation, target, NativeOpen::Queue(replay)))
                         if *generation == self.playback.committed_generation()
                             && target == &uri =>
@@ -1012,11 +1015,12 @@ impl<S: SessionPort> AppModel<S> {
         let Some(current) = self.current_photo_uri() else {
             return false;
         };
-        if self.catalog.is_queue_active(Some(&current)) {
+        if self.catalog.navigates_queue(&current) {
             return delta != 0 && self.catalog.has_other_queue_photo(&current);
         }
         if (current.as_local_path().is_some() || current.is_archive())
             && self.playback.pending_uri().is_none()
+            && self.catalog.opening_native().is_none()
             && !self.catalog.photo_filter().active()
         {
             return delta != 0 && self.photo_filmstrip_available();
@@ -1146,6 +1150,14 @@ impl AppModel<Session> {
         Ok(())
     }
 
+    fn opened_commit(&self, queued_count: Option<usize>) -> MediaOpenCommit {
+        MediaOpenCommit::Opened {
+            media_open_confirmed: self.catalog.opening_native().is_none(),
+            queued_count,
+            flush_idle_subtitles: self.playback.session().kind().is_none(),
+        }
+    }
+
     pub fn commit_prepared_local_open(
         &mut self,
         generation: u64,
@@ -1168,10 +1180,7 @@ impl AppModel<Session> {
         }
         let result = prepared.and_then(|item| self.open_prepared_media(item, intent.replay()));
         match result {
-            Ok(()) => MediaOpenCommit::Opened {
-                queued_count: None,
-                flush_idle_subtitles: self.playback.session().kind().is_none(),
-            },
+            Ok(()) => self.opened_commit(None),
             Err(error) => self.failed_local_open(error, false, now),
         }
     }
@@ -1199,10 +1208,7 @@ impl AppModel<Session> {
             Some(len)
         };
         match self.open_prepared_media(prepared, None) {
-            Ok(()) => MediaOpenCommit::Opened {
-                queued_count: count,
-                flush_idle_subtitles: false,
-            },
+            Ok(()) => self.opened_commit(count),
             Err(error) => self.failed_local_open(error, false, now),
         }
     }
@@ -1231,10 +1237,7 @@ impl AppModel<Session> {
         {
             Ok(()) => {
                 self.finish_native_open(replay);
-                MediaOpenCommit::Opened {
-                    queued_count: None,
-                    flush_idle_subtitles: false,
-                }
+                self.opened_commit(None)
             }
             Err(error) => {
                 self.catalog.prepare_native_queue_item(None);
