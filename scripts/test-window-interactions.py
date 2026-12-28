@@ -3571,12 +3571,14 @@ def check_workbench_suite(binary, examples, movie, output=None):
                     elif case == "subtitle":
                         return check_workbench_subtitle(session, examples, clip)
                     else:
-                        fixture = examples / f"example.{case}.irisplugin"
                         local = session.private_dir / clip.name
                         shutil.copyfile(clip, local)
                         session.open_and_wait(local)
                         check(session.pause_playback(), "pause failed")
                         wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
+                        if case == "playlist-drop":
+                            return check_playlist_drop(session, local)
+                        fixture = examples / f"example.{case}.irisplugin"
                         if case == "deep-cinema":
                             return check_workbench_video(session, fixture, local)
                         else:
@@ -3584,7 +3586,7 @@ def check_workbench_suite(binary, examples, movie, output=None):
 
         failures = []
         cases = ("recovery", "lifecycle", "components", "amber-dial", "amber-dial-marks",
-                 "deep-cinema", "subtitle", "windows", "playback-desk")
+                 "deep-cinema", "subtitle", "windows", "playback-desk", "playlist-drop")
         for case in cases:
             print(f"Checking workbench {case}", flush=True)
             try:
