@@ -87,7 +87,7 @@ jobs:
                           @Override
                           public DvmObject<?> callStaticObjectMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
                               if ("com/izuiyou/common/base/BaseApplication->getAppContext()Landroid/content/Context;".equals(signature)) {
-                                  return baseVm.resolveClass("android/content/Context").newObject(null);
+                                  return baseVm.resolveClass("com/izuiyou/common/base/BaseApplication").newObject(null);
                               }
                               return super.callStaticObjectMethodV(baseVm, dvmClass, signature, vaList);
                           }
@@ -97,11 +97,11 @@ jobs:
                                   return new StringObject(baseVm, "cn.xiaochuankeji.zuiyouLite");
                               }
                               if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature)) {
-                                  return baseVm.resolveClass("android/content/Context");
+                                  return object.getObjectType();
                               }
                               if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
                                   String className = ((DvmClass) object).getName();
-                                  int separator = className.lastIndexOf('/');
+                                  int separator = Math.max(className.lastIndexOf('/'), className.lastIndexOf('.'));
                                   return new StringObject(baseVm, separator >= 0 ? className.substring(separator + 1) : className);
                               }
                               if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
@@ -109,6 +109,11 @@ jobs:
                               }
                               if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature)) {
                                   return object;
+                              }
+                              if ("android/content/Context->getFilesDir()Ljava/io/File;".equals(signature)) {
+                                  File filesDir = new File("target/pipi-files");
+                                  filesDir.mkdirs();
+                                  return baseVm.resolveClass("java/io/File").newObject(filesDir);
                               }
                               return super.callObjectMethod(baseVm, object, signature, varArg);
                           }
@@ -130,6 +135,11 @@ jobs:
                               }
                               if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature)) {
                                   return object;
+                              }
+                              if ("android/content/Context->getFilesDir()Ljava/io/File;".equals(signature)) {
+                                  File filesDir = new File("target/pipi-files");
+                                  filesDir.mkdirs();
+                                  return baseVm.resolveClass("java/io/File").newObject(filesDir);
                               }
                               return super.callObjectMethodV(baseVm, object, signature, vaList);
                           }
