@@ -10,7 +10,7 @@ pub fn comments_request(post_id: &str, cursor: Option<&str>) -> String {
     let mut request = iris_plugin_sdk::serde_json::json!({
         "pid": post_id.parse::<u64>().unwrap_or(0),
         "page": 0,
-        "sort": "0",
+        "sort": "",
         "pre_rid": 0,
         "last_rid": 0,
         "jump_to_rid": 0,
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(value["scenes_type"], 3);
         assert_eq!(value["action"], "fullplayer");
         assert!(value.get("next_cb").is_none());
-        assert_eq!(value["sort"], "0");
+        assert_eq!(value["sort"], "");
         assert_eq!(value["audio"], 1);
         assert_eq!(value["scenes_type"], 3);
         assert!(value.get("rids").is_none());
