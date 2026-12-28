@@ -50,7 +50,7 @@ pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>
     }
     let path_pid = path_parts.get(post_pos + 1)
         .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .cloned()
+        .map(|value| (*value).to_owned())
         .ok_or_else(|| "分享链接中找不到有效的帖子 ID".to_owned())?;
     let query_pid = parsed.query_pairs().find_map(|(key, value)| {
         (key == "pid").then(|| value.into_owned())
