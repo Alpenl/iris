@@ -591,6 +591,12 @@ impl CatalogController {
     }
 
     pub(crate) fn remove_queue_indices(&mut self, indices: &[usize]) -> Vec<QueueItem> {
+        // Resolve the live occurrence before removal creates new gaps. A
+        // detached cursor must not inherit a replacement with the same URI.
+        let selected = self
+            .queue
+            .cursor()
+            .and_then(|uri| self.scheduled_position(uri));
         let removed = self.queue.remove_indices(indices);
         if removed.is_empty() {
             return removed;
@@ -598,12 +604,11 @@ impl CatalogController {
         if self.queue.is_empty() {
             self.reset_queue_context();
         } else {
-            for item in &removed {
+            for (&index, item) in indices.iter().zip(&removed) {
                 self.cut_ins.remove(&item.uri);
                 let metadata = self.queue_metadata.remove(&item.uri);
                 if let Some(ret) = &mut self.queue_return
-                    && ret.removed.is_none()
-                    && self.queue.cursor() == Some(&item.uri)
+                    && selected == Some(index)
                 {
                     // Playback outlives the row. Re-adding its URI creates a new occurrence.
                     ret.removed = Some(super::PlayedQueueItem {
@@ -821,9 +826,19 @@ impl CatalogController {
         if self.preparing_source(uri) || self.explicitly_selected(uri) {
             return NativeOpen::Source(SourceOrigin::Catalog);
         }
-        if (self.queue_return.is_none() && self.queue.select_prepared(uri))
-            || self.is_queue_active(Some(uri))
-        {
+        // A cut-in already pinned its own occurrence. Every other admission
+        // must take the prepared selection, including a gap left during load.
+        if self.owns_interrupted_open(uri, None) {
+            return NativeOpen::Queue(None);
+        }
+        if self.queue.select_prepared(uri) {
+            if let Some(ret) = &mut self.queue_return {
+                ret.removed = None;
+                ret.awaiting_load = true;
+            }
+            return NativeOpen::Queue(None);
+        }
+        if self.is_queue_active(Some(uri)) {
             NativeOpen::Queue(None)
         } else {
             NativeOpen::Source(SourceOrigin::Direct)
@@ -843,21 +858,23 @@ impl CatalogController {
                     .is_some_and(|ret| target.index >= ret.played_base))
     }
 
-    /// A removal gap is only a navigation hint. Previous can restore history
-    /// older than the gap cache, while opening a removed path by hand cannot.
+    /// A regular open must still own the reserved occurrence. Previous can
+    /// restore a played row, and a history click can replace a live alias.
+    fn owns_interrupted_open(&self, uri: &MediaUri, replay: Option<QueueReplay>) -> bool {
+        match replay {
+            Some(target) => target.previous || self.is_queue_interruption(uri),
+            None => self.queue.cursor() == Some(uri) && self.is_queue_interruption(uri),
+        }
+    }
+
     pub(crate) fn retains_interrupted_source(
         &self,
         uri: &MediaUri,
         replay: Option<QueueReplay>,
     ) -> bool {
-        if self.preparing_source(uri) {
-            return false;
-        }
-        if let Some(target) = replay {
-            return self.queue_replay_matches(uri, target)
-                && (target.previous || self.is_queue_interruption(uri));
-        }
-        self.is_queue_interruption(uri)
+        !self.preparing_source(uri)
+            && replay.is_none_or(|target| self.queue_replay_matches(uri, target))
+            && self.owns_interrupted_open(uri, replay)
     }
 
     pub(crate) fn confirm_stream_item(
@@ -887,10 +904,7 @@ impl CatalogController {
                     self.select_playlist_source(uri);
                     return;
                 }
-                // Only Previous can restore an occurrence no longer in this activity.
-                if !replay.is_some_and(|target| target.previous)
-                    && !self.is_queue_interruption(&uri)
-                {
+                if !self.owns_interrupted_open(&uri, replay) {
                     self.queue_return = None;
                 }
                 if let Some(target) = replay {
@@ -915,11 +929,19 @@ impl CatalogController {
         }
     }
 
+    /// A scheduled URI can have both a detached occurrence and a live alias.
+    /// Playback follows the cursor, while explicit queue edits target the alias.
+    fn scheduled_position(&self, uri: &MediaUri) -> Option<usize> {
+        self.queue
+            .current_position(uri)
+            .filter(|_| self.cut_ins.contains(uri))
+    }
+
     /// The interrupted activity owns only scheduled rows or its own removed
     /// occurrence. Membership in the manual list does not authorize deletion.
     pub fn is_queue_interruption(&self, uri: &MediaUri) -> bool {
         self.queue_return.as_ref().is_some_and(|ret| {
-            self.cut_ins.contains(uri)
+            self.scheduled_position(uri).is_some()
                 || ret.removed.as_ref().is_some_and(|row| &row.item.uri == uri)
         })
     }
@@ -989,7 +1011,9 @@ impl CatalogController {
                 let previous = self.queue_played[ret.played_base..]
                     .last()
                     .map_or(&ret.anchor, |row| &row.item.uri);
-                if self.is_queue_interruption(uri) || (ret.awaiting_load && uri == previous) {
+                if self.is_queue_interruption(uri)
+                    || (ret.awaiting_load && uri == previous && self.queue.cursor() != Some(uri))
+                {
                     return StepOrigin::Interruption;
                 }
             }
@@ -1439,7 +1463,7 @@ impl CatalogController {
         // A second Next before admission, or after failure, can retry this
         // row. If it was removed, continue at its gap without consuming it.
         if ret.awaiting_load && !removed {
-            return self.queue.get(self.queue.position_of(uri)?);
+            return self.queue.get(self.scheduled_position(uri)?);
         }
         self.cut_in_target(Some(uri), 1)
             .filter(|next| removed || &next.uri != uri)
@@ -1529,8 +1553,7 @@ impl CatalogController {
         } else {
             self.queue
                 .cursor()
-                .filter(|uri| self.cut_ins.contains(*uri))
-                .and_then(|uri| self.queue.current_position(uri))
+                .and_then(|uri| self.scheduled_position(uri))
                 .and_then(|ix| self.queue.remove_at(ix))
                 .map(|item| {
                     self.cut_ins.remove(&item.uri);
