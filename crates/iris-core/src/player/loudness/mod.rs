@@ -1,4 +1,4 @@
-//! Loudness curve of a local media file, used by the highlights timeline.
+//! Loudness curve of a local file or an admitted playback relay, used by the highlights timeline.
 //!
 //! Two-tier strictly per-instance isolated architecture:
 //! 1. **Pure-Rust direct audio probe fast path** (zero `libmpv` startup, zero
@@ -164,48 +164,20 @@ impl LoudnessScan {
     /// The curve so far, scaled to its own peak. Unscanned parts stay at zero;
     /// `None` when everything heard so far is silent.
     pub fn curve(&self) -> Option<Vec<f32>> {
-        // Unscanned buckets are unknown, not silence. Exclude them from the
-        // smoothing window, then pad the display to the full timeline width.
-        let end = if self.done {
-            self.energy.len()
-        } else {
-            self.energy.iter().rposition(|&(_, count)| count != 0)? + 1
-        };
-        let rms = interpolate_energy(&self.energy[..end], self.done);
-        let mut curve = smooth_curve(&rms);
-        curve.resize(CURVE_POINTS, 0.);
-        let peak = curve.iter().copied().fold(0., f32::max);
-        if peak < SILENCE_RMS {
-            return None;
-        }
-        for value in &mut curve {
-            *value /= peak;
-        }
-        Some(curve)
+        normalized_curve(&self.energy, self.done)
     }
 
     fn run_linear(&mut self, cancel: &CancelToken) -> Result<bool> {
         let sample_rate = linear_sample_rate(self.duration);
         let pcm = decode_linear_pcm(
-            &self.key.path,
+            LinearSource::File(&self.key.path),
             self.key.track,
             self.duration,
             sample_rate,
             cancel,
         )
         .context("linear loudness decode")?;
-        let sample_rate_f = f64::from(sample_rate);
-        for (index, sample) in pcm.as_chunks::<2>().0.iter().enumerate() {
-            let at = (index as f64 / sample_rate_f / self.duration).clamp(0., 1.);
-            let bucket = ((at * CURVE_POINTS as f64) as usize).min(CURVE_POINTS - 1);
-            let value = f64::from(i16::from_le_bytes(*sample)) / 32768.;
-            self.energy[bucket].0 += value * value;
-            self.energy[bucket].1 += 1;
-        }
-        // Linear PCM covers consecutive buckets from zero. A selected track
-        // can end before the video, leaving no audio to interpolate beyond it.
-        self.energy
-            .truncate(self.energy.partition_point(|&(_, count)| count != 0));
+        self.energy = pcm_energy(&pcm, sample_rate, self.duration);
         self.done = true;
         Ok(true)
     }
@@ -431,18 +403,93 @@ fn configure_headless_decoder(player: &mut Mpv) -> Result<()> {
     super::backend::disable_optional_mpv_scripts(player)
 }
 
+fn normalized_curve(energy: &[(f64, u64)], done: bool) -> Option<Vec<f32>> {
+    // Unscanned buckets are unknown, not silence. Exclude them from the
+    // smoothing window, then pad the display to the full timeline width.
+    let end = if done {
+        energy.len()
+    } else {
+        energy.iter().rposition(|&(_, count)| count != 0)? + 1
+    };
+    let rms = interpolate_energy(&energy[..end], done);
+    let mut curve = smooth_curve(&rms);
+    curve.resize(CURVE_POINTS, 0.);
+    let peak = curve.iter().copied().fold(0., f32::max);
+    if peak < SILENCE_RMS {
+        return None;
+    }
+    for value in &mut curve {
+        *value /= peak;
+    }
+    Some(curve)
+}
+
+fn pcm_energy(pcm: &[u8], sample_rate: u32, duration: f64) -> Vec<(f64, u64)> {
+    let mut energy = vec![(0., 0); CURVE_POINTS];
+    let sample_rate_f = f64::from(sample_rate);
+    for (index, sample) in pcm.as_chunks::<2>().0.iter().enumerate() {
+        let at = (index as f64 / sample_rate_f / duration).clamp(0., 1.);
+        let bucket = ((at * CURVE_POINTS as f64) as usize).min(CURVE_POINTS - 1);
+        let value = f64::from(i16::from_le_bytes(*sample)) / 32768.;
+        energy[bucket].0 += value * value;
+        energy[bucket].1 += 1;
+    }
+    // Linear PCM covers consecutive buckets from zero. A selected track
+    // can end before the video, leaving no audio to interpolate beyond it.
+    energy.truncate(energy.partition_point(|&(_, count)| count != 0));
+    energy
+}
+
+enum LinearSource<'a> {
+    File(&'a Path),
+    Relay(&'a str),
+}
+
+impl LoudnessScan {
+    /// Decode only a host-issued opaque loopback resource with the same
+    /// demuxer restrictions as foreground playback.
+    pub fn relay_curve(
+        url: &str,
+        track: i64,
+        duration: f64,
+        cancel: &CancelToken,
+    ) -> Option<Vec<f32>> {
+        let parsed = url::Url::parse(url).ok()?;
+        if parsed.scheme() != "http"
+            || parsed.host_str() != Some("127.0.0.1")
+            || !parsed.path().starts_with("/v2/")
+            || !(MIN_DURATION_SECS..=LINEAR_SCAN_MAX_SECS).contains(&duration)
+        {
+            return None;
+        }
+        let rate = linear_sample_rate(duration);
+        let pcm =
+            decode_linear_pcm(LinearSource::Relay(url), track, duration, rate, cancel).ok()?;
+        normalized_curve(&pcm_energy(&pcm, rate, duration), true)
+    }
+}
+
 fn decode_linear_pcm(
-    path: &Path,
+    input: LinearSource<'_>,
     track: i64,
     duration: f64,
     sample_rate: u32,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>> {
     ensure!(
-        path.is_absolute() && path.is_file() && track > 0 && !cancel.is_cancelled(),
+        track > 0 && !cancel.is_cancelled(),
         "invalid loudness source"
     );
-    let source = path.to_str().context("invalid path")?;
+    let (source, mut options) = match input {
+        LinearSource::File(path) => {
+            ensure!(
+                path.is_absolute() && path.is_file(),
+                "invalid loudness file"
+            );
+            (path.to_str().context("invalid path")?, Vec::new())
+        }
+        LinearSource::Relay(url) => (url, super::scoped::options(None)),
+    };
     let output = tempfile::NamedTempFile::new()?;
     let swr_opts = format!("filter_size={RESAMPLE_FILTER_SIZE},linear_interp=1");
 
@@ -458,7 +505,9 @@ fn decode_linear_pcm(
     super::backend::initialize_pcm_output(&mut player, output.path(), sample_rate)?;
 
     let track_str = track.to_string();
-    let entry = player.loadfile_with_options(source, "replace", &[("aid", track_str.as_str())])?;
+    options.push(("aid", track_str.clone()));
+    let opts: Vec<_> = options.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let entry = player.loadfile_with_options(source, "replace", &opts)?;
     let started = Instant::now();
     let mut selected = false;
     let exact_bytes = (duration * f64::from(sample_rate)).round() as usize * 2;

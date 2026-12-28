@@ -225,6 +225,44 @@ impl StreamSession {
     pub(crate) fn revision(&self) -> Id {
         self.snapshot().revision
     }
+    /// Background only. Reconstruct a URL from our snapshot, never from track metadata.
+    pub(crate) fn loudness_curve(
+        &self,
+        external: Option<&str>,
+        track: i64,
+        duration: f64,
+        cancel: &iris_base::rt::CancelToken,
+    ) -> Option<Vec<f32>> {
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return None;
+        }
+        let snapshot = self.snapshot();
+        let (entry, aid) = if let Some(path) = external {
+            let entry = snapshot.resources.values().find(|entry| {
+                entry.definition == Definition::Attachment
+                    && entry.extension == "bin"
+                    && self.url(&entry.token, &entry.extension) == path
+            })?;
+            (entry, 1)
+        } else {
+            let entry = snapshot.resources.get(manifest::ROOT)?;
+            if entry.definition != Definition::Direct {
+                return None;
+            }
+            (entry, track)
+        };
+        // A separate pass over a muxed file can also transfer video. Bound that
+        // cost and leave unknown-length or large resources to live metering.
+        let probe = entry.cancel.child().ok()?;
+        cancel.link(&probe).ok()?;
+        let bytes = entry.reader.size(&probe).ok()??;
+        if !(1..=128 * 1024 * 1024).contains(&bytes) || probe.is_cancelled() {
+            return None;
+        }
+        let url = self.url(&entry.token, &entry.extension);
+        iris_core::player::LoudnessScan::relay_curve(&url, aid, duration, &probe)
+            .filter(|_| !probe.is_cancelled())
+    }
     pub(crate) fn root_url(&self) -> Result<String, ErrorCode> {
         let state = self.snapshot();
         let root = state

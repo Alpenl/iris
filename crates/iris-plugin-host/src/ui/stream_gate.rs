@@ -132,6 +132,23 @@ impl WindowSession {
         }
     }
 
+    /// Bind the selected track to this admission before dispatching work off the UI thread.
+    pub fn stream_loudness_probe(
+        &self,
+        track: &iris_core::player::Track,
+        duration: f64,
+        cancel: iris_base::rt::CancelToken,
+    ) -> Option<impl FnOnce() -> Option<Vec<f32>> + Send + use<>> {
+        let session = self.live_active_stream()?.session;
+        let id = track.id;
+        let external = if track.external {
+            Some(track.external_path.clone()?)
+        } else {
+            None
+        };
+        Some(move || session.loudness_curve(external.as_deref(), id, duration, &cancel))
+    }
+
     /// Returns whether a live plugin stream is currently admitted (optionally matching `plugin_id`).
     pub fn has_active_stream_for(&self, plugin_id: Option<&str>) -> bool {
         self.active_stream_id(plugin_id).is_some()
