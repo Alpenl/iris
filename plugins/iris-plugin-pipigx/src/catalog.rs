@@ -7,6 +7,23 @@ use iris_plugin_sdk::{
 use crate::parser::{self, MediaKind};
 
 pub const RECOMMEND_SOURCE_ID: &str = "recommend";
+pub const TOPICS_FOLDER_ID: &str = "topics";
+
+pub fn topics_request(cursor: Option<&str>) -> String {
+    iris_plugin_sdk::serde_json::json!({
+        "next_cb": cursor.unwrap_or("")
+    }).to_string()
+}
+
+pub fn topic_posts_request(topic_id: &str, cursor: Option<&str>) -> String {
+    iris_plugin_sdk::serde_json::json!({
+        "tid": topic_id.parse::<u64>().unwrap_or(0),
+        "next_cb": cursor.unwrap_or(""),
+        "c_types": [0, 101, 103, 104, 211, 213, 111],
+        "pid": 0
+    }).to_string()
+}
+
 
 pub fn search_request(query: &str, cursor: Option<&str>) -> String {
     iris_plugin_sdk::serde_json::json!({
@@ -99,6 +116,11 @@ pub fn parse_recommend_page(raw: &Value, cursor: Option<&str>) -> Result<SourceP
         }
     }
 
+    // Expose the public topic square once at the top of the first feed page.
+    if cursor.is_none() {
+        entries.insert(0, topic_square_entry());
+    }
+
     let next_cb = data.get("nextCb")
         .or_else(|| data.get("next_cb"))
         .and_then(Value::as_str)
@@ -128,6 +150,138 @@ pub fn parse_recommend_page(raw: &Value, cursor: Option<&str>) -> Result<SourceP
     })
 }
 
+
+/// Parse the public topic-square response from /topic/tab_square.
+pub fn parse_topics_page(raw: &Value, folder_id: &str) -> Result<SourcePage, String> {
+    check_api_code(raw, "话题广场")?;
+    let data = raw.get("data").unwrap_or(raw);
+    let topics = data.get("list")
+        .or_else(|| data.get("topics"))
+        .or_else(|| data.get("topic_list"))
+        .or_else(|| data.get("topicList"))
+        .or_else(|| data.get("jsonArray"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "话题广场返回的数据结构暂未识别（缺少话题列表）".to_owned())?;
+
+    let entries = topics.iter().take(80).filter_map(parse_topic_card).collect();
+    let next_page = next_cursor(data);
+    Ok(SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: RECOMMEND_SOURCE_ID.to_owned(),
+        folder_id: Some(folder_id.to_owned()),
+        parent_id: None,
+        title: "皮皮搞笑 · 话题广场".to_owned(),
+        entries,
+        next_page,
+        authenticated: false,
+        auth_hint: Some("匿名浏览公开话题；关注和发帖功能暂未启用。".to_owned()),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    })
+}
+
+/// Parse a topic's public posts from /topic/posts_list.
+pub fn parse_topic_posts_page(
+    raw: &Value,
+    topic_id: &str,
+    folder_id: &str,
+) -> Result<SourcePage, String> {
+    check_api_code(raw, "话题帖子")?;
+    let data = raw.get("data").unwrap_or(raw);
+    let posts = data.get("jsonArray")
+        .or_else(|| data.get("posts"))
+        .or_else(|| data.get("list"))
+        .or_else(|| data.get("post_list"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "话题帖子返回的数据结构暂未识别（缺少帖子列表）".to_owned())?;
+    let entries = posts.iter().take(60).filter_map(parse_post_card).collect();
+    Ok(SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: RECOMMEND_SOURCE_ID.to_owned(),
+        folder_id: Some(folder_id.to_owned()),
+        parent_id: None,
+        title: format!("话题 {topic_id}"),
+        entries,
+        next_page: next_cursor(data),
+        authenticated: false,
+        auth_hint: Some("匿名浏览该话题下的公开帖子。".to_owned()),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    })
+}
+
+fn topic_square_entry() -> SourceEntry {
+    SourceEntry {
+        playback_id: None,
+        details: None,
+        id: TOPICS_FOLDER_ID.to_owned(),
+        name: "话题广场".to_owned(),
+        kind: SourceEntryKind::Folder,
+        size: None,
+        modified_secs: None,
+        duration: None,
+        subtitle: Some("发现公开话题".to_owned()),
+        variants: Vec::new(),
+        thumbnail: None,
+        badge: Some("话题".to_owned()),
+        description: Some("浏览话题并查看话题下的公开帖子。".to_owned()),
+        watched_ratio: None,
+        actions: Vec::new(),
+        playable_folder: false,
+    }
+}
+
+fn parse_topic_card(card: &Value) -> Option<SourceEntry> {
+    let id = first_id(card, &["id", "tid", "topicId", "topic_id"])?;
+    let name = first_text(card, &["topicName", "topic_name", "tName", "name", "title"]);
+    if name.is_empty() {
+        return None;
+    }
+    let description = first_text(card, &["description", "intro", "content", "desc"]);
+    Some(SourceEntry {
+        playback_id: None,
+        details: None,
+        id: format!("topic:{id}"),
+        name: clip(&name, 100),
+        kind: SourceEntryKind::Folder,
+        size: None,
+        modified_secs: None,
+        duration: None,
+        subtitle: Some(if description.is_empty() { "打开查看话题帖子".to_owned() } else { clip(&description, 100) }),
+        variants: Vec::new(),
+        thumbnail: None,
+        badge: Some("话题".to_owned()),
+        description: (!description.is_empty()).then_some(description),
+        watched_ratio: None,
+        actions: Vec::new(),
+        playable_folder: false,
+    })
+}
+
+fn check_api_code(raw: &Value, label: &str) -> Result<(), String> {
+    let code = raw.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code == 0 {
+        return Ok(());
+    }
+    let message = raw.get("message")
+        .or_else(|| raw.pointer("/data/message"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("接口暂时无法返回内容");
+    Err(format!("{label}接口错误：{message}（接口代码 {code}）"))
+}
+
+fn next_cursor(data: &Value) -> Option<String> {
+    data.get("next_cb")
+        .or_else(|| data.get("nextCB"))
+        .or_else(|| data.get("nextCb"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
 
 /// Build a nested post page from the same anonymous share payload used by the mobile client.
 /// This lets a multi-image post open as a gallery rather than silently resolving only its first item.
@@ -328,7 +482,11 @@ fn clip(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_post_detail_page, parse_recommend_page, parse_search_page, recommend_request, search_request};
+    use super::{
+        parse_post_detail_page, parse_recommend_page, parse_search_page, parse_topics_page,
+        parse_topic_posts_page, recommend_request, search_request, topic_posts_request,
+        topics_request,
+    };
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
 
     #[test]
@@ -432,6 +590,63 @@ mod tests {
         assert_eq!(page.entries[0].name, "测试推荐帖子");
         assert_eq!(page.next_page.as_deref(), Some("down:opaque-cursor"));
         assert_eq!(page.entries[0].kind, iris_plugin_sdk::api::SourceEntryKind::Folder);
+    }
+
+    #[test]
+    fn builds_topic_square_and_topic_posts_requests() {
+        let first = topics_request(None);
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(value["next_cb"], "");
+
+        let next = topics_request(Some("topic-cursor"));
+        let value: serde_json::Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(value["next_cb"], "topic-cursor");
+
+        let posts = topic_posts_request("777", Some("post-cursor"));
+        let value: serde_json::Value = serde_json::from_str(&posts).unwrap();
+        assert_eq!(value["tid"], 777);
+        assert_eq!(value["next_cb"], "post-cursor");
+        assert_eq!(value["pid"], 0);
+        assert_eq!(value["c_types"][0], 0);
+    }
+
+    #[test]
+    fn parses_topics_and_their_post_feed() {
+        let topics = json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "tid": 777,
+                    "topicName": "猫猫日常",
+                    "description": "分享可爱的猫咪"
+                }],
+                "next_cb": "topic-next"
+            }
+        });
+        let page = parse_topics_page(&topics, "topics").unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, "topic:777");
+        assert_eq!(page.entries[0].name, "猫猫日常");
+        assert_eq!(page.next_page.as_deref(), Some("topic-next"));
+
+        let posts = json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "id": 123,
+                    "mid": 42,
+                    "content": "猫咪帖子",
+                    "member": { "id": 42, "nick_name": "皮友" },
+                    "imgs": [],
+                    "videos": {}
+                }],
+                "next_cb": "post-next"
+            }
+        });
+        let page = parse_topic_posts_page(&posts, "777", "topic:777").unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, "post:123:42");
+        assert_eq!(page.next_page.as_deref(), Some("post-next"));
     }
 
     #[test]
