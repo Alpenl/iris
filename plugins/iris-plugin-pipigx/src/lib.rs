@@ -27,6 +27,8 @@ const COMMENTS_API_URL: &str = "https://api.ippzone.com/review/reviewsV2";
 const SUBCOMMENTS_API_URL: &str = "https://api.ippzone.com/review/flat_sub_reviews";
 const TOPICS_API_URL: &str = "https://api.ippzone.com/topic/tab_square";
 const TOPIC_POSTS_API_URL: &str = "https://api.ippzone.com/topic/posts_list";
+const USER_PROFILE_API_URL: &str = "https://api.ippzone.com/user/profile";
+const USER_POSTS_API_URL: &str = "https://api.ippzone.com/user/posts";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 256 * 1024;
 
@@ -56,6 +58,8 @@ enum PendingKind {
     Comments { post_id: String, folder_id: String, cursor: Option<String> },
     Topics { folder_id: String },
     TopicPosts { topic_id: String, folder_id: String },
+    UserProfile { member_id: String, folder_id: String },
+    UserPosts { member_id: String, folder_id: String },
     PostPage { post_id: String, folder_id: String },
 }
 
@@ -97,6 +101,10 @@ impl Plugin {
                                 Self::begin_topics_page(host, state, request_id, folder_id, page)
                             } else if folder_id.starts_with("topic:") {
                                 Self::begin_topic_posts_page(host, state, request_id, folder_id, page)
+                            } else if folder_id.starts_with("userposts:") {
+                                Self::begin_user_posts_page(host, state, request_id, folder_id, page)
+                            } else if folder_id.starts_with("user:") {
+                                Self::begin_user_profile_page(host, state, request_id, folder_id)
                             } else {
                                 Self::begin_post_page(host, state, request_id, folder_id)
                             }
@@ -220,6 +228,68 @@ impl Plugin {
             referer,
             body,
             PendingKind::PostPage { post_id: pid.to_owned(), folder_id },
+        )
+    }
+
+    fn begin_user_profile_page<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        folder_id: String,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let Some(rest) = folder_id.strip_prefix("user:") else {
+            return Ok(vec![source_error(request_id, "无法识别用户主页目录", SourceErrorKind::Config, None)]);
+        };
+        let mut parts = rest.splitn(2, ':');
+        let member_id = parts.next().unwrap_or("");
+        let source_post_id = parts.next().unwrap_or("0");
+        if member_id.is_empty() || !member_id.bytes().all(|b| b.is_ascii_digit())
+            || !source_post_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(vec![source_error(request_id, "用户主页 ID 无效", SourceErrorKind::Config, None)]);
+        }
+        let body = catalog::user_profile_request(member_id, source_post_id);
+        Self::begin_http(
+            host,
+            state,
+            request_id,
+            USER_PROFILE_API_URL,
+            "https://api.ippzone.com".to_owned(),
+            "https://h5.ippzone.com/".to_owned(),
+            body,
+            PendingKind::UserProfile {
+                member_id: member_id.to_owned(),
+                folder_id,
+            },
+        )
+    }
+
+    fn begin_user_posts_page<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        folder_id: String,
+        cursor: Option<String>,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let Some(member_id) = folder_id.strip_prefix("userposts:") else {
+            return Ok(vec![source_error(request_id, "无法识别用户帖子目录", SourceErrorKind::Config, None)]);
+        };
+        if member_id.is_empty() || !member_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(vec![source_error(request_id, "用户 ID 无效", SourceErrorKind::Config, None)]);
+        }
+        let body = catalog::user_posts_request(member_id, cursor.as_deref());
+        Self::begin_http(
+            host,
+            state,
+            request_id,
+            USER_POSTS_API_URL,
+            "https://api.ippzone.com".to_owned(),
+            "https://h5.ippzone.com/".to_owned(),
+            body,
+            PendingKind::UserPosts {
+                member_id: member_id.to_owned(),
+                folder_id,
+            },
         )
     }
 
@@ -617,6 +687,34 @@ impl Plugin {
             }
             PendingKind::TopicPosts { topic_id, folder_id } => {
                 match catalog::parse_topic_posts_page(&value, &topic_id, &folder_id) {
+                    Ok(page) => vec![HostCommand::ProvideSourcePage {
+                        request_id: pending.request_id,
+                        page: Box::new(page),
+                    }],
+                    Err(message) => vec![source_error(
+                        pending.request_id,
+                        message,
+                        SourceErrorKind::Network,
+                        None,
+                    )],
+                }
+            }
+            PendingKind::UserProfile { member_id, folder_id } => {
+                match catalog::parse_user_profile_page(&value, &member_id, &folder_id) {
+                    Ok(page) => vec![HostCommand::ProvideSourcePage {
+                        request_id: pending.request_id,
+                        page: Box::new(page),
+                    }],
+                    Err(message) => vec![source_error(
+                        pending.request_id,
+                        message,
+                        SourceErrorKind::Network,
+                        None,
+                    )],
+                }
+            }
+            PendingKind::UserPosts { member_id, folder_id } => {
+                match catalog::parse_user_posts_page(&value, &member_id, &folder_id) {
                     Ok(page) => vec![HostCommand::ProvideSourcePage {
                         request_id: pending.request_id,
                         page: Box::new(page),
