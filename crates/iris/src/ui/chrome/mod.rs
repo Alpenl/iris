@@ -20,10 +20,10 @@ use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, OpenWindowSize, Side};
 
 use self::geometry::{
-    ActiveVideoFit, BoundsRequest, FullscreenExitContext, FullscreenTransitionAction,
-    MusicCoverFitInput, OpenWindowSizeInput, OpenWindowSizePlan, PresetResizeInput,
-    WindowCyclePlan, WindowFitInput, WindowFitPlan, WindowGeometryState, WindowSnapshotInput,
-    rect_approx_eq_within, rect_has_positive_geometry, video_window_target,
+    ActiveVideoFit, BoundsApplyInput, BoundsCompletion, BoundsRequest, FullscreenExitContext,
+    FullscreenTransitionAction, MusicCoverFitInput, OpenWindowSizeInput, OpenWindowSizePlan,
+    PresetResizeInput, WindowCyclePlan, WindowFitInput, WindowFitPlan, WindowGeometryState,
+    WindowSnapshotInput, rect_approx_eq_within, rect_has_positive_geometry, video_window_target,
 };
 pub(super) use self::pointer::{render_toast_overlay, render_top_pill};
 use self::shell::should_poll_titlebar_hover;
@@ -1669,14 +1669,16 @@ impl WindowShell {
         self.chrome.geometry.set_resize_settle_task(task);
     }
 
-    fn active_aspect_settle_size(&self) -> Option<(f32, f32)> {
-        self.fit_window_to_video_active()
-            .then(|| self.active_video_display_size())
-            .flatten()
+    fn active_aspect_settle_media(&self) -> Option<ActiveVideoFit> {
+        if self.shutdown.is_done() || self.media_load_pending() || self.playback_view().is_failed()
+        {
+            return None;
+        }
+        self.active_video_with_key()
+            .filter(|_| self.fit_window_to_video_active())
             .or_else(|| {
-                self.music_fit_window_active()
-                    .then(|| self.active_music_cover_display_size())
-                    .flatten()
+                self.active_music_cover_with_key()
+                    .filter(|_| self.music_fit_window_active())
             })
     }
 
@@ -1692,24 +1694,25 @@ impl WindowShell {
             return;
         }
         let (chrome_w, chrome_h) = self.fit_chrome_insets(window, cx);
-        if self.active_aspect_settle_size().is_none()
-            || !is_normal_window(window)
-            || (chrome_w <= 0.5 && chrome_h <= 0.5)
-        {
-            self.chrome.geometry.clear_settle_task();
+        self.chrome.geometry.clear_settle_task();
+        let Some(media) = self.active_aspect_settle_media() else {
+            return;
+        };
+        if !is_normal_window(window) || (chrome_w <= 0.5 && chrome_h <= 0.5) {
             return;
         }
         let task = self.spawn_timer_on_player_window(
             Duration::from_millis(140),
             cx,
-            |this, window, cx| {
+            move |this, window, cx| {
                 this.chrome.geometry.clear_settle_task();
-                if !is_normal_window(window) || this.panels.drag.is_some() {
+                if !is_normal_window(window)
+                    || this.panels.drag.is_some()
+                    || this.active_aspect_settle_media() != Some(media)
+                {
                     return;
                 }
-                let Some(video) = this.active_aspect_settle_size() else {
-                    return;
-                };
+                let video = media.size;
                 let (cw, ch) = this.fit_chrome_insets(window, cx);
                 if cw <= 0.5 && ch <= 0.5 {
                     return;
@@ -1739,11 +1742,37 @@ impl WindowShell {
                     WindowFitAnchor::KeepCenter(current),
                 );
                 if !rect_approx_eq_within(current, target, 1.0) {
-                    this.schedule_set_window_bounds(window, BoundsRequest::Media(target), cx);
+                    this.schedule_set_window_bounds(
+                        window,
+                        BoundsRequest::Media(target, media.key),
+                        cx,
+                    );
                 }
             },
         );
         self.chrome.geometry.set_settle_task(task);
+    }
+
+    fn bounds_apply_input(&self, window: &Window, cx: &App) -> Option<BoundsApplyInput> {
+        if self.shutdown.is_done() {
+            return None;
+        }
+        let generation = (!self.media_load_pending()).then(|| self.playback().load_generation());
+        let media = if generation.is_none() || self.playback_view().is_failed() {
+            None
+        } else {
+            self.active_video_with_key().or_else(|| {
+                self.active_music_cover_with_key()
+                    .filter(|_| self.music_fit_window_active())
+            })
+        };
+        Some(BoundsApplyInput {
+            frame: self.window_snapshot_input(window, cx),
+            generation,
+            media,
+            scale: window.scale_factor(),
+            dragging: self.panels.drag.is_some() || platform::is_window_resizing(window),
+        })
     }
 
     fn schedule_set_window_bounds(
@@ -1756,17 +1785,13 @@ impl WindowShell {
         // queued before the gesture can otherwise snap the border while GPUI is
         // still laying out the old viewport, leaving the native video surface
         // one frame behind the shell.
-        if platform::is_window_resizing(window) {
+        let Some(source) = self
+            .bounds_apply_input(window, cx)
+            .filter(|input| !input.dragging)
+        else {
             self.chrome.geometry.cancel_pending_bounds_apply();
             return;
-        }
-        if self
-            .chrome
-            .geometry
-            .begin_bounds_apply(Instant::now(), platform::IS_MACOS)
-        {
-            platform::sync_window_aspect_lock(window, None);
-        }
+        };
         let target = request.rect();
         let Some(apply) =
             platform::prepare_set_window_bounds(window, target.x, target.y, target.w, target.h)
@@ -1777,8 +1802,24 @@ impl WindowShell {
         let seq = self.chrome.geometry.register_bounds_apply_target(request);
         let window_handle = self.window_handle;
         let task = cx.spawn(async move |this, cx| {
-            let should_apply = this
-                .update(cx, |this, _| this.chrome.geometry.claim_bounds_apply(seq))
+            // Validate against this live window just before escaping the GPUI
+            // borrow. A media or input change need not have run its fit pass yet.
+            let should_apply = window_handle
+                .update(cx, |_, window, app| {
+                    this.update(app, |this, cx| {
+                        if !this.chrome.geometry.claim_bounds_apply(seq) {
+                            return false;
+                        }
+                        if !source.can_apply(request, this.bounds_apply_input(window, cx)) {
+                            this.chrome.geometry.cancel_pending_bounds_apply();
+                            return false;
+                        }
+                        if this.chrome.geometry.begin_bounds_apply(Instant::now(), platform::IS_MACOS) {
+                            platform::sync_window_aspect_lock(window, None);
+                        }
+                        true
+                    }).unwrap_or(false)
+                })
                 .unwrap_or(false);
             if !should_apply {
                 return;
@@ -1786,7 +1827,19 @@ impl WindowShell {
             apply();
             let _ = window_handle.update(cx, |_, window, app| {
                 let _ = this.update(app, |this, cx| {
-                    this.chrome.geometry.finish_bounds_apply_task(seq);
+                    let observed = source.receipt(request, this.bounds_apply_input(window, cx));
+                    let result = this.chrome.geometry.finish_bounds_apply_task(seq, target, observed);
+                    match result {
+                        BoundsCompletion::Superseded => return,
+                        BoundsCompletion::Unconfirmed => {
+                            log::debug!("window bounds seq={seq} not confirmed, no retry");
+                            return;
+                        }
+                        BoundsCompletion::Recovered => {
+                            log::debug!("window bounds seq={seq} confirmed with stale normal frame, cache refreshed");
+                        }
+                        BoundsCompletion::Confirmed => {}
+                    }
                     this.sync_window_fit(window, cx);
                 });
             });
