@@ -44,7 +44,7 @@ jobs:
           wasm_path = Path("target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm")
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
           wasm = wasm_path.read_bytes()
-          if not wasm.startswith(b"\\x00asm\\x01\\x00\\x00\\x00"):
+          if not wasm.startswith(b"\x00asm\x01\x00\x00\x00"):
               raise SystemExit("plugin.wasm has an invalid WebAssembly v1 header")
 
           package_name = f"{manifest['id']}-v{manifest['version']}.irisplugin"
@@ -77,7 +77,7 @@ jobs:
 
           digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
           (output_dir / "SHA256SUMS").write_text(
-              f"{digest}  {package_name}\\n", encoding="ascii"
+              f"{digest}  {package_name}\n", encoding="ascii"
           )
           print(f"Packaged {archive_path} ({archive_path.stat().st_size} bytes)")
           print(f"SHA-256 {digest}")
