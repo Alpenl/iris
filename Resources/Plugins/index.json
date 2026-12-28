@@ -6,15 +6,15 @@
       "id": "iris.guides",
       "version": "0.0.8",
       "file": "iris.guides.irisplugin",
-      "sha256": "c04f380f4578f2eb354e415217e462500b1db8123d3df0cb645f79563b6bae5d",
-      "content_sha256": "924d5847d7ca91c597ffe1774315b7e82f9d7cd8b0b15aec8f637bcd479c4dac"
+      "sha256": "06bb7f00bc7d1b037642cf3101075786256da7e44a52c35ccdfc7159f3a81d09",
+      "content_sha256": "d41cc20a00d28b02ff11d49e1a39c33530ba42b33a6c6320c301c3ab369063f7"
     },
     {
       "id": "iris.webdav",
       "version": "0.0.14",
       "file": "iris.webdav.irisplugin",
-      "sha256": "1855f3aff54f5e1eb940f160f55fe9813d60d0ed3df03e118a8ad5e6845585ee",
-      "content_sha256": "cf2a7da44d2e0cdb470f492bc4c66a35c4cfaf9da5a1c537717ef917fefeb4b8"
+      "sha256": "7feba260909837723723066022b505bf613c0e1ce8b829367f13bf724ebde100",
+      "content_sha256": "21a14553858faf077a3033d0bfe587443ea0b24518612b7649329e9de9b2f0e9"
     }
   ]
 }
