@@ -90,18 +90,23 @@ jobs:
                               return super.callStaticBooleanMethodV(baseVm, dvmClass, signature, vaList);
                           }
                           @Override
+                          public int callStaticIntMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
+                              if ("android/os/Process->myPid()I".equals(signature)) return 12345;
+                              return super.callStaticIntMethodV(baseVm, dvmClass, signature, vaList);
+                          }
+                          @Override
                           public DvmObject<?> callStaticObjectMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
                               if ("com/izuiyou/common/base/BaseApplication->getAppContext()Landroid/content/Context;".equals(signature)) {
-                                  return baseVm.resolveClass("com/izuiyou/common/base/BaseApplication").newObject(null);
+                                  return baseVm.resolveClass("cn/xiaochuankeji/zuiyouLite/app/AppController").newObject(null);
                               }
                               return super.callStaticObjectMethodV(baseVm, dvmClass, signature, vaList);
                           }
                           @Override
                           public DvmObject<?> callObjectMethod(BaseVM baseVm, DvmObject<?> object, String signature, VarArg varArg) {
-                              if ("android/content/Context->getPackageName()Ljava/lang/String;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageName()Ljava/lang/String;".equals(signature)) {
+                              if ("android/content/Context->getPackageName()Ljava/lang/String;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageName()Ljava/lang/String;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getPackageName()Ljava/lang/String;".equals(signature)) {
                                   return new StringObject(baseVm, "cn.xiaochuankeji.zuiyouLite");
                               }
-                              if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getClass()Ljava/lang/Class;".equals(signature)) {
+                              if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getClass()Ljava/lang/Class;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getClass()Ljava/lang/Class;".equals(signature)) {
                                   return object.getObjectType();
                               }
                               if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
@@ -109,13 +114,13 @@ jobs:
                                   int separator = Math.max(className.lastIndexOf('/'), className.lastIndexOf('.'));
                                   return new StringObject(baseVm, separator >= 0 ? className.substring(separator + 1) : className);
                               }
-                              if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
+                              if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
                                   return baseVm.resolveClass("android/content/pm/PackageManager").newObject(null);
                               }
-                              if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getApplicationContext()Landroid/content/Context;".equals(signature)) {
+                              if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getApplicationContext()Landroid/content/Context;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getApplicationContext()Landroid/content/Context;".equals(signature)) {
                                   return object;
                               }
-                              if ("android/content/Context->getFilesDir()Ljava/io/File;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getFilesDir()Ljava/io/File;".equals(signature)) {
+                              if ("android/content/Context->getFilesDir()Ljava/io/File;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getFilesDir()Ljava/io/File;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getFilesDir()Ljava/io/File;".equals(signature)) {
                                   File filesDir = new File("target/pipi-files");
                                   filesDir.mkdirs();
                                   return baseVm.resolveClass("java/io/File").newObject(filesDir);
@@ -124,10 +129,10 @@ jobs:
                           }
                           @Override
                           public DvmObject<?> callObjectMethodV(BaseVM baseVm, DvmObject<?> object, String signature, VaList vaList) {
-                              if ("android/content/Context->getPackageName()Ljava/lang/String;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageName()Ljava/lang/String;".equals(signature)) {
+                              if ("android/content/Context->getPackageName()Ljava/lang/String;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageName()Ljava/lang/String;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getPackageName()Ljava/lang/String;".equals(signature)) {
                                   return new StringObject(baseVm, "cn.xiaochuankeji.zuiyouLite");
                               }
-                              if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getClass()Ljava/lang/Class;".equals(signature)) {
+                              if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getClass()Ljava/lang/Class;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getClass()Ljava/lang/Class;".equals(signature)) {
                                   return baseVm.resolveClass("com/izuiyou/common/base/BaseApplication");
                               }
                               if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
@@ -135,13 +140,13 @@ jobs:
                                   int separator = Math.max(className.lastIndexOf('/'), className.lastIndexOf('.'));
                                   return new StringObject(baseVm, separator >= 0 ? className.substring(separator + 1) : className);
                               }
-                              if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
+                              if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
                                   return baseVm.resolveClass("android/content/pm/PackageManager").newObject(null);
                               }
-                              if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getApplicationContext()Landroid/content/Context;".equals(signature)) {
+                              if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getApplicationContext()Landroid/content/Context;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getApplicationContext()Landroid/content/Context;".equals(signature)) {
                                   return object;
                               }
-                              if ("android/content/Context->getFilesDir()Ljava/io/File;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getFilesDir()Ljava/io/File;".equals(signature)) {
+                              if ("android/content/Context->getFilesDir()Ljava/io/File;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getFilesDir()Ljava/io/File;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getFilesDir()Ljava/io/File;".equals(signature)) {
                                   File filesDir = new File("target/pipi-files");
                                   filesDir.mkdirs();
                                   return baseVm.resolveClass("java/io/File").newObject(filesDir);
