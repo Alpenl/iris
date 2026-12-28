@@ -1,6 +1,7 @@
 //! White-box `Instance`, `Actor`, and `StreamStore` contract tests executed
 //! against compiled Rust and freestanding Zig-C Wasm guests (`scripts/test-plugin-v2.py`).
 
+use super::until;
 use crate::{
     actor::{Actor, Completion, Executor, IoOutcome, Operation, Spawn, Status, TaskContext},
     engine::RuntimeEngine,
@@ -37,14 +38,6 @@ fn guest(name: &str) -> Vec<u8> {
         std::env::var(name).expect("run scripts/test-plugin-v2.py to compile language fixtures"),
     )
     .unwrap()
-}
-
-fn until(mut condition: impl FnMut() -> bool, timeout: Duration) {
-    let end = Instant::now() + timeout;
-    while !condition() {
-        assert!(Instant::now() < end, "condition timed out");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]

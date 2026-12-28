@@ -10,6 +10,7 @@ use iris_api::v2::{
 use iris_base::net::http_client::HttpCancel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 /// Maximum simultaneous source views in one host window.
 pub const MAX_SOURCE_VIEWS: usize = 16;
@@ -46,11 +47,20 @@ pub struct RequestTicket {
     pub cancel: HttpCancel,
     _lease: Reservation,
 }
+impl RequestTicket {
+    /// Source request budget shared by the host admission check and window timers.
+    pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn pending_page(&self) -> (Id, Instant) {
+        (self.id, Instant::now() + Self::TIMEOUT)
+    }
+}
+
 struct View {
     owner: String,
     generation: Id,
     target: BrowseTarget,
-    pending: Option<Id>,
+    pending: Option<(Id, Instant)>,
     next: Option<String>,
     revision: Option<String>,
     entries: BTreeMap<String, (Option<String>, iris_api::SourceEntryKind, bool)>,
@@ -96,15 +106,16 @@ impl PlaylistBudget {
     }
 
     /// Reserve before appending a page of summaries. Account for vector growth,
-    /// strings, nested buffers and serialized metadata (including cover headers).
-    pub fn charge(&mut self, entries: &[PlaylistEntry]) -> Result<(), ErrorCode> {
+    /// source row identities, strings and serialized metadata (including cover headers).
+    pub fn charge(&mut self, entries: &[PlaylistEntry], row_bytes: usize) -> Result<(), ErrorCode> {
         const MAX_BYTES: usize = 16 * 1024 * 1024;
-        if entries.is_empty() {
+        if entries.is_empty() && row_bytes == 0 {
             return Ok(());
         }
         let json_bytes = crate::json_len(entries, MAX_BYTES)?;
         let cost = json_bytes
             .saturating_add(std::mem::size_of_val(entries))
+            .saturating_add(row_bytes)
             .saturating_mul(2);
         let bytes = self.bytes.saturating_add(cost);
         if bytes > MAX_BYTES {
@@ -176,7 +187,7 @@ impl SourceRequests {
                 owner: owner.into(),
                 generation,
                 target,
-                pending: Some(request.id),
+                pending: Some(request.pending_page()),
                 next: None,
                 revision: None,
                 entries: BTreeMap::new(),
@@ -220,7 +231,7 @@ impl SourceRequests {
         self.views
             .get_mut(&view)
             .ok_or(ErrorCode::StaleHandle)?
-            .pending = Some(request.id);
+            .pending = Some(request.pending_page());
         Ok(request)
     }
     pub(crate) fn issue(
@@ -307,11 +318,17 @@ impl SourceRequests {
         let state = self.views.get_mut(&view).ok_or(ErrorCode::StaleHandle)?;
         let canonicalize_root =
             !append && state.target.folder.is_none() && page.folder_id.is_some();
-        if state.pending != Some(id)
+        let (pending, deadline) = state.pending.ok_or(ErrorCode::StaleHandle)?;
+        if pending != id
             || state.target.source != page.source_id
             || (!canonicalize_root && state.target.folder != page.folder_id)
         {
             return Err(ErrorCode::Denied);
+        }
+        // Expire before changing the view. Once accepted, a queued page is
+        // final even if the window takes another turn to process its inbox.
+        if Instant::now() >= deadline {
+            return Err(ErrorCode::Timeout);
         }
         if page
             .next_page
@@ -427,10 +444,15 @@ impl SourceRequests {
             .and_then(Weak::upgrade)
             .is_some_and(|request| request.cancel.cancel());
         if let Some(request) = self.pending.remove(&id)
-            && let RequestTarget::Browse { view, .. } = &request.target
-            && let Some(view) = self.views.get_mut(view)
+            && let RequestTarget::Browse { view, cursor } = &request.target
         {
-            view.pending = None;
+            // Only an append has an accepted cursor to retry. A first page
+            // can fail after its installation has already been removed.
+            if cursor.is_none() {
+                self.views.remove(view);
+            } else if let Some(state) = self.views.get_mut(view) {
+                state.pending = None;
+            }
         }
         first
     }
@@ -489,7 +511,7 @@ fn estimate_page_bytes(page: &SourcePage) -> Result<u64, ErrorCode> {
         + page.parent_id.as_ref().map_or(0, String::len)
         + page.next_page.as_ref().map_or(0, String::len)
         + page.auth_hint.as_ref().map_or(0, String::len);
-    for entry in &page.entries {
+    for entry in page.entries.iter().chain(&page.siblings) {
         total = total
             .saturating_add(160)
             .saturating_add(entry.id.len())

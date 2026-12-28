@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::normalize_sha256_hex;
 use super::{
-    MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, create_new_regular_file,
+    MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, create_new_regular_file, invalid_archive,
     is_protected_inno_uninstaller_name, open_regular_nofollow, validate_relative_symlink_target,
     validate_relative_zip_path,
 };
@@ -130,10 +130,9 @@ pub fn compute_canonical_tree_sha256(doc: &DeltaManifestDoc) -> Result<String> {
                     || link_target.contains('\n')
                     || link_target.contains('\r')
                 {
-                    return Err(StageError::InvalidArchive(format!(
+                    return Err(invalid_archive(format!(
                         "invalid symlink target in delta entry: {rel}"
-                    ))
-                    .into());
+                    )));
                 }
                 format!("L\t{rel}\t{link_target}\n")
             }
@@ -157,17 +156,15 @@ fn validate_patch_ctrl(
     expected_size: usize,
 ) -> Result<()> {
     if expected_size as u64 > MAX_PATCH_FILE_BYTES {
-        return Err(StageError::InvalidArchive(
-            "delta patch target exceeds 256 MiB safety limit".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "delta patch target exceeds 256 MiB safety limit",
+        ));
     }
     let (chunks, remainder) = ctrl.as_chunks::<CTRL_RECORD_BYTES>();
     if !remainder.is_empty() {
-        return Err(StageError::InvalidArchive(
-            "delta patch control stream has invalid record alignment".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "delta patch control stream has invalid record alignment",
+        ));
     }
 
     let old_cap = old_len as i128;
@@ -186,17 +183,13 @@ fn validate_patch_ctrl(
                 StageError::InvalidArchive("delta patch extra stream offset overflow".into())
             })?;
             if extra_len_total.is_some_and(|cap| next_extra as u64 > cap) {
-                return Err(StageError::InvalidArchive(
-                    "delta patch extra stream truncated".into(),
-                )
-                .into());
+                return Err(invalid_archive("delta patch extra stream truncated"));
             }
             out_len = out_len.saturating_add(extra_len);
             if out_len > expected_size {
-                return Err(StageError::InvalidArchive(
-                    "delta patch output exceeds declared target size".into(),
-                )
-                .into());
+                return Err(invalid_archive(
+                    "delta patch output exceeds declared target size",
+                ));
             }
             extra_pos = next_extra;
         }
@@ -205,9 +198,7 @@ fn validate_patch_ctrl(
             .checked_add(seek_delta)
             .ok_or_else(|| StageError::InvalidArchive("delta patch base cursor overflow".into()))?;
         if old_pos < 0 || old_pos > old_cap {
-            return Err(
-                StageError::InvalidArchive("delta patch base cursor out of bounds".into()).into(),
-            );
+            return Err(invalid_archive("delta patch base cursor out of bounds"));
         }
 
         if add_len > 0 {
@@ -215,25 +206,19 @@ fn validate_patch_ctrl(
                 StageError::InvalidArchive("delta patch base slice overflow".into())
             })?;
             if next_old > old_cap {
-                return Err(StageError::InvalidArchive(
-                    "delta patch base slice out of bounds".into(),
-                )
-                .into());
+                return Err(invalid_archive("delta patch base slice out of bounds"));
             }
             let next_diff = diff_pos.checked_add(add_len).ok_or_else(|| {
                 StageError::InvalidArchive("delta patch diff stream offset overflow".into())
             })?;
             if diff_len.is_some_and(|cap| next_diff as u64 > cap) {
-                return Err(
-                    StageError::InvalidArchive("delta patch diff stream truncated".into()).into(),
-                );
+                return Err(invalid_archive("delta patch diff stream truncated"));
             }
             out_len = out_len.saturating_add(add_len);
             if out_len > expected_size {
-                return Err(StageError::InvalidArchive(
-                    "delta patch output exceeds declared target size".into(),
-                )
-                .into());
+                return Err(invalid_archive(
+                    "delta patch output exceeds declared target size",
+                ));
             }
             old_pos = next_old;
             diff_pos = next_diff;
@@ -244,10 +229,9 @@ fn validate_patch_ctrl(
         || diff_len.is_some_and(|cap| diff_pos as u64 != cap)
         || out_len != expected_size
     {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "delta patch size mismatch after reconstruction (expected {expected_size} B, got {out_len} B)"
-        ))
-        .into());
+        )));
     }
     Ok(())
 }
@@ -351,11 +335,10 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| StageError::InvalidArchive(format!("invalid delta ZIP archive: {e}")))?;
     if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "unexpected delta ZIP entry count ({})",
             zip.len()
-        ))
-        .into());
+        )));
     }
 
     let manifest_bytes = read_zip_entry_bounded(
@@ -370,18 +353,17 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
         )?;
 
     if doc.schema != DELTA_MANIFEST_SCHEMA {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "unsupported delta-manifest.json schema: {}",
             doc.schema
-        ))
-        .into());
+        )));
     }
     if doc.from_version != expected.from_version
         || doc.to_version != expected.to_version
         || doc.platform != expected.platform
         || doc.root_dir != expected.root_dir
     {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "delta manifest identity mismatch (got {}->{} {} {}, expected {}->{} {} {})",
             doc.from_version,
             doc.to_version,
@@ -391,15 +373,13 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
             expected.to_version,
             expected.platform,
             expected.root_dir,
-        ))
-        .into());
+        )));
     }
     if doc.entries.is_empty() || doc.entries.len() > MAX_ZIP_ENTRIES {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "unexpected delta manifest entry count ({})",
             doc.entries.len()
-        ))
-        .into());
+        )));
     }
 
     let actual_tree_sha = compute_canonical_tree_sha256(&doc)?;
@@ -416,10 +396,9 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
     for raw_del in &doc.deleted {
         let clean = normalize_manifest_rel_path(raw_del)?;
         if is_protected_inno_uninstaller_name(&clean) {
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "delta manifest attempted to delete reserved uninstaller file: {clean}"
-            ))
-            .into());
+            )));
         }
         deleted_clean.push(clean);
     }
@@ -439,18 +418,16 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
     for entry in &doc.entries {
         let rel_posix = normalize_manifest_rel_path(entry.raw_path())?;
         if is_protected_inno_uninstaller_name(&rel_posix) {
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "delta manifest attempted to overwrite reserved uninstaller file: {rel_posix}"
-            ))
-            .into());
+            )));
         }
         let rel = validate_relative_zip_path(&rel_posix)?;
         let folded_key = fold_rel_path_key(&rel);
         if !seen_keys.insert(folded_key.clone()) {
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "duplicate or case-colliding entry path in delta manifest: {rel_posix}"
-            ))
-            .into());
+            )));
         }
         all_paths.push(rel.clone());
         match entry {
@@ -459,10 +436,9 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
                 #[cfg(not(unix))]
                 {
                     let _ = target_rel;
-                    return Err(StageError::InvalidArchive(format!(
+                    return Err(invalid_archive(format!(
                         "symlink entry not supported on this platform: {rel_posix}"
-                    ))
-                    .into());
+                    )));
                 }
                 #[cfg(unix)]
                 {
@@ -506,10 +482,7 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
                 })?;
                 written_total = written_total.saturating_add(*size);
                 if written_total > MAX_EXTRACTED_BYTES {
-                    return Err(StageError::InvalidArchive(
-                        "reconstructed delta exceeds 512 MiB limit".into(),
-                    )
-                    .into());
+                    return Err(invalid_archive("reconstructed delta exceeds 512 MiB limit"));
                 }
                 let src = base_dir.join(&rel);
                 copy_verified_regular_file(
@@ -539,17 +512,13 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
                 })?;
                 validate_safe_id(patch_id)?;
                 if *target_size > MAX_PATCH_FILE_BYTES {
-                    return Err(StageError::InvalidArchive(format!(
+                    return Err(invalid_archive(format!(
                         "patched file exceeds 256 MiB limit: {rel_posix}"
-                    ))
-                    .into());
+                    )));
                 }
                 written_total = written_total.saturating_add(*target_size);
                 if written_total > MAX_EXTRACTED_BYTES {
-                    return Err(StageError::InvalidArchive(
-                        "reconstructed delta exceeds 512 MiB limit".into(),
-                    )
-                    .into());
+                    return Err(invalid_archive("reconstructed delta exceeds 512 MiB limit"));
                 }
                 let src = base_dir.join(&rel);
                 let old_bytes = read_verified_regular_file(
@@ -605,10 +574,7 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
                 validate_safe_id(blob_id)?;
                 written_total = written_total.saturating_add(*size);
                 if written_total > MAX_EXTRACTED_BYTES {
-                    return Err(StageError::InvalidArchive(
-                        "reconstructed delta exceeds 512 MiB limit".into(),
-                    )
-                    .into());
+                    return Err(invalid_archive("reconstructed delta exceeds 512 MiB limit"));
                 }
                 extract_verified_zip_blob(
                     &mut zip,
@@ -636,10 +602,9 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
         ensure_no_symlink_ancestors(&target_root, &rel)?;
         let dest = target_root.join(&rel);
         if fs::symlink_metadata(&dest).is_ok() {
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "symlink destination already exists: {rel_posix}"
-            ))
-            .into());
+            )));
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -676,7 +641,7 @@ fn read_exact_cancellable(
             return Err(StageError::Cancelled.into());
         }
         match reader.read(dst) {
-            Ok(0) => return Err(StageError::InvalidArchive(truncated_msg.into()).into()),
+            Ok(0) => return Err(invalid_archive(truncated_msg)),
             Ok(n) => dst = &mut dst[n..],
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
@@ -716,19 +681,17 @@ fn stream_patch_to_verified_file(
         StageError::InvalidArchive(format!("missing required entry in delta ZIP: {diff_name}"))
     })?;
     if diff_entry.size() > MAX_PATCH_FILE_BYTES {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "delta ZIP entry exceeds size limit: {diff_name}"
-        ))
-        .into());
+        )));
     }
     let mut extra_entry = extra_zip.by_name(&extra_name).map_err(|_| {
         StageError::InvalidArchive(format!("missing required entry in delta ZIP: {extra_name}"))
     })?;
     if extra_entry.size() > MAX_PATCH_FILE_BYTES {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "delta ZIP entry exceeds size limit: {extra_name}"
-        ))
-        .into());
+        )));
     }
 
     let mut out = create_new_regular_file(dest)?;
@@ -785,10 +748,9 @@ fn stream_patch_to_verified_file(
 
         let mut trailing = [0u8; 1];
         if extra_entry.read(&mut trailing)? != 0 || diff_entry.read(&mut trailing)? != 0 {
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "delta patch size mismatch after reconstruction (expected {expected_size} B)"
-            ))
-            .into());
+            )));
         }
         let actual_target = hex_encode(hasher.finish().as_ref());
         if actual_target != expected_sha256 {
@@ -814,7 +776,7 @@ fn validate_safe_id(id: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(StageError::InvalidArchive(format!("invalid delta asset id: {id}")).into());
+        return Err(invalid_archive(format!("invalid delta asset id: {id}")));
     }
     Ok(())
 }
@@ -834,10 +796,9 @@ fn copy_verified_regular_file(
         ))
     })?;
     if !meta.file_type().is_file() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "installed base path is not a regular file: {rel_label}"
-        ))
-        .into());
+        )));
     }
     if meta.len() != expected_size {
         return Err(StageError::SizeMismatch {
@@ -900,16 +861,14 @@ fn read_verified_regular_file(
         ))
     })?;
     if !meta.file_type().is_file() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "installed base path for patch is not a regular file: {rel_label}"
-        ))
-        .into());
+        )));
     }
     if meta.len() > MAX_PATCH_FILE_BYTES {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "installed base file exceeds 256 MiB patch limit: {rel_label}"
-        ))
-        .into());
+        )));
     }
     let mut input = open_regular_nofollow(src)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -923,10 +882,9 @@ fn read_verified_regular_file(
             break;
         }
         if (bytes.len() + n) as u64 > MAX_PATCH_FILE_BYTES {
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "installed base file exceeds 256 MiB patch limit: {rel_label}"
-            ))
-            .into());
+            )));
         }
         hasher.update(&buf[..n]);
         bytes.extend_from_slice(&buf[..n]);
@@ -952,10 +910,9 @@ fn read_zip_entry_bounded(
         StageError::InvalidArchive(format!("missing required entry in delta ZIP: {name}"))
     })?;
     if entry.size() > max_bytes {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "delta ZIP entry exceeds size limit: {name}"
-        ))
-        .into());
+        )));
     }
     let mut out = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
     let mut buf = [0u8; 256 * 1024];
@@ -969,17 +926,15 @@ fn read_zip_entry_bounded(
         }
         out.extend_from_slice(&buf[..n]);
         if out.len() as u64 > max_bytes {
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "delta ZIP entry exceeded size limit while reading: {name}"
-            ))
-            .into());
+            )));
         }
     }
     if out.len() as u64 > max_bytes {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "delta ZIP entry exceeded size limit while reading: {name}"
-        ))
-        .into());
+        )));
     }
     Ok(out)
 }
@@ -1011,10 +966,9 @@ fn extract_verified_zip_blob(
         ))
     })?;
     if entry.size() > MAX_PATCH_FILE_BYTES {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "replacement blob exceeds 256 MiB limit: {rel_label}"
-        ))
-        .into());
+        )));
     }
     let mut output = create_new_regular_file(dest)?;
     let mut hasher = ShaContext::new(&SHA256);
@@ -1104,20 +1058,18 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)?;
             if iris_base::fs_util::is_symlink_or_reparse(&meta) {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "unexpected symlink in staged directory: {}",
                     path.display()
-                ))
-                .into());
+                )));
             }
             if meta.file_type().is_dir() {
                 walk(root, &path, rows, total_bytes, buf)?;
             } else if meta.file_type().is_file() {
                 if rows.len() >= MAX_ZIP_ENTRIES {
-                    return Err(StageError::InvalidArchive(
-                        "staged directory exceeds maximum file count".into(),
-                    )
-                    .into());
+                    return Err(invalid_archive(
+                        "staged directory exceeds maximum file count",
+                    ));
                 }
                 let rel = path.strip_prefix(root).map_err(|_| {
                     StageError::InvalidArchive("staged file escaped payload root".into())
@@ -1125,11 +1077,10 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                 let mut parts = Vec::new();
                 for comp in rel.components() {
                     let Component::Normal(seg) = comp else {
-                        return Err(StageError::InvalidArchive(format!(
+                        return Err(invalid_archive(format!(
                             "unexpected path component in staged directory: {}",
                             rel.display()
-                        ))
-                        .into());
+                        )));
                     };
                     let seg_str = seg.to_str().ok_or_else(|| {
                         StageError::InvalidArchive("non-UTF-8 staged filename".into())
@@ -1148,10 +1099,7 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                     file_size = file_size.saturating_add(n as u64);
                     *total_bytes = total_bytes.saturating_add(n as u64);
                     if *total_bytes > MAX_EXTRACTED_BYTES {
-                        return Err(StageError::InvalidArchive(
-                            "staged directory exceeds 512 MiB limit".into(),
-                        )
-                        .into());
+                        return Err(invalid_archive("staged directory exceeds 512 MiB limit"));
                     }
                     hasher.update(&buf[..n]);
                 }
@@ -1161,11 +1109,10 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                     format!("F\t{rel_posix}\t{file_size}\t{file_sha}\n"),
                 ));
             } else {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "unexpected non-regular entry in staged directory: {}",
                     path.display()
-                ))
-                .into());
+                )));
             }
         }
         Ok(())
@@ -1203,18 +1150,16 @@ pub(super) fn check_no_file_or_symlink_ancestors<'a>(
             }
             let anc_key = fold_rel_path_key(anc);
             if symlink_paths.contains_key(&anc_key) {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "archive entry traverses symlinked ancestor: {}",
                     path.display()
-                ))
-                .into());
+                )));
             }
             if file_paths.contains(&anc_key) {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "archive entry traverses regular file ancestor: {}",
                     path.display()
-                ))
-                .into());
+                )));
             }
         }
     }
@@ -1232,10 +1177,9 @@ pub(super) fn validate_symlink_chains(
     ) -> Result<PathBuf> {
         const MAX_SYMLINK_DEPTH: usize = 16;
         if depth > MAX_SYMLINK_DEPTH {
-            return Err(StageError::InvalidArchive(
-                "symlink chain exceeds maximum resolution depth".into(),
-            )
-            .into());
+            return Err(invalid_archive(
+                "symlink chain exceeds maximum resolution depth",
+            ));
         }
         let mut cur = base_dir.to_path_buf();
         for comp in target.components() {
@@ -1251,17 +1195,11 @@ pub(super) fn validate_symlink_chains(
                 Component::CurDir => {}
                 Component::ParentDir => {
                     if !cur.pop() {
-                        return Err(StageError::InvalidArchive(
-                            "chained symlink escapes extraction root".into(),
-                        )
-                        .into());
+                        return Err(invalid_archive("chained symlink escapes extraction root"));
                     }
                 }
                 Component::RootDir | Component::Prefix(_) => {
-                    return Err(StageError::InvalidArchive(
-                        "invalid symlink target component".into(),
-                    )
-                    .into());
+                    return Err(invalid_archive("invalid symlink target component"));
                 }
             }
         }
@@ -1281,11 +1219,10 @@ pub(super) fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<()>
         cur.push(comp);
         match fs::symlink_metadata(&cur) {
             Ok(meta) if iris_base::fs_util::is_symlink_or_reparse(&meta) => {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "path traverses symlinked component: {}",
                     rel.display()
-                ))
-                .into());
+                )));
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => break,

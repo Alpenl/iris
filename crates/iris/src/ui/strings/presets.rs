@@ -5,7 +5,7 @@
 use iris_core::locale::UiLocale;
 
 use iris_core::preset::{PresetOrigin, WorkspacePreset};
-use iris_core::settings::{DockStyle, WindowFrame};
+use iris_core::settings::{AlwaysOnTopMode, DockStyle, WindowFrame};
 
 use crate::theme::builtin_theme_id;
 
@@ -162,8 +162,12 @@ pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset
         if let Some(size) = layout.ui_size {
             tags.push(ui_size_label(size, loc));
         }
-        if layout.always_on_top == Some(true) {
-            tags.push(loc.pick("置顶", "Pinned").to_owned());
+        match layout.always_on_top {
+            Some(AlwaysOnTopMode::Always) => tags.push(loc.pick("置顶", "Pinned").to_owned()),
+            Some(AlwaysOnTopMode::WhilePlaying) => {
+                tags.push(loc.pick("仅播放时置顶", "Pinned While Playing").to_owned());
+            }
+            Some(AlwaysOnTopMode::Never) | None => {}
         }
         if let Some((w, h)) = layout.window_size {
             tags.push(format!("{}×{}", w.round() as i32, h.round() as i32));
@@ -314,10 +318,21 @@ mod tests {
 
     use super::*;
 
-    fn has_cjk(s: &str) -> bool {
-        s.chars().any(|c| {
-            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c)
-        })
+    use super::super::has_cjk;
+
+    #[test]
+    fn preset_summary_distinguishes_conditional_pin() {
+        let mut preset = PresetManager::builtin_presets().remove(0);
+        preset.layout = Some(LayoutPatch {
+            always_on_top: Some(AlwaysOnTopMode::WhilePlaying),
+            ..Default::default()
+        });
+        for (loc, title) in [
+            (UiLocale::ZhHans, "仅播放时置顶"),
+            (UiLocale::En, "Pinned While Playing"),
+        ] {
+            assert_eq!(preset_summary_tags(loc, &preset)[0], title);
+        }
     }
 
     #[test]
@@ -341,209 +356,6 @@ mod tests {
 
     #[test]
     fn preset_strings_are_bilingual_with_zero_cjk_in_en() {
-        let static_pairs: &[(&str, &str)] = &[
-            (popover_title(UiLocale::ZhHans), popover_title(UiLocale::En)),
-            (
-                section_builtin(UiLocale::ZhHans),
-                section_builtin(UiLocale::En),
-            ),
-            (
-                section_plugins(UiLocale::ZhHans),
-                section_plugins(UiLocale::En),
-            ),
-            (
-                section_custom(UiLocale::ZhHans),
-                section_custom(UiLocale::En),
-            ),
-            (
-                modified_badge(UiLocale::ZhHans),
-                modified_badge(UiLocale::En),
-            ),
-            (active_badge(UiLocale::ZhHans), active_badge(UiLocale::En)),
-            (
-                builtin_origin_badge(UiLocale::ZhHans),
-                builtin_origin_badge(UiLocale::En),
-            ),
-            (
-                custom_origin_badge(UiLocale::ZhHans),
-                custom_origin_badge(UiLocale::En),
-            ),
-            (
-                save_new_action(UiLocale::ZhHans),
-                save_new_action(UiLocale::En),
-            ),
-            (
-                reapply_active_action(UiLocale::ZhHans),
-                reapply_active_action(UiLocale::En),
-            ),
-            (
-                manage_presets_action(UiLocale::ZhHans),
-                manage_presets_action(UiLocale::En),
-            ),
-            (
-                save_dialog_title(UiLocale::ZhHans),
-                save_dialog_title(UiLocale::En),
-            ),
-            (
-                save_dialog_submit(UiLocale::ZhHans),
-                save_dialog_submit(UiLocale::En),
-            ),
-            (
-                edit_dialog_title(UiLocale::ZhHans),
-                edit_dialog_title(UiLocale::En),
-            ),
-            (
-                edit_dialog_submit(UiLocale::ZhHans),
-                edit_dialog_submit(UiLocale::En),
-            ),
-            (name_label(UiLocale::ZhHans), name_label(UiLocale::En)),
-            (
-                name_placeholder(UiLocale::ZhHans),
-                name_placeholder(UiLocale::En),
-            ),
-            (desc_label(UiLocale::ZhHans), desc_label(UiLocale::En)),
-            (
-                desc_placeholder(UiLocale::ZhHans),
-                desc_placeholder(UiLocale::En),
-            ),
-            (
-                switch_invalidated(UiLocale::ZhHans),
-                switch_invalidated(UiLocale::En),
-            ),
-            (scope_heading(UiLocale::ZhHans), scope_heading(UiLocale::En)),
-            (
-                scope_layout_label(UiLocale::ZhHans),
-                scope_layout_label(UiLocale::En),
-            ),
-            (
-                scope_playback_label(UiLocale::ZhHans),
-                scope_playback_label(UiLocale::En),
-            ),
-            (
-                scope_plugins_label(UiLocale::ZhHans),
-                scope_plugins_label(UiLocale::En),
-            ),
-            (
-                scope_empty_error(UiLocale::ZhHans),
-                scope_empty_error(UiLocale::En),
-            ),
-            (
-                name_empty_error(UiLocale::ZhHans),
-                name_empty_error(UiLocale::En),
-            ),
-            (
-                name_too_long_error(UiLocale::ZhHans),
-                name_too_long_error(UiLocale::En),
-            ),
-            (
-                desc_too_long_error(UiLocale::ZhHans),
-                desc_too_long_error(UiLocale::En),
-            ),
-            (
-                text_control_error(UiLocale::ZhHans),
-                text_control_error(UiLocale::En),
-            ),
-            (
-                write_blocked_error(UiLocale::ZhHans),
-                write_blocked_error(UiLocale::En),
-            ),
-            (
-                save_preset_failed_error(UiLocale::ZhHans),
-                save_preset_failed_error(UiLocale::En),
-            ),
-            (
-                settings_heading(UiLocale::ZhHans),
-                settings_heading(UiLocale::En),
-            ),
-            (settings_hint(UiLocale::ZhHans), settings_hint(UiLocale::En)),
-            (
-                active_card_label(UiLocale::ZhHans),
-                active_card_label(UiLocale::En),
-            ),
-            (
-                save_current_btn(UiLocale::ZhHans),
-                save_current_btn(UiLocale::En),
-            ),
-            (switch_btn(UiLocale::ZhHans), switch_btn(UiLocale::En)),
-            (update_btn(UiLocale::ZhHans), update_btn(UiLocale::En)),
-            (reapply_btn(UiLocale::ZhHans), reapply_btn(UiLocale::En)),
-            (duplicate_btn(UiLocale::ZhHans), duplicate_btn(UiLocale::En)),
-            (edit_btn(UiLocale::ZhHans), edit_btn(UiLocale::En)),
-            (delete_btn(UiLocale::ZhHans), delete_btn(UiLocale::En)),
-            (
-                custom_empty_hint(UiLocale::ZhHans),
-                custom_empty_hint(UiLocale::En),
-            ),
-            (
-                preset_shortcuts_section(UiLocale::ZhHans),
-                preset_shortcuts_section(UiLocale::En),
-            ),
-            (
-                preset_shortcut_filter_chip(UiLocale::ZhHans),
-                preset_shortcut_filter_chip(UiLocale::En),
-            ),
-            (
-                preset_shortcut_badge(UiLocale::ZhHans),
-                preset_shortcut_badge(UiLocale::En),
-            ),
-            (
-                palette_save_preset_title(UiLocale::ZhHans),
-                palette_save_preset_title(UiLocale::En),
-            ),
-            (
-                palette_save_preset_sub(UiLocale::ZhHans),
-                palette_save_preset_sub(UiLocale::En),
-            ),
-            (
-                consent_presets_heading(UiLocale::ZhHans),
-                consent_presets_heading(UiLocale::En),
-            ),
-            (
-                plugin_contrib_presets_title(UiLocale::ZhHans),
-                plugin_contrib_presets_title(UiLocale::En),
-            ),
-            (
-                plugin_contrib_preset_apply_btn(UiLocale::ZhHans),
-                plugin_contrib_preset_apply_btn(UiLocale::En),
-            ),
-            (
-                plugin_contrib_preset_exit_btn(UiLocale::ZhHans),
-                plugin_contrib_preset_exit_btn(UiLocale::En),
-            ),
-            (
-                fallback_default_toast(UiLocale::ZhHans),
-                fallback_default_toast(UiLocale::En),
-            ),
-            (
-                return_default_preset_action(UiLocale::ZhHans),
-                return_default_preset_action(UiLocale::En),
-            ),
-            (
-                switch_preset_action(UiLocale::ZhHans),
-                switch_preset_action(UiLocale::En),
-            ),
-            (
-                stream_guard_title(UiLocale::ZhHans),
-                stream_guard_title(UiLocale::En),
-            ),
-            (
-                stream_guard_plugins_heading(UiLocale::ZhHans),
-                stream_guard_plugins_heading(UiLocale::En),
-            ),
-            (
-                stream_guard_confirm_btn(UiLocale::ZhHans),
-                stream_guard_confirm_btn(UiLocale::En),
-            ),
-            (
-                stream_guard_cancel_btn(UiLocale::ZhHans),
-                stream_guard_cancel_btn(UiLocale::En),
-            ),
-        ];
-        for &(zh, en) in static_pairs {
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
-            assert!(!has_cjk(en), "unexpected CJK in EN string: {en}");
-        }
-
         for preset in PresetManager::builtin_presets() {
             let name_en = preset_display_name(UiLocale::En, &preset);
             let desc_en = preset_display_description(UiLocale::En, &preset);

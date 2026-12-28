@@ -146,9 +146,7 @@ struct GuestReader {
 }
 impl Reader for GuestReader {
     fn size(&self, cancel: &HttpCancel) -> Result<Option<u64>, ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         check_expiry(
             self.store
                 .state
@@ -170,9 +168,7 @@ impl Reader for GuestReader {
         };
         let result = ticket.receive_cancellable(cancel, Duration::from_secs(30))?;
         check_expiry(expires)?;
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         Ok(result)
     }
 }

@@ -154,6 +154,16 @@ impl Button {
         Self::glyph(id, Some(glyph), true, t)
     }
 
+    pub(in crate::ui) fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.base = self.base.role(gpui::Role::Button).aria_label(label);
+        self
+    }
+
+    pub(in crate::ui) fn aria_expanded(mut self, expanded: bool) -> Self {
+        self.base = self.base.aria_expanded(expanded);
+        self
+    }
+
     pub(in crate::ui) fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
@@ -231,7 +241,14 @@ impl Button {
         self,
         click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let (base, click) = self.resolve(click);
+        let (mut base, click) = self.resolve(click);
+        // The disabled row still has an isolation listener. GPUI retains its
+        // mouse-down by ID, so it must not arm a newly enabled action.
+        if click.is_none()
+            && let Some(id) = base.interactivity().element_id.as_mut()
+        {
+            *id = super::stable_element_id("disabled-row-action", &*id);
+        }
         bind_in_row(base, click).into_any_element()
     }
 
@@ -531,6 +548,22 @@ mod tests {
     }
 
     #[test]
+    fn labeled_buttons_expose_their_role_and_expanded_state() {
+        for open in [false, true] {
+            let (root, _) = chip_button("more", "Details", open, ThemeTokens::default())
+                .aria_label("Plugin details")
+                .aria_expanded(open)
+                .resolve(());
+            let role = gpui::Element::a11y_role(&root).unwrap();
+            let mut node = accesskit::Node::new(role);
+            gpui::Element::write_a11y_info(&root, &mut node);
+            assert_eq!(role, gpui::Role::Button);
+            assert_eq!(node.label(), Some("Plugin details"));
+            assert_eq!(node.is_expanded(), Some(open));
+        }
+    }
+
+    #[test]
     fn final_elements_keep_tooltip_but_no_disabled_or_busy_listeners() {
         let t = ThemeTokens::default();
         // Count ownership in the actual element. A registered no-op listener
@@ -578,10 +611,15 @@ mod tests {
             let actions = Rc::new(Cell::new(0));
             let click = actions.clone();
             let press = actions.clone();
-            let _row = Button::surface("action", None, None, t)
+            let mut row = Button::surface("action", None, None, t)
                 .disabled(disabled)
                 .busy(busy)
                 .on_click_in_row(move |_, _, _| click.set(click.get() + 1));
+            let control = row.downcast_mut::<gpui::Stateful<gpui::Div>>().unwrap();
+            assert_eq!(
+                control.interactivity().element_id == Some("action".into()),
+                !disabled && !busy
+            );
             let _menu = Button::compact_icon("popup", Icon::More, t)
                 .disabled(disabled)
                 .busy_with_tip(busy, "Loading")

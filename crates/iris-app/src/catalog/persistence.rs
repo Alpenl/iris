@@ -100,6 +100,17 @@ impl CatalogController {
         }
     }
 
+    // Any save may adopt a sibling's history, even if a canonical rewrite fails.
+    fn edit_store<R>(&mut self, edit: impl FnOnce(&mut Store) -> R) -> R {
+        let titles = self.store.recent_titles_revision();
+        let result = edit(&mut self.store);
+        self.reconcile_plugin_store_edits();
+        if titles != self.store.recent_titles_revision() {
+            self.refresh_favorite_titles();
+        }
+        result
+    }
+
     /// Records `progress` into in-memory `Store` edits when
     /// `resume_playback && !scoped_released && !privacy_mode && !current_media_private`.
     pub fn record_progress(
@@ -160,7 +171,7 @@ impl CatalogController {
             return None;
         }
         let Some(flush) = self.store.prepare_progress_flush() else {
-            self.store.save();
+            self.edit_store(Store::save);
             return None;
         };
         self.jobs.flush.slot.start(flush.id());
@@ -277,9 +288,7 @@ impl CatalogController {
         if !private {
             self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
         }
-        self.queue_metadata.clear();
-        self.queue_played.clear();
-        self.queue_return = None;
+        self.reset_queue_context();
         Ok(count)
     }
 
@@ -335,8 +344,7 @@ impl CatalogController {
             privacy_mode || self.current_media_private,
         );
         if self.store.is_dirty() {
-            save(&mut self.store);
-            self.reconcile_plugin_store_edits();
+            self.edit_store(save);
         }
         let _ = self.save_queue_if_allowed(privacy_mode);
     }
@@ -411,14 +419,12 @@ impl CatalogController {
                         current_title
                     }
                 };
-                self.store.push_recent_with_title(&uri, title);
-                self.reconcile_plugin_store_edits();
+                self.edit_store(|store| store.push_recent_with_title(&uri, title));
             }
         } else if let Some(dir) = self.local_dir.folder().map(Path::to_path_buf)
             && self.active_source.is_local()
         {
-            self.store.push_recent_path(&dir);
-            self.reconcile_plugin_store_edits();
+            self.edit_store(|store| store.push_recent_path(&dir));
         }
     }
 
@@ -430,8 +436,7 @@ impl CatalogController {
         current_uri: Option<&MediaUri>,
         current_local: Option<&Path>,
     ) -> bool {
-        let added = self.store.toggle_favorite(uri);
-        self.reconcile_plugin_store_edits();
+        let added = self.edit_store(|store| store.toggle_favorite(uri));
         if self.filter == iris_core::catalog::MediaFilter::FavoritesOnly {
             self.rebuild_rows(plugins, current_uri, current_local);
         } else {
@@ -446,35 +451,30 @@ impl CatalogController {
     }
 
     pub fn reset_progress(&mut self, uri: &MediaUri) -> std::io::Result<bool> {
-        let reset = self.store.reset_progress(uri);
-        self.reconcile_plugin_store_edits();
-        reset
+        self.edit_store(|store| store.reset_progress(uri))
     }
 
     pub fn clear_progress(&mut self) -> std::io::Result<usize> {
-        let cleared = self.store.clear_progress();
-        self.reconcile_plugin_store_edits();
-        cleared
+        self.edit_store(Store::clear_progress)
     }
 
     pub fn clear_recent(&mut self) -> std::io::Result<()> {
-        self.store.clear_recent()
+        self.store.clear_recent()?;
+        self.refresh_favorite_titles();
+        Ok(())
     }
 
     pub fn observe_recent_clear(&mut self) {
         self.store.observe_recent_clear();
+        self.refresh_favorite_titles();
     }
 
     pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
-        let removed = self.store.remove_recent(uri);
-        self.reconcile_plugin_store_edits();
-        removed
+        self.edit_store(|store| store.remove_recent(uri))
     }
 
     pub fn prune_missing_local_records(&mut self) -> std::io::Result<usize> {
-        let pruned = self.store.prune_missing_local_records();
-        self.reconcile_plugin_store_edits();
-        pruned
+        self.edit_store(Store::prune_missing_local_records)
     }
 
     pub(crate) fn locations_mut(&mut self) -> &mut iris_core::bookmarks::LocationStore {
@@ -530,9 +530,7 @@ impl CatalogController {
         saving: bool,
         result: Result<AnnotationSnapshot, ErrorCode>,
     ) -> (bool, PluginBatchOutcome) {
-        let out = plugins.finish_host_annotation(&mut self.store, job_id, saving, result);
-        self.reconcile_plugin_store_edits();
-        out
+        self.edit_store(|store| plugins.finish_host_annotation(store, job_id, saving, result))
     }
 
     pub(crate) fn accept_shared_annotations(&mut self, snapshot: AnnotationSnapshot) -> bool {
@@ -599,9 +597,8 @@ impl CatalogController {
             self.store
                 .suppress_playback_progress(privacy_mode || self.current_media_private);
             self.invalidate_photo_filter();
-            if self.sync_favorites_from_store() {
-                self.cache.built_rows_key = None;
-            }
+            self.sync_favorites_from_store();
+            self.refresh_favorite_titles();
             store_changed = true;
         }
 
@@ -619,9 +616,7 @@ impl CatalogController {
                 self.queue_before_privacy = Some(loaded_queue);
             } else {
                 self.queue.replace(loaded_queue);
-                self.queue_metadata.clear();
-                self.queue_played.clear();
-                self.queue_return = None;
+                self.reset_queue_context();
             }
             queue_changed = true;
         }

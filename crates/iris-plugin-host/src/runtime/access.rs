@@ -45,9 +45,7 @@ impl WindowAccess {
         generation: Generation,
         capability: Capability,
     ) -> Result<(), ErrorCode> {
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         if self.generation != generation {
             return Err(ErrorCode::StaleHandle);
         }
@@ -75,9 +73,7 @@ impl WindowAccess {
         complete: impl FnOnce(Result<BackgroundResult<T>, ErrorCode>) + Send + 'static,
     ) -> Result<(), ErrorCode> {
         let _admission = self.standby_gate.try_begin_admission()?;
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         let lease = self.resources.ledger.reserve(
             &self.owner,
             &[(Resource::Task, 1), (Resource::HostBytes, 2 << 20)],
@@ -137,9 +133,7 @@ impl WindowAccess {
         spec: AttachmentSpec,
     ) -> Result<Arc<Attachment>, ErrorCode> {
         let cancel = self.request_cancel(grant_cancel)?;
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&cancel)?;
         if self.generation.media != generation.media
             || self.generation.context != generation.context
         {

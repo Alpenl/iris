@@ -13,7 +13,7 @@ use super::{
     json_error,
     ledger::{Ledger, Resource},
     package::{
-        OfficialPins, PACKAGE_LIMIT, Package, PackageAssetMap, Provenance,
+        OfficialPin, OfficialPins, PACKAGE_LIMIT, Package, PackageAssetMap, Provenance,
         ValidatedWorkbenchBundle, open_regular_nofollow,
     },
 };
@@ -280,6 +280,29 @@ pub(crate) struct Installer {
     bundled: OfficialPins,
     pub(crate) recovery: RecoveryPins,
 }
+/// The raw bytes and decoded package stay tied to the exact pin used to validate both.
+pub(crate) struct BundledPackage<'a> {
+    bytes: &'a [u8],
+    pin: &'a OfficialPin,
+    package: Package,
+}
+impl<'a> BundledPackage<'a> {
+    pub(crate) fn open(bytes: &'a [u8], pins: &'a OfficialPins) -> Result<Self, ErrorCode> {
+        let package = Package::from_zip(bytes, Provenance::Bundled(pins))?;
+        let pin = pins.get(&package.manifest.id).ok_or(ErrorCode::Denied)?;
+        Ok(Self {
+            bytes,
+            pin,
+            package,
+        })
+    }
+
+    pub(crate) fn package(&self) -> &Package {
+        &self.package
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct PackageMetadata {
     pub manifest: Arc<Manifest>,
     pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
@@ -337,18 +360,15 @@ impl Installer {
 
     pub(crate) fn install_bundled_package(
         &mut self,
-        bytes: &[u8],
-        package: Package,
+        verified: BundledPackage<'_>,
         approval: Approval,
     ) -> Result<Installed, ErrorCode> {
-        let pin = self
-            .bundled
-            .get(&package.manifest.id)
-            .ok_or(ErrorCode::Denied)?;
-        if package.digest != pin.content
-            || package.manifest.version != pin.version
-            || ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() != pin.archive
-        {
+        let BundledPackage {
+            bytes,
+            pin,
+            package,
+        } = verified;
+        if self.bundled.get(&package.manifest.id) != Some(pin) {
             return Err(ErrorCode::Denied);
         }
         self.install_package(
@@ -1122,8 +1142,12 @@ impl Installer {
         {
             return Err(ErrorCode::Denied);
         }
-        let disk_bytes = super::package::read_bounded(file, PACKAGE_LIMIT)?;
-        if disk_bytes != bundled_bytes {
+        if !iris_core::fs_util::file_matches_bytes(file, bundled_bytes).map_err(
+            |error| match error.kind() {
+                std::io::ErrorKind::UnexpectedEof => ErrorCode::Denied,
+                _ => ErrorCode::IoError,
+            },
+        )? {
             return Err(ErrorCode::Denied);
         }
         Ok(())
@@ -1200,11 +1224,7 @@ impl Installer {
                     if let Some((verified_record, meta)) = verified.get(&plugin_id)
                         && verified_record == r
                     {
-                        return Some(PackageMetadata {
-                            manifest: meta.manifest.clone(),
-                            workbench: meta.workbench.clone(),
-                            assets: meta.assets.clone(),
-                        });
+                        return Some(meta.clone());
                     }
                     self.read_package_meta(r, telemetry)
                 });
@@ -1325,9 +1345,7 @@ impl Installer {
         if let Some(wasm) = package.wasm() {
             let _ = resources.engine.compile(wasm, cancel)?;
         }
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let grants: BTreeSet<Capability> = prior
             .grants
             .iter()

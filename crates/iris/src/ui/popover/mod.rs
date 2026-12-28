@@ -16,7 +16,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-pub(super) use actions::PopoverAction;
+pub(super) use actions::{PopoverAction, PopoverSelection};
 
 use super::WindowShell;
 use super::kit::list_row::with_kb_focus_ring;
@@ -61,6 +61,7 @@ pub(super) enum ScrollNode<S, A> {
     },
 }
 
+#[derive(Clone)]
 pub(super) struct RenderAction<A> {
     pub(super) label: SharedString,
     pub(super) action: PopoverAction,
@@ -68,6 +69,7 @@ pub(super) struct RenderAction<A> {
     pub(super) row: A,
 }
 
+#[derive(Clone)]
 pub(super) enum RenderScrollNode<S, A> {
     Static(S),
     Action(RenderAction<A>),
@@ -102,130 +104,118 @@ impl<S, A> PopoverModel<S, A> {
         }
     }
 
+    fn rows(&self) -> impl Iterator<Item = (&SharedString, &PopoverAction, Option<usize>)> {
+        fn fixed<A>(item: &FixedAction<A>) -> (&SharedString, &PopoverAction, Option<usize>) {
+            (&item.label, &item.action, None)
+        }
+        self.leading_fixed
+            .iter()
+            .map(fixed)
+            .chain(
+                self.scroll_nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ix, node)| match node {
+                        ScrollNode::Action { label, action, .. } => Some((label, action, Some(ix))),
+                        ScrollNode::Static(_) => None,
+                    }),
+            )
+            .chain(self.trailing_fixed.iter().map(fixed))
+    }
+
+    fn owned_entry(
+        (label, action, scroll_child): (&SharedString, &PopoverAction, Option<usize>),
+    ) -> PopoverEntry {
+        PopoverEntry {
+            label: label.clone(),
+            action: action.clone(),
+            scroll_child,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn entries(&self) -> Vec<PopoverEntry> {
-        let mut out = Vec::new();
-        for item in &self.leading_fixed {
-            out.push(PopoverEntry {
-                label: item.label.clone(),
-                action: item.action.clone(),
-                scroll_child: None,
-            });
-        }
-        for (dom_ix, node) in self.scroll_nodes.iter().enumerate() {
-            if let ScrollNode::Action { label, action, .. } = node {
-                out.push(PopoverEntry {
-                    label: label.clone(),
-                    action: action.clone(),
-                    scroll_child: Some(dom_ix),
-                });
-            }
-        }
-        for item in &self.trailing_fixed {
-            out.push(PopoverEntry {
-                label: item.label.clone(),
-                action: item.action.clone(),
-                scroll_child: None,
-            });
-        }
-        out
+        self.rows().map(Self::owned_entry).collect()
+    }
+
+    fn focused_index(&self, m: &WindowShell) -> Option<usize> {
+        self.selected_index(m.live_popover_selection()?)
+    }
+
+    fn selected_index(&self, selected: &PopoverSelection) -> Option<usize> {
+        self.rows()
+            .position(|(label, action, _)| selected.matches(label, action))
     }
 
     pub(super) fn entry_count(&self) -> usize {
-        self.leading_fixed.len()
-            + self
-                .scroll_nodes
-                .iter()
-                .filter(|node| matches!(node, ScrollNode::Action { .. }))
-                .count()
-            + self.trailing_fixed.len()
+        self.rows().count()
     }
 
     pub(super) fn entry_label_at(&self, index: usize) -> Option<&SharedString> {
-        if index < self.leading_fixed.len() {
-            return Some(&self.leading_fixed[index].label);
-        }
-        let mut rem = index - self.leading_fixed.len();
-        for node in &self.scroll_nodes {
-            if let ScrollNode::Action { label, .. } = node {
-                if rem == 0 {
-                    return Some(label);
-                }
-                rem -= 1;
-            }
-        }
-        self.trailing_fixed.get(rem).map(|item| &item.label)
+        self.rows().nth(index).map(|(label, ..)| label)
     }
 
     pub(super) fn into_render_parts(self, focused_ix: Option<usize>) -> PopoverRenderParts<S, A> {
         let focused_ix = ListCursor::clamp(focused_ix, self.entry_count());
-        let mut next_ix = 0usize;
-        let mut take_focus = || {
-            let focused = focused_ix == Some(next_ix);
+        let mut next_ix = 0;
+        let mut render = |label, action, row| {
+            let kb_focused = focused_ix == Some(next_ix);
             next_ix += 1;
-            focused
+            RenderAction {
+                label,
+                action,
+                kb_focused,
+                row,
+            }
         };
-        let leading = self
-            .leading_fixed
-            .into_iter()
-            .map(|item| RenderAction {
-                label: item.label,
-                action: item.action,
-                kb_focused: take_focus(),
-                row: item.row,
-            })
-            .collect();
-        let scroll = self
-            .scroll_nodes
-            .into_iter()
-            .map(|node| match node {
-                ScrollNode::Static(row) => RenderScrollNode::Static(row),
-                ScrollNode::Action { label, action, row } => {
-                    RenderScrollNode::Action(RenderAction {
-                        label,
-                        action,
-                        kb_focused: take_focus(),
-                        row,
-                    })
-                }
-            })
-            .collect();
-        let trailing = self
-            .trailing_fixed
-            .into_iter()
-            .map(|item| RenderAction {
-                label: item.label,
-                action: item.action,
-                kb_focused: take_focus(),
-                row: item.row,
-            })
-            .collect();
         PopoverRenderParts {
-            leading,
-            scroll,
-            trailing,
+            leading: self
+                .leading_fixed
+                .into_iter()
+                .map(|item| render(item.label, item.action, item.row))
+                .collect(),
+            scroll: self
+                .scroll_nodes
+                .into_iter()
+                .map(|node| match node {
+                    ScrollNode::Static(row) => RenderScrollNode::Static(row),
+                    ScrollNode::Action { label, action, row } => {
+                        RenderScrollNode::Action(render(label, action, row))
+                    }
+                })
+                .collect(),
+            trailing: self
+                .trailing_fixed
+                .into_iter()
+                .map(|item| render(item.label, item.action, item.row))
+                .collect(),
         }
     }
 }
 
 /// Both More (the whole slot is hidden) and +N (some badges fit) use the
 /// same keyboard action and visual row, including non-interactive badges.
-pub(super) struct PluginStatusRow {
-    pub(super) plugin_id: String,
-    pub(super) badge: iris_api::StatusBadge,
+#[derive(Clone)]
+pub(super) struct PluginStatusRow<Id = String, Badge = iris_api::StatusBadge> {
+    pub(super) plugin_id: Id,
+    pub(super) badge: Badge,
 }
 
-impl PluginStatusRow {
+// The virtualized More menu owns its rows. The +N menu only borrows them for this render.
+impl<Id: AsRef<str>, Badge: std::borrow::Borrow<iris_api::StatusBadge>> PluginStatusRow<Id, Badge> {
     pub(super) fn into_node<S, A>(
         self,
         read_only: impl FnOnce(Self) -> S,
         clickable: impl FnOnce(Self) -> A,
     ) -> ScrollNode<S, A> {
-        if let Some(action_id) = self.badge.action_id.clone() {
+        let badge = self.badge.borrow();
+        if let Some(action_id) = badge.action_id.as_deref() {
             ScrollNode::Action {
-                label: self.badge.text.clone().into(),
-                action: PopoverAction::PluginToolbar {
-                    plugin_id: self.plugin_id.clone(),
-                    action_id,
+                label: SharedString::from(&badge.text),
+                action: PopoverAction::PluginControl {
+                    plugin_id: self.plugin_id.as_ref().into(),
+                    control: actions::PluginControlId::Status((&badge.id).into()),
+                    action_id: action_id.into(),
                 },
                 row: clickable(self),
             }
@@ -242,21 +232,26 @@ impl PluginStatusRow {
         cx: &App,
     ) -> AnyElement {
         let loc = model.read(cx).ui_locale();
-        let pid = &self.plugin_id;
-        let badge = &self.badge;
+        let pid = self.plugin_id.as_ref();
+        let badge = self.badge.borrow();
         let custom_col = badge
             .color
             .as_ref()
             .map(|c| resolve_overlay_color(c, 1.0, t));
         let dot_col = custom_col.unwrap_or(if badge.accent { t.accent } else { t.text_faint });
         let text_col = custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
-        let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
-            format!(
-                "{} · {} ({pid})",
-                loc.pick("插件状态", "Plugin Status"),
-                badge.text
-            )
-        });
+        let tip_str = badge
+            .tooltip
+            .as_deref()
+            .map(SharedString::from)
+            .unwrap_or_else(|| {
+                format!(
+                    "{} · {} ({pid})",
+                    loc.pick("插件状态", "Plugin Status"),
+                    badge.text
+                )
+                .into()
+            });
         let stable_id = SharedString::from(format!("plugin-st-ov:{pid}:{}", badge.id));
         let row = div()
             .id(stable_id)
@@ -272,7 +267,7 @@ impl PluginStatusRow {
             .text_color(text_col)
             .tooltip(tip(tip_str, None))
             .child(div().flex_none().size(px(STATUS_DOT_SIZE)).bg(dot_col))
-            .child(ellipsis_text(badge.text.clone()).flex_1());
+            .child(ellipsis_text(&badge.text).flex_1());
         let Some((action, focused)) = action else {
             return row.cursor_default().into_any_element();
         };
@@ -501,11 +496,10 @@ fn render_popover_content(
     window: &Window,
     cx: &App,
 ) -> (AnyElement, Option<(usize, usize, SharedString)>) {
-    let focused_ix = m.overlays.popover_index;
     match kind {
         PopoverKind::Subtitles => {
             let sub_model = tracks::build_sub_model(m);
-            let kb = kb_bar_from_model(focused_ix, &sub_model);
+            let kb = kb_bar_from_model(sub_model.focused_index(m), &sub_model);
             (
                 tracks::render_sub_popover(model, sub_model, t, cx).into_any_element(),
                 kb,
@@ -513,7 +507,7 @@ fn render_popover_content(
         }
         PopoverKind::Audio => {
             let audio_model = tracks::build_audio_model(m);
-            let kb = kb_bar_from_model(focused_ix, &audio_model);
+            let kb = kb_bar_from_model(audio_model.focused_index(m), &audio_model);
             (
                 tracks::render_audio_popover(model, audio_model, t, cx).into_any_element(),
                 kb,
@@ -539,7 +533,7 @@ fn render_popover_content(
         }
         PopoverKind::More => {
             let (is_visual, more_model) = more::build_more_model(m, window);
-            let kb = kb_bar_from_model(focused_ix, &more_model);
+            let kb = more::keyboard_bar(m, &more_model);
             (
                 more::render_more_popover(model, is_visual, more_model, t, cx).into_any_element(),
                 kb,
@@ -562,7 +556,7 @@ fn render_popover_content(
         }
         PopoverKind::Presets => {
             let presets_model = presets::build_presets_model(m);
-            let kb = kb_bar_from_model(focused_ix, &presets_model);
+            let kb = kb_bar_from_model(presets_model.focused_index(m), &presets_model);
             (
                 presets::render_presets_popover(model, presets_model, t, cx).into_any_element(),
                 kb,

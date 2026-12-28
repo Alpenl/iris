@@ -443,9 +443,7 @@ impl RemoteReader {
         if total.is_some_and(|n| end > n) || used == 0 && !eof && total != Some(end) {
             return Err(ErrorCode::RangeInvalid);
         }
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         self.target.grant.check_live()?;
         self.blob(bytes, total == Some(end) || whole && eof)
     }
@@ -463,9 +461,7 @@ impl RemoteReader {
 impl Reader for RemoteReader {
     fn size(&self, cancel: &HttpCancel) -> Result<Option<u64>, ErrorCode> {
         self.target.grant.check_live()?;
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         if let Some(size) = self.target.expected {
             return Ok(Some(size));
         }
@@ -561,9 +557,7 @@ struct VerifiedReader {
 }
 impl Reader for VerifiedReader {
     fn size(&self, cancel: &HttpCancel) -> Result<Option<u64>, ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         for source in &self.sources {
             source.target.grant.check_live()?;
         }
@@ -619,9 +613,7 @@ impl Reader for VerifiedReader {
                 Ok(())
             })();
             if let Err(code) = result {
-                if cancel.is_cancelled() {
-                    return Err(ErrorCode::Cancelled);
-                }
+                crate::check_cancelled(cancel)?;
                 error = code;
                 continue;
             }

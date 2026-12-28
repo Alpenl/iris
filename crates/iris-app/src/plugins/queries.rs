@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use iris_api::UiThemeSpec;
 use iris_api::v2::{
-    Capability, ErrorCode, Id, WireU64,
+    Capability, ErrorCode, Id, MESSAGE_LIMIT, WireU64,
     enhance::{Chapter as ApiChapter, HeatRange, SkipRange},
     source::{
         PlaybackSnapshot, PlaylistEntry, SourceDescriptor, SourceEntry, SourceEntrySummary,
@@ -15,17 +15,18 @@ use iris_api::v2::{
     },
 };
 use iris_core::catalog::{QueueOrder, SidebarMode};
-use iris_core::player::{AspectMode, TrackKind};
+use iris_core::media_uri::MediaUri;
+use iris_core::player::{AspectMode, Chapter, TrackKind};
 use iris_core::settings::Settings;
 use iris_core::store::Store;
-use iris_plugin_host::{OriginSummary, OverlayFrame, ReviewSummary};
+use iris_plugin_host::{OriginSummary, OverlayFrame, ReviewSummary, WindowSession};
 
 use super::directory::{
     PluginThemeOption, PluginThemeStatus, plugin_theme_display_name, plugin_theme_options,
     plugin_theme_status_for,
 };
 use super::enhance::timeline_ranges_view;
-use super::modal::{PluginModalState, resolve_modal_timer, resolve_sidebar_timers};
+use super::modal::{PluginModalState, ViewTimerSlot, resolve_modal_timer, resolve_sidebar_timers};
 use super::ports::SessionPort;
 use super::presets;
 use super::sources::ActiveStreamMeta;
@@ -78,6 +79,22 @@ pub(super) fn readable_audio_track<P: SessionPort>(player: &P, settings: &Settin
         .map(|track| track.id)
 }
 
+/// Until this window observes SetSources, the persisted summaries can wake
+/// a provider. An explicit publication, including an empty one, replaces them.
+pub(super) fn fallback_source_summaries(
+    window: &WindowSession,
+) -> Vec<(&str, &str, &[SourceEntrySummary])> {
+    let mut summaries = window.source_summaries();
+    summaries.retain(|&(pid, _, _)| {
+        !window.list().iter().any(|info| {
+            info.id == pid
+                && info.sources.as_ref().is_some_and(|sources| sources.dynamic)
+                && window.is_synced(pid)
+        })
+    });
+    summaries
+}
+
 impl PluginController {
     /// Returns the unified catalog of browsable plugin media sources in stable plugin
     /// catalog order, combining live `media_sources()` with persisted `source_summaries()`
@@ -86,19 +103,21 @@ impl PluginController {
         if self.safe_mode {
             return Vec::new();
         }
-        let live = self.window.media_sources();
-        let summaries = self.window.source_summaries();
+        // Both lists follow window catalog order. Live IDs are unique within
+        // each plugin, so only build a set when merging fallback summaries.
+        let mut live = self.window.media_sources().into_iter().peekable();
+        let mut summaries = fallback_source_summaries(&self.window)
+            .into_iter()
+            .peekable();
         let mut out = Vec::with_capacity(live.len());
         let mut seen = BTreeSet::new();
         for info in self.window.list() {
             let pid = info.id.as_str();
-            for &(lpid, pname, desc) in &live {
-                if lpid == pid && seen.insert((pid, desc.id.as_str())) {
-                    out.push(PluginMediaSource::from_descriptor(pid, pname, desc));
+            let merging = summaries.peek().is_some_and(|&(owner, _, _)| owner == pid);
+            while let Some((_, name, desc)) = live.next_if(|&(owner, _, _)| owner == pid) {
+                if !merging || seen.insert((pid, desc.id.as_str())) {
+                    out.push(PluginMediaSource::from_descriptor(pid, name, desc));
                 }
-            }
-            if self.window.is_ready(pid) && info.sources.as_ref().is_some_and(|s| s.dynamic) {
-                continue;
             }
             let manifest = info
                 .binding
@@ -107,10 +126,7 @@ impl PluginController {
                 .or(info.manifest.as_deref());
             let pname = manifest.map_or(pid, |m| m.name.as_str());
             let is_provider = manifest.is_some_and(|m| m.source_provider.is_some());
-            for &(spid, _, entries) in &summaries {
-                if spid != pid {
-                    continue;
-                }
+            while let Some((_, _, entries)) = summaries.next_if(|&(owner, _, _)| owner == pid) {
                 for summary in entries {
                     if seen.insert((pid, summary.entry_id.as_str())) {
                         out.push(PluginMediaSource {
@@ -340,15 +356,16 @@ impl PluginController {
         self.consent.toggle_keep_identity(review_id)
     }
 
-    /// Returns `(plugin_id, action_id, clamped_interval_ms)` for the active modal's timer when unblocked.
-    pub fn active_modal_timer(&self) -> Option<(String, String, u32)> {
-        resolve_modal_timer(self.has_host_consent(), self.window.active_modal())
+    pub fn active_modal_timer(&self) -> Option<ViewTimerSlot> {
+        resolve_modal_timer(self.has_host_consent(), self.window.active_modal_session())
     }
 
-    /// Returns `(plugin_id, action_id, clamped_interval_ms)` for all active sidebar panels when unblocked.
-    pub fn sidebar_panel_timers(&self) -> Vec<(String, String, u32)> {
-        let panels = self.window.sidebar_panels();
-        resolve_sidebar_timers(self.has_host_consent(), self.window.active_modal(), &panels)
+    pub fn sidebar_panel_timers(&self) -> Vec<ViewTimerSlot> {
+        resolve_sidebar_timers(
+            self.has_host_consent(),
+            self.window.active_modal(),
+            self.window.sidebar_panel_sessions(),
+        )
     }
 
     pub fn source_entries<'a>(
@@ -379,6 +396,45 @@ impl PluginController {
             return None;
         }
         self.browse.find_entry(source_id, entry_id)
+    }
+
+    /// A favorite can share a URI with a row that now plays a different item.
+    pub fn source_entry_for_target(
+        &self,
+        row: &MediaUri,
+        target: &MediaUri,
+    ) -> Option<&SourceEntry> {
+        let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = row
+        else {
+            return None;
+        };
+        self.source_entry_for_plugin(plugin_id, source_id, entry_id)
+            .filter(|entry| {
+                matches!(target, MediaUri::Plugin { plugin_id: pid, source_id: sid, entry_id: id }
+                if pid == plugin_id && sid == source_id && id == entry.playback_id())
+            })
+    }
+
+    /// First-page replacements get a new view ID. Appending to a view keeps
+    /// existing rows actionable, but retained previews belong to the old view.
+    pub fn live_browse_view(&self, active: &super::ActiveSource) -> Option<Id> {
+        let super::ActiveSource::Plugin(source) = active else {
+            return None;
+        };
+        let (owner, view) = self.active_browse_view()?;
+        let first = self.pages().first()?;
+        let binding = self.page_binding()?;
+        (first.view == *view
+            && owner == &source.plugin_id
+            && first.page.source_id == source.source_id
+            && first.page.folder_id == source.folder_id
+            && binding.installed.plugin_id == *owner
+            && binding.is_live())
+        .then_some(*view)
     }
 
     pub fn source_filters(&self) -> &[SourceFilter] {
@@ -557,16 +613,43 @@ impl PluginController {
         (read_state, read_chapters)
     }
 
-    pub(super) fn build_api_chapters<P: SessionPort>(player: &P) -> Vec<ApiChapter> {
-        player
-            .state()
-            .chapters
+    /// Even without escapes or separators a row needs these JSON fields.
+    /// Include the first excess row so the host can size the actual message.
+    fn chapter_prefix(chapters: &[Chapter]) -> &[Chapter] {
+        const MIN_ROW: usize = br#"{"start_ms":"0","title":""}"#.len();
+        let mut bytes = 0;
+        for (i, chapter) in chapters.iter().enumerate() {
+            bytes += MIN_ROW + chapter.title.len();
+            if bytes > MESSAGE_LIMIT {
+                return &chapters[..=i];
+            }
+        }
+        chapters
+    }
+
+    fn chapter_ms(time: f64) -> u64 {
+        (time.max(0.) * 1000.).round() as u64
+    }
+
+    pub fn api_chapters(chapters: &[Chapter]) -> Vec<ApiChapter> {
+        Self::chapter_prefix(chapters)
             .iter()
-            .map(|c| ApiChapter {
-                start_ms: WireU64((c.time.max(0.) * 1000.) as u64),
-                title: c.title.clone(),
+            .map(|chapter| ApiChapter {
+                start_ms: WireU64(Self::chapter_ms(chapter.time)),
+                title: chapter.title.clone(),
             })
             .collect()
+    }
+
+    pub(super) fn broadcast_state<P: SessionPort>(
+        &self,
+        player: &P,
+        store: &Store,
+    ) -> super::BroadcastState {
+        super::BroadcastState {
+            fields: self.build_playback_snapshot(player, store, false),
+            chapters: Arc::clone(&player.state().chapters),
+        }
     }
 
     pub(super) fn snapshot_for_plugin<P: SessionPort>(
@@ -582,7 +665,7 @@ impl PluginController {
         if !read_state {
             return Some(PlaybackSnapshot {
                 duration: player.state().duration,
-                chapters: Self::build_api_chapters(player),
+                chapters: Self::api_chapters(&player.state().chapters),
                 ..PlaybackSnapshot::default()
             });
         }
@@ -603,7 +686,7 @@ impl PluginController {
         let st = player.state();
         let mut snap = self.window.playback_snapshot(&input, fav);
         if include_chapters {
-            snap.chapters = Self::build_api_chapters(player);
+            snap.chapters = Self::api_chapters(&player.state().chapters);
         }
         snap.loop_file = st.loop_file;
         snap.on_eof = Some(self.workspace_meta.on_eof.wire_name().to_owned());
@@ -696,8 +779,7 @@ impl PluginController {
         plugin_id: &str,
         source_id: &str,
     ) -> Option<&SourceEntrySummary> {
-        self.window
-            .source_summaries()
+        fallback_source_summaries(&self.window)
             .into_iter()
             .filter(|(pid, _, _)| *pid == plugin_id)
             .flat_map(|(_, _, entries)| entries.iter())
@@ -727,5 +809,25 @@ fn queue_order_wire_name(order: QueueOrder) -> &'static str {
         QueueOrder::Sequential => "sequential",
         QueueOrder::RepeatAll => "repeat_all",
         QueueOrder::Shuffle => "shuffle",
+    }
+}
+
+impl super::BroadcastState {
+    pub(super) fn message(&self, include_chapters: bool) -> PlaybackSnapshot {
+        let mut snapshot = self.fields.clone();
+        if include_chapters {
+            snapshot.chapters = PluginController::api_chapters(&self.chapters);
+        }
+        snapshot
+    }
+    pub(super) fn changed(&self, next: &Self) -> bool {
+        super::dispatch::state_changed_meaningfully(&self.fields, &next.fields)
+            || (!Arc::ptr_eq(&self.chapters, &next.chapters)
+                && !Self::chapter_keys(&self.chapters).eq(Self::chapter_keys(&next.chapters)))
+    }
+    fn chapter_keys(chapters: &[Chapter]) -> impl Iterator<Item = (u64, &str)> {
+        PluginController::chapter_prefix(chapters)
+            .iter()
+            .map(|c| (PluginController::chapter_ms(c.time), c.title.as_str()))
     }
 }

@@ -8,10 +8,6 @@ use iris_core::library::Kind;
 use iris_core::player::{TrackKind, format_time};
 
 use super::super::super::WindowShell;
-use super::super::super::actions::{
-    ClearAbLoop, CycleAbLoop, FitImage, FrameBack, FrameForward, ToggleFilmstrip, TogglePause,
-    ToggleSlideshow,
-};
 use super::super::super::kit::{Button, hstack, icon_on_ghost, text_button, tip};
 use super::super::super::plugin_ui::render_plugin_status_slot;
 use super::super::super::state::PopoverKind;
@@ -88,8 +84,8 @@ fn build_av_tokens(
         Button::ghost(("play", usize::from(state.paused)), t)
             .child(icon_on_ghost(play_glyph, t.text, t))
             .tooltip(m.act_tip(play_lbl, "toggle_pause"))
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.toggle_pause(&TogglePause, w, cx);
+            .on_click(model_listener(model, |this, _, _, cx| {
+                this.toggle_pause(cx)
             })),
     ));
     toks.push(DockToken::Item(
@@ -100,15 +96,15 @@ fn build_av_tokens(
         toks.push(DockToken::Item(
             text_button("frame-back", "-1f", t, cx)
                 .tooltip(m.act_tip(loc.pick("上一帧", "Previous Frame"), "frame_back"))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.frame_back(&FrameBack, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.frame_step(false, cx)
                 })),
         ));
         toks.push(DockToken::Item(
             text_button("frame-fwd", "+1f", t, cx)
                 .tooltip(m.act_tip(loc.pick("下一帧", "Next Frame"), "frame_forward"))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.frame_forward(&FrameForward, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.frame_step(true, cx)
                 })),
         ));
     }
@@ -134,8 +130,8 @@ fn build_av_tokens(
                     ),
                     "clear_ab_loop",
                 ))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.clear_ab_loop(&ClearAbLoop, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.clear_ab_loop(cx)
                 }))
         } else {
             let label = if vis.compact {
@@ -152,8 +148,8 @@ fn build_av_tokens(
                     ),
                     "cycle_ab_loop",
                 ))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.cycle_ab_loop(&CycleAbLoop, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.cycle_ab_loop(cx)
                 }))
         };
         toks.push(DockToken::Item(ab_btn));
@@ -165,8 +161,8 @@ fn build_av_tokens(
                     loc.pick("设置 A / B 点循环", "Set A-B Loop Points"),
                     "cycle_ab_loop",
                 ))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.cycle_ab_loop(&CycleAbLoop, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.cycle_ab_loop(cx)
                 })),
         ));
     }
@@ -297,7 +293,7 @@ fn build_photo_tokens(
         step_button(model, "prev", -1, t, cx).into_any_element(),
     ));
     let (pos_str, total_str, counter_tip) = if let Some(index) = m.app.selected_photo_index() {
-        let photo_total = m.catalog().photo_uris().len();
+        let photo_total = m.catalog().photos_from(0).len();
         let photo_pos = index + 1;
         let playable_total = m.catalog().playable_count();
         let tip_text = (playable_total > photo_total).then(|| match loc {
@@ -393,8 +389,8 @@ fn build_photo_tokens(
                     format!("{label} · {interval}"),
                     m.key_hint("toggle_slideshow"),
                 ))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_slideshow(&ToggleSlideshow, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.toggle_slideshow(cx)
                 })),
         ));
     }
@@ -462,9 +458,9 @@ fn build_photo_tokens(
                         model_listener(model, |this, _, w, cx| {
                             this.toggle_popover(PopoverKind::PhotoZoom, w, cx);
                         }),
-                        model_listener(model, |this, _, w, cx| {
+                        model_listener(model, |this, _, _, cx| {
                             this.dismiss_popover(cx);
-                            this.fit_image(&FitImage, w, cx);
+                            this.fit_image(cx);
                             this.notify_ui(cx);
                             cx.stop_propagation();
                         }),
@@ -487,9 +483,9 @@ fn build_photo_tokens(
                 loc.pick("当前已适应窗口", "Already fit to window"),
                 m.act_tip(loc.pick("适应窗口", "Fit to Window"), "fit_image"),
             )
-            .on_click(model_listener(model, |this, _, w, cx| {
+            .on_click(model_listener(model, |this, _, _, cx| {
                 if this.playback_view().kind() == Some(Kind::Photo) && !this.photo_fits_window() {
-                    this.fit_image(&FitImage, w, cx);
+                    this.fit_image(cx);
                 }
             }));
         toks.push(DockToken::Item(fit_el));
@@ -552,8 +548,8 @@ fn build_photo_tokens(
                     },
                     "toggle_filmstrip",
                 ))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.toggle_filmstrip(&ToggleFilmstrip, w, cx);
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    this.toggle_filmstrip(cx)
                 })),
         ));
     }

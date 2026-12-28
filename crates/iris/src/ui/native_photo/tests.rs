@@ -2,6 +2,8 @@ use super::*;
 use futures::executor::block_on;
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
 
 struct Album(PathBuf);
 
@@ -43,8 +45,6 @@ impl Drop for Album {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-
-use std::path::PathBuf;
 
 fn load(photos: &NativePhotos, path: &Path) -> (Frame, bool) {
     let uri = MediaUri::Local(path.to_path_buf());
@@ -199,23 +199,23 @@ fn stale_upgrade_completion_cannot_clear_a_new_request() {
     assert_eq!(photos.compare.reference().unwrap().requested, 0);
 }
 
+fn write_gif(out: impl Write, (width, height): (u32, u32), colors: [[u8; 4]; 2]) {
+    let mut encoder = image::codecs::gif::GifEncoder::new(out);
+    for color in colors {
+        let pixels = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
+        encoder.encode_frame(image::Frame::new(pixels)).unwrap();
+    }
+}
+
 #[test]
 fn animated_queue_never_reuses_a_frame_and_stills_decode_natively() {
     let album = Album::new("motion");
     let animation = album.0.join("motion.gif");
-    {
-        let mut encoder =
-            image::codecs::gif::GifEncoder::new(File::create_new(&animation).unwrap());
-        for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
-            encoder
-                .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
-                    8,
-                    4,
-                    image::Rgba(color),
-                )))
-                .unwrap();
-        }
-    }
+    write_gif(
+        File::create_new(&animation).unwrap(),
+        (8, 4),
+        [[255, 0, 0, 255], [0, 255, 0, 255]],
+    );
     let still = album.add("still.png", 20);
     let anim_uri = MediaUri::Local(animation.clone());
     let still_uri = MediaUri::Local(still.clone());
@@ -446,73 +446,15 @@ fn fallback_photo_preserves_album_state_and_non_photo_clear_resets_even_without_
     assert!(photos.cache.frames.is_empty());
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-/// Minimal stored (uncompressed) ZIP writer for tests without extra dev-dependencies.
 fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
-    let mut out = Vec::new();
-    let mut central = Vec::new();
+    let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (name, data) in entries {
-        let name_bytes = name.as_bytes();
-        let crc = crc32_ieee(data);
-        let len = data.len() as u32;
-        let offset = out.len() as u32;
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
-
-        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&len.to_le_bytes());
-        central.extend_from_slice(&len.to_le_bytes());
-        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u32.to_le_bytes());
-        central.extend_from_slice(&offset.to_le_bytes());
-        central.extend_from_slice(name_bytes);
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(data).unwrap();
     }
-    let cd_offset = out.len() as u32;
-    let cd_size = central.len() as u32;
-    let count = entries.len() as u16;
-    out.extend_from_slice(&central);
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    fs::write(path, out).unwrap();
+    writer.finish().unwrap();
 }
 
 #[test]
@@ -527,17 +469,7 @@ fn archive_photos_decode_and_thumbnail_in_memory_with_zero_temp_files() {
         .write_image(&[10, 40, 220, 80, 90, 100], 2, 1, ExtendedColorType::Rgb8)
         .unwrap();
     let mut gif_anim = Vec::new();
-    {
-        let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_anim);
-        for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
-            enc.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
-                4,
-                3,
-                image::Rgba(color),
-            )))
-            .unwrap();
-        }
-    }
+    write_gif(&mut gif_anim, (4, 3), [[255, 0, 0, 255], [0, 0, 255, 255]]);
 
     let cbz = album.0.join("book.cbz");
     write_stored_zip(
@@ -562,12 +494,28 @@ fn archive_photos_decode_and_thumbnail_in_memory_with_zero_temp_files() {
     assert_eq!(decoded.frame.pixels.source, (2, 1));
     assert!(decoded.frame.select(&mut prepared));
     photos.install((decoded.frame, false), true);
+    let (_, hit) = block_on(photos.request(&target_uri).resolve(&prepared)).unwrap();
+    assert!(hit);
 
     // Same-archive comparison promotion and cache lookup work identically to local folders.
     let uri_b = MediaUri::archive(&cbz, "02.png");
     let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
     photos.stage_compare(77, pin);
-    let mut prep_b = iris_core::player::prepare_archive(&cbz, Some("02.png"), None).unwrap();
+    let directory = prepared.directory().as_archive().unwrap();
+    let mut prep_b =
+        iris_core::player::prepare_archive(&cbz, Some("02.png"), Some(directory.clone())).unwrap();
+    assert!(Arc::ptr_eq(
+        directory,
+        prep_b.directory().as_archive().unwrap()
+    ));
+    let upgraded = block_on(photos.scope.decode_uri(
+        uri_b.clone(),
+        PREVIEW * 2,
+        prep_b.photo_version(),
+        Some((2, 1)),
+    ))
+    .unwrap();
+    assert_eq!(upgraded.version, directory.version);
     let dec_b = block_on(photos.request(&uri_b).decode_open(&prep_b)).unwrap();
     assert!(dec_b.frame.select(&mut prep_b));
     photos.install_for_generation((dec_b.frame, false), true, Some(77));
@@ -586,7 +534,8 @@ fn archive_photos_decode_and_thumbnail_in_memory_with_zero_temp_files() {
     assert!(dec_gif.frame.select(&mut prep_gif));
 
     // Thumbnail decode from archive URI works purely in memory.
-    let thumb = platform::decode_thumbnail_uri(&uri_b, 160).expect("archive thumbnail decode");
+    let thumb = platform::decode_thumbnail_uri(&uri_b, 160, prep_b.photo_version())
+        .expect("archive thumbnail decode");
     assert_eq!(thumb.size(0).width, gpui::DevicePixels(2));
     assert_eq!(thumb.size(0).height, gpui::DevicePixels(1));
 
@@ -598,6 +547,20 @@ fn archive_photos_decode_and_thumbnail_in_memory_with_zero_temp_files() {
         snapshot_before, snapshot_after,
         "archive photo decode & thumbnailing must write zero temp files"
     );
+
+    // Replacing a book invalidates every page, including an in-flight thumbnail.
+    let mut thumbs = crate::ui::state::ThumbCache::default();
+    thumbs.enqueue_window(vec![uri_b.clone(), target_uri.clone()]);
+    let mut jobs = thumbs.pop_next_batch().into_iter();
+    let (saved, page) = jobs.next().unwrap();
+    let (late, other) = jobs.next().unwrap();
+    assert!(thumbs.finish(saved, page, directory.version.clone(), Some(thumb.clone())));
+    write_stored_zip(&cbz, &[("02.png", &png_a)]);
+    assert!(block_on(photos.request(&uri_b).decode_open(&prep_b)).is_none());
+    assert!(block_on(photos.request(&uri_gif).decode_open(&prep_gif)).is_none());
+    thumbs.photo_opened(&uri_b, &FileVersion::read_archive(&cbz).unwrap());
+    assert!(thumbs.get(&uri_b).is_none());
+    assert!(!thumbs.finish(late, other, directory.version.clone(), Some(thumb)));
 }
 
 #[test]

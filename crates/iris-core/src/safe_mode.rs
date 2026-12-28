@@ -20,8 +20,7 @@ pub const STARTUP_CRASH_LOOP_THRESHOLD: u32 = 2;
 /// Current schema version for `startup-health.json`.
 pub const STARTUP_HEALTH_VERSION: u32 = 1;
 
-/// Filename persisted inside the Iris configuration/data directory.
-pub const STARTUP_HEALTH_FILE_NAME: &str = "startup-health.json";
+pub use crate::profile_restore::STARTUP_HEALTH_FILE_NAME;
 
 /// Bounded read/write ceiling for `startup-health.json` (16 KiB).
 const MAX_STARTUP_HEALTH_BYTES: usize = 16 * 1024;

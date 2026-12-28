@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use super::super::{WindowShell, views::model_listener};
 use crate::theme::ThemeTokens;
-use crate::ui::kit::form::chip_button;
+use crate::ui::kit::{form::chip_button, text_label, vstack};
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
@@ -30,16 +30,8 @@ pub(in crate::ui) fn render_source_filters(
             let mut options: Vec<(Option<String>, String)> =
                 vec![(None, loc.pick("不限", "Any").into())];
             options.extend(filter.options.into_iter().map(|o| (Some(o.value), o.label)));
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(filter.label),
-                )
+            vstack(4.)
+                .child(text_label(filter.label, t.text_xs, t.text_dim))
                 .child(div().flex().flex_wrap().gap(px(4.)).children(
                     options.into_iter().enumerate().map(|(oi, (val, label))| {
                         let active = selected == val;
@@ -53,19 +45,12 @@ pub(in crate::ui) fn render_source_filters(
                         .on_click(model_listener(
                             model,
                             move |this, _, _, cx| {
-                                let query = if this.text_inputs.search_open {
-                                    this.text_inputs.search_input.text().to_owned()
-                                } else {
-                                    String::new()
-                                };
                                 if let Some((_, out)) = this.app.select_plugin_source_filter(
-                                    query,
                                     &filter_id,
                                     val.clone(),
-                                    this.text_inputs.search_open,
                                     Instant::now(),
                                 ) {
-                                    this.catalog_ui.dir_focus_index = None;
+                                    this.catalog_ui.dir_focus = None;
                                     this.catalog_ui.auto_load_more_key = None;
                                     this.reset_directory_scroll();
                                     this.apply_plugin_outcome(out, None, cx);
@@ -104,16 +89,12 @@ pub(in crate::ui) fn render_url_resolver_choice(
         .map(|(id, _)| id.as_str())
         .unwrap_or("auto")
         .to_owned();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_muted)
-                .child(loc.pick("打开方式", "Open With")),
-        )
+    vstack(4.)
+        .child(text_label(
+            loc.pick("打开方式", "Open With"),
+            t.text_sm,
+            t.text_muted,
+        ))
         .child(
             div()
                 .flex()

@@ -403,6 +403,12 @@ struct PreviewShared {
     cancel: CancelToken,
 }
 
+impl PreviewShared {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PreviewState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum WorkerJob {
     Hover { path: PathBuf, bucket_sec: u32 },
@@ -451,11 +457,7 @@ impl VideoPreviewService {
 
     /// Side-effect-free lookup of a cached seekbar hover frame for `(path, bucket_sec)`.
     pub fn cached_hover(&self, path: &Path, bucket_sec: u32) -> Option<Arc<PreviewFrame>> {
-        let st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let st = self.shared.lock_state();
         if st.hover_path.as_deref() != Some(path) {
             return None;
         }
@@ -465,11 +467,7 @@ impl VideoPreviewService {
     /// Side-effect-free lookup of the most recently decoded hover frame for `path`
     /// (used to keep hover scrubbing visually steady while a neighboring bucket decodes).
     pub fn latest_hover_for(&self, path: &Path) -> Option<Arc<PreviewFrame>> {
-        let st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let st = self.shared.lock_state();
         if st.hover_path.as_deref() != Some(path) {
             return None;
         }
@@ -482,11 +480,7 @@ impl VideoPreviewService {
     /// into the single pending hover slot and wakes the worker. Changing `path` evicts
     /// the previous video's hover cache.
     pub fn request_hover(&self, path: PathBuf, bucket_sec: u32) -> Option<Arc<PreviewFrame>> {
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.shared.lock_state();
         if st.cancel.is_cancelled() {
             return None;
         }
@@ -522,11 +516,7 @@ impl VideoPreviewService {
 
     /// Discards queued, decoding and completed hover work without losing thumbnails.
     pub fn clear_hover_cache(&self) {
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.shared.lock_state();
         st.clear_hover();
         self.shared.condvar.notify_one();
     }
@@ -534,11 +524,7 @@ impl VideoPreviewService {
     /// Evicts all in-memory hover preview, first-frame, and thumbnail caches, failure caches,
     /// pending queues, and buffered ready events.
     pub fn clear_all(&self) {
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.shared.lock_state();
         st.clear_hover();
         st.first_frame.clear();
         st.pending_first_frame = None;
@@ -551,31 +537,19 @@ impl VideoPreviewService {
 
     /// Side-effect-free lookup of a cached first-frame preview for `path`.
     pub fn cached_first_frame(&self, path: &Path) -> Option<Arc<PreviewFrame>> {
-        let st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let st = self.shared.lock_state();
         st.first_frame.cache.get(&path.to_path_buf())
     }
 
     /// Side-effect-free check whether first-frame extraction for `path` previously failed.
     pub fn is_first_frame_failed(&self, path: &Path) -> bool {
-        let st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let st = self.shared.lock_state();
         st.first_frame.failed.contains(path)
     }
 
     /// Side-effect-free check whether first-frame extraction for `path` is pending or in flight.
     pub fn is_first_frame_loading(&self, path: &Path) -> bool {
-        let st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let st = self.shared.lock_state();
         !st.cancel.is_cancelled()
             && (st.pending_first_frame.as_deref() == Some(path)
                 || st.first_frame.in_flight.as_deref() == Some(path))
@@ -585,11 +559,7 @@ impl VideoPreviewService {
     /// or main playback. Returns immediately on cache hit; otherwise coalesces into the single
     /// pending first-frame slot (prioritized ahead of background directory thumbnails).
     pub fn request_first_frame(&self, path: PathBuf) -> Option<Arc<PreviewFrame>> {
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.shared.lock_state();
         if st.cancel.is_cancelled() {
             return None;
         }
@@ -612,21 +582,13 @@ impl VideoPreviewService {
 
     /// Side-effect-free lookup of a cached local video thumbnail.
     pub fn cached_thumbnail(&self, path: &Path) -> Option<Arc<PreviewFrame>> {
-        let st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let st = self.shared.lock_state();
         st.thumb.cache.get(&path.to_path_buf())
     }
 
     /// Side-effect-free check whether `path` is eligible to be queued for thumbnail decode.
     pub fn needs_thumbnail(&self, path: &Path) -> bool {
-        let st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let st = self.shared.lock_state();
         if st.cancel.is_cancelled() {
             return false;
         }
@@ -638,11 +600,7 @@ impl VideoPreviewService {
 
     /// Enqueues a local video path for bounded background thumbnail extraction.
     pub fn request_thumbnail(&self, path: PathBuf) {
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.shared.lock_state();
         if st.cancel.is_cancelled()
             || st.thumb.cache.touch(&path).is_some()
             || st.thumb.failed.contains(&path)
@@ -660,11 +618,7 @@ impl VideoPreviewService {
 
     /// Drains completed preview/thumbnail decode events produced since the last wake.
     pub fn drain_events(&self) -> Vec<PreviewEvent> {
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.shared.lock_state();
         st.ready_events.drain(..).collect()
     }
 
@@ -672,11 +626,7 @@ impl VideoPreviewService {
     pub fn shutdown(&self) {
         self.shared.cancel.cancel();
         {
-            let mut st = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut st = self.shared.lock_state();
             st.pending_hover = None;
             st.pending_first_frame = None;
             st.thumb_queue.clear();
@@ -770,7 +720,7 @@ fn worker_loop(shared: Arc<PreviewShared>) {
 
     loop {
         let (job, started) = {
-            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = shared.lock_state();
             loop {
                 if shared.cancel.is_cancelled() {
                     return;
@@ -816,7 +766,7 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                 Err(err) => {
                     log::warn!("video preview mpv init failed: {err:#}");
                     shared.cancel.cancel();
-                    let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut st = shared.lock_state();
                     st.hover.in_flight = None;
                     st.first_frame.in_flight = None;
                     st.thumb.in_flight = None;
@@ -832,7 +782,7 @@ fn worker_loop(shared: Arc<PreviewShared>) {
         };
 
         let is_superseded = || {
-            let st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let st = shared.lock_state();
             st.invalidated(&job, started)
                 || st.pending_hover.is_some()
                 || (!matches!(job, WorkerJob::Hover { .. }) && st.pending_first_frame.is_some())
@@ -868,7 +818,7 @@ fn worker_loop(shared: Arc<PreviewShared>) {
         if shared.cancel.is_cancelled() {
             return;
         }
-        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = shared.lock_state();
         st.finish_job(job, started, frame);
     }
 }

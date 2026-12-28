@@ -6,17 +6,15 @@
 use std::time::Instant;
 
 use gpui::{Context, ScrollStrategy, point, px};
-use iris_app::{ActiveSource, DirRow};
 use iris_core::catalog::MediaFilter;
 
 use super::super::WindowShell;
 
 impl WindowShell {
     pub(in crate::ui) fn active_plugin_remote_search_active(&self) -> bool {
-        matches!(
-            self.catalog().active_source(),
-            ActiveSource::Plugin(ps) if ps.remote_search_query.is_some()
-        )
+        self.catalog()
+            .visible_plugin_source()
+            .is_some_and(|ps| ps.remote_search_query.is_some())
     }
 
     pub(in crate::ui) fn select_directory_filter(
@@ -27,7 +25,7 @@ impl WindowShell {
         if self.catalog().filter() == filter && !self.catalog().photo_filter().active() {
             return;
         }
-        self.catalog_ui.dir_focus_index = None;
+        self.catalog_ui.dir_focus = None;
         self.catalog_ui.auto_load_more_key = None;
         self.app.set_filter(filter);
         self.reset_directory_scroll();
@@ -45,7 +43,7 @@ impl WindowShell {
         } else {
             String::new()
         };
-        self.catalog_ui.dir_focus_index = None;
+        self.catalog_ui.dir_focus = None;
         self.catalog_ui.auto_load_more_key = None;
         self.reset_directory_scroll();
         if let Some((_, out)) = self.app.submit_directory_search(query, Instant::now()) {
@@ -57,7 +55,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_directory_search(&mut self, cx: &mut Context<Self>) {
-        self.catalog_ui.dir_focus_index = None;
+        self.catalog_ui.dir_focus = None;
         self.catalog_ui.auto_load_more_key = None;
         self.reset_directory_scroll();
         if let Some((_, out)) = self.app.clear_directory_search(Instant::now()) {
@@ -72,6 +70,17 @@ impl WindowShell {
         let mut state = self.catalog_ui.dir_scroll.0.borrow_mut();
         state.deferred_scroll_to_item = None;
         state.base_handle.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// A directory mutation must scroll the row that Enter will open into view.
+    pub(in crate::ui) fn restore_directory_focus(&self) {
+        if let Some(index) = self.directory_focus_index() {
+            self.catalog_ui
+                .dir_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        } else if self.catalog_ui.dir_focus.is_none() {
+            self.scroll_directory_to_current();
+        }
     }
 
     pub(in crate::ui) fn scroll_directory_to_current(&self) {
@@ -104,24 +113,8 @@ impl WindowShell {
             let _ = this.update(cx, |this, cx| {
                 this.catalog_ui.capture_sort = None;
                 // Search and keyboard navigation stay live while reading headers.
-                let focused = this.catalog_ui.dir_focus_index.and_then(|i| {
-                    match this.catalog().rows().get(i)? {
-                        DirRow::Item(item) => Some(item.uri.clone()),
-                        _ => None,
-                    }
-                });
                 if this.app.finish_capture_sort(completed) {
-                    if let Some(uri) = focused {
-                        this.catalog_ui.dir_focus_index =
-                            this.catalog().current_row_index(Some(&uri));
-                        if let Some(i) = this.catalog_ui.dir_focus_index {
-                            this.catalog_ui
-                                .dir_scroll
-                                .scroll_to_item(i, ScrollStrategy::Center);
-                        }
-                    } else if this.catalog_ui.dir_focus_index.is_none() {
-                        this.scroll_directory_to_current();
-                    }
+                    this.restore_directory_focus();
                     this.ensure_filmstrip_thumbnails(cx);
                 } else {
                     this.scan_capture_times(cx);
@@ -142,6 +135,9 @@ impl WindowShell {
                 if this.app.finish_favorite_scan(completed) {
                     this.catalog_ui.favorite_scan = None;
                     if this.catalog().filter() == MediaFilter::FavoritesOnly {
+                        if this.catalog_ui.dir_focus.is_some() {
+                            this.restore_directory_focus();
+                        }
                         this.ensure_filmstrip_thumbnails(cx);
                         this.notify_ui(cx);
                     }

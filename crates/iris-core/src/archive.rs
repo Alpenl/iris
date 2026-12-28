@@ -384,7 +384,7 @@ fn open_zip_file(
     }
     let archive_file_len = meta.len();
     let version = (!library::is_slow_network_path(archive_path))
-        .then(|| FileVersion::from_file_any(&file, &meta))
+        .then(|| FileVersion::from_file(&file, &meta))
         .flatten();
     let archive = ZipArchive::new(file).map_err(map_zip_error)?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
@@ -658,12 +658,17 @@ fn stream_checked<R: Read>(
 ///
 /// Enforces encryption rejection, path/symlink validation, compression-method checks,
 /// byte limits, live decompression-ratio limits, and CRC/size integrity.
+/// If supplied, the version must identify the same file as the prepared index.
 pub fn read_entry_bytes(
     archive_path: &Path,
     entry_path: &str,
     max_bytes: u64,
+    expected: Option<&FileVersion>,
 ) -> Result<Vec<u8>, ArchiveError> {
-    let (mut archive, _, archive_file_len) = open_zip_file(archive_path)?;
+    let (mut archive, version, archive_file_len) = open_zip_file(archive_path)?;
+    if expected.is_some() && version.as_ref() != expected {
+        return Err(io::Error::other("archive changed since indexing").into());
+    }
     let (index, method, declared_size, compressed_size) =
         inspect_target_raw(&mut archive, entry_path, max_bytes, archive_file_len)?;
     let mut file = archive.by_index(index).map_err(map_zip_error)?;
@@ -966,7 +971,7 @@ mod tests {
         assert!(indexed.entries()[4].subtitles.is_empty());
 
         // In-memory photo read succeeds with exact bytes.
-        let bytes = read_entry_bytes(&cbz, "ch2/page10.jpg", MAX_PHOTO_ENTRY_BYTES).unwrap();
+        let bytes = read_entry_bytes(&cbz, "ch2/page10.jpg", MAX_PHOTO_ENTRY_BYTES, None).unwrap();
         assert_eq!(bytes, b"jpeg2-10");
         assert!(matches!(
             compare_archive_paths("ch2/page2.jpg", "ch2/page10.jpg"),
@@ -1127,7 +1132,7 @@ mod tests {
             "Encrypted archives are not supported"
         );
         assert!(matches!(
-            read_entry_bytes(&archive, "page1.jpg", MAX_PHOTO_ENTRY_BYTES),
+            read_entry_bytes(&archive, "page1.jpg", MAX_PHOTO_ENTRY_BYTES, None),
             Err(ArchiveError::Encrypted)
         ));
     }
@@ -1150,7 +1155,7 @@ mod tests {
             Err(ArchiveError::UnsafeEntry)
         ));
         assert!(matches!(
-            read_entry_bytes(&traversal, "../escape.jpg", MAX_PHOTO_ENTRY_BYTES),
+            read_entry_bytes(&traversal, "../escape.jpg", MAX_PHOTO_ENTRY_BYTES, None),
             Err(ArchiveError::UnsafeEntry)
         ));
 
@@ -1169,7 +1174,7 @@ mod tests {
             Err(ArchiveError::UnsafeEntry)
         ));
         assert!(matches!(
-            read_entry_bytes(&symlink_zip, "link.jpg", MAX_PHOTO_ENTRY_BYTES),
+            read_entry_bytes(&symlink_zip, "link.jpg", MAX_PHOTO_ENTRY_BYTES, None),
             Err(ArchiveError::UnsafeEntry)
         ));
 
@@ -1204,7 +1209,7 @@ mod tests {
             Err(ArchiveError::BombDetected)
         ));
         assert!(matches!(
-            read_entry_bytes(&bomb, "bomb.jpg", MAX_PHOTO_ENTRY_BYTES),
+            read_entry_bytes(&bomb, "bomb.jpg", MAX_PHOTO_ENTRY_BYTES, None),
             Err(ArchiveError::BombDetected)
         ));
 
@@ -1213,7 +1218,7 @@ mod tests {
         let data = vec![0xABu8; 4096];
         write_zip(&big, &[("pic.jpg", &data, CompressionMethod::Stored, None)]);
         assert!(matches!(
-            read_entry_bytes(&big, "pic.jpg", 1024),
+            read_entry_bytes(&big, "pic.jpg", 1024, None),
             Err(ArchiveError::LimitExceeded)
         ));
 
@@ -1241,7 +1246,7 @@ mod tests {
         std::fs::write(&bad, b"PK\x03\x04this is not a valid zip archive").unwrap();
         assert!(matches!(index_archive(&bad), Err(ArchiveError::Corrupt)));
         assert!(matches!(
-            read_entry_bytes(&bad, "a.jpg", MAX_PHOTO_ENTRY_BYTES),
+            read_entry_bytes(&bad, "a.jpg", MAX_PHOTO_ENTRY_BYTES, None),
             Err(ArchiveError::Corrupt)
         ));
     }
@@ -1276,7 +1281,7 @@ mod tests {
             Err(ArchiveError::Corrupt)
         ));
         assert!(matches!(
-            read_entry_bytes(&stored_mismatch, "fake.jpg", MAX_PHOTO_ENTRY_BYTES),
+            read_entry_bytes(&stored_mismatch, "fake.jpg", MAX_PHOTO_ENTRY_BYTES, None),
             Err(ArchiveError::Corrupt)
         ));
 
@@ -1296,7 +1301,7 @@ mod tests {
             Err(ArchiveError::Corrupt)
         ));
         assert!(matches!(
-            read_entry_bytes(&stored_past_eof, "giant.jpg", MAX_PHOTO_ENTRY_BYTES),
+            read_entry_bytes(&stored_past_eof, "giant.jpg", MAX_PHOTO_ENTRY_BYTES, None),
             Err(ArchiveError::Corrupt)
         ));
 
@@ -1319,7 +1324,7 @@ mod tests {
         patch_sizes(&mut bytes, None, 4 * 1024 * 1024);
         std::fs::write(&deflated_forged, &bytes).unwrap();
         assert!(matches!(
-            read_entry_bytes(&deflated_forged, "photo.jpg", MAX_PHOTO_ENTRY_BYTES),
+            read_entry_bytes(&deflated_forged, "photo.jpg", MAX_PHOTO_ENTRY_BYTES, None),
             Err(ArchiveError::Corrupt)
         ));
     }

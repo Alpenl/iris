@@ -1,15 +1,15 @@
 //! Async generation fencing and cross-source play queue / IPC batch planning tests.
 
+use crate::test_support::command_spec;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use iris_api::v2::{
     Capability, HostCommand, Id, Reply,
-    source::{PlaylistEntry, ResolvedMedia, SourceDescriptor, SourceEntry, SourcePage},
+    source::{PlaylistEntry, ResolvedMedia, SourceDescriptor, SourcePage},
     stream::{RemoteResource, StreamSource, StreamSpec},
 };
-use iris_api::{CommandSpec, SourceEntryKind, StatusBadge};
-use iris_core::bookmarks::LocationStore;
+use iris_api::{SourceEntryKind, StatusBadge};
 use iris_core::catalog::{
     CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem, QueueOrder, SidebarMode,
 };
@@ -18,25 +18,20 @@ use iris_core::media_uri::MediaUri;
 use iris_core::playlist::PlaylistError;
 use iris_core::store::{QueueStoreError, Store};
 
-use super::CatalogRig;
+use super::{CatalogRig, NEXT, SHUFFLE_NEXT, WRAP_NEXT, WRAP_SHUFFLE_NEXT};
 use crate::catalog::{
-    CatalogController, DirectStreamTarget, OpenMediaBatchAction, PlaylistExportOutcome, StepAction,
-    StepOptions, can_step_queue, export_queue_to_m3u8_file, load_playlist_from_path,
-    parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
+    DirectStreamTarget, OpenMediaBatchAction, PlaylistExportOutcome, StepAction, StepOptions,
+    can_step_queue, export_queue_to_m3u8_file, load_playlist_from_path, parse_direct_stream_input,
+    plan_open_paths, resolve_queue_paths,
 };
 use crate::plugins::{PluginContext, ResolveEntryParams, SourceBrowseParams};
-use crate::test_support::{LoopbackMediaServer, build_routed_wat, wait_until};
+use crate::test_support::{
+    LoopbackMediaServer, build_routed_wat, source_entry, source_page, wait_until,
+};
 
 /// Model the native open completing between navigation gestures.
 fn confirmed_queue_step(rig: &mut CatalogRig, cur: &MediaUri, opts: StepOptions) -> StepAction {
-    let action = rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(cur),
-        opts,
-        Instant::now(),
-    );
+    let action = rig.step(Some(cur), opts);
     if let StepAction::OpenMediaUri { uri, replay, .. } = &action {
         rig.catalog.confirm_stream_item(
             &rig.plugins,
@@ -67,16 +62,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
 
     let scan_a = library::scan_local_or_share(&folder_a);
     let scan_b = library::scan_local_or_share(&folder_b);
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(folder_a.clone()),
-            entries: scan_a.entries.clone(),
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        None,
-        None,
-    );
+    rig.show_directory(folder_a.clone(), scan_a.entries.clone(), None, None);
 
     // 1a. Refresh ticket superseded by switching to `folder_b` must be discarded.
     let stale_switch_ticket = rig.catalog.begin_local_directory_refresh().unwrap();
@@ -85,16 +71,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
         crate::catalog::LocalRefreshOutcome::Local(scan) => scan,
         crate::catalog::LocalRefreshOutcome::Archive(_) => panic!("expected local scan"),
     };
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(folder_b.clone()),
-            entries: scan_b.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        None,
-        None,
-    );
+    rig.show_directory(folder_b.clone(), scan_b.entries, None, None);
     assert!(!rig.catalog.finish_local_directory_refresh(
         &stale_switch_ticket,
         crate::catalog::LocalRefreshOutcome::Local(stale_scan_a.clone()),
@@ -107,16 +84,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
     assert_eq!(rig.catalog.items()[0].name, "b1.mp4");
 
     // 1b. Two overlapping refreshes on `folder_a`: older ticket rejected without clobbering newer ticket!
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(folder_a.clone()),
-            entries: scan_a.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        None,
-        None,
-    );
+    rig.show_directory(folder_a.clone(), scan_a.entries, None, None);
     let older_ticket = rig.catalog.begin_local_directory_refresh().unwrap();
     let newer_ticket = rig.catalog.begin_local_directory_refresh().unwrap();
     assert_ne!(older_ticket.generation, newer_ticket.generation);
@@ -157,14 +125,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
             sources: vec![SourceDescriptor {
                 id: "slow".into(),
                 name: "Slow Cloud".into(),
-                subtitle: None,
-                badge: None,
-                icon: None,
-                supports_search: false,
-                requires_auth: false,
-                auth_command_id: None,
-                configurable: false,
-                removable: false,
+                ..Default::default()
             }],
         }],
     })
@@ -173,35 +134,12 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
         ok: vec![HostCommand::ProvideSourcePage {
             request_id: Id(999_999_991),
             page: Box::new(SourcePage {
-                siblings: Vec::new(),
-                revision: None,
-                source_id: "slow".into(),
-                folder_id: None,
-                parent_id: None,
-                title: "Stale Cloud Page".into(),
-                entries: vec![SourceEntry {
-                    playback_id: None,
-                    details: None,
-                    id: "ghost".into(),
-                    name: "GhostEntry.mp4".into(),
-                    kind: SourceEntryKind::Video,
-                    size: None,
-                    modified_secs: None,
-                    duration: None,
-                    subtitle: None,
-                    variants: Vec::new(),
-                    thumbnail: None,
-                    badge: None,
-                    description: None,
-                    watched_ratio: None,
-                    actions: Vec::new(),
-                    playable_folder: false,
-                }],
-                next_page: None,
-                filters: Vec::new(),
-                authenticated: true,
-                auth_hint: None,
-                breadcrumbs: Vec::new(),
+                entries: vec![source_entry(
+                    "ghost",
+                    "GhostEntry.mp4",
+                    SourceEntryKind::Video,
+                )],
+                ..source_page("slow", "Stale Cloud Page")
             }),
         }],
     })
@@ -249,20 +187,8 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
         "demo.slow",
         &[Capability::MediaSource, Capability::UiStatus],
         &[
-            CommandSpec {
-                id: "emit_old".into(),
-                title: "Emit Stale".into(),
-                subtitle: None,
-                shortcut_hint: None,
-                context_menu: false,
-            },
-            CommandSpec {
-                id: "ack_fifo".into(),
-                title: "Ack Barrier".into(),
-                subtitle: None,
-                shortcut_hint: None,
-                context_menu: false,
-            },
+            command_spec("emit_old", "Emit Stale"),
+            command_spec("ack_fifo", "Ack Barrier"),
         ],
         &wat,
     );
@@ -360,7 +286,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
 
     assert!(!rig.catalog.finish_favorite_scan(fav_job_1.run(), None));
     assert!(rig.catalog.is_favorite_scan_in_flight());
-    assert!(rig.catalog.rows().is_empty());
+    assert_eq!(rig.catalog.row_count(), 0);
 
     assert!(rig.catalog.finish_favorite_scan(fav_job_2.run(), None));
     assert!(!rig.catalog.is_favorite_scan_in_flight());
@@ -415,6 +341,7 @@ fn document_batches_respect_the_first_content_path_and_keep_package_review() {
     let docs = paths(&[
         "addon.irisplugin",
         "a.Pdf",
+        "second.IRISPLUGIN",
         "b.pptx",
         "clip.mp4",
         "clip.srt",
@@ -441,6 +368,37 @@ fn document_batches_respect_the_first_content_path_and_keep_package_review() {
         OpenMediaBatchAction::Document("deck.pptx".into())
     );
     assert_eq!(solo.ignored_paths, 0);
+}
+
+#[test]
+fn queue_drop_skips_media_named_folders_while_multi_open_expands_them() {
+    let dir = crate::test_support::TempDir::new("queue-drop-folders");
+    let folder = dir.0.join("series.mp4");
+    std::fs::create_dir(&folder).unwrap();
+    let episode = folder.join("episode.mp4");
+    let clip = dir.0.join("clip.mp4");
+    let offline = dir.0.join("offline.mp4");
+    std::fs::write(&episode, b"episode").unwrap();
+    std::fs::write(&clip, b"clip").unwrap();
+    let queued_folder = crate::catalog::resolve_queue_folder(&folder);
+    let paths = vec![folder, offline.clone(), clip.clone()];
+    assert_eq!(
+        resolve_queue_paths(paths.clone()),
+        [
+            QueueItem::new(MediaUri::Local(offline), "offline.mp4", Kind::Video),
+            QueueItem::new(MediaUri::Local(clip.clone()), "clip.mp4", Kind::Video),
+        ]
+    );
+
+    let opened = iris_core::player::prepare_queue(paths).unwrap();
+    assert_eq!(opened.target(), Some(episode.as_path()));
+    let entries = opened.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(queued_folder, [QueueItem::from_local_entry(&entries[0])]);
+    assert_eq!(entries[1].path, clip);
+    assert_eq!(entries[1].size, 4);
+    let favorite = crate::catalog::fav_uri_to_catalog_item((MediaUri::Local(clip), None));
+    assert_eq!(favorite, CatalogItem::from_local_entry(&entries[1]));
 }
 
 #[test]
@@ -558,36 +516,14 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
 
     // Deletion-gap anchor stepping: removing middle `plugin_uri` steps `plugin_uri + 1 -> http_uri`!
     assert!(rig.catalog.remove_queue_uri(&plugin_uri));
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&plugin_uri),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: false,
-        },
-        Instant::now(),
-    ) {
+    match rig.step(Some(&plugin_uri), NEXT) {
         StepAction::OpenMediaUri { uri, title, .. } => {
             assert_eq!(uri, http_uri);
             assert_eq!(title.as_deref(), Some("EP3"));
         }
         other => panic!("expected OpenMediaUri(http_uri), got {other:?}"),
     }
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&http_uri),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: false,
-        },
-        Instant::now(),
-    ) {
+    match rig.step(Some(&http_uri), NEXT) {
         StepAction::EndOfQueue => {}
         other => panic!("expected EndOfQueue without wrap, got {other:?}"),
     }
@@ -607,33 +543,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         Some(&u1),
         Some(local_a.as_path()),
     );
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&u1),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: false,
-        },
-        Instant::now(),
-    ) {
+    match rig.step(Some(&u1), NEXT) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, u2),
         other => panic!("expected OpenCatalogItem(u2), got {other:?}"),
     }
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&u2),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: false,
-        },
-        Instant::now(),
-    ) {
+    match rig.step(Some(&u2), NEXT) {
         StepAction::EndOfList => {}
         other => panic!("expected EndOfList, got {other:?}"),
     }
@@ -657,13 +571,9 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     let photo_scan = library::scan_local_or_share(&other_dir);
     let p1_uri = MediaUri::Local(photo_1.clone());
     let p2_uri = MediaUri::Local(photo_2.clone());
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(other_dir),
-            entries: photo_scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
+    rig.show_directory(
+        other_dir,
+        photo_scan.entries,
         Some(&p1_uri),
         Some(photo_1.as_path()),
     );
@@ -725,13 +635,9 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     }
     // Restore original media_dir listing before continuing plugin playlist test.
     let scan_restore = library::scan_local_or_share(&media_dir);
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(media_dir.clone()),
-            entries: scan_restore.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
+    rig.show_directory(
+        media_dir.clone(),
+        scan_restore.entries,
         Some(&u1),
         Some(local_a.as_path()),
     );
@@ -743,14 +649,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             sources: vec![SourceDescriptor {
                 id: "feed".into(),
                 name: "Feed".into(),
-                subtitle: None,
-                badge: None,
-                icon: None,
-                supports_search: false,
-                requires_auth: false,
-                auth_command_id: None,
-                configurable: false,
-                removable: false,
+                ..Default::default()
             }],
         }],
     })
@@ -854,13 +753,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             Capability::NetHttp,
             Capability::UiModal,
         ],
-        &[CommandSpec {
-            id: "auth_org".into(),
-            title: "Auth".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("auth_org", "Auth")],
         &resolve_wat,
     );
     rig.wait_for_source("demo.playlist", "feed");
@@ -966,17 +859,13 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             .can_step_media(&rig.plugins, Some(&ep2_uri), -1, false)
     );
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
+        rig.step(
             Some(&ep2_uri),
             StepOptions {
                 delta: -1,
                 wrap: false,
                 shuffle: false
-            },
-            Instant::now(),
+            }
         ),
         StepAction::PluginPlaylist(_)
     ));
@@ -1022,34 +911,19 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     );
     for shuffle in [false, true] {
         assert!(matches!(
-            rig.catalog.step(
-                &mut rig.plugins,
-                &mut rig.player,
-                &rig.settings,
+            rig.step(
                 Some(&solo_uri),
                 StepOptions {
                     delta: 1,
                     wrap: true,
                     shuffle,
-                },
-                Instant::now(),
+                }
             ),
             StepAction::ReplayCurrent
         ));
         assert!(!rig.plugins.has_pending_resolve());
     }
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&solo_uri),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: false,
-        },
-        Instant::now(),
-    ) {
+    match rig.step(Some(&solo_uri), NEXT) {
         StepAction::PluginPlaylist(out) => {
             assert!(
                 !out.effects
@@ -1078,36 +952,14 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
 
     // RepeatAll wraps automatically on EOF (`wrap == false`).
     assert_eq!(rig.catalog.cycle_queue_order(), QueueOrder::RepeatAll);
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&uri(3)),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: false,
-        },
-        Instant::now(),
-    ) {
+    match rig.step(Some(&uri(3)), NEXT) {
         StepAction::OpenMediaUri { uri: got, .. } => assert_eq!(got, uri(4)),
         other => panic!("expected RepeatAll wrap to Clip 4, got {other:?}"),
     }
 
     // Play Next inserts Clip 9 right after Clip 1.
     rig.catalog.insert_queue_next(Some(&uri(1)), item(9));
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&uri(1)),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: false,
-        },
-        Instant::now(),
-    ) {
+    match rig.step(Some(&uri(1)), NEXT) {
         StepAction::OpenMediaUri { uri: got, .. } => assert_eq!(got, uri(9)),
         other => panic!("expected insert_queue_next Clip 9, got {other:?}"),
     }
@@ -1121,51 +973,25 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         .iter()
         .map(|q| q.uri.clone())
         .collect();
-    let first = match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        None,
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: true,
-        },
-        Instant::now(),
-    ) {
+    let first = match rig.step(None, SHUFFLE_NEXT) {
         StepAction::OpenMediaUri { uri: got, .. } => got,
         other => panic!("expected first shuffle item, got {other:?}"),
     };
     let mut visited = vec![first.clone()];
     let mut cur = first;
-    while let StepAction::OpenMediaUri { uri: nxt, .. } = rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&cur),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: true,
-        },
-        Instant::now(),
-    ) {
+    while let StepAction::OpenMediaUri { uri: nxt, .. } = rig.step(Some(&cur), SHUFFLE_NEXT) {
         visited.push(nxt.clone());
         cur = nxt;
     }
     assert_eq!(visited.len(), rig.catalog.queue().len());
     // Stepping backwards returns to the second-to-last visited item.
-    match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
+    match rig.step(
         Some(&cur),
         StepOptions {
             delta: -1,
             wrap: false,
             shuffle: true,
         },
-        Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri: got, .. } => {
             assert_eq!(got, visited[visited.len() - 2]);
@@ -1282,13 +1108,7 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     assert!(!disk_raw.contains("do_not_persist"));
 
     // Reload a fresh CatalogController against the same data_dir and verify queue restoration!
-    let mut restarted = CatalogController::with_stores(
-        LocationStore::load_from(&locations_file),
-        Store::load_from_dir(&data_dir),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
-    );
+    let mut restarted = super::open_catalog(&locations_file, &data_dir);
     assert!(!restarted.is_queue_write_blocked());
     assert_eq!(restarted.queue_order(), QueueOrder::RepeatAll);
     assert_eq!(restarted.queue().len(), 3);
@@ -1327,25 +1147,13 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     // Clearing the persisted queue and saving writes an empty queue.
     restarted.clear_queue();
     assert_eq!(restarted.save_queue(), Ok(true));
-    let cleared = CatalogController::with_stores(
-        LocationStore::load_from(&locations_file),
-        Store::load_from_dir(&data_dir),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
-    );
+    let cleared = super::open_catalog(&locations_file, &data_dir);
     assert!(cleared.queue().is_empty());
 
     // 2. Fail-Closed corrupt queue.json blocks all future writes and preserves raw bytes untouched.
     let corrupt_payload = r#"{"version":1,"order":"sequential","items":[],"unknown_key":42}"#;
     std::fs::write(&queue_file, corrupt_payload).unwrap();
-    let mut blocked = CatalogController::with_stores(
-        LocationStore::load_from(&locations_file),
-        Store::load_from_dir(&data_dir),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
-    );
+    let mut blocked = super::open_catalog(&locations_file, &data_dir);
     assert!(blocked.is_queue_write_blocked());
     assert_eq!(
         blocked.queue_save_error(),
@@ -1377,59 +1185,22 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
 
     // Single-item local folder: `wrap = false` ends list, `wrap = true` replays in place.
     let single_scan = library::scan_local_or_share(&single_dir);
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(single_dir),
-            entries: single_scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
+    rig.show_directory(
+        single_dir,
+        single_scan.entries,
         Some(&solo_uri),
         Some(solo.as_path()),
     );
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&solo_uri),
-            StepOptions {
-                delta: 1,
-                wrap: false,
-                shuffle: false
-            },
-            Instant::now(),
-        ),
+        rig.step(Some(&solo_uri), NEXT),
         StepAction::EndOfList
     ));
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&solo_uri),
-            StepOptions {
-                delta: 1,
-                wrap: true,
-                shuffle: false
-            },
-            Instant::now(),
-        ),
+        rig.step(Some(&solo_uri), WRAP_NEXT),
         StepAction::ReplayCurrent
     ));
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&solo_uri),
-            StepOptions {
-                delta: 1,
-                wrap: true,
-                shuffle: true
-            },
-            Instant::now(),
-        ),
+        rig.step(Some(&solo_uri), WRAP_SHUFFLE_NEXT),
         StepAction::ReplayCurrent
     ));
 
@@ -1440,34 +1211,12 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
     );
     rig.catalog.set_queue_order(QueueOrder::RepeatAll);
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&solo_uri),
-            StepOptions {
-                delta: 1,
-                wrap: true,
-                shuffle: false
-            },
-            Instant::now(),
-        ),
+        rig.step(Some(&solo_uri), WRAP_NEXT),
         StepAction::ReplayCurrent
     ));
     rig.catalog.set_queue_order(QueueOrder::Shuffle);
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&solo_uri),
-            StepOptions {
-                delta: 1,
-                wrap: true,
-                shuffle: true
-            },
-            Instant::now(),
-        ),
+        rig.step(Some(&solo_uri), WRAP_SHUFFLE_NEXT),
         StepAction::ReplayCurrent
     ));
     rig.catalog.clear_queue();
@@ -1483,47 +1232,21 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
         uris.push(MediaUri::Local(p));
     }
     let multi_scan = library::scan_local_or_share(&multi_dir);
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(multi_dir),
-            entries: multi_scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
+    rig.show_directory(
+        multi_dir,
+        multi_scan.entries,
         Some(&uris[0]),
         uris[0].as_local_path(),
     );
 
-    let first = match rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        None,
-        StepOptions {
-            delta: 1,
-            wrap: true,
-            shuffle: true,
-        },
-        Instant::now(),
-    ) {
+    let first = match rig.step(None, WRAP_SHUFFLE_NEXT) {
         StepAction::OpenCatalogItem(it) => it.uri,
         other => panic!("expected first shuffled catalog item, got {other:?}"),
     };
     let mut cur = first.clone();
     let mut round1 = vec![cur.clone()];
     for _ in 0..3 {
-        match rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&cur),
-            StepOptions {
-                delta: 1,
-                wrap: true,
-                shuffle: true,
-            },
-            Instant::now(),
-        ) {
+        match rig.step(Some(&cur), WRAP_SHUFFLE_NEXT) {
             StepAction::OpenCatalogItem(it) => {
                 assert_ne!(it.uri, cur, "shuffle must never repeat consecutively");
                 cur = it.uri;
@@ -1538,18 +1261,7 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
     // Crossing into round 2 must re-seed and avoid immediately repeating the last item of round 1.
     let mut round2 = Vec::new();
     for _ in 0..4 {
-        match rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&cur),
-            StepOptions {
-                delta: 1,
-                wrap: true,
-                shuffle: true,
-            },
-            Instant::now(),
-        ) {
+        match rig.step(Some(&cur), WRAP_SHUFFLE_NEXT) {
             StepAction::OpenCatalogItem(it) => {
                 assert_ne!(
                     it.uri, cur,
@@ -1576,36 +1288,76 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
     );
     rig.player.state.ended = false;
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&outside),
-            StepOptions {
-                delta: 1,
-                wrap: true,
-                shuffle: false
-            },
-            Instant::now(),
-        ),
+        rig.step(Some(&outside), WRAP_NEXT),
         StepAction::Noop
     ));
     rig.player.state.ended = true;
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&outside),
-            StepOptions {
-                delta: 1,
-                wrap: true,
-                shuffle: false
-            },
-            Instant::now(),
-        ),
+        rig.step(Some(&outside), WRAP_NEXT),
         StepAction::ReplayCurrent
     ));
+}
+
+#[test]
+fn filtered_playback_shares_the_directory_until_it_leaves_and_tracks_locale() {
+    use iris_core::locale::UiLocale;
+    use std::sync::Arc;
+
+    let mut rig = CatalogRig::new("filtered-root");
+    let root = rig.dir.0.ancestors().last().unwrap();
+    let current = MediaUri::Local(root.join("keep.mp4"));
+    let entries = ["keep.mp4", "other.mp4"].map(|name| library::Entry {
+        name: name.into(),
+        path: root.join(name),
+        kind: Kind::Video,
+        size: 1,
+        modified_secs: 0,
+    });
+    rig.catalog.set_locale(UiLocale::En);
+    rig.show_directory(root.to_owned(), entries.into(), Some(&current), None);
+    let c = &mut rig.catalog;
+    c.set_search_query("ke", Some(&current));
+    let source = &c.cache.source.items;
+    assert!(Arc::ptr_eq(&source.all, &c.items().all));
+    assert!(Arc::ptr_eq(
+        source.by_row.get().unwrap(),
+        c.items().by_row.get().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &source.all,
+        &c.play_source.as_ref().unwrap().items.all
+    ));
+    let buffer = source.all.as_ptr();
+    c.set_search_query("keep", Some(&current));
+    c.set_sort(
+        SortBy::Name,
+        SortOrder::Desc,
+        &rig.plugins,
+        Some(&current),
+        None,
+    );
+    assert_eq!(c.cache.source.items.all.as_ptr(), buffer);
+    assert!(c.cache.source.items.by_row.get().is_none());
+    assert_eq!(c.items().by_row.get().unwrap().first.len(), 1);
+    assert_eq!(
+        c.play_source_view(Some(&current)).unwrap().0,
+        "Local Folder"
+    );
+
+    // The capture-time scanner may still hold the full, sorted directory.
+    let reader = Arc::clone(&c.items().all);
+    rig.show_directory(
+        rig.dir.0.join("elsewhere"),
+        Vec::new(),
+        Some(&current),
+        None,
+    );
+    rig.catalog.set_locale(UiLocale::ZhHans);
+    let (name, items, index) = rig.catalog.play_source_view(Some(&current)).unwrap();
+    assert_eq!((name, index), ("本地目录", Some(0)));
+    assert_eq!(items[0].uri, current);
+    assert_eq!(items.all.len(), 1);
+    assert_eq!(reader.len(), 2);
 }
 
 #[test]
@@ -1623,29 +1375,21 @@ fn catalog_step_follows_play_source_after_browsing_elsewhere() {
     let b = mk("B", &["b1.mp4", "b2.mp4"]);
     let open_dir = |rig: &mut CatalogRig, dir: &std::path::Path, cur: &MediaUri| {
         let scan = library::scan_local_or_share(dir);
-        rig.catalog.set_local_directory(
-            LocalDirectory {
-                folder: Some(dir.to_path_buf()),
-                entries: scan.entries,
-                subfolders: Vec::new(),
-            },
-            &rig.plugins,
+        rig.show_directory(
+            dir.to_path_buf(),
+            scan.entries,
             Some(cur),
             cur.as_local_path(),
         );
     };
     let step = |rig: &mut CatalogRig, cur: &MediaUri, wrap: bool| {
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
+        rig.step(
             Some(cur),
             StepOptions {
                 delta: 1,
                 wrap,
                 shuffle: false,
             },
-            Instant::now(),
         )
     };
     let a1 = MediaUri::Local(a.join("a1.mp4"));
@@ -1729,16 +1473,7 @@ fn inserted_queue_previous_steps_through_played_items_and_returns_to_anchor() {
     let s2 = MediaUri::Local(s2_path.clone());
 
     let scan = library::scan_local_or_share(&src_dir);
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(src_dir),
-            entries: scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        Some(&s1),
-        Some(s1_path.as_path()),
-    );
+    rig.show_directory(src_dir, scan.entries, Some(&s1), Some(s1_path.as_path()));
 
     let q1 = MediaUri::HttpUrl("https://cdn.example.com/q1.mp4".into());
     let q2 = MediaUri::HttpUrl("https://cdn.example.com/q2.mp4".into());
@@ -1889,16 +1624,7 @@ fn previous_from_a_removed_cut_in_uses_history_or_the_source_instead_of_wrapping
     std::fs::write(&anchor, b"fixture").unwrap();
     let scan = library::scan_local_or_share(&dir);
     let source = MediaUri::Local(anchor.clone());
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(dir),
-            entries: scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        Some(&source),
-        Some(&anchor),
-    );
+    rig.show_directory(dir, scan.entries, Some(&source), Some(&anchor));
     let step = |rig: &mut CatalogRig, cur: &MediaUri, delta| {
         assert!(
             rig.catalog
@@ -2082,6 +1808,49 @@ fn replace_clear_and_non_queued_open_clear_stale_queue_return_and_played() {
 }
 
 #[test]
+fn archive_refresh_checks_the_returned_path_and_retires_real_failures() {
+    use crate::catalog::LocalRefreshOutcome::Archive;
+    use iris_core::archive::{ArchiveDirectory, ArchiveError};
+
+    let mut rig = CatalogRig::new("archive-refresh");
+    let directory = |name: &str| ArchiveDirectory {
+        archive_path: rig.dir.0.join(name),
+        entries: Vec::new(),
+        version: None,
+    };
+    rig.catalog.install_archive_directory(directory("one.zip"));
+    let ticket = rig.catalog.begin_local_directory_refresh().unwrap();
+    let finish = |catalog: &mut super::CatalogController, ticket: &_, result| {
+        catalog.finish_local_directory_refresh(
+            ticket,
+            Archive(result),
+            false,
+            &rig.plugins,
+            None,
+            None,
+        )
+    };
+    assert!(!finish(&mut rig.catalog, &ticket, Ok(directory("two.zip"))));
+    assert!(rig.catalog.is_local_directory_refresh_in_flight());
+    assert_eq!(
+        rig.catalog.archive_dir().unwrap().archive_path(),
+        ticket.folder
+    );
+    assert!(finish(&mut rig.catalog, &ticket, Ok(directory("one.zip"))));
+    let retry = rig.catalog.begin_local_directory_refresh().unwrap();
+    assert!(!finish(
+        &mut rig.catalog,
+        &retry,
+        Err(ArchiveError::Encrypted)
+    ));
+    assert!(!rig.catalog.is_local_directory_refresh_in_flight());
+    assert_eq!(
+        rig.catalog.archive_dir().unwrap().archive_path(),
+        ticket.folder
+    );
+}
+
+#[test]
 fn refresh_shared_stores_invalidates_favorites_cache_for_rescan() {
     let mut rig = CatalogRig::new("favorites-refresh-sync");
     let media_dir = rig.dir.0.join("favs");
@@ -2130,7 +1899,12 @@ fn refresh_shared_stores_invalidates_favorites_cache_for_rescan() {
         .catalog
         .begin_favorite_scan()
         .expect("refresh_shared_stores must clear stale favorite_items cache");
-    assert!(rig.catalog.finish_favorite_scan(job2.run(), Some(&u1)));
+    let result = job2.run();
+    let mut foreign = result.clone();
+    foreign.items.reverse();
+    assert!(!rig.catalog.finish_favorite_scan(foreign, Some(&u1)));
+    assert!(rig.catalog.is_favorite_scan_in_flight());
+    assert!(rig.catalog.finish_favorite_scan(result, Some(&u1)));
     assert_eq!(
         rig.catalog
             .items()
@@ -2139,6 +1913,187 @@ fn refresh_shared_stores_invalidates_favorites_cache_for_rescan() {
             .collect::<Vec<_>>(),
         vec!["f1.mp4", "f2.mp4"]
     );
+    rig.catalog.set_search_query(".mp4", Some(&u2));
+    assert!(std::sync::Arc::ptr_eq(
+        rig.catalog.cache.filtered.as_ref().unwrap(),
+        &rig.catalog.favorite_rows
+    ));
+    rig.catalog.set_search_query("f2", Some(&u2));
+    assert!(!std::sync::Arc::ptr_eq(
+        rig.catalog.cache.filtered.as_ref().unwrap(),
+        &rig.catalog.favorite_rows
+    ));
+    assert_eq!(rig.catalog.items().len(), 1);
+    assert_eq!(rig.catalog.current_playable_number(), Some(1));
+    rig.catalog.clear_search_query(Some(&u2));
+    assert!(std::sync::Arc::ptr_eq(
+        rig.catalog.cache.filtered.as_ref().unwrap(),
+        &rig.catalog.favorite_rows
+    ));
+    assert_eq!(rig.catalog.current_playable_number(), Some(2));
+}
+
+#[test]
+fn favorite_search_steps_from_the_hidden_item_in_saved_order() {
+    let mut rig = CatalogRig::new("favorite-search");
+    let [first, middle, last] =
+        ["a", "b", "c"].map(|key| MediaUri::HttpUrl(format!("https://example.invalid/{key}.mp4")));
+    for uri in [&first, &middle, &last] {
+        assert!(rig.catalog.toggle_favorite(uri, &rig.plugins, None, None));
+    }
+    for (uri, title) in [(&first, "Match First"), (&last, "Match Last")] {
+        rig.catalog.store.push_recent_with_title(uri, Some(title));
+    }
+    let current = Some(&middle);
+    rig.catalog.set_filter(MediaFilter::FavoritesOnly, current);
+    let result = rig.catalog.begin_favorite_scan().unwrap().run();
+    assert!(rig.catalog.finish_favorite_scan(result, current));
+    rig.catalog.set_search_query("MATCH", current);
+    assert_eq!(rig.catalog.items().len(), 2);
+    for (delta, expected) in [(-1, &first), (1, &last)] {
+        let action = rig.step(current, StepOptions { delta, ..NEXT });
+        assert!(matches!(action, StepAction::OpenCatalogItem(item) if &item.uri == expected));
+    }
+    rig.catalog.set_search_query("Last", current);
+    assert!(rig.catalog.can_step_media(&rig.plugins, current, 1, false));
+    assert!(
+        matches!(rig.step(current, NEXT), StepAction::OpenCatalogItem(item) if item.uri == last)
+    );
+}
+
+#[test]
+fn favorite_history_refresh_preserves_playback_when_titles_leave_the_search() {
+    use crate::sidebar_pages::PlaylistView;
+    let (_dir, data, locations, mut app) = CatalogRig::new_app_model("favorite-history");
+    let uris =
+        ["a", "b", "c"].map(|key| MediaUri::HttpUrl(format!("https://example.invalid/{key}.mp4")));
+    let current = &uris[2];
+    for uri in &uris {
+        assert!(app.toggle_favorite(uri));
+        app.catalog
+            .store
+            .push_recent_with_title(uri, Some("History only"));
+    }
+    // A captured subset and the full browser have different visible positions.
+    let extra = MediaUri::HttpUrl("https://example.invalid/d.mp4".into());
+    assert!(app.toggle_favorite(&extra));
+    app.playback.session_mut().uri = Some(current.clone());
+    app.playback.session_mut().title = Some("Playing title".into());
+    app.catalog
+        .set_filter(MediaFilter::FavoritesOnly, Some(current));
+    let response = app.catalog.begin_favorite_scan().unwrap().run();
+    assert!(app.finish_favorite_scan(response));
+    app.catalog.set_search_query("history", Some(current));
+    let shuffle = app.catalog.play_source_shuffle().clone();
+    let mut peer = super::open_catalog(&locations, &data);
+    peer.set_filter(MediaFilter::FavoritesOnly, Some(current));
+    let pending = peer.begin_favorite_scan().unwrap().run();
+
+    assert!(peer.remove_recent(&uris[0]));
+    assert!(!app.refresh_shared_stores());
+    assert_eq!(app.catalog.items().len(), 2);
+    assert_eq!(app.catalog.current_playable_number(), Some(2));
+    assert_eq!(
+        app.catalog.play_source_view(Some(current)).unwrap().2,
+        Some(2)
+    );
+    app.catalog.clear_recent().unwrap();
+    peer.observe_recent_clear();
+    assert!(peer.finish_favorite_scan(pending, Some(current)));
+    assert!(Store::load_from_dir(&data).recent().is_empty());
+    assert!(!app.refresh_shared_stores());
+    assert!(app.catalog.items().is_empty());
+    assert_eq!(app.catalog.current_playable_number(), None);
+    assert_eq!(
+        app.playback.session().title.as_deref(),
+        Some("Playing title")
+    );
+    assert_eq!(app.catalog.play_source_shuffle(), &shuffle);
+    let view = PlaylistView::new(&app.catalog, &app.plugins, Some(current));
+    assert_eq!(view.position(), Some((3, 3)));
+    for (i, uri) in uris.iter().enumerate() {
+        let row = view.source_row(i).unwrap();
+        assert_eq!(row.key.uri(), uri);
+        assert_eq!(row.title, uri.display_name());
+        assert_eq!(peer.items()[i].name, row.title);
+    }
+    app.catalog.clear_search_query(Some(current));
+    assert_eq!(app.catalog.current_playable_number(), Some(3));
+    assert!(app.catalog.items().iter().eq(peer.items().iter()));
+    assert_eq!(app.catalog.items().len(), 4);
+}
+
+#[test]
+fn favorite_history_clear_waits_for_commit_and_covers_hidden_sources() {
+    let mut rig = CatalogRig::new("favorite-history-clear");
+    let uri = MediaUri::HttpUrl("https://example.invalid/a.mp4".into());
+    assert!(rig.catalog.toggle_favorite(&uri, &rig.plugins, None, None));
+    rig.catalog
+        .record_media_opened(Some(uri.clone()), true, Some("History only"));
+    rig.catalog
+        .set_filter(MediaFilter::FavoritesOnly, Some(&uri));
+    let job = rig.catalog.begin_favorite_scan().unwrap();
+    assert!(rig.catalog.finish_favorite_scan(job.run(), Some(&uri)));
+    let path = rig.data_dir().join("recent.tsv");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"corrupt\n").unwrap();
+    assert!(rig.catalog.clear_recent().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"corrupt\n");
+    assert_eq!(rig.catalog.items()[0].name, "History only");
+    rig.catalog.set_filter(MediaFilter::All, None);
+    std::fs::write(&path, original).unwrap();
+    let mut peer = super::open_catalog(&rig.locations_file(), &rig.data_dir());
+    peer.clear_recent().unwrap();
+    rig.catalog.observe_recent_clear();
+    assert_eq!(
+        rig.catalog.play_source_view(Some(&uri)).unwrap().1[0].name,
+        "a.mp4"
+    );
+    rig.catalog
+        .set_filter(MediaFilter::FavoritesOnly, Some(&uri));
+    assert_eq!(rig.catalog.items()[0].name, "a.mp4");
+}
+
+#[test]
+fn queue_return_resolves_history_at_resume_without_changing_the_user_title() {
+    for favorite in [false, true] {
+        let mut rig = CatalogRig::new("favorite-history-return");
+        let anchor = MediaUri::HttpUrl("https://example.invalid/anchor.mp4".into());
+        let cut_in = MediaUri::HttpUrl("https://example.invalid/insert.mp4".into());
+        rig.catalog
+            .record_media_opened(Some(anchor.clone()), true, Some("History only"));
+        if favorite {
+            assert!(
+                rig.catalog
+                    .toggle_favorite(&anchor, &rig.plugins, None, None)
+            );
+            rig.catalog
+                .set_filter(MediaFilter::FavoritesOnly, Some(&anchor));
+            let job = rig.catalog.begin_favorite_scan().unwrap();
+            assert!(rig.catalog.finish_favorite_scan(job.run(), Some(&anchor)));
+        }
+        assert!(rig.catalog.push_queue_item(QueueItem::new(
+            cut_in.clone(),
+            "User title",
+            Kind::Video
+        )));
+        assert!(
+            matches!(confirmed_queue_step(&mut rig, &anchor, NEXT), StepAction::OpenMediaUri {uri, ..} if uri == cut_in)
+        );
+        rig.catalog.clear_recent().unwrap();
+        assert_eq!(rig.catalog.queue().items()[0].title, "User title");
+        assert_eq!(rig.catalog.queue_return_anchor(), Some(&anchor));
+        let previous = rig.step(Some(&cut_in), StepOptions { delta: -1, ..NEXT });
+        if favorite {
+            assert!(
+                matches!(previous, StepAction::OpenCatalogItem(item) if item.uri == anchor && item.name == "anchor.mp4")
+            );
+        } else {
+            assert!(
+                matches!(previous, StepAction::OpenMediaUri { uri, title: None, .. } if uri == anchor)
+            );
+        }
+    }
 }
 
 #[test]
@@ -2153,13 +2108,9 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
     let u1 = MediaUri::Local(p1.clone());
 
     let scan = library::scan_local_or_share(&media_dir);
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(media_dir.clone()),
-            entries: scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
+    rig.show_directory(
+        media_dir.clone(),
+        scan.entries,
         Some(&u1),
         Some(p1.as_path()),
     );
@@ -2178,6 +2129,17 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
         .begin_capture_sort()
         .expect("capture sort starts");
     assert!(rig.catalog.begin_capture_sort().is_none());
+    // A second window can start its first sort on the very same folder.
+    // Its empty result must not mark this window's request as complete.
+    let mut peer = super::open_catalog(&rig.locations_file(), &rig.data_dir());
+    peer.install_local_directory(rig.catalog.local_dir().clone());
+    peer.set_sort(SortBy::DateTaken, SortOrder::Asc, &rig.plugins, None, None);
+    let foreign = peer.begin_capture_sort().unwrap().run();
+    assert!(!rig.catalog.finish_capture_sort(foreign, Some(&u1)));
+    assert!(matches!(
+        rig.catalog.jobs.capture_sort,
+        crate::catalog::taken::CaptureSort::Running(_)
+    ));
     let fake_plugin_source = || {
         crate::ActiveSource::Plugin(Box::new(crate::PluginSourceView {
             plugin_id: "demo.nas".into(),
@@ -2234,13 +2196,9 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
     std::fs::write(&solo_file, b"mp4").unwrap();
     let solo_uri = MediaUri::Local(solo_file.clone());
     let solo_scan = library::scan_local_or_share(&solo_dir);
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(solo_dir),
-            entries: solo_scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
+    rig.show_directory(
+        solo_dir,
+        solo_scan.entries,
         Some(&solo_uri),
         Some(solo_file.as_path()),
     );
@@ -2264,14 +2222,7 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
             .can_step_media(&rig.plugins, Some(&q_item), -1, false)
     );
     assert!(matches!(
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
-            Some(&q_item),
-            StepOptions { delta: 1, wrap: true, shuffle: false },
-            Instant::now(),
-        ),
+        rig.step(Some(&q_item), WRAP_NEXT),
         StepAction::OpenCatalogItem(item) if item.uri == solo_uri
     ));
     // Emptying queue via `remove_queue_at` clears `queue_return` and `queue_played`.
@@ -2290,16 +2241,7 @@ fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guard
 
     // Emptying queue via `remove_queue_uri` also clears `queue_return` and `queue_played`.
     let scan = library::scan_local_or_share(&media_dir);
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(media_dir),
-            entries: scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        Some(&u1),
-        Some(p1.as_path()),
-    );
+    rig.show_directory(media_dir, scan.entries, Some(&u1), Some(p1.as_path()));
     assert!(
         rig.catalog
             .push_queue_item(QueueItem::new(q_item.clone(), "CutIn", Kind::Video,))
@@ -2385,16 +2327,7 @@ fn displayed_shuffle_slots_are_read_only_and_survive_cut_in_and_previous() {
     }
     let scan = library::scan_local_or_share(&dir);
     let current = MediaUri::Local(dir.join("1.mp4"));
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(dir),
-            entries: scan.entries,
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        Some(&current),
-        current.as_local_path(),
-    );
+    rig.show_directory(dir, scan.entries, Some(&current), current.as_local_path());
     let order = rig.catalog.play_source_shuffle().order();
     let items = rig.catalog.play_source_view(None).unwrap().1;
     let anchor = items[order[1]].uri.clone();

@@ -14,9 +14,11 @@ use iris_core::media_uri::MediaUri;
 use super::chrome::DirectoryPopup;
 use super::context_menu::{ContextMenu, ContextTarget};
 use super::kit::text_buffer::{TextInputBuffers, TextInputState};
+use super::overlays::OverlayState;
+use super::popover::PopoverSelection;
 use super::state::{
-    BuiltinDialog, EscapeStep, MAX_THUMB_CACHE, MAX_THUMB_CONCURRENT, OverlayState,
-    PluginFormLayer, PopoverKind, SettingsTab, ThumbCache,
+    BuiltinDialog, EscapeStep, MAX_THUMB_CACHE, MAX_THUMB_CONCURRENT, PluginFormLayer, PopoverKind,
+    SettingsTab, ThumbCache,
 };
 
 fn dummy_img() -> Arc<RenderImage> {
@@ -77,12 +79,12 @@ fn thumb_cache_enforces_concurrency_and_lru_eviction() {
     assert_eq!(first.len(), MAX_THUMB_CONCURRENT);
     assert!(cache.pop_next_batch().is_empty());
     for (job, u) in first {
-        cache.finish(job, u, Some(dummy_img()));
+        cache.finish(job, u, None, Some(dummy_img()));
     }
     for u in &uris[3..MAX_THUMB_CACHE] {
         cache.enqueue_window(vec![u.clone()]);
         for (job, n) in cache.pop_next_batch() {
-            cache.finish(job, n, Some(dummy_img()));
+            cache.finish(job, n, None, Some(dummy_img()));
         }
     }
     cache.enqueue_window(vec![uris[0].clone()]);
@@ -90,7 +92,7 @@ fn thumb_cache_enforces_concurrency_and_lru_eviction() {
     for u in &uris[MAX_THUMB_CACHE..] {
         cache.enqueue_window(vec![u.clone()]);
         for (job, n) in cache.pop_next_batch() {
-            cache.finish(job, n, Some(dummy_img()));
+            cache.finish(job, n, None, Some(dummy_img()));
         }
     }
     assert!(cache.get(&uris[0]).is_some());
@@ -112,7 +114,7 @@ fn gallery_pins_a_large_viewport_and_reuses_overlap_before_shrinking_back() {
         }
         assert!(batch.len() <= MAX_THUMB_CONCURRENT);
         for (job, uri) in batch {
-            assert!(cache.finish(job, uri, Some(dummy_img())));
+            assert!(cache.finish(job, uri, None, Some(dummy_img())));
         }
     }
     assert!(uris[..screen].iter().all(|u| cache.get(u).is_some()));
@@ -120,7 +122,7 @@ fn gallery_pins_a_large_viewport_and_reuses_overlap_before_shrinking_back() {
     let batch = cache.pop_next_batch();
     assert_eq!(batch.len(), 1);
     for (job, uri) in batch {
-        assert!(cache.finish(job, uri, Some(dummy_img())));
+        assert!(cache.finish(job, uri, None, Some(dummy_img())));
     }
     assert!(cache.get(&uris[0]).is_none());
     assert!(uris[1..].iter().all(|u| cache.get(u).is_some()));
@@ -140,7 +142,7 @@ fn thumb_cache_reuses_the_same_request_across_consecutive_windows() {
     let (job, pending) = cache.pop_next_batch().pop().unwrap();
     cache.enqueue_window(vec![uri.clone()]);
     assert!(cache.pop_next_batch().is_empty());
-    assert!(cache.finish(job, pending, Some(dummy_img())));
+    assert!(cache.finish(job, pending, None, Some(dummy_img())));
     assert!(cache.pop_next_batch().is_empty());
     assert!(cache.get(&uri).is_some());
 }
@@ -520,7 +522,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
 fn modal_refresh_keeps_the_chosen_field_and_never_resurrects_a_blurred_input() {
     let mut buffers = TextInputBuffers::default();
     let modal = sample_plugin_modal();
-    let current = Some(("demo", &modal));
+    let current = Some(("demo", &modal, 1));
     assert!(buffers.sync_plugin_modal(current));
     let key = "modal:demo:demo-auth:pass";
     buffers.select_form(key.into(), None);
@@ -542,8 +544,8 @@ fn modal_refresh_keeps_the_chosen_field_and_never_resurrects_a_blurred_input() {
 
     let mut replacement = modal.clone();
     replacement.id = "other".into();
-    assert!(!buffers.is_current_modal("demo", &replacement));
-    assert!(buffers.sync_plugin_modal(Some(("demo", &replacement))));
+    assert!(!buffers.is_current_modal(2));
+    assert!(buffers.sync_plugin_modal(Some(("demo", &replacement, 2))));
     assert!(!buffers.form_fields.contains_key(key));
     assert_eq!(buffers.active_form_key(), Some("modal:demo:other:url"));
 }
@@ -556,7 +558,7 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     buf.form_fields
         .insert("sb:notes:draft".into(), TextInputState::with_text("keep"));
 
-    assert!(buf.sync_plugin_modal(Some(("demo.src", &modal))));
+    assert!(buf.sync_plugin_modal(Some(("demo.src", &modal, 1))));
     buf.form_fields.insert(
         "modal:demo.src:demo-auth:url".into(),
         TextInputState::with_text("https://nas.local:5006"),
@@ -568,11 +570,7 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
 
     // 1. Submit marks submitting state, debounces rapid re-click, and preserves inputs.
     let vals = modal_state
-        .begin_submit(
-            "demo.src",
-            &modal,
-            buf.collect_modal_values("demo.src", &modal),
-        )
+        .begin_submit(1, buf.collect_modal_values("demo.src", &modal))
         .expect("first submit proceeds");
     assert_eq!(
         vals.get("url").map(String::as_str),
@@ -582,17 +580,13 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     assert_eq!(vals.get("ro").map(String::as_str), Some("true"));
     assert!(
         modal_state
-            .begin_submit(
-                "demo.src",
-                &modal,
-                buf.collect_modal_values("demo.src", &modal),
-            )
+            .begin_submit(1, buf.collect_modal_values("demo.src", &modal),)
             .is_none()
     );
 
     // Validation error (Toast or re-sent same-id OpenModal): user's inputs stay intact!
-    modal_state.fail_submission_for("demo.src", None);
-    assert!(!buf.sync_plugin_modal(Some(("demo.src", &modal))));
+    modal_state.fail_submission_for(1, None);
+    assert!(!buf.sync_plugin_modal(Some(("demo.src", &modal, 1))));
     assert_eq!(
         buf.form_fields["modal:demo.src:demo-auth:url"].text(),
         "https://nas.local:5006"
@@ -605,33 +599,25 @@ fn plugin_modal_async_submit_retains_inputs_until_close_or_cancel() {
     // 2. Retry succeeds and plugin emits `CloseModal` -> cleans `modal:*`, keeps `sb:*`.
     assert!(
         modal_state
-            .begin_submit(
-                "demo.src",
-                &modal,
-                buf.collect_modal_values("demo.src", &modal),
-            )
+            .begin_submit(1, buf.collect_modal_values("demo.src", &modal),)
             .is_some()
     );
     modal_state.on_cancel();
     buf.clear_modal_fields();
-    assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
+    assert!(!modal_state.is_submitting(1));
     assert!(!buf.form_fields.keys().any(|k| k.starts_with("modal:")));
     assert_eq!(buf.form_fields["sb:notes:draft"].text(), "keep");
 
     // 3. Re-open, submit (simulating hung plugin), then `ModalCancel` -> cleans `modal:*`.
-    assert!(buf.sync_plugin_modal(Some(("demo.src", &modal))));
+    assert!(buf.sync_plugin_modal(Some(("demo.src", &modal, 2))));
     assert!(
         modal_state
-            .begin_submit(
-                "demo.src",
-                &modal,
-                buf.collect_modal_values("demo.src", &modal),
-            )
+            .begin_submit(2, buf.collect_modal_values("demo.src", &modal),)
             .is_some()
     );
     modal_state.on_cancel();
     buf.clear_modal_fields();
-    assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
+    assert!(!modal_state.is_submitting(2));
     assert!(buf.active_form_key().is_none());
     assert!(!buf.form_fields.keys().any(|k| k.starts_with("modal:")));
 }
@@ -675,17 +661,13 @@ fn plugin_modal_feedback_clears_inline_error_on_non_text_edit() {
     let modal = sample_plugin_modal();
     assert!(
         modal_state
-            .begin_submit(
-                "demo.src",
-                &modal,
-                buf.collect_modal_values("demo.src", &modal),
-            )
+            .begin_submit(1, buf.collect_modal_values("demo.src", &modal),)
             .is_some()
     );
-    assert!(modal_state.fail_submission_for("demo.src", Some("验证失败")));
+    assert!(modal_state.fail_submission_for(1, Some("验证失败")));
     assert!(modal_state.error().is_some());
     modal_state.on_edit();
-    assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
+    assert!(!modal_state.is_submitting(1));
     assert!(modal_state.error().is_none());
 }
 
@@ -829,7 +811,11 @@ fn stream_meta_cleanup_clears_matching_plugin_or_source_and_variants_popover() {
     let meta = sample_meta();
     let mut overlays = OverlayState {
         popover: Some(PopoverKind::Variants),
-        popover_index: Some(0),
+        popover_selection: Some(PopoverSelection {
+            generation: 0,
+            label: "selection".into(),
+            action: super::popover::PopoverAction::SetSpeed(1.),
+        }),
         ..Default::default()
     };
 
@@ -841,7 +827,7 @@ fn stream_meta_cleanup_clears_matching_plugin_or_source_and_variants_popover() {
 
     overlays.close_variants_popover();
     assert_eq!(overlays.popover, None);
-    assert_eq!(overlays.popover_index, None);
+    assert_eq!(overlays.popover_selection, None);
 
     overlays.popover = Some(PopoverKind::Speed);
     overlays.close_variants_popover();
@@ -866,17 +852,13 @@ fn stacked_consent_sheets_and_modal_error_clear_do_not_clobber_active_state() {
     let modal = sample_plugin_modal();
     assert!(
         modal_state
-            .begin_submit(
-                "demo.src",
-                &modal,
-                buf.collect_modal_values("demo.src", &modal),
-            )
+            .begin_submit(1, buf.collect_modal_values("demo.src", &modal),)
             .is_some()
     );
-    assert!(!modal_state.fail_submission_for("other.plugin", None));
-    assert!(modal_state.is_submitting("demo.src", "demo-auth"));
-    assert!(modal_state.fail_submission_for("demo.src", None));
-    assert!(!modal_state.is_submitting("demo.src", "demo-auth"));
+    assert!(!modal_state.fail_submission_for(2, None));
+    assert!(modal_state.is_submitting(1));
+    assert!(modal_state.fail_submission_for(1, None));
+    assert!(!modal_state.is_submitting(1));
 }
 
 #[test]
@@ -1014,8 +996,7 @@ fn list_cursor_skips_dividers_and_plugin_headers_in_both_directions() {
 #[test]
 fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack() {
     use super::nav::{
-        DirSearchEnterAction, RootNavLayer, RootNavSnapshot, resolve_dir_search_enter,
-        resolve_root_nav_layer,
+        RootNavLayer, RootNavSnapshot, directory_search_target, resolve_root_nav_layer,
     };
     use super::settings::{
         SETTINGS_TABS, matching_settings_entries, settings_tab_for_digit, step_settings_tab,
@@ -1204,45 +1185,28 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     );
 
     // Files sidebar search Enter decision: explicit cursor wins, else remote search, else local first row.
-    assert_eq!(
-        resolve_dir_search_enter(Some(2), 5, "ep", true),
-        DirSearchEnterAction::OpenRow(2)
-    );
-    assert_eq!(
-        resolve_dir_search_enter(Some(9), 3, "ep", false),
-        DirSearchEnterAction::OpenRow(2)
-    );
-    assert_eq!(
-        resolve_dir_search_enter(None, 5, "ep", true),
-        DirSearchEnterAction::RemoteSearch
-    );
-    assert_eq!(
-        resolve_dir_search_enter(None, 5, "ep", false),
-        DirSearchEnterAction::OpenRow(0)
-    );
-    assert_eq!(
-        resolve_dir_search_enter(None, 5, "   ", false),
-        DirSearchEnterAction::SubmitOnly
-    );
-    assert_eq!(
-        resolve_dir_search_enter(Some(0), 0, "ep", false),
-        DirSearchEnterAction::SubmitOnly
-    );
+    assert_eq!(directory_search_target(Some(2), 5, "ep", true), Some(2));
+    assert_eq!(directory_search_target(Some(9), 3, "ep", false), Some(2));
+    assert_eq!(directory_search_target(None, 5, "ep", true), None);
+    assert_eq!(directory_search_target(None, 5, "ep", false), Some(0));
+    assert_eq!(directory_search_target(None, 5, "   ", false), None);
+    assert_eq!(directory_search_target(Some(0), 0, "ep", false), None);
 
     // Overlay cursor fields reset cleanly on menu/overlay transitions & Esc dismissal.
     // Pressing Esc inside Settings -> Plugins detail leaves the detail page first before closing Settings.
     let mut ov = OverlayState {
         popover: Some(PopoverKind::Subtitles),
-        popover_index: Some(2),
+        popover_selection: Some(PopoverSelection {
+            generation: 0,
+            label: "selection".into(),
+            action: super::popover::PopoverAction::SelectSubtitle(2),
+        }),
         context_menu: Some(ContextMenu {
             child: None,
             pos: Point::new(px(12.), px(12.)),
             target: ContextTarget::Viewport,
         }),
-        context_menu_selection: Some(super::state::MenuSelection {
-            id: "selected".into(),
-            generation: Some(3),
-        }),
+        context_menu_selection: Some(gpui::ElementId::from("selected")),
         settings_open: true,
         settings_tab: SettingsTab::Plugins,
         plugin_detail: Some("community.bilibili".into()),
@@ -1273,7 +1237,7 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         ov.dismiss_next_escape(&mut buf, PluginFormLayer::None, false, false),
         EscapeStep::ClosePopover
     );
-    assert_eq!(ov.popover_index, None);
+    assert_eq!(ov.popover_selection, None);
 }
 
 #[test]
@@ -1749,6 +1713,113 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
         overlay.dismiss_next_escape(&mut buffers, PluginFormLayer::None, false, false),
         EscapeStep::CloseInfo
     );
+}
+
+#[test]
+fn settings_font_drafts_follow_peer_changes_without_overwriting_unapplied_text() {
+    use super::state::settings_keys::{self, MONO_FONT, SUB_FONT, UI_FONT};
+    use iris_app::WorkbenchController;
+    use iris_core::settings::Settings;
+
+    let mut local = WorkbenchController::new(Settings::default(), Default::default());
+    let mut buffers = TextInputBuffers::default();
+    for key in [UI_FONT, MONO_FONT, SUB_FONT] {
+        buffers
+            .form_fields
+            .insert(key.into(), TextInputState::default());
+    }
+    buffers.select_form(MONO_FONT.into(), None);
+    let mut sync = |buffers: &mut TextInputBuffers, ui: &str, mono: &str| {
+        let peer = WorkbenchController::new(
+            Settings {
+                ui_font: ui.into(),
+                mono_font: mono.into(),
+                sub_font: ui.into(),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let snap = peer.export_sync_snapshot();
+        let clean = settings_keys::clean_font_fields(buffers, local.settings());
+        local.apply_sync_snapshot(&snap);
+        settings_keys::sync_font_fields(buffers, local.settings(), clean);
+        assert_eq!(
+            buffers.form_fields[MONO_FONT].text(),
+            local.settings().mono_font
+        );
+    };
+
+    sync(&mut buffers, "Inter", "Menlo");
+    assert_eq!(buffers.form_fields[UI_FONT].text(), "Inter");
+    assert_eq!(buffers.form_fields[SUB_FONT].text(), "Inter");
+    assert_eq!(buffers.active_form_key(), Some(MONO_FONT));
+    buffers
+        .form_fields
+        .get_mut(MONO_FONT)
+        .unwrap()
+        .selected_range = 1..4;
+    let layout = buffers.active_layout.clone();
+    sync(&mut buffers, "Inter", "Menlo");
+    assert_eq!(buffers.form_fields[MONO_FONT].selected_range, 1..4);
+    assert!(std::rc::Rc::ptr_eq(&buffers.active_layout, &layout));
+    buffers
+        .form_fields
+        .insert(UI_FONT.into(), TextInputState::with_text("Draft"));
+    buffers.form_fields.get_mut(SUB_FONT).unwrap().marked_range = Some(0..5);
+    sync(&mut buffers, "Arial", "Monaco");
+    assert!(!std::rc::Rc::ptr_eq(&buffers.active_layout, &layout));
+    assert_eq!(buffers.form_fields[SUB_FONT].text(), "Inter");
+    assert_eq!(buffers.form_fields[SUB_FONT].marked_range, Some(0..5));
+    sync(&mut buffers, "Arial", "Menlo");
+    assert_eq!(buffers.form_fields[UI_FONT].text(), "Draft");
+    // Applying both visible fields must not write an older peer value back.
+    let _ = local.set_ui_font(buffers.form_fields[UI_FONT].text());
+    let _ = local.set_mono_font(buffers.form_fields[MONO_FONT].text());
+    assert_eq!(local.settings().ui_font, "Draft");
+    assert_eq!(local.settings().mono_font, "Menlo");
+}
+
+#[test]
+fn settings_font_drafts_follow_only_the_subtitle_value_changed_by_a_preset() {
+    use super::state::settings_keys::{self, MONO_FONT, SUB_FONT, UI_FONT};
+    use iris_core::settings::Settings;
+
+    let mut buffers = TextInputBuffers::default();
+    buffers
+        .form_fields
+        .insert(UI_FONT.into(), TextInputState::with_text("Draft"));
+    buffers
+        .form_fields
+        .insert(SUB_FONT.into(), TextInputState::default());
+    let mut settings = Settings::default();
+    let clean = settings_keys::clean_font_fields(&buffers, &settings);
+    settings.sub_font = "Noto Sans".into();
+    settings_keys::sync_font_fields(&mut buffers, &settings, clean);
+    assert_eq!(buffers.form_fields[SUB_FONT].text(), "Noto Sans");
+    assert_eq!(buffers.form_fields[UI_FONT].text(), "Draft");
+    assert!(!buffers.form_fields.contains_key(MONO_FONT));
+}
+
+#[test]
+fn settings_font_drafts_survive_import_without_settings() {
+    use super::state::settings_keys::{FONT_DRAFTS, UI_FONT};
+
+    let mut overlays = OverlayState::default();
+    let mut buffers = TextInputBuffers::default();
+    for key in FONT_DRAFTS {
+        buffers
+            .form_fields
+            .insert((*key).into(), TextInputState::with_text("Draft"));
+    }
+    buffers.select_form(UI_FONT.into(), None);
+    overlays.finish_profile_import(&mut buffers, false);
+    assert_eq!(buffers.active_form_key(), Some(UI_FONT));
+    for key in FONT_DRAFTS {
+        assert_eq!(buffers.form_fields[*key].text(), "Draft");
+    }
+    overlays.finish_profile_import(&mut buffers, true);
+    assert!(buffers.active_form_key().is_none());
+    assert!(buffers.form_fields.is_empty());
 }
 
 #[test]
@@ -2890,7 +2961,7 @@ fn photo_trash_binding_fires_only_in_unblocked_image_viewport_and_thumb_cache_ev
     assert_eq!(batch.len(), 2);
     let (job1, uri1) = batch[0].clone();
     let (job2, uri2) = batch[1].clone();
-    assert!(cache.finish(job1, uri1, Some(dummy_img())));
+    assert!(cache.finish(job1, uri1, None, Some(dummy_img())));
     assert!(cache.get(&p1).is_some());
 
     // Evicting cached `p1` removes it immediately and bumps `image_revision`.
@@ -2901,6 +2972,6 @@ fn photo_trash_binding_fires_only_in_unblocked_image_viewport_and_thumb_cache_ev
 
     // Evicting in-flight `p2` causes its late completion to be rejected.
     cache.evict(&p2);
-    assert!(!cache.finish(job2, uri2, Some(dummy_img())));
+    assert!(!cache.finish(job2, uri2, None, Some(dummy_img())));
     assert!(cache.get(&p2).is_none());
 }

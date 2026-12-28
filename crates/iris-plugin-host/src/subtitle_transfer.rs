@@ -900,9 +900,7 @@ fn map_transport_error(err: &anyhow::Error, cancel: &HttpCancel) -> ErrorCode {
 fn run_pinned_post(
     plan: &PreparedSubtitleTransfer,
 ) -> Result<(u16, Vec<u8>, Reservation), ErrorCode> {
-    if plan.cancel.is_cancelled() {
-        return Err(ErrorCode::Cancelled);
-    }
+    crate::check_cancelled(&plan.cancel)?;
     let _http_lease = plan.ledger.reserve(
         &plan.owner,
         &[
@@ -1016,9 +1014,7 @@ fn read_pinned_http_response<R: Read>(
         headers: resp_headers,
         ..
     } = loop {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         if Instant::now() >= deadline {
             return Err(ErrorCode::Timeout);
         }
@@ -1094,9 +1090,7 @@ fn read_pinned_http_response<R: Read>(
     let mut body = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         if Instant::now() >= deadline {
             return Err(ErrorCode::Timeout);
         }
@@ -1502,11 +1496,7 @@ mod tests {
                     plugin_id: "vendor.tr".into(),
                     session_id: Id(1),
                     media_id: Id(1),
-                    generation: Generation {
-                        media: Id(1),
-                        seek: Id(0),
-                        context: Id(0),
-                    },
+                    generation: crate::scope::test_generation(1, 0, 0),
                     track_id: 1,
                     track_revision: 1,
                     source_lang: Some("en".into()),
@@ -1614,11 +1604,7 @@ mod tests {
                     plugin_id: "vendor.tr",
                     request_id: issued2.grant.request_id,
                     media: Id(1),
-                    generation: Generation {
-                        media: Id(1),
-                        seek: Id(0),
-                        context: Id(0),
-                    },
+                    generation: crate::scope::test_generation(1, 0, 0),
                     format: SubtitleFormat::WebVtt,
                     subtitle_bytes: b"WEBVTT\n\n00:00.000 --> 00:01.000\nTranslated\n",
                 },
@@ -1737,11 +1723,7 @@ mod tests {
                     plugin_id: "vendor.tr".into(),
                     session_id: Id(1),
                     media_id: Id(1),
-                    generation: Generation {
-                        media: Id(1),
-                        seek: Id(0),
-                        context: Id(0),
-                    },
+                    generation: crate::scope::test_generation(1, 0, 0),
                     track_id: 1,
                     track_revision: 1,
                     source_lang: Some("en".into()),
@@ -1796,11 +1778,7 @@ mod tests {
             plugin_id: "vendor.tr",
             request_id: issued.grant.request_id,
             media: Id(1),
-            generation: Generation {
-                media: Id(1),
-                seek: Id(0),
-                context: Id(0),
-            },
+            generation: crate::scope::test_generation(1, 0, 0),
             format: SubtitleFormat::WebVtt,
             subtitle_bytes: b"WEBVTT\n\n00:00.000 --> 00:01.000\nTranslated\n",
         };
@@ -1849,11 +1827,7 @@ mod tests {
                     plugin_id: "vendor.tr".into(),
                     session_id: Id(1),
                     media_id: Id(1),
-                    generation: Generation {
-                        media: Id(1),
-                        seek: Id(0),
-                        context: Id(0),
-                    },
+                    generation: crate::scope::test_generation(1, 0, 0),
                     track_id: 1,
                     track_revision: 1,
                     source_lang: Some("en".into()),
@@ -2020,11 +1994,7 @@ mod tests {
             plugin_id: "vendor.tr".into(),
             session_id: Id(1),
             media_id: Id(1),
-            generation: Generation {
-                media: Id(1),
-                seek: Id(0),
-                context: Id(0),
-            },
+            generation: crate::scope::test_generation(1, 0, 0),
             track_id: 1,
             track_revision: 1,
             source_lang: Some("en".into()),

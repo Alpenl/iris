@@ -6,7 +6,9 @@
 use std::io::Write;
 
 use super::*;
-use crate::{BookmarkAction, DirRow, LocalOpenIntent, MediaOpenCommit, resolve_queue_paths};
+use crate::{
+    BookmarkAction, DirParent, DirRow, LocalOpenIntent, MediaOpenCommit, resolve_queue_paths,
+};
 use iris_core::locale::UiLocale;
 use iris_core::player::{prepare, prepare_archive};
 use iris_core::store::AnnotationError;
@@ -92,11 +94,10 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     assert!(app.catalog().active_source().is_archive());
     assert_eq!(app.catalog().sidebar_header_title(), "comic_vol1.cbz");
     assert_eq!(
-        app.catalog().rows().first(),
-        Some(&DirRow::Up {
-            parent_local: cbz.parent().map(Path::to_path_buf),
-            parent_plugin: None,
-        })
+        app.catalog().row_at(0),
+        Some(DirRow::Up(&DirParent::Local(
+            cbz.parent().unwrap().to_path_buf()
+        )))
     );
     let item_names: Vec<_> = app
         .catalog()
@@ -165,7 +166,7 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     assert!(!app.can_access_photo_annotations());
     assert!(!app.can_cull_photos());
     assert!(app.filtered_local_photos().is_empty());
-    assert_eq!(app.filtered_photos().len(), 4);
+    assert_eq!(app.filtered_photos(None).len(), 4);
     assert!(
         app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 5 }))
             .is_err()

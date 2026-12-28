@@ -3,8 +3,9 @@
 //! Playlists are ALWAYS parsed in Rust and expanded into validated [`QueueItem`]s.
 //! Raw `.m3u`/`.m3u8` paths are NEVER passed to `libmpv` (`access-references=no` remains intact).
 
+use std::borrow::Cow;
 use std::fmt;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use iris_base::net::http_client::validate_stream_url;
@@ -31,6 +32,7 @@ pub enum PlaylistError {
     HlsManifestNotSupported,
     UnsupportedFormat,
     DestinationExists,
+    ProtectedDestination,
     Io(String),
 }
 
@@ -51,6 +53,7 @@ impl fmt::Display for PlaylistError {
                 "HLS segment/master manifests are not local playlists; open as a stream URL instead",
             ),
             Self::UnsupportedFormat => f.write_str("unsupported playlist format"),
+            Self::ProtectedDestination => f.write_str("destination is reserved for Iris profile data"),
             Self::DestinationExists => f.write_str("auto-suffixed playlist already exists"),
             Self::Io(msg) => write!(f, "playlist I/O error: {msg}"),
         }
@@ -82,23 +85,17 @@ pub enum PlaylistEntry {
 impl PlaylistEntry {
     /// Converts this validated playlist entry into a [`QueueItem`] for `PlayQueue`.
     pub fn into_queue_item(self) -> QueueItem {
-        match self {
-            Self::Local { path, title, kind } => {
-                let uri = MediaUri::from(path);
-                let label = title
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| uri.display_name());
-                QueueItem::new(uri, label, kind)
-            }
+        let (uri, title, kind) = match self {
+            Self::Local { path, title, kind } => (MediaUri::from(path), title, kind),
             Self::Remote { url, title } => {
                 let kind = library::stream_kind(&url);
-                let uri = MediaUri::HttpUrl(url.into());
-                let label = title
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| uri.display_name());
-                QueueItem::new(uri, label, kind)
+                (MediaUri::HttpUrl(url.into()), title, kind)
             }
-        }
+        };
+        let label = title
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| uri.display_name());
+        QueueItem::new(uri, label, kind)
     }
 }
 
@@ -119,14 +116,15 @@ pub fn is_playlist_path(path: &Path) -> bool {
 /// Reads and parses a local `.m3u` / `.m3u8` file with strict byte-size bounds.
 pub fn parse_local_playlist_file(path: &Path) -> Result<ParsedPlaylist, PlaylistError> {
     let file = fs_util::retry_sharing_violation(|| std::fs::File::open(path))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PLAYLIST_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_PLAYLIST_BYTES {
-        return Err(PlaylistError::TooLarge {
-            limit: MAX_PLAYLIST_BYTES,
-        });
-    }
+    let bytes = fs_util::read_file_bounded(&file, MAX_PLAYLIST_BYTES).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidData {
+            PlaylistError::TooLarge {
+                limit: MAX_PLAYLIST_BYTES,
+            }
+        } else {
+            err.into()
+        }
+    })?;
     let resolved = library::safe_resolve_path(path);
     let base_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
     parse_local_playlist(&bytes, base_dir)
@@ -147,16 +145,17 @@ pub fn parse_local_playlist(
     }
     let text = std::str::from_utf8(bytes).map_err(|_| PlaylistError::InvalidUtf8)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if text.chars().any(is_forbidden_char) {
+    if crate::text::has_disallowed_multiline_char(text) {
         return Err(PlaylistError::ForbiddenControlOrBidi);
     }
 
     let mut entries = Vec::new();
     let mut skipped_count = 0usize;
-    let mut pending_title: Option<String> = None;
+    let mut pending_title = None;
     let mut saw_first_non_empty = false;
 
-    for raw_line in text.lines() {
+    // A bare CR also ends a record. str::lines alone joins adjacent paths in that case.
+    for raw_line in text.split('\r').flat_map(str::lines) {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -172,9 +171,7 @@ pub fn parse_local_playlist(
                 return Err(PlaylistError::HlsManifestNotSupported);
             }
             if let Some(rest) = strip_prefix_ci(line, "#EXTINF:") {
-                pending_title = rest
-                    .split_once(',')
-                    .and_then(|(_, raw_title)| sanitize_title(raw_title));
+                pending_title = rest.split_once(',').map(|(_, title)| title);
             }
             continue;
         }
@@ -184,24 +181,21 @@ pub fn parse_local_playlist(
             skipped_count += 1;
             continue;
         }
-
-        if strip_prefix_ci(line, "http://").is_some() || strip_prefix_ci(line, "https://").is_some()
+        let title = title.and_then(|raw| sanitize_single_line_title(raw, MAX_TITLE_BYTES));
+        let entry = if strip_prefix_ci(line, "http://").is_some()
+            || strip_prefix_ci(line, "https://").is_some()
         {
-            match validate_stream_url(line) {
-                Ok(parsed) => {
-                    if entries.len() >= MAX_PLAYLIST_ENTRIES {
-                        return Err(PlaylistError::TooManyEntries {
-                            limit: MAX_PLAYLIST_ENTRIES,
-                        });
-                    }
-                    entries.push(PlaylistEntry::Remote { url: parsed, title });
-                }
-                Err(_) => skipped_count += 1,
-            }
-            continue;
-        }
-
-        let Some((resolved, kind)) = resolve_local_entry(line, base_dir) else {
+            validate_stream_url(line)
+                .ok()
+                .map(|url| PlaylistEntry::Remote { url, title })
+        } else {
+            resolve_local_entry(line, base_dir).map(|(path, kind)| PlaylistEntry::Local {
+                path,
+                title,
+                kind,
+            })
+        };
+        let Some(entry) = entry else {
             skipped_count += 1;
             continue;
         };
@@ -210,11 +204,7 @@ pub fn parse_local_playlist(
                 limit: MAX_PLAYLIST_ENTRIES,
             });
         }
-        entries.push(PlaylistEntry::Local {
-            path: resolved,
-            title,
-            kind,
-        });
+        entries.push(entry);
     }
 
     Ok(ParsedPlaylist {
@@ -233,6 +223,7 @@ pub fn write_m3u8_file(items: &[QueueItem], path: &Path) -> Result<usize, Playli
     }
     let extension = (!is_playlist_path(path)).then_some("m3u8");
     export::write_file(path, content.as_bytes(), extension).map_err(|err| match err {
+        ExportError::ProtectedDestination => PlaylistError::ProtectedDestination,
         ExportError::DestinationExists => PlaylistError::DestinationExists,
         ExportError::Io(err) => err.into(),
     })?;
@@ -254,7 +245,7 @@ pub fn serialize_m3u8(
             MediaUri::HttpUrl(raw) if item.uri.may_share_identity() => validate_stream_url(raw)
                 .ok()
                 .filter(|url| url.as_str().len() <= MAX_ENTRY_LINE_BYTES)
-                .map(String::from),
+                .map(|url| Cow::Owned(url.into())),
             _ => None,
         };
         let Some(location) = location else {
@@ -265,9 +256,9 @@ pub fn serialize_m3u8(
                 limit: MAX_PLAYLIST_ENTRIES,
             });
         }
-        if let Some(title) =
-            sanitize_title(&item.title).or_else(|| sanitize_title(&item.uri.display_name()))
-        {
+        if let Some(title) = normalized_title(&item.title, MAX_TITLE_BYTES).or_else(|| {
+            sanitize_single_line_title(&item.uri.display_name(), MAX_TITLE_BYTES).map(Cow::Owned)
+        }) {
             out.push_str("#EXTINF:-1,");
             out.push_str(&title);
             out.push('\n');
@@ -284,32 +275,32 @@ pub fn serialize_m3u8(
     Ok((out, exported))
 }
 
-fn format_local_export_path(path: &Path, base_dir: Option<&Path>) -> Option<String> {
+fn format_local_export_path<'a>(path: &'a Path, base_dir: Option<&Path>) -> Option<Cow<'a, str>> {
     // A relative queue URI would be reinterpreted against the playlist's directory.
     if !path.is_absolute() {
         return None;
     }
     library::kind_of(path)?;
-    let relative = base_dir.and_then(|dir| path.strip_prefix(dir).ok());
-    let text = if let Some(rel) = relative {
-        let raw = rel.to_str()?;
-        // The importer accepts Windows separators in relative entries on Unix.
-        // Only an absolute Unix path preserves a literal backslash.
-        if cfg!(unix) && raw.contains('\\') {
-            path.to_str()?.to_owned()
+    // Only an absolute Unix path preserves literal backslashes on reimport.
+    let relative = base_dir
+        .and_then(|dir| path.strip_prefix(dir).ok())
+        .and_then(Path::to_str)
+        .filter(|raw| !cfg!(unix) || !raw.contains('\\'));
+    let text = if let Some(raw) = relative {
+        let mut line = if !cfg!(unix) && raw.contains('\\') {
+            Cow::Owned(raw.replace('\\', "/"))
         } else {
-            let mut line = raw.replace('\\', "/");
-            if line.starts_with(char::is_whitespace)
-                || line.starts_with('#')
-                || starts_with_drive_letter_colon(&line)
-                || has_rfc3986_scheme_prefix(&line)
-            {
-                line.insert_str(0, "./");
-            }
-            line
+            Cow::Borrowed(raw)
+        };
+        if line.starts_with(char::is_whitespace)
+            || line.starts_with('#')
+            || has_rfc3986_scheme_prefix(&line)
+        {
+            line.to_mut().insert_str(0, "./");
         }
+        line
     } else {
-        path.to_str()?.to_owned()
+        Cow::Borrowed(path.to_str()?)
     };
     if text.len() > MAX_ENTRY_LINE_BYTES
         || text.ends_with(char::is_whitespace)
@@ -343,33 +334,18 @@ fn resolve_local_entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
     if line.is_empty() || has_unc_prefix(line) || line.contains("://") {
         return None;
     }
-    if is_windows_drive_abs(line) {
-        #[cfg(windows)]
-        {
-            return Some(library::safe_resolve_path(Path::new(line)));
-        }
-        #[cfg(not(windows))]
-        {
-            return None;
-        }
-    }
-    if starts_with_drive_letter_colon(line) || has_rfc3986_scheme_prefix(line) {
+    if has_rfc3986_scheme_prefix(line) && !(cfg!(windows) && is_windows_drive_abs(line)) {
         return None;
     }
     let candidate = Path::new(line);
     if candidate.is_absolute() {
         return Some(library::safe_resolve_path(candidate));
     }
-    #[cfg(not(windows))]
-    let joined = {
-        if line.contains('\\') {
-            base_dir.join(line.replace('\\', "/"))
-        } else {
-            base_dir.join(candidate)
-        }
+    let joined = if !cfg!(windows) && line.contains('\\') {
+        base_dir.join(line.replace('\\', "/"))
+    } else {
+        base_dir.join(candidate)
     };
-    #[cfg(windows)]
-    let joined = base_dir.join(candidate);
     Some(library::safe_resolve_path(&joined))
 }
 
@@ -391,37 +367,23 @@ fn is_windows_drive_abs(s: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
-fn starts_with_drive_letter_colon(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-}
-
+// A single-letter prefix also covers drive-relative names such as C:clip.mp4.
 fn has_rfc3986_scheme_prefix(s: &str) -> bool {
     let Some((prefix, _)) = s.split_once(':') else {
         return false;
     };
-    if prefix.len() < 2 || prefix.contains('/') || prefix.contains('\\') {
-        return false;
-    }
-    let b = prefix.as_bytes();
-    b[0].is_ascii_alphabetic()
-        && b[1..]
-            .iter()
-            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-}
-
-fn is_forbidden_char(ch: char) -> bool {
-    crate::text::is_disallowed_multiline_char(ch)
+    let mut bytes = prefix.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 pub(crate) fn is_forbidden_export_char(ch: char) -> bool {
     crate::text::is_control_or_bidi(ch)
 }
 
-/// Shared allocation-free check for a title that can be kept verbatim.
-/// Non-ASCII input goes through the full Unicode whitespace and control rules.
+/// True exactly when single-line sanitization would keep the title verbatim.
 #[inline]
-pub(crate) fn is_clean_ascii_title(raw: &str, max_bytes: usize) -> bool {
+pub(crate) fn is_clean_title(raw: &str, max_bytes: usize) -> bool {
     let bytes = raw.as_bytes();
     if bytes.is_empty()
         || bytes.len() > max_bytes
@@ -431,7 +393,19 @@ pub(crate) fn is_clean_ascii_title(raw: &str, max_bytes: usize) -> bool {
         return false;
     }
     let mut prev_space = false;
-    for &b in bytes {
+    for (i, &b) in bytes.iter().enumerate() {
+        // All preceding bytes were ASCII, so the first high byte starts a character.
+        if !b.is_ascii() {
+            return raw[i..].chars().all(|c| {
+                let valid = if c == ' ' {
+                    !prev_space
+                } else {
+                    !c.is_whitespace() && !is_forbidden_export_char(c)
+                };
+                prev_space = c == ' ';
+                valid
+            });
+        }
         if !(0x20..0x7f).contains(&b) || (b == b' ' && prev_space) {
             return false;
         }
@@ -441,8 +415,12 @@ pub(crate) fn is_clean_ascii_title(raw: &str, max_bytes: usize) -> bool {
 }
 
 pub(crate) fn sanitize_single_line_title(raw: &str, max_bytes: usize) -> Option<String> {
-    if is_clean_ascii_title(raw, max_bytes) {
-        return Some(raw.to_owned());
+    normalized_title(raw, max_bytes).map(Cow::into_owned)
+}
+
+fn normalized_title(raw: &str, max_bytes: usize) -> Option<Cow<'_, str>> {
+    if is_clean_title(raw, max_bytes) {
+        return Some(Cow::Borrowed(raw));
     }
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     let mut pending_space = false;
@@ -469,11 +447,7 @@ pub(crate) fn sanitize_single_line_title(raw: &str, max_bytes: usize) -> Option<
         }
         out.push(ch);
     }
-    (!out.is_empty()).then_some(out)
-}
-
-fn sanitize_title(raw: &str) -> Option<String> {
-    sanitize_single_line_title(raw, MAX_TITLE_BYTES)
+    (!out.is_empty()).then_some(Cow::Owned(out))
 }
 
 #[cfg(test)]
@@ -487,6 +461,26 @@ mod tests {
     use crate::media_uri::MediaUri;
     use crate::test_util::TestDir;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn unchanged_titles_follow_unicode_and_byte_limits() {
+        for raw in [
+            "",
+            " ",
+            "语 ",
+            " 语",
+            "影集  一",
+            "a\tb",
+            "\u{200f}a",
+            "a\u{a0}b",
+        ] {
+            assert!(!super::is_clean_title(raw, raw.len()), "{raw:?}");
+        }
+        for raw in ["影集 一", "🎧", "Track 1"] {
+            assert!(super::is_clean_title(raw, raw.len()));
+            assert!(!super::is_clean_title(raw, raw.len() - 1));
+        }
+    }
 
     #[test]
     fn parses_bom_extinf_relative_posix_and_windows_separators() {
@@ -513,6 +507,15 @@ mod tests {
         assert_eq!(parsed.skipped_count, 0);
         assert_eq!(parsed.entries.len(), 4);
 
+        for alternate in [
+            content.replace("\r\n", "\r"),
+            content.replacen("\r\n", "\r", 3),
+        ] {
+            assert_eq!(
+                parse_local_playlist(alternate.as_bytes(), dir.path()).unwrap(),
+                parsed
+            );
+        }
         let expected_ep1 = crate::library::safe_resolve_path(&ep1);
         let expected_ost = crate::library::safe_resolve_path(&ost);
         assert_eq!(

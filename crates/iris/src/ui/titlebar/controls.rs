@@ -14,11 +14,8 @@ use iris_core::safe_mode::SafeModeReason;
 use iris_core::settings::{Side, WindowFrame};
 
 use super::super::WindowShell;
-use super::super::actions::{
-    FullscreenDisplay1, FullscreenDisplay2, OpenSettings, ToggleWindowFrame,
-};
 use super::super::controls::anchor_wrap;
-use super::super::kit::{Button, IconSize, ellipsis_text, icon, tip};
+use super::super::kit::{Button, IconSize, ellipsis_text, icon, text_label, tip};
 use super::super::popover::presets::render_preset_icon;
 use super::super::state::{PopoverKind, SettingsTab};
 use super::super::strings::{chrome, presets as p_str, settings::workspace as s_ws};
@@ -222,7 +219,7 @@ pub(super) fn render_settings_button(
     )
     .on_click(model_listener(model, |this, _, w, cx| {
         if !this.has_active_modal() {
-            this.open_settings(&OpenSettings, w, cx);
+            this.open_settings(w, cx);
         }
     }));
     anchor_wrap(m.chrome.probes.anchor_settings.clone(), btn)
@@ -249,7 +246,7 @@ pub(super) fn render_frameless_button(
     )
     .on_click(model_listener(model, |this, _, w, cx| {
         if !this.has_active_modal() {
-            this.toggle_window_frame_action(&ToggleWindowFrame, w, cx);
+            this.toggle_window_frame_action(w, cx);
         }
     }));
     anchor_wrap(m.chrome.probes.anchor_frame_toggle.clone(), btn)
@@ -268,27 +265,22 @@ pub(super) fn render_fullscreen_display_controls(
     let loc = m.ui_locale();
     let disabled_tip = loc.pick("请先关闭当前对话框", "Close the current dialog first");
     [
-        ("tb-fullscreen-display-1", "fullscreen_display_1", "1", true),
+        (
+            "tb-fullscreen-display-1",
+            "1",
+            loc.pick("全屏 1", "Fullscreen 1"),
+            loc.pick("在显示器 1 全屏", "Fullscreen on display 1"),
+        ),
         (
             "tb-fullscreen-display-2",
-            "fullscreen_display_2",
             "2",
-            false,
+            loc.pick("全屏 2", "Fullscreen 2"),
+            loc.pick("在显示器 2 全屏", "Fullscreen on display 2"),
         ),
     ]
     .into_iter()
-    .map(|(id, action_id, label, first)| {
-        let (title, tip_text) = if first {
-            (
-                loc.pick("全屏 1", "Fullscreen 1"),
-                loc.pick("在显示器 1 全屏", "Fullscreen on display 1"),
-            )
-        } else {
-            (
-                loc.pick("全屏 2", "Fullscreen 2"),
-                loc.pick("在显示器 2 全屏", "Fullscreen on display 2"),
-            )
-        };
+    .enumerate()
+    .map(|(display_index, (id, label, title, tip_text))| {
         render_titlebar_action_pill(
             model,
             TitlebarActionPill {
@@ -303,13 +295,7 @@ pub(super) fn render_fullscreen_display_controls(
                 max_w: None,
             },
             t,
-            move |this, w, cx| {
-                if action_id == "fullscreen_display_1" {
-                    this.fullscreen_display_1(&FullscreenDisplay1, w, cx);
-                } else {
-                    this.fullscreen_display_2(&FullscreenDisplay2, w, cx);
-                }
-            },
+            move |this, w, cx| this.fullscreen_on_display(display_index, w, cx),
         )
     })
     .collect()
@@ -621,13 +607,7 @@ pub(super) fn render_preset_pill(
                 .bg(t.accent),
         )
     })
-    .child(
-        div()
-            .flex_none()
-            .text_size(t.text_xs)
-            .text_color(if open { t.accent } else { t.text_faint })
-            .child("▾"),
-    )
+    .child(text_label("▾", t.text_xs, if open { t.accent } else { t.text_faint }).flex_none())
     .on_click(model_listener(model, |this, _, w, cx| {
         if !this.has_active_modal() {
             this.toggle_popover(PopoverKind::Presets, w, cx);

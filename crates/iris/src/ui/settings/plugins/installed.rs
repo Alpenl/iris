@@ -12,9 +12,9 @@ use super::super::super::WindowShell;
 use super::super::super::kit::form::{chip_button, toggle};
 use super::super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, section_label,
-    surface_card, vstack,
+    stable_element_id, surface_card, text_label, vstack,
 };
-use super::super::super::state::PluginsView;
+use super::super::super::state::{PluginInstallTarget, PluginsView};
 use super::super::super::strings::settings::workspace as s_ws;
 use super::super::super::views::model_listener;
 use super::{
@@ -66,12 +66,11 @@ pub(super) fn render_safe_mode_plugins(
                                     d.child(badge_pill(badge, true, t, cx))
                                 }),
                         )
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(s_ws::safe_mode_banner_desc(loc)),
-                        ),
+                        .child(text_label(
+                            s_ws::safe_mode_banner_desc(loc),
+                            t.text_sm,
+                            t.text_dim,
+                        )),
                 )
                 .child(
                     a11y_action_button(
@@ -102,12 +101,11 @@ pub(super) fn render_safe_mode_plugins(
                     .text_color(t.danger)
                     .child(s_ws::safe_mode_corrupt_title(loc)),
             )
-            .child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(s_ws::safe_mode_corrupt_desc(loc)),
-            )
+            .child(text_label(
+                s_ws::safe_mode_corrupt_desc(loc),
+                t.text_sm,
+                t.text_dim,
+            ))
             .child(
                 div()
                     .w_full()
@@ -155,12 +153,14 @@ pub(super) fn render_safe_mode_plugins(
                         .flex_wrap()
                         .gap_y(px(SPACE_XS))
                         .child(section_label(s_ws::safe_mode_inventory_heading(loc), t))
-                        .child(div().text_size(t.text_xs).text_color(t.text_faint).child(
+                        .child(text_label(
                             s_ws::safe_mode_inventory_summary(
                                 loc,
                                 inv.plugins.len(),
                                 disabled_next_count,
                             ),
+                            t.text_xs,
+                            t.text_faint,
                         )),
                 )
                 .child(
@@ -222,9 +222,7 @@ fn render_safe_mode_plugin_row(
     let mono_font = ThemeFonts::of(cx).mono;
     let display_name = rec.name.as_deref().unwrap_or(&rec.plugin_id).to_owned();
     let damaged = rec.record_error.is_some();
-    let can_uninstall = !rec.bundled && !damaged;
-    let confirming_uninstall =
-        can_uninstall && m.is_confirming_parts(&["safe-uninstall:", &rec.plugin_id]);
+    let target = (&rec.plugin_id, &rec.installation_id);
 
     let status_pill = if disabled_next {
         badge_pill(s_ws::safe_mode_disabled_next_badge(loc), true, t, cx)
@@ -253,7 +251,7 @@ fn render_safe_mode_plugin_row(
         let btn_label = s_ws::safe_mode_disable_btn(loc);
         let aria = format!("{btn_label} {display_name}");
         a11y_action_button(
-            ("safe-mode-disable", i),
+            stable_element_id("safe-mode-disable", target),
             btn_label,
             aria,
             ButtonVariant::Secondary,
@@ -274,41 +272,50 @@ fn render_safe_mode_plugin_row(
             }
             this.notify_ui(cx);
         }))
-        .into_any_element()
     };
 
-    let uninstall_el: Option<AnyElement> = can_uninstall.then(|| {
-        let pid_uninstall = rec.plugin_id.clone();
-        let name_uninstall = display_name.clone();
-        let btn_label = if confirming_uninstall {
-            s_ws::safe_mode_uninstall_confirm_btn(loc)
-        } else {
-            s_ws::safe_mode_uninstall_btn(loc)
-        };
-        let aria = format!("{btn_label} {display_name}");
-        a11y_action_button(
-            ("safe-mode-uninstall", i),
-            btn_label,
-            aria,
-            ButtonVariant::Danger,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            let key = format!("safe-uninstall:{pid_uninstall}");
-            if !this.confirm_destructive(key, cx) {
-                return;
-            }
-            match this.app.safe_mode_uninstall_plugin(&pid_uninstall, false) {
-                Ok(()) => {
-                    let cur = this.ui_locale();
-                    this.show_toast(s_ws::safe_mode_uninstalled_toast(cur, &name_uninstall), cx);
+    let uninstall_el = rec
+        .installation_id
+        .as_ref()
+        .filter(|_| !rec.bundled && !damaged)
+        .map(|installation| {
+            let pid_uninstall = rec.plugin_id.clone();
+            let installation = installation.clone();
+            let key = format!("safe-uninstall:{pid_uninstall}:{installation}");
+            let name_uninstall = display_name.clone();
+            let btn_label = if m.is_confirming(&key) {
+                s_ws::safe_mode_uninstall_confirm_btn(loc)
+            } else {
+                s_ws::safe_mode_uninstall_btn(loc)
+            };
+            let aria = format!("{btn_label} {display_name}");
+            a11y_action_button(
+                stable_element_id("safe-mode-uninstall", target),
+                btn_label,
+                aria,
+                ButtonVariant::Danger,
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if !this.confirm_destructive(key.clone(), cx) {
+                    return;
                 }
-                Err(err) => this.show_error_toast(err, cx),
-            }
-            this.notify_ui(cx);
-        }))
-        .into_any_element()
-    });
+                match this
+                    .app
+                    .safe_mode_uninstall_plugin(&pid_uninstall, &installation, false)
+                {
+                    Ok(()) => {
+                        let cur = this.ui_locale();
+                        this.show_toast(
+                            s_ws::safe_mode_uninstalled_toast(cur, &name_uninstall),
+                            cx,
+                        );
+                    }
+                    Err(err) => this.show_error_toast(err, cx),
+                }
+                this.notify_ui(cx);
+            }))
+        });
 
     hbetween(10.)
         .w_full()
@@ -391,12 +398,11 @@ fn render_safe_mode_plugin_row(
                         }),
                 )
                 .when(rec.bundled, |d| {
-                    d.child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(s_ws::safe_mode_official_readonly_note(loc)),
-                    )
+                    d.child(text_label(
+                        s_ws::safe_mode_official_readonly_note(loc),
+                        t.text_xs,
+                        t.text_faint,
+                    ))
                 }),
         )
         .child(
@@ -476,12 +482,7 @@ pub(super) fn render_installed(
             .bg(t.card_bg)
             .border_1()
             .border_color(t.line)
-            .children(
-                facts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| render_plugin_row(model, m, i, f, t, cx)),
-            )
+            .children(facts.iter().map(|f| render_plugin_row(model, m, f, t, cx)))
             .into_any_element()
     };
 
@@ -501,12 +502,11 @@ fn render_installed_empty(
     surface_card(8., t)
         .items_center()
         .py(px(EMPTY_PAD_Y))
-        .child(
-            div()
-                .text_size(t.text_md)
-                .text_color(t.text)
-                .child(s_ws::plugins_empty_title(loc)),
-        )
+        .child(text_label(
+            s_ws::plugins_empty_title(loc),
+            t.text_md,
+            t.text,
+        ))
         .child(
             div()
                 .text_size(t.text_sm)
@@ -561,7 +561,6 @@ fn plugin_row_badge(
 fn render_plugin_row(
     model: &Entity<WindowShell>,
     m: &WindowShell,
-    i: usize,
     f: &PluginFacts<'_>,
     t: ThemeTokens,
     cx: &App,
@@ -569,6 +568,7 @@ fn render_plugin_row(
     let loc = m.ui_locale();
     let mono_font = ThemeFonts::of(cx).mono;
     let enabled = f.info.enabled;
+    let target = PluginInstallTarget::capture(f.info);
     let pid_open = f.info.id.clone();
     let attention = f.needs_attention();
     let row_aria = format!("{} · {}", f.name, f.runtime_detail);
@@ -577,7 +577,7 @@ fn render_plugin_row(
         .then(|| render_source_summary_chips(&f.source_summary_names, 3, loc, t, cx));
 
     div()
-        .id(("plugin-row", i))
+        .id(stable_element_id("plugin-row", &target))
         .role(Role::Button)
         .aria_label(row_aria)
         .w_full()
@@ -639,18 +639,12 @@ fn render_plugin_row(
         )
         .when_some(badge, |d, el| d.child(el))
         .child(toggle(
-            ("plugin-row-toggle", i),
+            "plugin-row-toggle",
             enabled,
             t,
             None,
-            plugin_enabled_listener(model, f.info.id.clone()),
+            plugin_enabled_listener(model, target),
         ))
-        .child(
-            div()
-                .flex_none()
-                .text_size(t.text_lg)
-                .text_color(t.text_faint)
-                .child("›"),
-        )
+        .child(text_label("›", t.text_lg, t.text_faint).flex_none())
         .into_any_element()
 }

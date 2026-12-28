@@ -1,3 +1,16 @@
+// Borrow the fixture fields independently so the controller stays available.
+macro_rules! test_context {
+    ($rig:ident) => {
+        $crate::plugins::PluginContext {
+            player: &mut $rig.player,
+            store: &mut $rig.store,
+            settings: &$rig.settings,
+            active_source: &mut $rig.active_source,
+            ownership: None,
+        }
+    };
+}
+
 mod concurrency;
 mod delivery;
 mod github;
@@ -7,29 +20,194 @@ mod resolver_consent;
 mod rig;
 mod variant_handoff;
 
+use crate::test_support::{command_reply, command_spec};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use iris_api::v2::{
-    Capability, HostCommand, Id, Reply,
+    Capability, HostCommand, Id,
     source::{
         PlaylistEntry, ResolvedMedia, SourceDescriptor, SourceEntry, SourceFilter, SourcePage,
     },
     stream::{RemoteResource, StreamSource, StreamSpec},
 };
-use iris_api::{
-    CommandSpec, PluginModal, SidebarPanel, SourceEntryKind, StreamVariant, ViewTimer, Widget,
-};
+use iris_api::{PluginModal, SidebarPanel, SourceEntryKind, StreamVariant, ViewTimer, Widget};
 use iris_core::media_uri::MediaUri;
 
 use super::{
-    ActiveSource, PluginContext, PluginSideEffect, ResolveEntryParams, SOURCE_TIMEOUT,
-    SourceBrowseParams,
+    ActiveSource, PluginSideEffect, ResolveEntryParams, SOURCE_TIMEOUT, SourceBrowseParams,
 };
 use crate::test_support::{
-    self as support, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until,
+    self as support, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, source_entry,
+    source_page, wait_until,
 };
 use rig::AppRig;
+
+fn restart_before_refresh(owner: &mut AppRig, observer: &AppRig, pid: &str) {
+    use iris_plugin_host::PluginStatus;
+
+    for (enabled, status) in [
+        (false, PluginStatus::Disabled),
+        (true, PluginStatus::Dormant),
+    ] {
+        owner
+            .ctrl
+            .toggle_plugin_enabled(test_context!(owner), pid, enabled, Instant::now());
+        owner.poll_until("enable transition", |owner| {
+            owner
+                .ctrl
+                .list()
+                .iter()
+                .any(|p| p.id == pid && p.status == status)
+        });
+    }
+    assert_eq!(
+        observer.ctrl.plugin_identity(pid),
+        owner.ctrl.plugin_identity(pid)
+    );
+    observer.ctrl.window().activate_plugin(pid).unwrap();
+    wait_until("new attachment before poll", || {
+        observer.ctrl.window().is_ready(pid)
+    });
+}
+
+fn window_turns_after_wake(attached: bool, restart: bool) -> Vec<String> {
+    let pid = "demo.window-turns";
+    let wat = build_routed_wat(
+        &[
+            (
+                b"w_opened",
+                r#"{"ok":[{"command":"set_sidebar","panel":{"title":"Demo","sections":[{"heading":"Sample","widgets":[{"kind":"button","label":"Submit","action_id":"sailboat"}]}],"timer":{"interval_ms":1000,"action_id":"treefrog"}}}]}"#,
+            ),
+            (
+                b"sailboat",
+                r#"{"ok":[{"command":"show_toast","message":"click"}]}"#,
+            ),
+            (
+                b"treefrog",
+                r#"{"ok":[{"command":"show_toast","message":"timer"}]}"#,
+            ),
+            (
+                b"election",
+                r#"{"ok":[{"command":"show_toast","message":"grant"}]}"#,
+            ),
+            (
+                b"sunlight",
+                r#"{"ok":[{"command":"show_toast","message":"command"}]}"#,
+            ),
+            (
+                b"starfish",
+                r#"{"ok":[{"command":"show_toast","message":"fresh"}]}"#,
+            ),
+        ],
+        r#"{"ok":[]}"#,
+    );
+    let zip = package_zip(
+        pid,
+        &[
+            Capability::UiSidebar,
+            Capability::Notifications,
+            Capability::Annotations,
+        ],
+        &[command_spec("sunlight", "Sunlight")],
+        &[],
+        None,
+        &wat,
+    );
+    let mut owner = AppRig::new("window-turns");
+    owner.install_zip_dormant(pid, &zip);
+    let mut observer = owner.sibling();
+    observer.poll(Instant::now());
+    let grant = |rig: &mut AppRig| {
+        let uri = MediaUri::Local(rig.dir.0.join("synthetic.mp4"));
+        rig.ctrl.window.grant_annotations(pid, vec![uri]).is_some()
+    };
+    if attached {
+        owner.ctrl.window().activate_plugin(pid).unwrap();
+        wait_until("controller ready in sibling", || {
+            owner.ctrl.window().is_ready(pid)
+        });
+        observer.ctrl.window().activate_plugin(pid).unwrap();
+        observer.poll_until("panel visible", |observer| {
+            !observer.ctrl.sidebar_panel_timers().is_empty()
+        });
+    } else {
+        assert!(grant(&mut observer));
+        observer
+            .ctrl
+            .enqueue_pending_intent_for_plugin(
+                pid,
+                super::PendingIntentKind::Command {
+                    command_id: "sunlight".into(),
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        wait_until("first attachment before poll", || {
+            observer.ctrl.window().is_ready(pid)
+        });
+    }
+    if restart {
+        restart_before_refresh(&mut owner, &observer, pid);
+    }
+    // One window hasn't polled since before the other window disabled the plugin.
+    if attached {
+        let _ = grant(&mut observer);
+    }
+    let click = |rig: &mut AppRig, action: &str| {
+        rig.ctrl
+            .invoke_widget_action(test_context!(rig), pid, action, None, Instant::now());
+    };
+    click(&mut observer, "sailboat");
+    observer
+        .ctrl
+        .fire_view_timer_tick(test_context!(observer), pid, "treefrog", Instant::now());
+    let mut events = Vec::new();
+    let mut poll = |rig: &mut AppRig| {
+        for effect in rig.poll(Instant::now()).effects {
+            if let PluginSideEffect::ShowToast {
+                message,
+                is_error: false,
+            } = effect
+            {
+                events.push(message);
+            }
+        }
+        events.iter().any(|message| message == "fresh")
+    };
+    poll(&mut observer);
+    assert!(grant(&mut observer));
+    click(&mut observer, "starfish");
+    wait_until("fresh input received", || poll(&mut observer));
+    events.sort_unstable();
+    events
+}
+
+#[test]
+fn window_turns_survive_first_attachment() {
+    assert_eq!(
+        window_turns_after_wake(false, false),
+        ["click", "command", "fresh", "grant", "grant", "timer"]
+    );
+}
+
+#[test]
+fn window_turns_survive_attaching_to_a_running_controller() {
+    assert_eq!(
+        window_turns_after_wake(true, false),
+        ["click", "fresh", "grant", "grant", "timer"]
+    );
+}
+
+#[test]
+fn window_turns_from_a_disabled_panel_cannot_reach_its_replacement() {
+    assert_eq!(window_turns_after_wake(true, true), ["fresh", "grant"]);
+}
+
+#[test]
+fn window_turns_queued_before_disable_cannot_reach_the_next_activation() {
+    assert_eq!(window_turns_after_wake(false, true), ["fresh", "grant"]);
+}
 
 fn playback_model(
     dir: &support::TempDir,
@@ -160,8 +338,8 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
     app.playback_mut().session_mut().uri = Some(target);
     app.announce_plugin_media_if_loaded(now);
     let opened = app.plugins().last_state_snapshot.clone().unwrap();
-    assert_eq!(opened.uri.as_deref(), Some(target_uri.as_str()));
-    app.playback_mut().session_mut().state.paused = !opened.paused;
+    assert_eq!(opened.fields.uri.as_deref(), Some(target_uri.as_str()));
+    app.playback_mut().session_mut().state.paused = !opened.fields.paused;
     app.announce_plugin_media_if_loaded(now);
     assert_eq!(app.plugins().last_state_snapshot.as_ref(), Some(&opened));
 
@@ -178,7 +356,7 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
         app.plugins()
             .last_state_snapshot
             .as_ref()
-            .and_then(|s| s.uri.as_deref()),
+            .and_then(|s| s.fields.uri.as_deref()),
         Some(target_uri.as_str())
     );
     app.shutdown_plugins();
@@ -186,61 +364,52 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
 
 #[test]
 fn modal_submit_validation_failure_preserves_state_until_close_modal() {
-    let open_modal_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::OpenModal {
-                modal: Box::new(PluginModal {
-                    id: "login".into(),
-                    title: "登录账号".into(),
-                    subtitle: None,
-                    widgets: vec![Widget::Input {
-                        id: "secret".into(),
-                        label: Some("口令".into()),
-                        value: "seed".into(),
-                        placeholder: String::new(),
-                        secret: true,
-                        action_id: None,
-                        visible_when: None,
-                    }],
-                    submit_label: Some("登录".into()),
-                    cancel_label: None,
-                    secondary_actions: Vec::new(),
-                    status: None,
-                    timer: Some(ViewTimer {
-                        interval_ms: 1_000,
-                        action_id: "poll_qr".into(),
-                    }),
-                    width: None,
-                    max_height: None,
-                    hide_footer: false,
+    let open_modal_reply = command_reply(vec![
+        HostCommand::OpenModal {
+            modal: Box::new(PluginModal {
+                id: "login".into(),
+                title: "登录账号".into(),
+                subtitle: None,
+                widgets: vec![Widget::Input {
+                    id: "secret".into(),
+                    label: Some("口令".into()),
+                    value: "seed".into(),
+                    placeholder: String::new(),
+                    secret: true,
+                    action_id: None,
+                    visible_when: None,
+                }],
+                submit_label: Some("登录".into()),
+                cancel_label: None,
+                secondary_actions: Vec::new(),
+                status: None,
+                timer: Some(ViewTimer {
+                    interval_ms: 1_000,
+                    action_id: "poll_qr".into(),
                 }),
-            },
-            HostCommand::SetSidebar {
-                panel: Some(Box::new(SidebarPanel {
-                    title: "面板".into(),
-                    sections: Vec::new(),
-                    timer: Some(ViewTimer {
-                        interval_ms: 2_500,
-                        action_id: "sb_tick".into(),
-                    }),
-                })),
-            },
-        ],
-    })
-    .unwrap();
-    let bad_pw_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ShowToast {
-            message: "口令校验失败".into(),
-        }],
-    })
-    .unwrap();
-    let ok_pw_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::CloseModal {
-            id: Some("login".into()),
-        }],
-    })
-    .unwrap();
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+                width: None,
+                max_height: None,
+                hide_footer: false,
+            }),
+        },
+        HostCommand::SetSidebar {
+            panel: Some(Box::new(SidebarPanel {
+                title: "面板".into(),
+                sections: Vec::new(),
+                timer: Some(ViewTimer {
+                    interval_ms: 2_500,
+                    action_id: "sb_tick".into(),
+                }),
+            })),
+        },
+    ]);
+    let bad_pw_reply = command_reply(vec![HostCommand::ShowToast {
+        message: "口令校验失败".into(),
+    }]);
+    let ok_pw_reply = command_reply(vec![HostCommand::CloseModal {
+        id: Some("login".into()),
+    }]);
+    let empty_reply = command_reply(Vec::new());
 
     let wat = build_routed_wat(
         &[
@@ -257,13 +426,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
             Capability::UiSidebar,
             Capability::Notifications,
         ],
-        &[CommandSpec {
-            id: "open_mdl".into(),
-            title: "打开登录框".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("open_mdl", "打开登录框")],
         &[],
         None,
         &wat,
@@ -272,58 +435,46 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     // Invoking `open_mdl` while `demo.modal` is Dormant wakes it via ScopedPendingIntent and opens the modal!
     let mut rig = AppRig::new("modal-chain");
     rig.install_zip_dormant("demo.modal", &zip);
-    let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.modal",
-        "open_mdl",
-        Instant::now(),
-    );
+    let _ = rig
+        .ctrl
+        .invoke_command(test_context!(rig), "demo.modal", "open_mdl", Instant::now());
 
-    wait_until("deferred command opens modal", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("deferred command opens modal", |rig| {
         rig.ctrl.window().active_modal().is_some()
     });
     assert!(rig.ctrl.modal_mut().take_focus_pending());
+    let (pid, form, session) = rig.ctrl.window().active_modal_session().unwrap();
+    assert_eq!((pid, form.id.as_str()), ("demo.modal", "login"));
+    let timer = |session, action: &str, interval_ms| super::ViewTimerSlot {
+        session,
+        plugin_id: "demo.modal".into(),
+        action_id: action.into(),
+        interval_ms,
+    };
+    let (_, _, panel) = rig.ctrl.window().sidebar_panel_sessions().next().unwrap();
+    assert_ne!(session, panel);
     assert_eq!(
         rig.ctrl.active_modal_timer(),
-        Some(("demo.modal".into(), "poll_qr".into(), 1_000))
+        Some(timer(session, "poll_qr", 1_000))
     );
     assert_eq!(
         rig.ctrl.sidebar_panel_timers(),
-        vec![("demo.modal".into(), "sb_tick".into(), 2_500)]
+        vec![timer(panel, "sb_tick", 2_500)]
     );
 
     // 1. Submit invalid value -> `is_submitting` blocks duplicate submit; `ShowToast` converts into inline modal error!
     let mut user_fields = BTreeMap::from([("secret".to_owned(), "bad-pass".to_owned())]);
     let submit_out = rig.ctrl.submit_active_modal(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         None,
         |_, _| user_fields.clone(),
         Instant::now(),
     );
     assert!(submit_out.domain.modal_changed);
-    assert!(rig.ctrl.modal().is_submitting("demo.modal", "login"));
+    assert!(rig.ctrl.modal().is_submitting(session));
     // Duplicate submit while in flight is a no-op.
     let dup = rig.ctrl.submit_active_modal(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         None,
         |_, _| user_fields.clone(),
         Instant::now(),
@@ -343,7 +494,7 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
         !toast_leaked,
         "modal validation failure must not emit global toast"
     );
-    assert!(!rig.ctrl.modal().is_submitting("demo.modal", "login"));
+    assert!(!rig.ctrl.modal().is_submitting(session));
     assert!(
         rig.ctrl.window().active_modal().is_some(),
         "modal must stay open on error"
@@ -358,19 +509,12 @@ fn modal_submit_validation_failure_preserves_state_until_close_modal() {
     assert_eq!(rig.ctrl.modal().error(), None);
     user_fields.insert("secret".into(), "goodpass".into());
     let _ = rig.ctrl.submit_active_modal(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         None,
         |_, _| user_fields.clone(),
         Instant::now(),
     );
-    wait_until("modal closed on valid submit", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("modal closed on valid submit", |rig| {
         rig.ctrl.window().active_modal().is_none()
     });
 }
@@ -380,202 +524,152 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
     let source = |id: &str| SourceDescriptor {
         id: id.into(),
         name: id.to_uppercase(),
-        subtitle: None,
         badge: Some("NASBadge".into()),
         icon: Some("server".into()),
         supports_search: true,
-        requires_auth: false,
-        auth_command_id: None,
-        configurable: false,
         removable: true,
+        ..Default::default()
     };
-    let set_sources = |sources| {
-        serde_json::to_string(&Reply::Ok {
-            ok: vec![HostCommand::SetSources { sources }],
-        })
-        .unwrap()
-    };
+    let set_sources = |sources| command_reply(vec![HostCommand::SetSources { sources }]);
     let init_sources = set_sources(vec![source("nas"), source("courses")]);
     let removed_courses = set_sources(vec![source("nas")]);
-    let req_origin = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::RequestOrigin {
-            request_id: Id(1),
-            origin: server.url.clone(),
-        }],
-    })
-    .unwrap();
-    let page_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ProvideSourcePage {
-            request_id: Id(1),
-            page: Box::new(SourcePage {
-                siblings: Vec::new(),
-                revision: None,
-                source_id: "nas".into(),
-                folder_id: None,
-                parent_id: None,
-                title: "Root".into(),
-                entries: vec![
-                    SourceEntry {
-                        playback_id: None,
-                        details: None,
-                        id: "ep1".into(),
-                        name: "Episode One".into(),
-                        kind: SourceEntryKind::Video,
-                        size: None,
-                        modified_secs: None,
-                        duration: Some(90.0),
-                        subtitle: None,
-                        variants: vec![
-                            StreamVariant {
-                                id: "1080p".into(),
-                                label: "1080P".into(),
-                            },
-                            StreamVariant {
-                                id: "720p".into(),
-                                label: "720P".into(),
-                            },
-                        ],
-                        thumbnail: None,
-                        badge: Some("4K".into()),
-                        description: Some("Director cut".into()),
-                        watched_ratio: None,
-                        actions: Vec::new(),
-                        playable_folder: false,
-                    },
-                    SourceEntry {
-                        playback_id: None,
-                        details: None,
-                        id: "ep2".into(),
-                        name: "Episode Two".into(),
-                        kind: SourceEntryKind::Video,
-                        size: None,
-                        modified_secs: None,
-                        duration: Some(95.0),
-                        subtitle: None,
-                        variants: Vec::new(),
-                        thumbnail: None,
-                        badge: None,
-                        description: None,
-                        watched_ratio: None,
-                        actions: Vec::new(),
-                        playable_folder: false,
-                    },
-                ],
-                next_page: None,
-                authenticated: true,
-                auth_hint: None,
-                filters: vec![SourceFilter {
-                    id: "sort".into(),
-                    label: "排序".into(),
-                    options: vec![iris_api::SelectOption {
-                        value: "new".into(),
-                        label: "最新".into(),
-                    }],
-                    selected: Some("new".into()),
-                    required: false,
+    let req_origin = command_reply(vec![HostCommand::RequestOrigin {
+        request_id: Id(1),
+        origin: server.url.clone(),
+    }]);
+    let page_reply = command_reply(vec![HostCommand::ProvideSourcePage {
+        request_id: Id(1),
+        page: Box::new(SourcePage {
+            entries: vec![
+                SourceEntry {
+                    duration: Some(90.0),
+                    variants: vec![
+                        StreamVariant {
+                            id: "1080p".into(),
+                            label: "1080P".into(),
+                        },
+                        StreamVariant {
+                            id: "720p".into(),
+                            label: "720P".into(),
+                        },
+                    ],
+                    badge: Some("4K".into()),
+                    description: Some("Director cut".into()),
+                    ..source_entry("ep1", "Episode One", SourceEntryKind::Video)
+                },
+                SourceEntry {
+                    duration: Some(95.0),
+                    ..source_entry("ep2", "Episode Two", SourceEntryKind::Video)
+                },
+            ],
+            filters: vec![SourceFilter {
+                id: "sort".into(),
+                label: "排序".into(),
+                options: vec![iris_api::SelectOption {
+                    value: "new".into(),
+                    label: "最新".into(),
                 }],
-                breadcrumbs: vec![
-                    iris_api::v2::source::BreadcrumbItem {
-                        folder_id: None,
-                        label: "Root".into(),
-                    },
-                    iris_api::v2::source::BreadcrumbItem {
-                        folder_id: Some("/season1".into()),
-                        label: "Season 1".into(),
-                    },
-                ],
-            }),
-        }],
-    })
-    .unwrap()
+                selected: Some("new".into()),
+                required: false,
+            }],
+            breadcrumbs: vec![
+                iris_api::v2::source::BreadcrumbItem {
+                    folder_id: None,
+                    label: "Root".into(),
+                },
+                iris_api::v2::source::BreadcrumbItem {
+                    folder_id: Some("/season1".into()),
+                    label: "Season 1".into(),
+                },
+            ],
+            ..source_page("nas", "Root")
+        }),
+    }])
     .replace("\"request_id\":\"1\"", "\"request_id\":\"{{REQ}}\"");
     let make_resolve = |source_id: &str, entry_id: &str| {
-        serde_json::to_string(&Reply::Ok {
-            ok: vec![HostCommand::ResolveStream {
-                request_id: Id(999_999_991),
-                media: Box::new(ResolvedMedia {
-                    details: None,
-                    playlist_index: None,
-                    default_start: None,
-                    stream: StreamSpec {
-                        source_id: Some(source_id.into()),
-                        entry_id: Some(entry_id.into()),
-                        title: Some(String::new()),
-                        kind: Some(SourceEntryKind::Video),
-                        is_live: false,
-                        source: StreamSource::DirectHttp {
-                            primary: RemoteResource {
-                                url: format!("{}/{entry_id}.mp4", server.url),
-                                headers: Vec::new(),
-                                origin_grant: Some(Id(999_999_992)),
-                            },
-                            fallback_urls: Vec::new(),
-                            identity: None,
+        command_reply(vec![HostCommand::ResolveStream {
+            request_id: Id(999_999_991),
+            media: Box::new(ResolvedMedia {
+                details: None,
+                playlist_index: None,
+                default_start: None,
+                stream: StreamSpec {
+                    source_id: Some(source_id.into()),
+                    entry_id: Some(entry_id.into()),
+                    title: Some(String::new()),
+                    kind: Some(SourceEntryKind::Video),
+                    is_live: false,
+                    source: StreamSource::DirectHttp {
+                        primary: RemoteResource {
+                            url: format!("{}/{entry_id}.mp4", server.url),
+                            headers: Vec::new(),
+                            origin_grant: Some(Id(999_999_992)),
                         },
-                        variants: vec![
-                            StreamVariant {
-                                id: "1080p".into(),
-                                label: "1080P".into(),
-                            },
-                            StreamVariant {
-                                id: "720p".into(),
-                                label: "720P".into(),
-                            },
-                            StreamVariant {
-                                id: "480p".into(),
-                                label: "480P".into(),
-                            },
-                        ],
-                        active_variant: (entry_id == "ep1").then(|| "1080p".into()),
-                        audio_tracks: Vec::new(),
-                        subtitles: Vec::new(),
+                        fallback_urls: Vec::new(),
+                        identity: None,
                     },
-                    playlist: vec![
-                        PlaylistEntry {
-                            details: None,
-                            variants: Vec::new(),
-                            source_id: "nas".into(),
-                            entry_id: "ep1".into(),
-                            title: "Episode One".into(),
-                            kind: None,
-                            duration: None,
-                            subtitle: None,
+                    variants: vec![
+                        StreamVariant {
+                            id: "1080p".into(),
+                            label: "1080P".into(),
                         },
-                        PlaylistEntry {
-                            details: None,
-                            variants: Vec::new(),
-                            source_id: "nas".into(),
-                            entry_id: "ep2".into(),
-                            title: "Episode Two".into(),
-                            kind: None,
-                            duration: None,
-                            subtitle: None,
+                        StreamVariant {
+                            id: "720p".into(),
+                            label: "720P".into(),
+                        },
+                        StreamVariant {
+                            id: "480p".into(),
+                            label: "480P".into(),
                         },
                     ],
-                    start_position_secs: None,
-                    chapters: vec![
-                        iris_api::v2::enhance::Chapter {
-                            start_ms: iris_api::v2::WireU64(0),
-                            title: "Intro".into(),
-                        },
-                        iris_api::v2::enhance::Chapter {
-                            start_ms: iris_api::v2::WireU64(30_000),
-                            title: "Main".into(),
-                        },
-                    ],
-                    heat: Vec::new(),
-                    skip: Vec::new(),
-                }),
-            }],
-        })
-        .unwrap()
+                    active_variant: (entry_id == "ep1").then(|| "1080p".into()),
+                    audio_tracks: Vec::new(),
+                    subtitles: Vec::new(),
+                },
+                playlist: vec![
+                    PlaylistEntry {
+                        details: None,
+                        variants: Vec::new(),
+                        source_id: "nas".into(),
+                        entry_id: "ep1".into(),
+                        title: "Episode One".into(),
+                        kind: None,
+                        duration: None,
+                        subtitle: None,
+                    },
+                    PlaylistEntry {
+                        details: None,
+                        variants: Vec::new(),
+                        source_id: "nas".into(),
+                        entry_id: "ep2".into(),
+                        title: "Episode Two".into(),
+                        kind: None,
+                        duration: None,
+                        subtitle: None,
+                    },
+                ],
+                start_position_secs: None,
+                chapters: vec![
+                    iris_api::v2::enhance::Chapter {
+                        start_ms: iris_api::v2::WireU64(0),
+                        title: "Intro".into(),
+                    },
+                    iris_api::v2::enhance::Chapter {
+                        start_ms: iris_api::v2::WireU64(30_000),
+                        title: "Main".into(),
+                    },
+                ],
+                heat: Vec::new(),
+                skip: Vec::new(),
+            }),
+        }])
         .replace("999999991", "{{REQ}}")
         .replace("999999992", "{{GRANT}}")
     };
     let resolve_ep1 = make_resolve("nas", "ep1");
     let resolve_ep2 = make_resolve("nas", "ep2");
     let resolve_child = make_resolve("courses", "ep1");
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let empty_reply = command_reply(Vec::new());
 
     let wat = build_routed_wat(
         &[
@@ -600,13 +694,7 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
             Capability::NetHttp,
             Capability::UiModal,
         ],
-        &[CommandSpec {
-            id: "auth_org".into(),
-            title: "授权地址".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("auth_org", "授权地址")],
         &[],
         None,
         &wat,
@@ -617,12 +705,9 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
 
     // Install a MediaClosed observer plugin (`subscribe_events: ["media_closed"]`) to verify
     // `cleanup_playback_ref` emits `HostEvent::MediaClosed` when stopping plugin playback.
-    let closed_toast = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ShowToast {
-            message: "observer-saw-media-closed".into(),
-        }],
-    })
-    .unwrap();
+    let closed_toast = command_reply(vec![HostCommand::ShowToast {
+        message: "observer-saw-media-closed".into(),
+    }]);
     let obs_wat = build_routed_wat(&[(b"a_closed", &closed_toast)], &empty_reply);
     let obs_wasm = wat::parse_str(&obs_wat).expect("valid WAT");
     let obs_manifest = serde_json::json!({
@@ -648,8 +733,7 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
         z.finish().unwrap().into_inner()
     };
     rig.install_zip("demo.observer", &obs_zip);
-    wait_until("sources registered", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("sources registered", |rig| {
         !rig.ctrl.window().media_sources().is_empty()
     });
     assert_eq!(rig.ctrl.source_badge("demo.nas", "nas"), "NASBadge");
@@ -670,8 +754,7 @@ fn nas_fixture() -> (LoopbackMediaServer, AppRig) {
         Instant::now(),
     );
     assert!(started && browse_out.domain.catalog_changed);
-    wait_until("browse page accepted", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("browse page accepted", |rig| {
         rig.ctrl.source_entries("nas").count() == 2
     });
     // `breadcrumbs` are preserved on `PluginSourceView`, and `source_entry_for_plugin`
@@ -717,13 +800,7 @@ fn parent_ticket_resumes_only_the_resolved_child_on_a_fresh_open() {
         ("ep1", Some(PlaybackStart::Resume), 33., 45.),
     ] {
         rig.ctrl.resolve_source_item(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            test_context!(rig),
             ResolveEntryParams {
                 plugin_id: "demo.nas",
                 source_id: "nas",
@@ -736,10 +813,7 @@ fn parent_ticket_resumes_only_the_resolved_child_on_a_fresh_open() {
             Instant::now(),
         );
         rig.player.progress = None;
-        wait_until("parent admitted", || {
-            rig.poll(Instant::now());
-            rig.ctrl.stream.opening.is_some()
-        });
+        rig.poll_until("parent admitted", |rig| rig.ctrl.stream.opening.is_some());
         assert!(rig.confirm_loaded());
         assert_eq!(rig.player.uri.as_ref(), Some(&parent));
         assert!(
@@ -818,13 +892,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     rig.store.remember(&target_uri, 33.0, 90.0, false);
     rig.player.fail_open_scoped = true;
     let _ = rig.ctrl.resolve_entry(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         ResolveEntryParams {
             plugin_id: "demo.nas",
             source_id: "nas",
@@ -914,13 +982,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     let step_out = match rig
         .ctrl
         .step_playlist(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            test_context!(rig),
             Some(&target_uri),
             1,
             false,
@@ -937,8 +999,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             .effects
             .contains(&PluginSideEffect::MediaResolveStarted)
     );
-    wait_until("ep2 opened", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("ep2 opened", |rig| {
         rig.player.uri
             == Some(MediaUri::Plugin {
                 plugin_id: "demo.nas".into(),
@@ -957,13 +1018,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     let end_out = match rig
         .ctrl
         .step_playlist(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            test_context!(rig),
             ep2_uri.as_ref(),
             1,
             false,
@@ -984,13 +1039,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     let wrap_out = match rig
         .ctrl
         .step_playlist(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            test_context!(rig),
             ep2_uri.as_ref(),
             1,
             true,
@@ -1007,8 +1056,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             .effects
             .contains(&PluginSideEffect::MediaResolveStarted)
     );
-    wait_until("ep1 wrapped", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("ep1 wrapped", |rig| {
         rig.player.uri == Some(target_uri.clone())
     });
     assert!(rig.confirm_loaded());
@@ -1018,13 +1066,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     let shuf_out = match rig
         .ctrl
         .step_playlist(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            test_context!(rig),
             Some(&target_uri),
             1,
             true,
@@ -1041,21 +1083,14 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             .effects
             .contains(&PluginSideEffect::MediaResolveStarted)
     );
-    wait_until("shuffle resolved other episode", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("shuffle resolved other episode", |rig| {
         rig.player.uri == ep2_uri
     });
     assert!(rig.confirm_loaded());
     let shuf_wrap_out = match rig
         .ctrl
         .step_playlist(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            test_context!(rig),
             ep2_uri.as_ref(),
             1,
             true,
@@ -1072,8 +1107,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             .effects
             .contains(&PluginSideEffect::MediaResolveStarted)
     );
-    wait_until("shuffle wrap resolved ep1 without repeat", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("shuffle wrap resolved ep1 without repeat", |rig| {
         rig.player.uri == Some(target_uri.clone())
     });
     assert!(rig.confirm_loaded());
@@ -1086,13 +1120,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     for shuffle in [false, true] {
         assert!(matches!(
             rig.ctrl.step_playlist(
-                PluginContext {
-                    player: &mut rig.player,
-                    store: &mut rig.store,
-                    settings: &rig.settings,
-                    active_source: &mut rig.active_source,
-                    ownership: None,
-                },
+                test_context!(rig),
                 Some(&target_uri),
                 1,
                 true,
@@ -1106,13 +1134,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     let solo_end = match rig
         .ctrl
         .step_playlist(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            test_context!(rig),
             Some(&target_uri),
             1,
             false,
@@ -1145,8 +1167,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     );
     assert_wrong_variant_keeps_stream(&mut rig, true);
     assert!(switch(&mut rig, "720p"));
-    wait_until("parent resolves same child for the new version", || {
-        rig.poll(Instant::now());
+    rig.poll_until("parent resolves same child for the new version", |rig| {
         rig.ctrl.stream.opening.is_some()
     });
     assert!(!rig.confirm_loaded());
@@ -1155,32 +1176,16 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         RecordedOp::OpenScoped { uri: MediaUri::Plugin {entry_id, ..}, resume: 80. } if entry_id == "box")));
 
     // Seed `last_state_snapshot` before disabling the streaming plugin.
-    let _ = rig.ctrl.broadcast_state_changed(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        Instant::now(),
-    );
+    let _ = rig
+        .ctrl
+        .broadcast_state_changed(test_context!(rig), Instant::now());
     assert!(rig.ctrl.last_state_snapshot.is_some());
 
     // Disabling plugin cleans up active playback, stops player, clears `last_state_snapshot`,
     // broadcasts `HostEvent::MediaClosed`, and resets `active_source` to Local!
-    let disable_out = rig.ctrl.toggle_plugin_enabled(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.nas",
-        false,
-        Instant::now(),
-    );
+    let disable_out =
+        rig.ctrl
+            .toggle_plugin_enabled(test_context!(rig), "demo.nas", false, Instant::now());
     assert!(
         disable_out
             .effects
@@ -1212,13 +1217,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
 
 fn assert_parent_decode_retry(rig: &mut AppRig, same_episode: bool) {
     rig.ctrl.resolve_source_item(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         ResolveEntryParams {
             plugin_id: "demo.nas",
             source_id: "nas",
@@ -1230,8 +1229,7 @@ fn assert_parent_decode_retry(rig: &mut AppRig, same_episode: bool) {
         Some(iris_api::v2::source::PlaybackStart::At { seconds: 80. }),
         Instant::now(),
     );
-    wait_until("parent resolves first episode", || {
-        rig.poll(Instant::now());
+    rig.poll_until("parent resolves first episode", |rig| {
         rig.ctrl.stream.opening.is_some()
     });
     let mut failure = crate::playback::PlaybackEventReport {
@@ -1245,8 +1243,7 @@ fn assert_parent_decode_retry(rig: &mut AppRig, same_episode: bool) {
     let pending = rig.ctrl.browse.pending_resolve.as_mut().unwrap();
     assert!(!pending.accept_entry(Some("other"), Some("ep1")));
     assert!(!pending.accept_entry(None, None));
-    wait_until("parent retry settled", || {
-        rig.poll(Instant::now());
+    rig.poll_until("parent retry settled", |rig| {
         !rig.ctrl.has_pending_resolve()
     });
     let opened = rig.player.ops[before..]
@@ -1270,17 +1267,7 @@ fn assert_parent_decode_retry(rig: &mut AppRig, same_episode: bool) {
 
 fn switch(rig: &mut AppRig, id: &str) -> bool {
     rig.ctrl
-        .switch_stream_variant(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
-            id,
-            Instant::now(),
-        )
+        .switch_stream_variant(test_context!(rig), id, Instant::now())
         .is_some()
 }
 
@@ -1324,13 +1311,7 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
 
     let seek = |rig: &mut AppRig, seconds| {
         rig.ctrl.resolve_in_folder_with_intent(
-            &mut PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            &mut test_context!(rig),
             ResolveEntryParams {
                 plugin_id: "demo.nas",
                 source_id: "nas",
@@ -1409,10 +1390,7 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
     assert!(!old.stream.is_cancelled());
     rig.player.state.time_pos = 0.25;
     rig.player.state.paused = true;
-    wait_until("variant admitted", || {
-        let _ = rig.poll(Instant::now());
-        rig.ctrl.stream.opening.is_some()
-    });
+    rig.poll_until("variant admitted", |rig| rig.ctrl.stream.opening.is_some());
     assert!(old.stream.is_cancelled());
     assert!(rig.player.state.paused);
     assert!(
@@ -1441,8 +1419,7 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
     rig.player.state.paused = false;
     assert!(rig.retry().is_some());
     assert!(rig.ctrl.has_pending_media_load());
-    wait_until("variant retry admitted", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("variant retry admitted", |rig| {
         rig.ctrl.stream.opening.is_some()
     });
     let mut loaded = crate::playback::PlaybackEventReport::default();
@@ -1479,7 +1456,32 @@ fn assert_seek_and_variant_change(rig: &mut AppRig, uri: &MediaUri) {
 }
 
 #[test]
-fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets_flag() {
+fn chapter_projection_stops_only_after_the_message_cannot_fit() {
+    use iris_core::player::Chapter;
+
+    for (n, width) in [(128, 20), (1000, 20), (3000, 0), (24, 4096)] {
+        let chapters: Vec<_> = (0..n)
+            .map(|i| Chapter {
+                time: i as f64 / 8.,
+                title: "a".repeat(width),
+            })
+            .collect();
+        let rows = super::PluginController::api_chapters(&chapters);
+        if width == 20 {
+            assert_eq!(rows.len(), n);
+        } else {
+            assert!(rows.len() < n);
+            assert!(serde_json::to_vec(&rows).unwrap().len() > iris_api::v2::MESSAGE_LIMIT);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.start_ms.0, i as u64 * 125);
+            assert_eq!(row.title, chapters[i].title);
+        }
+    }
+}
+
+#[test]
+fn state_changed_tracks_listeners_and_meaningful_fields_without_copying_chapters() {
     use iris_core::player::{Chapter, Track, TrackKind};
 
     let mut rig = AppRig::new("state-fast-path");
@@ -1503,38 +1505,38 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         external_path: None,
         is_text_codec: true,
     }];
-    rig.player.state.chapters = vec![Chapter {
+    rig.player.state.chapters = [Chapter {
         time: 0.0,
         title: "Intro".into(),
-    }];
+    }]
+    .into();
 
-    // Seed initial snapshot.
-    let _ = rig.ctrl.broadcast_state_changed(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        now,
+    let _ = rig.ctrl.broadcast_state_changed(test_context!(rig), now);
+    assert!(rig.ctrl.last_state_snapshot.is_none());
+    let zip = package_zip(
+        "demo.watch",
+        &[Capability::ReadState, Capability::ReadChapters],
+        &[],
+        &[],
+        None,
+        &build_routed_wat(&[], r#"{"ok":[]}"#),
     );
+    rig.install_zip_dormant("demo.watch", &zip);
+    let _ = rig.ctrl.broadcast_state_changed(test_context!(rig), now);
     let seeded = rig.ctrl.last_state_snapshot.clone().unwrap();
-    assert!(seeded.uri.is_some());
+    assert!(seeded.fields.uri.is_some());
+    assert!(std::sync::Arc::ptr_eq(
+        &rig.player.state.chapters,
+        &seeded.chapters
+    ));
+    assert!(seeded.fields.chapters.is_empty());
+    assert!(seeded.message(false).chapters.is_empty());
+    assert_eq!(seeded.message(true).chapters[0].title, "Intro");
 
     // Position and cache_duration jitter must keep `last_state_snapshot` unchanged.
     rig.player.state.time_pos = 123.45;
     rig.player.state.cache_end = Some(222.45);
-    let _ = rig.ctrl.broadcast_state_changed(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        now,
-    );
+    let _ = rig.ctrl.broadcast_state_changed(test_context!(rig), now);
     assert_eq!(rig.ctrl.last_state_snapshot.as_ref(), Some(&seeded));
 
     // Mutating each meaningful field must invalidate the fast path and update `last_state_snapshot`.
@@ -1546,19 +1548,10 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
     ) {
         let before = rig.ctrl.last_state_snapshot.clone().unwrap();
         mutate(rig);
-        let _ = rig.ctrl.broadcast_state_changed(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
-            now,
-        );
+        let _ = rig.ctrl.broadcast_state_changed(test_context!(rig), now);
         let after = rig.ctrl.last_state_snapshot.clone().unwrap();
         assert!(
-            super::dispatch::state_changed_meaningfully(&before, &after),
+            before.changed(&after),
             "fast path missed meaningful change: {label}"
         );
     }
@@ -1572,12 +1565,12 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         r.player.state.tracks[0].selected = false
     });
     assert_eq!(
-        rig.ctrl.last_state_snapshot.as_ref().unwrap().tracks[0].title,
+        rig.ctrl.last_state_snapshot.as_ref().unwrap().fields.tracks[0].title,
         "External Sub",
         "track update while identity is reused must preserve external track titles on public files"
     );
     assert_detects_change(&mut rig, now, "chapter title", |r| {
-        r.player.state.chapters[0].title = "Opening".into();
+        std::sync::Arc::make_mut(&mut r.player.state.chapters)[0].title = "Opening".into();
     });
     assert_detects_change(&mut rig, now, "private identity", |r| {
         r.player.share_identity = false
@@ -1596,16 +1589,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
     });
 
     // Clearing via broadcast_media_closed clears cached `last_state_snapshot`.
-    let _ = rig.ctrl.broadcast_media_closed(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        now,
-    );
+    let _ = rig.ctrl.broadcast_media_closed(test_context!(rig), now);
     assert!(rig.ctrl.last_state_snapshot.is_none());
 
     // Notice::Uninstalled marks presets_changed = true and respects English locale toast.
@@ -1614,17 +1598,9 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
         notices: vec![iris_plugin_host::Notice::Uninstalled("vendor.gone".into())],
         ..Default::default()
     };
-    let out = rig.ctrl.apply_poll_report(
-        &mut PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        uninstall_report,
-        now,
-    );
+    let out = rig
+        .ctrl
+        .apply_poll_report(&mut test_context!(rig), uninstall_report, now);
     assert!(out.domain.presets_changed);
     assert!(out.effects.iter().any(|e| matches!(
         e,
@@ -1636,22 +1612,13 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
 fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta() {
     use crate::plugins::{ActiveStreamMeta, PendingIntentKind, ScopedPendingIntent};
 
-    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
-    let stop_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::StopPlayback],
-    })
-    .unwrap();
+    let empty = command_reply(Vec::new());
+    let stop_reply = command_reply(vec![HostCommand::StopPlayback]);
     let wat = build_routed_wat(&[(b"stop_now", &stop_reply)], &empty);
     let zip = package_zip(
         "demo.stopper",
         &[Capability::ControlPlayback],
-        &[CommandSpec {
-            id: "stop_now".into(),
-            title: "Stop".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("stop_now", "Stop")],
         &[],
         None,
         &wat,
@@ -1700,18 +1667,9 @@ fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta()
     });
     assert!(!rig.ctrl.pending_intents().is_empty());
 
-    let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.stopper",
-        "stop_now",
-        now,
-    );
+    let _ = rig
+        .ctrl
+        .invoke_command(test_context!(rig), "demo.stopper", "stop_now", now);
     let mut saw_stopped = false;
     let mut saw_cancelled = false;
     let mut saw_stream_meta_cleared = false;
@@ -1769,7 +1727,7 @@ fn dormant_wasm_manifest_theme_preserves_mode_and_shell_hints_until_disabled() {
     use iris_api::{ThemeMode, UiShellSpec, UiThemeSpec};
     use iris_plugin_host::PluginStatus;
 
-    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let empty = command_reply(Vec::new());
     let wat = build_routed_wat(&[], &empty);
     let theme = UiThemeSpec {
         name: Some("Paper Light".into()),
@@ -1817,19 +1775,12 @@ fn dormant_wasm_manifest_theme_preserves_mode_and_shell_hints_until_disabled() {
 
     // Disabling the plugin must immediately invalidate the cached manifest theme summary.
     let _ = rig.ctrl.toggle_plugin_enabled(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "demo.dormant_theme",
         false,
         Instant::now(),
     );
-    wait_until("dormant theme disabled invalidates summary", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("dormant theme disabled invalidates summary", |rig| {
         rig.ctrl.active_theme_summary().is_none()
     });
 }
@@ -1846,7 +1797,7 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
     // 1. Busy review must NOT expire while `consent_busy` holds its id, and `on_request_error`
     //    must report `modal_changed = true` when closing the active review sheet.
     let mut rig = AppRig::new("consent-busy-and-modal-reset");
-    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let empty = command_reply(Vec::new());
     let wat = build_routed_wat(&[], &empty);
     let zip = package_zip(
         "demo.consent_guard",
@@ -1859,8 +1810,7 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
     let pkg_path = rig.dir.0.join("demo.consent_guard.irisplugin");
     std::fs::write(&pkg_path, &zip).unwrap();
     let _ = rig.ctrl.review_package_path(pkg_path);
-    wait_until("review summary arrives", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("review summary arrives", |rig| {
         rig.ctrl.review_summary().is_some()
     });
     let summary: Arc<ReviewSummary> = Arc::clone(rig.ctrl.review_summary().unwrap());
@@ -1870,13 +1820,7 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
     rig.ctrl.consent.consent_busy.insert(summary.id);
     for plugin in [Some("demo.other"), None] {
         let out = rig.ctrl.apply_poll_report(
-            &mut PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            &mut test_context!(rig),
             iris_plugin_host::PollReport {
                 notices: vec![iris_plugin_host::Notice::Error {
                     plugin: plugin.map(str::to_owned),
@@ -1929,30 +1873,9 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
     assert!(modal.take_focus_pending());
 
     // 2. `reset_theme_plugins_and_modals` resets `modal` via `on_cancel()` (clearing owner/submitting/feedback).
-    let sample_modal = PluginModal {
-        id: "m1".into(),
-        title: "Settings".into(),
-        subtitle: None,
-        widgets: Vec::new(),
-        submit_label: Some("Save".into()),
-        cancel_label: None,
-        secondary_actions: Vec::new(),
-        status: None,
-        width: None,
-        max_height: None,
-        hide_footer: false,
-        timer: None,
-    };
-    let _ = rig
-        .ctrl
-        .modal
-        .begin_submit("demo.modal", &sample_modal, BTreeMap::new());
-    assert!(rig.ctrl.modal.is_submitting("demo.modal", "m1"));
-    assert!(
-        rig.ctrl
-            .modal
-            .fail_submission_for("demo.modal", Some("failed"))
-    );
+    let _ = rig.ctrl.modal.begin_submit(1, BTreeMap::new());
+    assert!(rig.ctrl.modal.is_submitting(1));
+    assert!(rig.ctrl.modal.fail_submission_for(1, Some("failed")));
     assert_eq!(rig.ctrl.modal.error(), Some("failed"));
     let _ = rig.ctrl.reset_theme_plugins_and_modals(
         &mut rig.player,
@@ -1961,7 +1884,7 @@ fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_ca
         &mut rig.active_source,
         Instant::now(),
     );
-    assert!(!rig.ctrl.modal.is_submitting("demo.modal", "m1"));
+    assert!(!rig.ctrl.modal.is_submitting(1));
     assert!(rig.ctrl.modal.error().is_none());
     assert!(rig.ctrl.modal.take_focus_pending());
 }
@@ -2077,10 +2000,7 @@ fn plugins_cannot_read_private_or_external_audio() {
 #[test]
 fn plugin_screenshots_allow_clipboard_only_for_user_initiated_events() {
     let mut rig = AppRig::new("screenshot-gesture");
-    let response = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::TakeScreenshot],
-    })
-    .unwrap();
+    let response = command_reply(vec![HostCommand::TakeScreenshot]);
     let wat = build_routed_wat(&[(b"shot_now", &response)], r#"{"ok":[]}"#);
     let pid = "demo.screenshot";
     let zip = package_zip(
@@ -2096,13 +2016,7 @@ fn plugin_screenshots_allow_clipboard_only_for_user_initiated_events() {
     // A view timer and a widget click send the same Action to the guest.
     // Both can save the screenshot, but only a click can copy the pixels.
     for clicked in [false, true] {
-        let ctx = PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        };
+        let ctx = test_context!(rig);
         if clicked {
             rig.ctrl
                 .invoke_widget_action(ctx, pid, "shot_now", None, Instant::now());
@@ -2124,62 +2038,30 @@ fn plugin_screenshots_allow_clipboard_only_for_user_initiated_events() {
 
 #[test]
 fn wasm_queue_indices_cannot_follow_a_reordered_row() {
-    use crate::catalog::CatalogController;
-    use crate::model::AppModel;
-    use crate::playback::PlaybackOrchestrator;
-    use crate::workbench::WorkbenchController;
-    use iris_core::catalog::{QueueItem, SidebarMode};
-    use iris_core::library::{Kind, SortBy, SortOrder};
+    use iris_core::catalog::QueueItem;
+    use iris_core::library::Kind;
+
     let now = Instant::now();
     let mut rig = AppRig::new("wasm-queue");
-    let response = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::QueuePlayIndex { index: 1 },
-            HostCommand::QueueRemove { index: 1 },
-        ],
-    })
-    .unwrap();
-    let fallback = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: vec![] }).unwrap();
+    let response = command_reply(vec![
+        HostCommand::QueuePlayIndex { index: 1 },
+        HostCommand::QueueRemove { index: 1 },
+    ]);
+    let fallback = command_reply(vec![]);
     let wat = build_routed_wat(&[(b"queuecmd", &response)], &fallback);
     let pid = "demo.queue";
     let zip = package_zip(
         pid,
         &[Capability::ControlPlayback],
-        &[CommandSpec {
-            id: "queuecmd".into(),
-            title: "Queue".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("queuecmd", "Queue")],
         &[],
         None,
         &wat,
     );
     rig.install_zip(pid, &zip);
     let dir = support::TempDir::new("model-queue");
-    let host = iris_plugin_host::PluginHost::open_in(
-        &dir.0,
-        iris_core::vault::CredentialVault::in_memory(),
-        &[],
-        false,
-    )
-    .unwrap();
-    let (empty, _rx) = super::PluginController::open_window(host, &[], "graphite", now);
-    let plugins = std::mem::replace(&mut rig.ctrl, empty);
-    let catalog = CatalogController::with_stores(
-        Default::default(),
-        iris_core::store::Store::load_from_dir(&dir.0),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
-    );
-    let mut app = AppModel::from_parts(
-        PlaybackOrchestrator::new(support::FakePlayer::default(), now),
-        catalog,
-        plugins,
-        WorkbenchController::new(Default::default(), Default::default()),
-    );
+    let mut app = playback_model(&dir, now);
+    std::mem::swap(&mut app.plugins, &mut rig.ctrl);
     let [a, b, c] = ["A", "B", "C"].map(|title| {
         let path = dir.0.join(format!("{title}.mp4"));
         std::fs::write(&path, b"stub").unwrap();
@@ -2243,8 +2125,7 @@ fn wasm_queue_indices_cannot_follow_a_reordered_row() {
 #[test]
 fn dirty_sources_preserves_active_plugin_catalog_unless_descriptor_or_availability_changes() {
     let (_server, mut rig) = nas_fixture();
-    wait_until("sources registered", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("sources registered", |rig| {
         !rig.ctrl.window().media_sources().is_empty()
     });
     let now = Instant::now();
@@ -2260,10 +2141,10 @@ fn dirty_sources_preserves_active_plugin_catalog_unless_descriptor_or_availabili
         now,
     );
     assert!(started);
-    wait_until("initial source page", || {
-        let _ = rig.poll(Instant::now());
-        matches!(&rig.active_source, ActiveSource::Plugin(ps) if !ps.loading)
-    });
+    rig.poll_until(
+        "initial source page",
+        |rig| matches!(&rig.active_source, ActiveSource::Plugin(ps) if !ps.loading),
+    );
 
     // 1. A `dirty.sources` report while the active plugin source descriptor is unchanged
     //    must NOT falsely mark `domain.catalog_changed`.
@@ -2272,13 +2153,7 @@ fn dirty_sources_preserves_active_plugin_catalog_unless_descriptor_or_availabili
         ..Default::default()
     };
     let noop_out = rig.ctrl.apply_poll_report(
-        &mut PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        &mut test_context!(rig),
         iris_plugin_host::PollReport {
             dirty,
             ..Default::default()
@@ -2294,13 +2169,7 @@ fn dirty_sources_preserves_active_plugin_catalog_unless_descriptor_or_availabili
         ps.source_name = "Stale Title".into();
     }
     let meta_out = rig.ctrl.apply_poll_report(
-        &mut PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        &mut test_context!(rig),
         iris_plugin_host::PollReport {
             dirty,
             ..Default::default()

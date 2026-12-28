@@ -1,14 +1,11 @@
 use super::{
-    AppRig, HostCommand, Id, Instant, PluginSideEffect, Reply, build_routed_wat, support::wasm_zip,
+    AppRig, HostCommand, Id, Instant, PluginSideEffect, build_routed_wat, support::wasm_zip,
     wait_until,
 };
 use crate::plugins::PluginBatchOutcome;
+use crate::test_support::command_reply;
 use iris_api::v2::{Capability, DeliveryOutcome};
 use serde_json::json;
-
-fn reply(ok: Vec<HostCommand>) -> String {
-    serde_json::to_string(&Reply::Ok { ok }).unwrap()
-}
 
 fn wait_result(rig: &mut AppRig, expected: &str) {
     wait_until(expected, || {
@@ -29,8 +26,8 @@ fn delivery_confirms_once_wakes_receiver_and_never_retries_timeout() {
     sender["dependencies"] = json!([{"id":"test.notes","github_spec":"test/notes","min_version":"0.1.0","feature":"Notes","contract":contract}]);
     let mut receiver = manifest("test.notes");
     receiver["delivery_contracts"] = json!([contract]);
-    let empty = reply(vec![]);
-    let notify = |s: &str| reply(vec![HostCommand::ShowToast { message: s.into() }]);
+    let empty = command_reply(vec![]);
+    let notify = |s: &str| command_reply(vec![HostCommand::ShowToast { message: s.into() }]);
     let sending = build_routed_wat(
         &[
             (b"complete", &notify("finished")),
@@ -43,7 +40,7 @@ fn delivery_confirms_once_wakes_receiver_and_never_retries_timeout() {
     let receiving = build_routed_wat(
         &[(
             b"save-now",
-            &reply(vec![HostCommand::ResolveDelivery {
+            &command_reply(vec![HostCommand::ResolveDelivery {
                 delivery_id: Id(2),
                 outcome: DeliveryOutcome::Completed,
             }]),
@@ -97,20 +94,10 @@ fn delivery_confirms_once_wakes_receiver_and_never_retries_timeout() {
     wait_result(&mut rig, "uncertain");
 
     // Even byte-identical reinstallation must not inherit a previous decision.
-    let _ = rig.ctrl.uninstall_plugin(
-        super::PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "test.notes",
-        false,
-        Instant::now(),
-    );
-    wait_until("notes removed", || {
-        rig.poll(Instant::now());
+    let _ = rig
+        .ctrl
+        .uninstall_plugin(test_context!(rig), "test.notes", false, Instant::now());
+    rig.poll_until("notes removed", |rig| {
         rig.ctrl.list().iter().all(|p| p.id != "test.notes")
     });
     rig.install_zip_dormant("test.notes", &notes);
@@ -130,12 +117,11 @@ fn only_selected_dependencies_are_queued_after_the_main_package_is_installed() {
         let path = rig.dir.0.join("test.main.irisplugin");
         std::fs::write(
             &path,
-            wasm_zip(manifest, &build_routed_wat(&[], &reply(vec![]))),
+            wasm_zip(manifest, &build_routed_wat(&[], &command_reply(vec![]))),
         )
         .unwrap();
         rig.ctrl.review_package_path(path);
-        wait_until("main package review", || {
-            rig.poll(Instant::now());
+        rig.poll_until("main package review", |rig| {
             rig.ctrl.review_summary().is_some()
         });
         let id = rig.ctrl.review_summary().unwrap().id;
@@ -147,8 +133,7 @@ fn only_selected_dependencies_are_queued_after_the_main_package_is_installed() {
         }
         assert!(!rig.ctrl.dependency_ready());
         rig.ctrl.approve_host_consent();
-        wait_until("main installed independently", || {
-            rig.poll(Instant::now());
+        rig.poll_until("main installed independently", |rig| {
             !rig.ctrl.has_host_consent() && rig.ctrl.list().iter().any(|p| p.id == "test.main")
         });
         let queued = std::iter::from_fn(|| rig.ctrl.next_dependency())
@@ -171,7 +156,7 @@ fn upgrading_the_main_package_never_queues_new_dependencies() {
         "id":"test.main", "name":"Main", "version":"0.1.0", "api_version":iris_api::PLUGIN_API_VERSION,
         "protocol":2, "abi":2, "entry":"plugin.wasm", "permissions":[]
     });
-    let guest = build_routed_wat(&[], &reply(vec![]));
+    let guest = build_routed_wat(&[], &command_reply(vec![]));
     rig.install_zip_dormant("test.main", &wasm_zip(manifest.clone(), &guest));
     manifest["version"] = json!("0.2.0");
     manifest["dependencies"] = json!([{"id":"test.notes","github_spec":"test/notes","min_version":"0.1.0","feature":"Notes"}]);
@@ -216,14 +201,14 @@ fn native_notes_require_an_exact_declaration_and_fresh_consent_for_each_write() 
     let sender = json!({"id":"test.writer","name":"writer","version":"0.1.0",
         "api_version":iris_api::PLUGIN_API_VERSION,"protocol":2,"abi":2,"entry":"plugin.wasm",
         "permissions":[Capability::Notifications],"dependencies":[dep]});
-    let notify = |s: &str| reply(vec![HostCommand::ShowToast { message: s.into() }]);
+    let notify = |s: &str| command_reply(vec![HostCommand::ShowToast { message: s.into() }]);
     let sending = build_routed_wat(
         &[
             (b"complete", &notify("written")),
             (b"rejected", &notify("denied")),
             (b"\"failed\"", &notify("failure")),
         ],
-        &reply(vec![]),
+        &command_reply(vec![]),
     );
     rig.install_zip("test.writer", &wasm_zip(sender, &sending));
     let writer = rig

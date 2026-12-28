@@ -6,7 +6,9 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use super::{PortableImportError, PortableProfileFile as Slot, TargetBackup, validate_real_dir};
+use super::{
+    PortableImportError, PortableProfileFile as Slot, TargetBackup, io_error, validate_real_dir,
+};
 use crate::fs_util;
 use crate::profile_restore::{
     self, Entry, StoreWriteLock, clear_journal, portable_journal_path, require_current,
@@ -21,17 +23,13 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn io_error(err: io::Error) -> PortableImportError {
-    PortableImportError::Io(err.kind().to_string())
-}
-
 /// Always take the profile lock first. Data locks have the same order on
 /// import and restart. Recent and records share a single writer lock.
 pub(super) fn lock_stores(
     dir: &Path,
     includes: impl Fn(Slot) -> bool,
 ) -> io::Result<Vec<StoreWriteLock>> {
-    [
+    let locks = [
         (
             "records.lock",
             includes(Slot::Records) || includes(Slot::Recent),
@@ -39,23 +37,32 @@ pub(super) fn lock_stores(
         ("queue.lock", includes(Slot::Queue)),
         ("annotations.lock", includes(Slot::Annotations)),
         ("folder-skips.lock", includes(Slot::FolderSkips)),
-    ]
-    .into_iter()
-    .filter(|(_, needed)| *needed)
-    .map(|(name, _)| fs_util::lock_file(&dir.join(name)).map(StoreWriteLock))
-    .collect()
+    ];
+    for (name, needed) in locks {
+        if needed && profile_restore::overlaps_override(&dir.join(name), name)? {
+            return Err(invalid());
+        }
+    }
+    locks
+        .into_iter()
+        .filter(|(_, needed)| *needed)
+        .map(|(name, _)| fs_util::lock_file(&dir.join(name)).map(StoreWriteLock))
+        .collect()
 }
 
-fn rollback(dir: &Path, sections: &[Option<Entry>]) -> Vec<&'static str> {
+fn rollback<'a>(
+    dir: &Path,
+    written: impl DoubleEndedIterator<Item = (Slot, &'a Entry, Option<File>)>,
+) -> Vec<&'static str> {
     let mut failed = Vec::new();
-    for (file, entry) in Slot::ALL.into_iter().zip(sections).rev() {
-        let Some(entry) = entry else { continue };
+    for (file, entry, published) in written.rev() {
         let path = dir.join(file.file_name());
         if let Err(err) = profile_restore::revert(
             &path,
             file.max_bytes(),
             entry.original.as_deref().map(str::as_bytes),
             entry.installed,
+            published,
             || Ok(()),
         ) {
             log::error!(
@@ -104,7 +111,11 @@ pub fn recover_before_load(settings: &Path, _profile_lock: &File) -> io::Result<
                 .map_err(|_| invalid())?;
         }
     }
-    if !rollback(dir, &sections).is_empty() {
+    let entries = Slot::ALL
+        .into_iter()
+        .zip(&sections)
+        .filter_map(|(slot, entry)| Some((slot, entry.as_ref()?, None)));
+    if !rollback(dir, entries).is_empty() {
         return Err(invalid());
     }
     clear_journal(&path, &bytes)
@@ -115,11 +126,10 @@ pub(super) fn install(dir: &Path, plan: &[TargetBackup]) -> Result<(), PortableI
     let path = portable_journal_path(&settings);
     let mut sections: Sections = [const { None }; Slot::ALL.len()];
     for item in plan {
-        if item.original.as_deref() != Some(item.payload.as_slice()) {
-            sections[item.file as usize] = Some(
-                Entry::capture(&item.path, item.original.as_deref(), &item.payload)
-                    .map_err(io_error)?,
-            );
+        let original = item.original.as_ref().map(|(bytes, _)| bytes.as_slice());
+        if original != Some(item.payload.as_slice()) {
+            sections[item.file as usize] =
+                Some(Entry::capture(&item.path, original, &item.payload).map_err(io_error)?);
         }
     }
     let verify = || {
@@ -141,26 +151,30 @@ pub(super) fn install(dir: &Path, plan: &[TargetBackup]) -> Result<(), PortableI
         Ok(())
     })
     .map_err(io_error)?;
-    let mut written_end = 0;
+    let mut written = Vec::with_capacity(plan.len());
     let result = (|| {
         for item in plan {
-            if sections[item.file as usize].is_none() {
+            let Some(entry) = &sections[item.file as usize] else {
                 continue;
-            }
-            fs_util::atomic_write_private_checked(&item.path, &item.payload, || {
-                require_current(&item.path, item.file.max_bytes(), item.original.as_deref())
-                    .map_err(|_| invalid())
-            })
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::InvalidData => {
-                    PortableImportError::TargetWriteBlocked(vec![item.file.file_name()])
-                }
-                io::ErrorKind::InvalidInput => {
-                    PortableImportError::UnsafeTargetEntry(item.file.file_name())
-                }
-                _ => io_error(e),
-            })?;
-            written_end = item.file as usize + 1;
+            };
+            let published =
+                fs_util::atomic_write_private_checked(&item.path, &item.payload, || {
+                    profile_restore::require_original(
+                        &item.path,
+                        item.file.max_bytes(),
+                        item.original.as_ref(),
+                    )
+                })
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::InvalidData => {
+                        PortableImportError::TargetWriteBlocked(vec![item.file.file_name()])
+                    }
+                    io::ErrorKind::InvalidInput => {
+                        PortableImportError::UnsafeTargetEntry(item.file.file_name())
+                    }
+                    _ => io_error(e),
+                })?;
+            written.push((item.file, entry, Some(published)));
             #[cfg(test)]
             checkpoint("install", item.file);
         }
@@ -168,7 +182,7 @@ pub(super) fn install(dir: &Path, plan: &[TargetBackup]) -> Result<(), PortableI
         clear_journal(&path, &bytes).map_err(io_error)
     })();
     if let Err(cause) = result {
-        let failed = rollback(dir, &sections[..written_end]);
+        let failed = rollback(dir, written.into_iter());
         if !failed.is_empty() {
             return Err(PortableImportError::RollbackIncomplete(failed));
         }

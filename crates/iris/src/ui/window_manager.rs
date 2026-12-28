@@ -41,7 +41,7 @@ pub(crate) use placement::{
     resolve_window_placement, select_macos_now_playing_owner,
 };
 use sync::PeriodicCheckOutcome;
-pub(in crate::ui) use sync::PluginLifecycleBroadcast;
+pub(in crate::ui) use sync::{PluginLifecycleBroadcast, ProfileRequest};
 
 use super::{IrisWindow, WindowShell};
 use crate::platform;
@@ -99,6 +99,7 @@ pub(crate) struct WindowManager {
     // Dual-screen fullscreen Presenter Control Windows keyed by parent window ID (#324).
     presenter_windows: PresenterWindowRegistry,
     pending_playback_claims: Vec<u64>,
+    profile_imports: sync::ProfileImports,
     shutting_down_app: bool,
     syncing_stores: bool,
 }
@@ -187,6 +188,7 @@ impl WindowManager {
             auxiliary_windows: AuxiliaryWindowRegistry::default(),
             presenter_windows: PresenterWindowRegistry::default(),
             pending_playback_claims: Vec::new(),
+            profile_imports: sync::ProfileImports::default(),
             shutting_down_app: false,
             syncing_stores: false,
         });

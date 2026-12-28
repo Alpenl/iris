@@ -1,51 +1,24 @@
+use super::{TestDir, esc_wat_bytes, install_user_archive, shutdown_window, wasm_archive};
 use crate::{
-    ActionKind, BeginSubtitleTranslationParams, EnhancementOutcome, PluginHost, ReadyEffect,
-    installation::{Approval, Installer},
+    ActionKind, BeginSubtitleTranslationParams, EnhancementOutcome, EnhancementRequest,
+    ReadyEffect, WindowSession,
     ledger::Ledger,
-    package::{Package, Provenance},
     subtitle_transfer::{SubtitleBindingContext, SubtitleTransferRegistry},
 };
 use iris_api::v2::{
     Capability, ErrorCode, Generation, HostEvent, Id, SubtitleTransferMode, SubtitleTransferSpec,
     enhance::SubtitleFormat,
 };
-use iris_core::vault::CredentialVault;
 use std::{
     collections::BTreeSet,
-    io::{Cursor, Read, Write},
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "iris-sub-transfer-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        if self.0.starts_with(std::env::temp_dir()) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
 
 #[track_caller]
 fn wait(mut check: impl FnMut() -> bool) {
@@ -57,20 +30,6 @@ fn wait(mut check: impl FnMut() -> bool) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-}
-
-fn esc_wat_bytes(s: &str) -> String {
-    s.bytes().map(|b| format!("\\{b:02x}")).collect()
-}
-
-fn zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    for (name, bytes) in entries {
-        writer.start_file(*name, opts).unwrap();
-        writer.write_all(bytes).unwrap();
-    }
-    writer.finish().unwrap().into_inner()
 }
 
 struct LoopbackServer {
@@ -639,6 +598,161 @@ fn build_local_only_translator_wasm() -> Vec<u8> {
     wat::parse_str(&wat).expect("valid local-only translator WAT")
 }
 
+#[track_caller]
+fn wait_translation(ws: &mut WindowSession) -> EnhancementRequest {
+    let mut req = None;
+    wait(|| {
+        for act in ws.poll().actions {
+            if let ActionKind::Enhancement(r) = act.kind {
+                req = Some(r);
+            }
+        }
+        req.is_some()
+    });
+    req.unwrap()
+}
+
+fn execute_translation(ws: &mut WindowSession, request: EnhancementRequest) -> EnhancementOutcome {
+    ws.execute_enhancement(request, true, 0, || {
+        Err(iris_core::store::AnnotationError::Denied)
+    })
+}
+
+#[track_caller]
+fn wait_attachment(ws: &mut WindowSession) -> Arc<dyn iris_core::player::ExternalTrack> {
+    let mut attached = None;
+    wait(|| {
+        for eff in ws.poll().effects {
+            if let ReadyEffect::Attachment(att) = eff {
+                attached = Some(att.into_external_track());
+            }
+        }
+        attached.is_some()
+    });
+    attached.unwrap()
+}
+
+const LOCAL: &str = "vendor.local_tr";
+
+fn local_translator(version: &str) -> Vec<u8> {
+    let manifest = serde_json::json!({
+        "id": LOCAL,
+        "name": "Local Translator",
+        "version": version,
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["subtitle_translate"],
+        "subtitle_transfer": { "mode": "local_only", "endpoints": [] },
+    });
+    wasm_archive(&manifest, &build_local_only_translator_wasm())
+}
+
+fn local_request(ws: &WindowSession) -> BeginSubtitleTranslationParams {
+    BeginSubtitleTranslationParams {
+        plugin_id: LOCAL.into(),
+        session_id: Id(0),
+        media_id: Id(0),
+        generation: ws.generation(),
+        track_id: 7,
+        track_revision: 1,
+        source_lang: Some("en".into()),
+        target_lang: "zh-Hans".into(),
+        format: SubtitleFormat::WebVtt,
+        source_text: "WEBVTT\n\n00:00.000 --> 00:02.000\nLocal Source\n".into(),
+        approved_destination: None,
+        workbench_instance_id: None,
+    }
+}
+
+#[test]
+fn stale_subtitle_confirmation_cannot_reach_an_updated_package() {
+    stale_subtitle_confirmation(true);
+}
+
+#[test]
+fn stale_subtitle_confirmation_cannot_reach_a_restarted_translator() {
+    stale_subtitle_confirmation(false);
+}
+
+fn stale_subtitle_confirmation(update: bool) {
+    let dir = TestDir::new("sub-transfer-owner");
+    let original =
+        install_user_archive(&mut dir.installer(), &local_translator("0.0.1"), None, None);
+    let (host, mut ws) = dir.open_window();
+    let (mut peer, _) = host.open_window(&[], "dark");
+    wait(|| {
+        ws.poll();
+        peer.poll();
+        !ws.subtitle_translators().is_empty() && !peer.subtitle_translators().is_empty()
+    });
+    ws.activate_plugin(LOCAL).unwrap();
+    wait(|| {
+        ws.poll();
+        ws.is_synced(LOCAL)
+    });
+    ws.set_subtitle_track_revision(7, 1);
+    let confirmed = local_request(&ws);
+
+    // Leave the prompting window untouched while a sibling replaces its translator.
+    if update {
+        let file = dir.0.join("translator.irisplugin");
+        std::fs::write(&file, local_translator("0.0.2")).unwrap();
+        let review = peer.review_package(file).unwrap();
+        wait(|| {
+            peer.poll()
+                .notices
+                .iter()
+                .any(|n| matches!(n, crate::Notice::Review(r) if r.id == review))
+        });
+        peer.approve_review(
+            review,
+            BTreeSet::from([Capability::SubtitleTranslate]),
+            true,
+        )
+        .unwrap();
+        wait(|| {
+            peer.poll().notices.iter().any(|n| {
+                matches!(n, crate::Notice::Installed(p)
+            if p.installation_id == original.installation_id && p.digest != original.digest)
+            })
+        });
+    } else {
+        for enabled in [false, true] {
+            peer.set_enabled_with_snapshot(LOCAL, enabled, Default::default());
+            wait(|| {
+                peer.poll();
+                peer.list()
+                    .iter()
+                    .any(|p| p.id == LOCAL && p.enabled == enabled)
+            });
+        }
+    }
+    ws.activate_plugin(LOCAL).unwrap();
+    wait(|| ws.is_ready(LOCAL));
+    assert!(!ws.is_synced(LOCAL));
+    assert!(matches!(
+        ws.begin_subtitle_translation(confirmed),
+        Err(ErrorCode::StaleHandle)
+    ));
+    wait(|| {
+        ws.poll();
+        ws.is_synced(LOCAL)
+    });
+    ws.begin_subtitle_translation(local_request(&ws)).unwrap();
+    let req = wait_translation(&mut ws);
+    assert!(matches!(
+        execute_translation(&mut ws, req),
+        EnhancementOutcome::Queued
+    ));
+    drop(wait_attachment(&mut ws));
+    peer.shutdown();
+    drop(peer);
+    shutdown_window(&host, ws);
+    wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
+}
+
 #[test]
 fn subtitle_transfer_exfiltration_firewall_and_local_only_delivery() {
     // 1. Networked plugin attempting to hold SubtitleTranslate is blocked by firewall.
@@ -678,105 +792,30 @@ fn subtitle_transfer_exfiltration_firewall_and_local_only_delivery() {
     assert!(matches!(res, Err(ErrorCode::Denied)));
 
     // 2. End-to-end LocalOnly translation produces 1 independent translated subtitle attachment.
-    let dir = TestDir::new("local-only");
-    let mut installer = Installer::new(
-        dir.0.join("plugins-v2"),
-        dir.0.join("plugin-v2-state"),
-        Ledger::default(),
-    );
-    let manifest = serde_json::json!({
-        "id": "vendor.local_tr",
-        "name": "Local Translator",
-        "version": "1.0.0",
-        "api_version": iris_api::PLUGIN_API_VERSION,
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.wasm",
-        "permissions": ["subtitle_translate"],
-        "subtitle_transfer": { "mode": "local_only", "endpoints": [] },
-    });
-    let archive = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-        ("plugin.wasm", &build_local_only_translator_wasm()),
-    ]);
-    let pkg = Package::from_zip(&archive, Provenance::User).unwrap();
-    let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
-        pkg.manifest.subtitle_transfer.as_ref(),
-    )
-    .unwrap();
-    installer
-        .install(
-            &archive,
-            Approval {
-                digest: pkg.digest,
-                local_files: vec![],
-                grants: pkg.manifest.permissions.into_iter().collect(),
-                network: pkg.manifest.network,
-                subtitle_transfer,
-                previous: None,
-            },
-        )
-        .unwrap();
-
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let dir = TestDir::new("sub-transfer-local-only");
+    install_user_archive(&mut dir.installer(), &local_translator("0.0.1"), None, None);
+    let (host, mut ws) = dir.open_window();
     wait(|| {
         ws.poll();
         ws.subtitle_translators()
             .iter()
-            .any(|(pid, _, _)| *pid == "vendor.local_tr")
+            .any(|(pid, _, _)| *pid == LOCAL)
     });
 
     ws.set_subtitle_track_revision(7, 1);
-    let _grant = ws
-        .begin_subtitle_translation(BeginSubtitleTranslationParams {
-            plugin_id: "vendor.local_tr".into(),
-            session_id: Id(0),
-            media_id: Id(0),
-            generation: ws.generation(),
-            track_id: 7,
-            track_revision: 1,
-            source_lang: Some("en".into()),
-            target_lang: "zh-Hans".into(),
-            format: SubtitleFormat::WebVtt,
-            source_text: "WEBVTT\n\n00:00.000 --> 00:02.000\nLocal Source\n".into(),
-            approved_destination: None,
-            workbench_instance_id: None,
-        })
-        .unwrap();
+    let _grant = ws.begin_subtitle_translation(local_request(&ws)).unwrap();
 
-    let mut req = None;
-    wait(|| {
-        for act in ws.poll().actions {
-            if let ActionKind::Enhancement(r) = act.kind {
-                req = Some(r);
-            }
-        }
-        req.is_some()
-    });
+    let req = wait_translation(&mut ws);
     assert!(matches!(
-        ws.execute_enhancement(req.unwrap(), true, 0, || {
-            Err(iris_core::store::AnnotationError::Denied)
-        }),
+        execute_translation(&mut ws, req),
         EnhancementOutcome::Queued
     ));
-    let mut attached = None;
-    wait(|| {
-        for eff in ws.poll().effects {
-            if let ReadyEffect::Attachment(att) = eff {
-                attached = Some(att.into_external_track());
-            }
-        }
-        attached.is_some()
-    });
-    let track = attached.unwrap();
+    let track = wait_attachment(&mut ws);
     assert!(!track.is_audio());
     assert_eq!(track.lang(), Some("zh-Hans"));
     drop(track);
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }
 
@@ -790,12 +829,8 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     let url_a = "https://translate-a.example.com/translate".to_owned();
     let url_b = "https://translate-b.example.com/translate".to_owned();
 
-    let dir = TestDir::new("host-mediated");
-    let mut installer = Installer::new(
-        dir.0.join("plugins-v2"),
-        dir.0.join("plugin-v2-state"),
-        Ledger::default(),
-    );
+    let dir = TestDir::new("sub-transfer-host-mediated");
+    let mut installer = dir.installer();
     let manifest = serde_json::json!({
         "id": "vendor.remote_tr",
         "name": "Remote Translator",
@@ -812,34 +847,13 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
             "max_payload_bytes": 65536
         },
     });
-    let archive = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-        (
-            "plugin.wasm",
-            &build_host_mediated_translator_wasm(&url_a, &url_b),
-        ),
-    ]);
-    let pkg = Package::from_zip(&archive, Provenance::User).unwrap();
-    let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
-        pkg.manifest.subtitle_transfer.as_ref(),
-    )
-    .unwrap();
-    let installed = installer
-        .install(
-            &archive,
-            Approval {
-                digest: pkg.digest,
-                local_files: vec![],
-                grants: pkg.manifest.permissions.into_iter().collect(),
-                network: pkg.manifest.network,
-                subtitle_transfer,
-                previous: None,
-            },
-        )
-        .unwrap();
+    let archive = wasm_archive(
+        &manifest,
+        &build_host_mediated_translator_wasm(&url_a, &url_b),
+    );
+    let installed = install_user_archive(&mut installer, &archive, None, None);
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     ws.set_test_subtitle_loopback_target(&url_a, server_a.port);
     ws.set_test_subtitle_loopback_target(&url_b, server_b.port);
     wait(|| {
@@ -912,7 +926,7 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     let _grant1 = ws
         .begin_subtitle_translation(BeginSubtitleTranslationParams {
             workbench_instance_id: Some(wb_ok),
-            ..valid
+            ..valid.clone()
         })
         .unwrap();
 
@@ -934,15 +948,7 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     ws.advance_seek().unwrap();
     server_a.release_responses();
 
-    let mut submit_req = None;
-    wait(|| {
-        for act in ws.poll().actions {
-            if let ActionKind::Enhancement(r) = act.kind {
-                submit_req = Some(r);
-            }
-        }
-        submit_req.is_some()
-    });
+    let submit_req = wait_translation(&mut ws);
     assert_eq!(
         server_a.hits(),
         1,
@@ -950,21 +956,10 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     );
     assert_eq!(server_b.hits(), 0);
     assert!(matches!(
-        ws.execute_enhancement(submit_req.unwrap(), true, 0, || {
-            Err(iris_core::store::AnnotationError::Denied)
-        }),
+        execute_translation(&mut ws, submit_req),
         EnhancementOutcome::Queued
     ));
-    let mut attached = None;
-    wait(|| {
-        for eff in ws.poll().effects {
-            if let ReadyEffect::Attachment(att) = eff {
-                attached = Some(att.into_external_track());
-            }
-        }
-        attached.is_some()
-    });
-    drop(attached.unwrap());
+    drop(wait_attachment(&mut ws));
 
     // Replay SubmitTranslatedSubtitle -> MUST be rejected with Denied (0 additional attachments).
     let _ = ws.send_user_event(
@@ -974,19 +969,9 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
             snapshot: None,
         },
     );
-    let mut replay_req = None;
-    wait(|| {
-        for act in ws.poll().actions {
-            if let ActionKind::Enhancement(r) = act.kind {
-                replay_req = Some(r);
-            }
-        }
-        replay_req.is_some()
-    });
+    let replay_req = wait_translation(&mut ws);
     assert!(matches!(
-        ws.execute_enhancement(replay_req.unwrap(), true, 0, || {
-            Err(iris_core::store::AnnotationError::Denied)
-        }),
+        execute_translation(&mut ws, replay_req),
         EnhancementOutcome::Rejected {
             code: ErrorCode::Denied,
             ..
@@ -997,34 +982,17 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     ws.set_subtitle_track_revision(9, 4);
     let _grant_rev = ws
         .begin_subtitle_translation(BeginSubtitleTranslationParams {
-            plugin_id: "vendor.remote_tr".into(),
-            session_id: Id(0),
-            media_id: Id(0),
             generation: ws.generation(),
             track_id: 9,
             track_revision: 4,
-            source_lang: Some("en".into()),
-            target_lang: "zh-Hans".into(),
-            format: SubtitleFormat::WebVtt,
-            source_text: source_vtt.clone(),
-            approved_destination: Some(url_a.clone()),
             workbench_instance_id: Some(wb_ok),
+            ..valid.clone()
         })
         .unwrap();
-    let mut rev_req = None;
-    wait(|| {
-        for act in ws.poll().actions {
-            if let ActionKind::Enhancement(r) = act.kind {
-                rev_req = Some(r);
-            }
-        }
-        rev_req.is_some()
-    });
+    let rev_req = wait_translation(&mut ws);
     ws.set_subtitle_track_revision(9, 5);
     assert!(matches!(
-        ws.execute_enhancement(rev_req.unwrap(), true, 0, || {
-            Err(iris_core::store::AnnotationError::Denied)
-        }),
+        execute_translation(&mut ws, rev_req),
         EnhancementOutcome::Rejected {
             code: ErrorCode::Denied,
             ..
@@ -1035,34 +1003,17 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     ws.set_subtitle_track_revision(10, 1);
     let grant_revoke = ws
         .begin_subtitle_translation(BeginSubtitleTranslationParams {
-            plugin_id: "vendor.remote_tr".into(),
-            session_id: Id(0),
-            media_id: Id(0),
             generation: ws.generation(),
             track_id: 10,
             track_revision: 1,
-            source_lang: Some("en".into()),
-            target_lang: "zh-Hans".into(),
-            format: SubtitleFormat::WebVtt,
-            source_text: source_vtt.clone(),
-            approved_destination: Some(url_a.clone()),
             workbench_instance_id: Some(wb_ok),
+            ..valid.clone()
         })
         .unwrap();
-    let mut revoke_req = None;
-    wait(|| {
-        for act in ws.poll().actions {
-            if let ActionKind::Enhancement(r) = act.kind {
-                revoke_req = Some(r);
-            }
-        }
-        revoke_req.is_some()
-    });
+    let revoke_req = wait_translation(&mut ws);
     assert!(ws.revoke_subtitle_translation(grant_revoke.grant_id));
     assert!(matches!(
-        ws.execute_enhancement(revoke_req.unwrap(), true, 0, || {
-            Err(iris_core::store::AnnotationError::Denied)
-        }),
+        execute_translation(&mut ws, revoke_req),
         EnhancementOutcome::Rejected {
             code: ErrorCode::Denied,
             ..
@@ -1074,34 +1025,17 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     ws.set_subtitle_track_revision(11, 1);
     let _grant_wb = ws
         .begin_subtitle_translation(BeginSubtitleTranslationParams {
-            plugin_id: "vendor.remote_tr".into(),
-            session_id: Id(0),
-            media_id: Id(0),
             generation: ws.generation(),
             track_id: 11,
             track_revision: 1,
-            source_lang: Some("en".into()),
-            target_lang: "zh-Hans".into(),
-            format: SubtitleFormat::WebVtt,
-            source_text: source_vtt.clone(),
-            approved_destination: Some(url_a.clone()),
             workbench_instance_id: Some(wb_closing),
+            ..valid.clone()
         })
         .unwrap();
-    let mut wb_req = None;
-    wait(|| {
-        for act in ws.poll().actions {
-            if let ActionKind::Enhancement(r) = act.kind {
-                wb_req = Some(r);
-            }
-        }
-        wb_req.is_some()
-    });
+    let wb_req = wait_translation(&mut ws);
     ws.close_workbench_instance(wb_closing);
     assert!(matches!(
-        ws.execute_enhancement(wb_req.unwrap(), true, 0, || {
-            Err(iris_core::store::AnnotationError::Denied)
-        }),
+        execute_translation(&mut ws, wb_req),
         EnhancementOutcome::Rejected {
             code: ErrorCode::Denied,
             ..
@@ -1112,34 +1046,17 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     ws.set_subtitle_track_revision(12, 1);
     let _grant_media = ws
         .begin_subtitle_translation(BeginSubtitleTranslationParams {
-            plugin_id: "vendor.remote_tr".into(),
-            session_id: Id(0),
-            media_id: Id(0),
             generation: ws.generation(),
             track_id: 12,
             track_revision: 1,
-            source_lang: Some("en".into()),
-            target_lang: "zh-Hans".into(),
-            format: SubtitleFormat::WebVtt,
-            source_text: source_vtt.clone(),
-            approved_destination: Some(url_a.clone()),
             workbench_instance_id: Some(wb_ok),
+            ..valid
         })
         .unwrap();
-    let mut media_req = None;
-    wait(|| {
-        for act in ws.poll().actions {
-            if let ActionKind::Enhancement(r) = act.kind {
-                media_req = Some(r);
-            }
-        }
-        media_req.is_some()
-    });
+    let media_req = wait_translation(&mut ws);
     ws.advance_media().unwrap();
     assert!(matches!(
-        ws.execute_enhancement(media_req.unwrap(), true, 0, || {
-            Err(iris_core::store::AnnotationError::Denied)
-        }),
+        execute_translation(&mut ws, media_req),
         EnhancementOutcome::Rejected { .. }
     ));
 
@@ -1211,8 +1128,6 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
         "subtitle plaintext must NEVER appear in diagnostics: {diag_report}"
     );
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }

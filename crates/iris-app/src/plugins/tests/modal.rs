@@ -1,6 +1,5 @@
-use super::{
-    AppRig, Capability, CommandSpec, PluginContext, build_routed_wat, package_zip, wait_until,
-};
+use super::{AppRig, Capability, build_routed_wat, package_zip, wait_until};
+use crate::test_support::command_spec;
 use std::{
     collections::BTreeMap,
     net::{TcpListener, TcpStream},
@@ -10,13 +9,7 @@ use std::{
 fn submit(rig: &mut AppRig, action: Option<&str>, value: &str) -> bool {
     rig.ctrl
         .submit_active_modal(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
+            test_context!(rig),
             action.map(str::to_owned),
             |_, _| BTreeMap::from([("host".into(), value.into())]),
             Instant::now(),
@@ -25,21 +18,21 @@ fn submit(rig: &mut AppRig, action: Option<&str>, value: &str) -> bool {
         .modal_changed
 }
 
+fn connect_session(rig: &AppRig, pid: &str) -> u64 {
+    let (owner, form, session) = rig.ctrl.window().active_modal_session().unwrap();
+    assert_eq!((owner, form.id.as_str()), (pid, "connect"));
+    session
+}
+
+fn submitting(rig: &AppRig, pid: &str) -> bool {
+    rig.ctrl.modal().is_submitting(connect_session(rig, pid))
+}
+
 fn open_connect(rig: &mut AppRig, pid: &str) {
-    let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        pid,
-        "open_mdl",
-        Instant::now(),
-    );
-    wait_until("active modal", || {
-        rig.poll(Instant::now());
+    let _ = rig
+        .ctrl
+        .invoke_command(test_context!(rig), pid, "open_mdl", Instant::now());
+    rig.poll_until("active modal", |rig| {
         rig.ctrl
             .window()
             .active_modal()
@@ -49,38 +42,57 @@ fn open_connect(rig: &mut AppRig, pid: &str) {
 
 fn close_connect(rig: &mut AppRig) {
     rig.ctrl
-        .cancel_active_modal(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
-            Instant::now(),
-        )
+        .cancel_active_modal(test_context!(rig), Instant::now())
         .unwrap();
+}
+
+#[test]
+fn a_replacement_controller_can_submit_the_same_modal_without_the_old_receipt() {
+    let pid = "demo.window-modal";
+    let open = r#"{"ok":[{"command":"open_modal","modal":{"id":"connect","title":"Connect"}}]}"#;
+    let wat = build_routed_wat(&[(b"w_opened", open)], r#"{"ok":[]}"#);
+    let package = package_zip(pid, &[Capability::UiModal], &[], &[], None, &wat);
+    let mut owner = AppRig::new("window-modal");
+    owner.install_zip_dormant(pid, &package);
+    let mut observer = owner.sibling();
+    let open_window = |rig: &mut AppRig| {
+        rig.ctrl.window().activate_plugin(pid).unwrap();
+        rig.poll_until("connect on window open", |rig| {
+            rig.ctrl.window().active_modal().is_some()
+        });
+    };
+    open_window(&mut observer);
+    let original = connect_session(&observer, pid);
+    assert!(submit(&mut observer, None, "sailboat"));
+    assert!(submitting(&observer, pid));
+    super::restart_before_refresh(&mut owner, &observer, pid);
+    // Opening a second window on the same actor is a barrier for the first
+    // WindowOpened reply. The observer polls directly from old form to new.
+    open_window(&mut owner);
+    observer.poll(Instant::now());
+    assert_ne!(connect_session(&observer, pid), original);
+    assert!(!submitting(&observer, pid));
+    assert!(submit(&mut observer, None, "starfish"));
 }
 
 #[test]
 fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
     let pid = "demo.status";
-    let open = r#"{"ok":[{"command":"open_modal","modal":{"id":"connect","title":"Connect","secondary_actions":[{"id":"probe","label":"Test"}]}}]}"#;
-    let probed = r#"{"ok":[{"command":"open_modal","modal":{"id":"connect","title":"Connect","secondary_actions":[{"id":"probe","label":"Test"}],"status":{"text":"Online"}}}]}"#;
+    let open = r#"{"ok":[{"command":"open_modal","modal":{"id":"connect","timer":{"action_id":"scan_now","interval_ms":250},"title":"Connect","secondary_actions":[{"id":"probe","label":"Test"}]}}]}"#;
+    let probed = r#"{"ok":[{"command":"open_modal","modal":{"id":"connect","timer":{"action_id":"scan_now","interval_ms":250},"title":"Connect","secondary_actions":[{"id":"probe","label":"Test"}],"status":{"text":"Online"}}}]}"#;
+    let reopen = r#"{"ok":[{"command":"close_modal","id":"connect"},{"command":"open_modal","modal":{"id":"connect","timer":{"action_id":"scan_now","interval_ms":250},"title":"Reopened","status":{"text":"Ready"}}}]}"#;
     let wat = build_routed_wat(
-        &[(b"open_mdl", open), (b"do_probe", probed)],
+        &[
+            (b"open_mdl", open),
+            (b"do_probe", probed),
+            (b"do_reset", reopen),
+        ],
         r#"{"ok":[]}"#,
     );
     let package = package_zip(
         pid,
         &[Capability::UiModal],
-        &[CommandSpec {
-            id: "open_mdl".into(),
-            title: "Open".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("open_mdl", "Open")],
         &[],
         None,
         &wat,
@@ -89,24 +101,46 @@ fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
     rig.install_zip_dormant(pid, &package);
     open_connect(&mut rig, pid);
 
+    let original = connect_session(&rig, pid);
+    let timer = rig.ctrl.active_modal_timer().unwrap();
+    assert_eq!(timer.session, original);
     for changed in [true, false] {
         assert!(submit(&mut rig, Some("probe"), "do_probe"));
-        assert!(rig.ctrl.modal().is_submitting(pid, "connect"));
+        assert!(submitting(&rig, pid));
         wait_until("submission acknowledged", || {
             let out = rig.poll(Instant::now());
             if !out.domain.modal_changed {
                 return false;
             }
             assert_eq!(out.dirty_slots.modal, changed);
-            !rig.ctrl.modal().is_submitting(pid, "connect")
+            assert_eq!(connect_session(&rig, pid), original);
+            assert_eq!(rig.ctrl.active_modal_timer().unwrap(), timer);
+            !submitting(&rig, pid)
         });
         let modal = rig.ctrl.window().active_modal().unwrap().1;
         assert_eq!(rig.ctrl.modal().status(modal).unwrap().text, "Online");
     }
 
+    // A close and reopen can arrive together. An edit made before the old
+    // submission returns cannot invalidate feedback for the new form.
+    assert!(submit(&mut rig, None, "do_reset"));
+    rig.ctrl.modal_mut().on_edit();
+    rig.poll_until("new form with the same id", |rig| {
+        rig.ctrl.window().active_modal().unwrap().1.title == "Reopened"
+    });
+    assert_ne!(connect_session(&rig, pid), original);
+    let reopened = rig.ctrl.active_modal_timer().unwrap();
+    assert_ne!(reopened, timer);
+    assert_eq!(reopened.session, connect_session(&rig, pid));
+    let modal = rig.ctrl.window().active_modal().unwrap().1;
+    assert_eq!(
+        rig.ctrl.modal().status(modal).map(|s| s.text.as_str()),
+        Some("Ready")
+    );
+
     // A refused send must unlock the draft without a response from the guest.
     assert!(submit(&mut rig, Some("invalid action"), "ignored"));
-    assert!(!rig.ctrl.modal().is_submitting(pid, "connect"));
+    assert!(!submitting(&rig, pid));
 
     // The primary submission receives no reply.
     assert!(submit(&mut rig, None, "pending"));
@@ -114,7 +148,7 @@ fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
     rig.ctrl.retry_suspended_plugin(pid).unwrap();
     wait_until("unrelated plugin failure", || {
         let out = rig.poll(Instant::now());
-        assert!(rig.ctrl.modal().is_submitting(pid, "connect"));
+        assert!(submitting(&rig, pid));
         out.effects.iter().any(|effect| {
             matches!(
                 effect, super::PluginSideEffect::ShowToast { message, .. } if message.contains(pid)
@@ -124,7 +158,7 @@ fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
     // Plugin discovery invalidates view slots without replying to the form.
     let other = package_zip("demo.other", &[], &[], &[], None, &wat);
     rig.install_zip("demo.other", &other);
-    assert!(rig.ctrl.modal().is_submitting(pid, "connect"));
+    assert!(submitting(&rig, pid));
     assert!(!submit(&mut rig, None, "pending"));
 }
 
@@ -149,13 +183,7 @@ fn modal_update_precedes_show_toast_while_toast_only_reply_stays_inline() {
     let package = package_zip(
         pid,
         &[Capability::UiModal, Capability::Notifications],
-        &[CommandSpec {
-            id: "open_mdl".into(),
-            title: "Open".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("open_mdl", "Open")],
         &[],
         None,
         &wat,
@@ -176,7 +204,7 @@ fn modal_update_precedes_show_toast_while_toast_only_reply_stays_inline() {
                 PluginSideEffect::ShowToast { message, is_error: false } if message == "toast_reason"
             )
         });
-        saw_toast && !rig.ctrl.modal().is_submitting(pid, "connect")
+        saw_toast && !submitting(&rig, pid)
     });
     let modal = rig.ctrl.window().active_modal().unwrap().1;
     assert_eq!(rig.ctrl.modal().status(modal).unwrap().text, "Updated");
@@ -198,7 +226,7 @@ fn modal_update_precedes_show_toast_while_toast_only_reply_stays_inline() {
         assert!(report.notices.is_empty());
         wait_until("independent toast", || {
             let out = rig.poll(Instant::now());
-            assert!(rig.ctrl.modal().is_submitting(pid, "connect"));
+            assert!(submitting(&rig, pid));
             out.effects.iter().any(|e| matches!(e, PluginSideEffect::ShowToast { message, .. } if message == "toast_reason"))
         });
         assert_eq!(
@@ -218,7 +246,7 @@ fn modal_update_precedes_show_toast_while_toast_only_reply_stays_inline() {
         leaked_toast |= out.effects.iter().any(
             |e| matches!(e, PluginSideEffect::ShowToast { message, .. } if message == "bad_input"),
         );
-        !rig.ctrl.modal().is_submitting(pid, "connect")
+        !submitting(&rig, pid)
     });
     assert!(!leaked_toast);
     assert_eq!(rig.ctrl.modal().error(), Some("bad_input"));
@@ -240,13 +268,7 @@ fn reset_theme_plugins_and_modals_delivers_modal_cancel_to_non_theme_plugin_and_
     let package = package_zip(
         pid,
         &[Capability::UiModal, Capability::Notifications],
-        &[CommandSpec {
-            id: "open_mdl".into(),
-            title: "Open".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("open_mdl", "Open")],
         &[],
         None,
         &wat,
@@ -263,7 +285,7 @@ fn reset_theme_plugins_and_modals_delivers_modal_cancel_to_non_theme_plugin_and_
         rig.ctrl.modal().error(),
         Some("Form input exceeds the size limit. Shorten it and try again.")
     );
-    assert!(!rig.ctrl.modal().is_submitting(pid, "connect"));
+    assert!(!submitting(&rig, pid));
 
     rig.ctrl.set_locale(UiLocale::ZhHans);
     assert!(submit(&mut rig, None, &oversized));
@@ -371,13 +393,7 @@ fn async_modal_rig() -> (AppRig, TcpListener) {
             Capability::UiStatus,
             Capability::Notifications,
         ],
-        &["auth_org", "open_mdl"].map(|id| CommandSpec {
-            id: id.into(),
-            title: id.into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }),
+        &["auth_org", "open_mdl"].map(|id| command_spec(id, id)),
         &[],
         None,
         &wat,
@@ -396,7 +412,7 @@ fn start(rig: &mut AppRig, listener: &TcpListener, path: &str) -> TcpStream {
     let pid = ASYNC_PLUGIN;
     open_connect(rig, pid);
     assert!(submit(rig, None, &format!("{path}_form")));
-    assert!(rig.ctrl.modal().is_submitting(pid, "connect"));
+    assert!(submitting(rig, pid));
     let mut socket = None;
     wait_until("submitted HTTP request", || {
         socket = listener.accept().ok();
@@ -459,15 +475,12 @@ fn late_submission_cannot_acknowledge_or_replace_a_reopened_modal() {
         let current = start(&mut rig, &listener, "new");
         rig.ctrl.modal_mut().take_focus_pending();
         reply(&mut rig, old, stale);
-        assert!(
-            rig.ctrl.modal().is_submitting(pid, "connect"),
-            "{stale} finished the new submission"
-        );
+        assert!(submitting(&rig, pid), "{stale} finished the new submission");
         assert_eq!(rig.ctrl.window().active_modal().unwrap().1.title, "Connect");
         assert!(!rig.ctrl.modal().focus_pending());
         assert_eq!(rig.ctrl.modal().error(), None);
         reply(&mut rig, current, "new_done");
-        assert!(!rig.ctrl.modal().is_submitting(pid, "connect"));
+        assert!(!submitting(&rig, pid));
         let modal = rig.ctrl.window().active_modal().unwrap().1;
         assert_eq!(rig.ctrl.modal().status(modal).unwrap().text, "Saved");
         close_connect(&mut rig);
@@ -483,13 +496,7 @@ fn covered_modal_receives_its_update_without_interfering_with_the_foreground_sub
     let package = package_zip(
         other,
         &[Capability::UiModal],
-        &[CommandSpec {
-            id: "open_mdl".into(),
-            title: "Open".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("open_mdl", "Open")],
         &[],
         None,
         &wat,
@@ -501,7 +508,7 @@ fn covered_modal_receives_its_update_without_interfering_with_the_foreground_sub
     rig.ctrl.modal_mut().take_focus_pending();
     reply(&mut rig, first, "new_done");
     assert_eq!(rig.ctrl.window().active_modal().unwrap().0, other);
-    assert!(rig.ctrl.modal().is_submitting(other, "connect"));
+    assert!(submitting(&rig, other));
     assert!(!rig.ctrl.modal().focus_pending());
 
     close_connect(&mut rig);
@@ -580,14 +587,14 @@ fn dependency_modal_current_receipts_acknowledge_their_submission() {
     let mut rig = dependency_modal_rig("iris.notes");
     assert!(submit(&mut rig, None, "checkdep"));
     delivered(&mut rig, "checked");
-    assert!(!rig.ctrl.modal().is_submitting(ASYNC_PLUGIN, "connect"));
+    assert!(!submitting(&rig, ASYNC_PLUGIN));
     let id = submit_for_delivery(&mut rig);
     rig.ctrl.confirm_delivery(id, true, |text| {
         assert_eq!(text, "draft");
         iris_api::v2::DeliveryOutcome::Completed
     });
     delivered(&mut rig, "sent");
-    assert!(!rig.ctrl.modal().is_submitting(ASYNC_PLUGIN, "connect"));
+    assert!(!submitting(&rig, ASYNC_PLUGIN));
 }
 
 #[test]
@@ -600,7 +607,7 @@ fn dependency_modal_old_delivery_cannot_close_a_reopened_submission() {
     rig.ctrl.confirm_delivery(id, false, |_| unreachable!());
     delivered(&mut rig, "stale");
     assert!(rig.ctrl.window().active_modal().is_some());
-    assert!(rig.ctrl.modal().is_submitting(ASYNC_PLUGIN, "connect"));
+    assert!(submitting(&rig, ASYNC_PLUGIN));
 }
 
 #[test]

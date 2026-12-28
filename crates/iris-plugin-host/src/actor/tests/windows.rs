@@ -2,16 +2,7 @@ use super::*;
 
 #[test]
 fn multi_window_advance_close_and_reopen_enforce_isolation_and_cap() {
-    let shared = Mailbox::new(
-        "windows".into(),
-        Role::Control,
-        Generation::default(),
-        BTreeSet::new(),
-        Ledger::default(),
-        Arc::new(Reject),
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let shared = control_mailbox("windows", &[], Arc::new(Reject));
     let first = Generation {
         media: Id(1),
         seek: Id(5),
@@ -113,18 +104,7 @@ fn multi_window_advance_close_and_reopen_enforce_isolation_and_cap() {
 
 #[test]
 fn operation_cancellation_cannot_cross_window_scope() {
-    let shared = Arc::new(
-        Mailbox::new(
-            "windows".into(),
-            Role::Control,
-            Generation::default(),
-            BTreeSet::new(),
-            Ledger::default(),
-            Arc::new(Reject),
-            Arc::new(|| {}),
-        )
-        .unwrap(),
-    );
+    let shared = Arc::new(control_mailbox("windows", &[], Arc::new(Reject)));
     let cancel = HttpCancel::default();
     shared.operations.lock().unwrap().insert(
         10,
@@ -134,13 +114,8 @@ fn operation_cancellation_cannot_cross_window_scope() {
         },
     );
     let mut bridge = Bridge {
-        queue_revision: None,
-        shared: shared.clone(),
-        io: IoPool::new().unwrap(),
-        generation: Generation::default(),
-        read: None,
         window: Some(Id(2)),
-        request_scope: None,
+        ..test_bridge(&shared)
     };
     assert_eq!(bridge.close(10), Err(ErrorCode::StaleHandle));
     assert!(!cancel.is_cancelled());
@@ -153,16 +128,7 @@ fn operation_cancellation_cannot_cross_window_scope() {
 #[test]
 fn window_closed_is_delivered_even_after_global_generation_advances() {
     // 1. Deterministic mailbox check: close queued at gen0 survives advance to media=5.
-    let shared = Mailbox::new(
-        "closed-mailbox".into(),
-        Role::Control,
-        Generation::default(),
-        BTreeSet::new(),
-        Ledger::default(),
-        Arc::new(Reject),
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let shared = control_mailbox("closed-mailbox", &[], Arc::new(Reject));
     shared.open_window(Id(1), Generation::default()).unwrap();
     shared.close_window(Id(1)).unwrap();
     shared
@@ -343,18 +309,7 @@ fn concurrent_close_during_open_or_advance_emits_compensating_window_close_to_ex
         states: Mutex::new(BTreeMap::new()),
         events: Mutex::new(Vec::new()),
     });
-    let shared = Arc::new(
-        Mailbox::new(
-            "window-race".into(),
-            Role::Control,
-            Generation::default(),
-            BTreeSet::new(),
-            Ledger::default(),
-            exec.clone(),
-            Arc::new(|| {}),
-        )
-        .unwrap(),
-    );
+    let shared = Arc::new(control_mailbox("window-race", &[], exec.clone()));
     let gen0 = Generation {
         media: Id(1),
         ..Generation::default()
@@ -393,16 +348,7 @@ fn concurrent_close_during_open_or_advance_emits_compensating_window_close_to_ex
 
 #[test]
 fn open_window_with_event_rolls_back_under_backpressure_without_queuing_window_closed() {
-    let shared = Mailbox::new(
-        "open-rollback".into(),
-        Role::Control,
-        Generation::default(),
-        BTreeSet::new(),
-        Ledger::default(),
-        Arc::new(Reject),
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let shared = control_mailbox("open-rollback", &[], Arc::new(Reject));
     let gen0 = Generation::default();
     let ping = br#"{"event":"command","id":"fill","snapshot":null}"#.to_vec();
     let opened = br#"{"event":"window_opened","snapshot":null}"#.to_vec();
@@ -449,31 +395,10 @@ fn open_window_with_event_rolls_back_under_backpressure_without_queuing_window_c
 
 #[test]
 fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiated_event() {
-    let shared = Mailbox::new(
-        "ctx-scope".into(),
-        Role::Control,
-        Generation::default(),
-        BTreeSet::from([Capability::MediaSource]),
-        Ledger::default(),
-        Arc::new(Reject),
-        Arc::new(|| {}),
-    )
-    .unwrap();
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_context = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(2),
-    };
+    let shared = control_mailbox("ctx-scope", &[Capability::MediaSource], Arc::new(Reject));
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_next_media = crate::scope::test_generation(2, 0, 1);
+    let gen_next_context = crate::scope::test_generation(2, 0, 2);
     shared.open_window(Id(1), gen0).unwrap();
     let media_io = shared.io_context_scoped(None, Some(Id(1)), false).unwrap();
     let ctx_io = shared.io_context_scoped(None, Some(Id(1)), true).unwrap();
@@ -602,11 +527,7 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
 fn wrap_window_event_matches_typed_host_event_wire_format() {
     use iris_api::v2::HostEvent;
     let window = Id(42);
-    let generation = Generation {
-        media: Id(7),
-        seek: Id(3),
-        context: Id(11),
-    };
+    let generation = crate::scope::test_generation(7, 3, 11);
     let inner = HostEvent::<serde_json::Value>::Tick {
         generation,
         position: 12.5,
@@ -686,43 +607,21 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
     ));
 
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let shared = Arc::new(
-        Mailbox::new(
-            "control-http-scope".into(),
-            Role::Control,
-            Generation::default(),
-            BTreeSet::new(),
-            Ledger::default(),
-            Arc::new(Capture(captured.clone())),
-            Arc::new(|| {}),
-        )
-        .unwrap(),
-    );
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_context = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(2),
-    };
+    let shared = Arc::new(control_mailbox(
+        "control-http-scope",
+        &[],
+        Arc::new(Capture(captured.clone())),
+    ));
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_next_media = crate::scope::test_generation(2, 0, 1);
+    let gen_next_context = crate::scope::test_generation(2, 0, 2);
     shared.open_window(Id(1), gen0).unwrap();
 
     let mut bridge = Bridge {
         queue_revision: Some(41),
-        shared: shared.clone(),
-        io: IoPool::new().unwrap(),
         generation: gen0,
-        read: None,
         window: Some(Id(1)),
-        request_scope: None,
+        ..test_bridge(&shared)
     };
     let sync_op = bridge
         .submit(sample_http.clone(), &BTreeMap::new())
@@ -834,43 +733,24 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
     let enter_change = Arc::new(Barrier::new(2));
     let release_change = Arc::new(Barrier::new(2));
     let arm_block = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let shared = Arc::new(
-        Mailbox::new(
-            "advance-race".into(),
-            Role::Control,
-            Generation::default(),
-            BTreeSet::new(),
-            Ledger::default(),
-            Arc::new(BlockingWindowChange {
-                captured: captured.clone(),
-                enter_change: enter_change.clone(),
-                release_change: release_change.clone(),
-                arm_block: arm_block.clone(),
-            }),
-            Arc::new(|| {}),
-        )
-        .unwrap(),
-    );
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
+    let shared = Arc::new(control_mailbox(
+        "advance-race",
+        &[],
+        Arc::new(BlockingWindowChange {
+            captured: captured.clone(),
+            enter_change: enter_change.clone(),
+            release_change: release_change.clone(),
+            arm_block: arm_block.clone(),
+        }),
+    ));
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_next_media = crate::scope::test_generation(2, 0, 1);
     shared.open_window(Id(1), gen0).unwrap();
 
     let mut bridge = Bridge {
-        queue_revision: None,
-        shared: shared.clone(),
-        io: IoPool::new().unwrap(),
         generation: gen0,
-        read: None,
         window: Some(Id(1)),
-        request_scope: None,
+        ..test_bridge(&shared)
     };
     let op = bridge
         .submit(
@@ -964,36 +844,11 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
 fn context_and_media_scoped_events_survive_advances_per_unified_event_scope() {
     use iris_api::v2::HostEvent;
 
-    let shared = Mailbox::new(
-        "event-scope".into(),
-        Role::Control,
-        Generation::default(),
-        BTreeSet::new(),
-        Ledger::default(),
-        Arc::new(Reject),
-        Arc::new(|| {}),
-    )
-    .unwrap();
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(1),
-        context: Id(1),
-    };
-    let gen_seek = Generation {
-        media: Id(1),
-        seek: Id(2),
-        context: Id(1),
-    };
-    let gen_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_ctx = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(2),
-    };
+    let shared = control_mailbox("event-scope", &[], Arc::new(Reject));
+    let gen0 = crate::scope::test_generation(1, 1, 1);
+    let gen_seek = crate::scope::test_generation(1, 2, 1);
+    let gen_media = crate::scope::test_generation(2, 0, 1);
+    let gen_ctx = crate::scope::test_generation(2, 0, 2);
     shared.open_window(Id(1), gen0).unwrap();
 
     let encode = |ev: &HostEvent<serde_json::Value>| serde_json::to_vec(ev).unwrap();
@@ -1152,20 +1007,15 @@ fn component_fixture(
     fields: BTreeMap<String, iris_api::ComponentField>,
 ) -> (Mailbox, Arc<crate::actor::component::Session>) {
     use crate::actor::component::Session;
-    let shared = Mailbox::new(
-        "fixture".into(),
-        Role::Control,
-        Generation::default(),
-        BTreeSet::from([
+    let shared = control_mailbox(
+        "fixture",
+        &[
             Capability::Notifications,
             Capability::ControlPlayback,
             Capability::UiOverlay,
-        ]),
-        Ledger::default(),
+        ],
         Arc::new(Reject),
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    );
     let session = Arc::new(Session {
         id: Id(2),
         owner: "fixture".into(),

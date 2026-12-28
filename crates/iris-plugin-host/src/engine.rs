@@ -218,9 +218,7 @@ impl RuntimeEngine {
             .try_into()
             .map_err(|_| ErrorCode::Internal)?;
         let mut cache = self.0.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         if let Some(module) = cache.get_hit(&key) {
             self.0
                 .telemetry
@@ -243,9 +241,7 @@ impl RuntimeEngine {
                     .0;
             }
             cache.waiting -= 1;
-            if cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(cancel)?;
             if let Some(module) = cache.get_hit(&key) {
                 self.0
                     .telemetry
@@ -274,9 +270,7 @@ impl RuntimeEngine {
         cache.in_flight.remove(&key);
         let finish = (|| {
             let module = result?;
-            if cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(cancel)?;
             if let Some(existing) = cache.get_hit(&key) {
                 return Ok(existing);
             }

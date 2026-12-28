@@ -16,7 +16,7 @@ use crate::{
     services::{Resources, Setup},
 };
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, Id, NetworkDeclaration, Role,
+    Capability, ErrorCode, Generation, Id, NetworkDeclaration,
     task::{ArtifactFormat, FileHash, Task},
 };
 use iris_base::net::http_client::HttpCancel;
@@ -178,15 +178,7 @@ fn inert_artifacts_keep_writes_serial_and_cancellable() {
         temporary_directory: dir.clone(),
     })
     .unwrap();
-    let context = || TaskContext {
-        instance_id: Id(4),
-        window: None,
-        owner: owner.into(),
-        role: Role::Control,
-        generation: Generation::default(),
-        cancel: HttpCancel::default(),
-        ledger: ledger.clone(),
-    };
+    let context = || TaskContext::test_control(4, owner, &ledger);
     let created = execute(
         executor
             .prepare(
@@ -706,21 +698,9 @@ fn file_executor_preserves_current_local_file_across_seek_and_clears_on_media_ch
     })
     .unwrap();
 
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_seek = Generation {
-        media: Id(1),
-        seek: Id(3),
-        context: Id(1),
-    };
-    let gen_next_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_seek = crate::scope::test_generation(1, 3, 1);
+    let gen_next_media = crate::scope::test_generation(2, 0, 1);
     executor
         .set_current_path(Id(1), gen0, Some(media_file), None)
         .unwrap();
@@ -728,13 +708,8 @@ fn file_executor_preserves_current_local_file_across_seek_and_clears_on_media_ch
     // Seek-only advance must keep `current` local media path intact.
     executor.generation_changed(gen_seek);
     let make_ctx = |generation| TaskContext {
-        instance_id: Id(1),
-        window: None,
-        owner: owner.into(),
-        role: Role::Control,
         generation,
-        cancel: HttpCancel::default(),
-        ledger: ledger.clone(),
+        ..TaskContext::test_control(1, owner, &ledger)
     };
     let op = executor
         .prepare(
@@ -854,13 +829,8 @@ impl AudioFixture {
             },
             &BTreeMap::new(),
             TaskContext {
-                instance_id: Id(1),
-                window: None,
-                owner: "audio-test".into(),
-                role: Role::Control,
                 generation,
-                cancel: HttpCancel::default(),
-                ledger: self.ledger.clone(),
+                ..TaskContext::test_control(1, "audio-test", &self.ledger)
             },
         )
     }
@@ -874,11 +844,7 @@ impl Drop for AudioFixture {
 }
 
 const fn at(media: u64, seek: u64) -> Generation {
-    Generation {
-        media: Id(media),
-        seek: Id(seek),
-        context: Id(1),
-    }
+    crate::scope::test_generation(media, seek, 1)
 }
 
 #[test]
@@ -992,13 +958,8 @@ fn local_files_and_media_audio_reject_intermediate_directory_symlinks_and_juncti
 
     let ledger = Ledger::default();
     let ctx = || TaskContext {
-        instance_id: Id(1),
-        window: None,
-        owner: "local-link-test".into(),
-        role: Role::Control,
         generation: at(1, 0),
-        cancel: HttpCancel::default(),
-        ledger: ledger.clone(),
+        ..TaskContext::test_control(1, "local-link-test", &ledger)
     };
 
     let grants = BTreeSet::from([

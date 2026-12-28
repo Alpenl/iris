@@ -8,10 +8,7 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute},
-        Gdi::{
-            ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow,
-        },
+        Gdi::{ClientToScreen, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
     },
     System::{
         Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -25,7 +22,10 @@ use windows::Win32::{
 };
 use windows::core::Result as WinResult;
 
-use super::{GetDpiForWindow, client_screen_rect, hwnd, subclass};
+use super::{
+    GetDpiForWindow, centered_window_rect_on_work_area, client_screen_rect, hwnd, monitor_info,
+    subclass,
+};
 use crate::platform::{
     step_sleep_preventer_refcount, valid_window_bounds_request, win32_outer_rect_for_client,
 };
@@ -228,19 +228,12 @@ pub(crate) fn enter_fullscreen_on_display(
         return false;
     };
     let monitor = HMONITOR(u64::from(display_id) as *mut _);
-    if monitor.is_invalid() {
-        return false;
-    }
-    let mut probe = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `hwnd` is a live main-thread window borrowed from `window`; `probe` is stack storage.
+    // SAFETY: `hwnd` is a live main-thread window borrowed from `window`.
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool()
             || !IsWindowVisible(hwnd).as_bool()
             || IsIconic(hwnd).as_bool()
-            || !GetMonitorInfoW(monitor, &mut probe).as_bool()
+            || monitor_info(monitor).is_none()
         {
             return false;
         }
@@ -264,18 +257,6 @@ pub(crate) fn enter_fullscreen_on_display(
     subclass::begin_fullscreen_enter_on_monitor(hwnd, Some(monitor));
     window.toggle_fullscreen();
     true
-}
-
-/// Computes the centered physical outer rect for moving a windowed frame onto `work`,
-/// clamping width and height so a larger-monitor window stays unambiguously on the target display.
-fn centered_window_rect_on_work_area(current: RECT, work: RECT) -> (i32, i32, i32, i32) {
-    let work_w = (work.right - work.left).max(1);
-    let work_h = (work.bottom - work.top).max(1);
-    let w = (current.right - current.left).max(1).min(work_w);
-    let h = (current.bottom - current.top).max(1).min(work_h);
-    let x = work.left + ((work_w - w) / 2).max(0);
-    let y = work.top + ((work_h - h) / 2).max(0);
-    (x, y, w, h)
 }
 
 /// Computes the full-monitor physical rect for a borderless fullscreen presentation on `mon`.
@@ -302,17 +283,7 @@ pub(crate) fn prepare_move_window_to_display(
 ) -> Option<Box<dyn FnOnce() -> bool>> {
     let hwnd = hwnd(window)?;
     let monitor = HMONITOR(u64::from(display_id) as *mut _);
-    if monitor.is_invalid() {
-        return None;
-    }
-    let mut probe = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `GetMonitorInfoW` validates `monitor` and fills stack-allocated `MONITORINFO`.
-    if !unsafe { GetMonitorInfoW(monitor, &mut probe).as_bool() } {
-        return None;
-    }
+    monitor_info(monitor)?;
     let handle = hwnd.0 as isize;
     let monitor_raw = monitor.0 as isize;
     let was_fullscreen = window.is_fullscreen();
@@ -324,13 +295,9 @@ pub(crate) fn prepare_move_window_to_display(
         if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
             return false;
         }
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+        let Some(mi) = monitor_info(monitor) else {
             return false;
-        }
+        };
         let fullscreen = subclass::is_fullscreen(hwnd).unwrap_or(was_fullscreen);
         let visible = IsWindowVisible(hwnd).as_bool();
         if fullscreen {
@@ -469,11 +436,7 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
                     HWND_TOP
                 };
                 let mut current = RECT::default();
-                let already_matches = GetWindowRect(hwnd, &mut current).is_ok()
-                    && current.left == mon.left
-                    && current.top == mon.top
-                    && current.right == mon.right
-                    && current.bottom == mon.bottom;
+                let already_matches = GetWindowRect(hwnd, &mut current).is_ok() && current == mon;
                 let flags = if already_matches {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
                 } else {

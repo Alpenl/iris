@@ -8,6 +8,11 @@ use std::time::Duration;
 
 use crate::rt::Deadline;
 
+mod stamp;
+pub use stamp::FileStamp;
+#[cfg(windows)]
+pub use stamp::same_file;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical directory name placed beside the executable (Windows) or beside
@@ -288,26 +293,59 @@ fn windows_sharing_violation(e: &io::Error) -> bool {
 
 /// Atomically writes `bytes` to `path` via a unique sibling `.tmp` file,
 /// cleaning up the temp file on failure and retrying briefly on Windows
-/// transient sharing locks.
-pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_impl(path, bytes.as_ref(), false, || Ok(()))
+/// transient sharing locks. Reject a different destination at publication.
+pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    let original = FileStamp::read(path)?;
+    atomic_write_at(path, bytes, original.as_ref()).map(drop)
+}
+
+/// Use the version already validated by a read-modify-write operation. None
+/// means the file was absent, never permission to replace an arbitrary file.
+/// The handle identifies the published file even if its pathname is immediately replaced.
+pub fn atomic_write_at(
+    path: &Path,
+    bytes: impl AsRef<[u8]>,
+    original: Option<&FileStamp>,
+) -> io::Result<std::fs::File> {
+    write_impl(path, bytes.as_ref(), false, || {
+        FileStamp::verify(path, original)
+    })
+}
+
+/// Compare from the current file position through EOF with bounded scratch space.
+/// A short read is an error, since callers have already checked the file size.
+#[inline(never)]
+pub fn file_matches_bytes(mut file: std::fs::File, bytes: &[u8]) -> io::Result<bool> {
+    let mut buf = [0; 32 * 1024];
+    for expected in bytes.chunks(buf.len()) {
+        let actual = &mut buf[..expected.len()];
+        file.read_exact(actual)?;
+        if actual != expected {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buf[..1])? == 0)
 }
 
 /// Reads an already-opened regular file up to `max_bytes`, returning
 /// `io::ErrorKind::InvalidData` when the file exceeds `max_bytes`.
 pub fn read_file_bounded(file: &std::fs::File, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let open_meta = file.metadata()?;
-    if open_meta.len() > max_bytes as u64 {
+    read_bounded(file, file.metadata()?.len(), max_bytes)
+}
+
+fn read_bounded(file: &std::fs::File, len: u64, max_bytes: usize) -> io::Result<Vec<u8>> {
+    if len > max_bytes as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "file exceeds maximum byte limit",
         ));
     }
-    let hint = usize::try_from(open_meta.len())
-        .unwrap_or(max_bytes)
-        .min(max_bytes);
-    let mut bytes = Vec::with_capacity(hint);
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len as usize)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -325,16 +363,54 @@ pub fn read_file_bounded(file: &std::fs::File, max_bytes: usize) -> io::Result<V
 /// - Symlink or other non-regular object -> `io::ErrorKind::InvalidInput`
 /// - Regular file exceeding `max_bytes` -> `io::ErrorKind::InvalidData`
 pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
-    let Some(file) = open_regular_file(path)? else {
+    open_regular_with_metadata(path)?
+        .map(|(file, meta)| read_bounded(&file, meta.len(), max_bytes))
+        .transpose()
+}
+
+/// Capture a read-modify-write baseline on the handle supplying the bytes,
+/// before reading any of them. Only an absent file yields no stamp.
+pub fn read_stamped_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<Option<(Vec<u8>, FileStamp)>> {
+    let Some((file, original)) = open_stamped_file(path)? else {
         return Ok(None);
     };
-    read_file_bounded(&file, max_bytes).map(Some)
+    Ok(Some((
+        read_bounded(&file, original.len(), max_bytes)?,
+        original,
+    )))
+}
+
+/// As [`open_regular_file`], retaining the file's revision for a later write.
+pub fn open_stamped_file(path: &Path) -> io::Result<Option<(std::fs::File, FileStamp)>> {
+    let Some((file, meta)) = open_regular_with_metadata(path)? else {
+        return Ok(None);
+    };
+    let stamp = FileStamp::from_file(&file, &meta)?;
+    Ok(Some((file, stamp)))
+}
+
+pub fn read_stamped_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<Option<(String, FileStamp)>> {
+    read_stamped_file_bounded(path, max_bytes)?
+        .map(|(bytes, original)| utf8(bytes).map(|text| (text, original)))
+        .transpose()
 }
 
 /// Opens a regular file without following a symlink at the target path.
 /// Returns `Ok(None)` when the path is absent and rejects directories, symlinks,
 /// and other non-regular filesystem objects.
 pub fn open_regular_file(path: &Path) -> io::Result<Option<std::fs::File>> {
+    Ok(open_regular_with_metadata(path)?.map(|(file, _)| file))
+}
+
+fn open_regular_with_metadata(
+    path: &Path,
+) -> io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
     let meta = match retry_sharing_violation(|| std::fs::symlink_metadata(path)) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -378,7 +454,7 @@ pub fn open_regular_file(path: &Path) -> io::Result<Option<std::fs::File>> {
             "opened target is not a regular file",
         ));
     }
-    Ok(Some(file))
+    Ok(Some((file, open_meta)))
 }
 
 fn is_symlink_open_error(error: &io::Error) -> bool {
@@ -465,12 +541,13 @@ fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
 /// Returns `IsADirectory` / `InvalidInput` on non-regular paths and `InvalidData` on size
 /// overflow or invalid UTF-8.
 pub fn read_regular_utf8_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<String>> {
-    let Some(bytes) = read_regular_file_bounded(path, max_bytes)? else {
-        return Ok(None);
-    };
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    read_regular_file_bounded(path, max_bytes)?
+        .map(utf8)
+        .transpose()
+}
+
+fn utf8(bytes: Vec<u8>) -> io::Result<String> {
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Atomically writes sensitive `bytes` to `path` with owner-only `0600` permissions
@@ -480,17 +557,28 @@ pub fn read_regular_utf8_bounded(path: &Path, max_bytes: usize) -> io::Result<Op
 /// inherits the parent directory's DACL (user-private under `%APPDATA%\Iris`, or the
 /// overridden directory's ACL when `IRIS_SETTINGS` / `IRIS_TEST_VAULT` is configured).
 pub fn atomic_write_private(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_impl(path, bytes.as_ref(), true, || Ok(()))
+    let original = FileStamp::read(path)?;
+    atomic_write_private_at(path, bytes, original.as_ref())
+}
+
+/// Like [`atomic_write_at`] for sensitive files.
+pub fn atomic_write_private_at(
+    path: &Path,
+    bytes: impl AsRef<[u8]>,
+    original: Option<&FileStamp>,
+) -> io::Result<()> {
+    atomic_write_private_checked(path, bytes, || FileStamp::verify(path, original)).map(drop)
 }
 
 /// Like [`atomic_write_private`], but recheck the destination after syncing
 /// the temporary file, immediately before each rename attempt. Callers must
-/// still serialize cooperating writers. This is not a filesystem compare-and-swap.
+/// still serialize cooperating writers. The returned handle identifies the
+/// published file for callers tracking rollback across several writes.
 pub fn atomic_write_private_checked(
     path: &Path,
     bytes: impl AsRef<[u8]>,
     check: impl FnMut() -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<std::fs::File> {
     write_impl(path, bytes.as_ref(), true, check)
 }
 
@@ -499,7 +587,7 @@ fn write_impl(
     bytes: &[u8],
     private: bool,
     mut check: impl FnMut() -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<std::fs::File> {
     let Some(base_name) = path.file_name().filter(|n| !n.is_empty()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -547,17 +635,18 @@ fn write_impl(
             file.sync_data()
         }
     });
-    drop(file);
     let result = write.and_then(|()| {
         retry_sharing_violation(|| {
             check()?;
             std::fs::rename(&tmp, path)
         })
     });
-    if result.is_err() {
+    if let Err(err) = result {
+        drop(file);
         let _ = retry_sharing_violation(|| std::fs::remove_file(&tmp));
+        return Err(err);
     }
-    result
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -663,6 +752,40 @@ mod tests {
     }
 
     #[test]
+    fn stale_destination_never_replaces_an_external_edit() {
+        use super::{FileStamp, atomic_write_at};
+        let dir = TestDir::new("fs-stamp");
+        let path = dir.join("queue.json");
+        let stale = |stamp| {
+            assert_eq!(
+                atomic_write_at(&path, b"edit", stamp).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            )
+        };
+        std::fs::write(&path, b"").unwrap();
+        stale(None);
+        let empty = FileStamp::read(&path).unwrap().unwrap();
+        assert!(empty.is_empty());
+        let written = atomic_write_at(&path, b"mine", Some(&empty)).unwrap();
+        let original = FileStamp::from_file(&written, &written.metadata().unwrap()).unwrap();
+        drop(written);
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        atomic_write(&path, b"user").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        stale(Some(&original));
+        assert_eq!(std::fs::read(&path).unwrap(), b"user");
+        let latest = FileStamp::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        stale(latest.as_ref());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
     fn checked_private_write_rechecks_after_staging_and_cleans_up_on_conflict() {
         let dir = TestDir::new("fs-checked");
         let path = dir.join("settings.conf");
@@ -694,6 +817,26 @@ mod tests {
             let err = atomic_write(Path::new(bad), b"x").unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn comparison_checks_the_last_partial_chunk_and_eof() {
+        let dir = TestDir::new("compare");
+        let path = dir.join("data");
+        let matches =
+            |bytes: &[u8]| super::file_matches_bytes(std::fs::File::open(&path).unwrap(), bytes);
+        let mut input = vec![7; 65_537];
+        std::fs::write(&path, &input).unwrap();
+        assert!(matches(&input).unwrap());
+        assert!(!matches(&input[..65_536]).unwrap());
+        input[65_536] = 8;
+        assert!(!matches(&input).unwrap());
+        std::fs::write(&path, []).unwrap();
+        assert!(matches(&[]).unwrap());
+        assert_eq!(
+            matches(&input).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iris_api::i18n::{format_message_with_fallback, resolve_locale_tag};
+use iris_api::i18n::format_message_with_fallback;
 use iris_api::v2::{Capability, Id, Manifest};
 use iris_api::workbench_view::WORKBENCH_MAX_AUXILIARY_WINDOWS;
 use iris_api::{
@@ -457,6 +457,8 @@ impl WorkbenchPageState {
 pub struct WorkbenchPages {
     histories: BTreeMap<String, WorkbenchPageState>,
     viewports: Vec<String>,
+    // Validation allows one content panel, and only in the main layout.
+    content_panel: Option<String>,
 }
 
 impl WorkbenchPages {
@@ -476,6 +478,7 @@ impl WorkbenchPages {
     fn collect(&mut self, node: &ViewNode, path: String) {
         match node {
             ViewNode::Viewport { .. } => self.viewports.push(path),
+            ViewNode::ContentPanel { .. } => self.content_panel = Some(path),
             ViewNode::Pages {
                 start, children, ..
             } => {
@@ -500,6 +503,22 @@ impl WorkbenchPages {
 
     pub fn is_empty(&self) -> bool {
         self.histories.is_empty()
+    }
+
+    /// Only the viewport's ancestors should leave a cutout for native video.
+    /// Match whole path segments so siblings such as /1 and /10 stay separate.
+    pub fn viewport_visible_in(&self, subtree: &str) -> bool {
+        self.viewports.iter().any(|path| {
+            path.strip_prefix(subtree)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                && self.is_visible(path)
+        })
+    }
+
+    pub fn content_panel_visible(&self) -> bool {
+        self.content_panel
+            .as_deref()
+            .is_some_and(|path| self.is_visible(path))
     }
 
     pub fn hidden_viewport(&self) -> Option<&str> {
@@ -1351,13 +1370,11 @@ impl ActiveCustomWorkbench {
     }
 }
 
-/// Resolves localized display text for a declarative [`TextSpec`] using strict BCP-47
-/// script-safe locale resolution ([`resolve_locale_tag`]) and whole-message fallback
-/// formatting ([`format_message_with_fallback`]).
+/// Formats a [`TextSpec`] using the locale already resolved for this bundle by
+/// [`ValidatedWorkbenchBundle::resolve_locale_tag`] and whole-message fallback.
 pub fn resolve_workbench_text(
     bundle: &ValidatedWorkbenchBundle,
-    explicit_locale: Option<&str>,
-    system_locales: &[&str],
+    active_locale: &str,
     text_spec: &TextSpec,
     binding_value: Option<String>,
 ) -> String {
@@ -1365,10 +1382,7 @@ pub fn resolve_workbench_text(
         && let Some(default_tag) = bundle.default_locale.as_deref()
         && let Some(default_catalog) = bundle.locales.get(default_tag)
     {
-        let available: Vec<&str> = bundle.locales.keys().map(String::as_str).collect();
-        let active_tag =
-            resolve_locale_tag(explicit_locale, system_locales, &available, default_tag);
-        let active_catalog = bundle.locales.get(&active_tag).unwrap_or(default_catalog);
+        let active_catalog = bundle.locales.get(active_locale).unwrap_or(default_catalog);
         let mut params = BTreeMap::new();
         // Locale placeholders are not a second way to request undeclared bindings.
         if let (Some(binding), Some(value)) = (text_spec.bind, &binding_value) {
@@ -1525,6 +1539,7 @@ mod tests {
         }))
         .expect("valid Installed fixture");
         let info = PluginInfo {
+            activation: Default::default(),
             id: "example.amber-dial".into(),
             enabled: true,
             status: PluginStatus::Ready,
@@ -2021,16 +2036,15 @@ mod tests {
             value: Some("fallback".into()),
             message_key: Some("level".into()),
         };
-        let render = |spec: &TextSpec| {
-            resolve_workbench_text(&bundle, Some("en"), &[], spec, Some("145%".into()))
-        };
+        let render =
+            |spec: &TextSpec| resolve_workbench_text(&bundle, "en", spec, Some("145%".into()));
         assert_eq!(render(&label), "Volume {playback.volume} ({value})");
         label.bind = Some(ViewBinding::MediaTitle);
         assert_eq!(render(&label), "Volume {playback.volume} (145%)");
         label.bind = Some(ViewBinding::PlaybackVolume);
         assert_eq!(render(&label), "Volume 145% (145%)");
         assert_eq!(
-            resolve_workbench_text(&bundle, Some("en"), &[], &label, None),
+            resolve_workbench_text(&bundle, "en", &label, None),
             "Volume {playback.volume} ({value})"
         );
     }
@@ -2038,7 +2052,10 @@ mod tests {
     #[test]
     fn resolve_workbench_text_isolates_bcp47_scripts_and_falls_back_whole_message() {
         let bundle = dummy_bundle_with_locales();
-        let title = Some("Iris".to_owned());
+        let render = |tag: &str, label: &TextSpec| {
+            let locale = bundle.resolve_locale_tag(Some(tag), &[]).unwrap();
+            resolve_workbench_text(&bundle, &locale, label, Some("Iris".into()))
+        };
         let greeting = TextSpec {
             value: None,
             bind: Some(ViewBinding::MediaTitle),
@@ -2056,23 +2073,11 @@ mod tests {
         };
 
         // zh-CN resolves to zh-Hans; zh-Hant MUST NOT cross scripts to zh-Hans (falls back to default "en").
-        assert_eq!(
-            resolve_workbench_text(&bundle, Some("zh-CN"), &[], &greeting, title.clone()),
-            "你好 Iris"
-        );
-        assert_eq!(
-            resolve_workbench_text(&bundle, Some("zh-Hant"), &[], &greeting, title.clone()),
-            "Hello Iris"
-        );
+        assert_eq!(render("zh-CN", &greeting), "你好 Iris");
+        assert_eq!(render("zh-Hant", &greeting), "Hello Iris");
         // Missing key and broken template both perform whole-message fallback to default catalog.
-        assert_eq!(
-            resolve_workbench_text(&bundle, Some("zh-Hans"), &[], &only_en, title.clone()),
-            "Fallback English Iris"
-        );
-        assert_eq!(
-            resolve_workbench_text(&bundle, Some("zh-Hans"), &[], &broken_zh, title.clone()),
-            "Safe English Iris"
-        );
+        assert_eq!(render("zh-Hans", &only_en), "Fallback English Iris");
+        assert_eq!(render("zh-Hans", &broken_zh), "Safe English Iris");
     }
 
     #[test]

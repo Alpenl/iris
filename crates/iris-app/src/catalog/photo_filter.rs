@@ -119,17 +119,7 @@ impl CatalogController {
     }
 
     pub(crate) fn local_queue_photos(&self) -> impl Iterator<Item = &Path> {
-        self.queue
-            .items()
-            .iter()
-            .filter(|item| {
-                item.kind == Kind::Photo && self.photo_filter.matches(&item.uri, &self.store)
-            })
-            .filter_map(|item| item.uri.as_local_path())
-    }
-
-    pub(crate) fn matching_queue_photos(&self) -> usize {
-        self.local_queue_photos().count()
+        self.queue_photos().filter_map(MediaUri::as_local_path)
     }
 
     /// An edited or newly excluded current photo still anchors both directions
@@ -141,22 +131,11 @@ impl CatalogController {
         dir: isize,
         wrap: bool,
     ) -> Option<usize> {
-        if !self.photo_filter.active() || self.cache.photo_uris.is_empty() {
+        let len = self.photos_from(0).len();
+        if !self.photo_filter.active() || len == 0 {
             return None;
         }
-        let source = if self.filter == MediaFilter::FavoritesOnly {
-            self.favorite_items.as_slice()
-        } else {
-            self.cache.sorted_source_items.as_slice()
-        };
-        let mut i = source.iter().position(|item| &item.uri == current)?;
-        let slots = self.uri_slots();
-        for _ in 1..source.len() {
-            i = step_index(source.len(), i, dir, wrap)?;
-            if let Some(photo) = slots.get(&source[i].uri).and_then(|s| s.photo_index) {
-                return Some(photo);
-            }
-        }
-        None
+        let gap = self.source_gap(current)?;
+        step_index(len, gap.photo, dir.min(0), wrap)
     }
 }

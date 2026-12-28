@@ -148,6 +148,7 @@ impl<T: PartialEq> OverrideSlot<T> {
     }
 }
 struct Modal {
+    session: u64,
     form: Box<PluginModal>,
     // Only the current form owns a strong reference. Guest tasks may outlive it.
     submission: Cell<Option<Arc<()>>>,
@@ -155,7 +156,7 @@ struct Modal {
 
 pub(super) struct Slots {
     pub binding: Arc<Binding>,
-    pub(super) content_owner: Option<u64>,
+    pub(super) session: Option<u64>,
     sidebar: Option<Slot>,
     /// Keyed by dock panel mount. `None` is the sidebar.
     pub(super) collections: BTreeMap<Option<iris_api::v2::Id>, Box<super::collections::Mount>>,
@@ -172,7 +173,7 @@ impl Slots {
     pub(crate) fn new(binding: Arc<Binding>) -> Self {
         Self {
             binding,
-            content_owner: crate::instance::next_id().ok(),
+            session: crate::instance::next_id().ok(),
             sidebar: None,
             collections: BTreeMap::new(),
             status: None,
@@ -238,7 +239,12 @@ impl Slots {
         has_opaque_cover_nodes(self.overlay())
     }
     pub(crate) fn modal(&self) -> Option<&PluginModal> {
-        self.modal.as_ref().map(|slot| slot.form.as_ref())
+        self.modal_session().map(|(form, _)| form)
+    }
+    pub(super) fn modal_session(&self) -> Option<(&PluginModal, u64)> {
+        self.modal
+            .as_ref()
+            .map(|slot| (slot.form.as_ref(), slot.session))
     }
     pub(super) fn begin_submission(&self, submission: Arc<()>) {
         if let Some(modal) = &self.modal {
@@ -325,7 +331,8 @@ impl Slots {
                     {
                         current.form.clone_from(modal);
                     } else {
-                        self.modal = Some(Modal {
+                        self.modal = crate::instance::next_id().ok().map(|session| Modal {
+                            session,
                             form: modal.clone(),
                             submission: Cell::default(),
                         });

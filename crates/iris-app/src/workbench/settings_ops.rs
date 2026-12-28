@@ -287,16 +287,6 @@ macro_rules! workbench_field_setters {
     };
 }
 
-macro_rules! workbench_bool_toggles {
-    ($($vis:vis toggle $fn_name:ident => $field:ident, $changes:ident;)*) => {
-        $(
-            $vis fn $fn_name(&mut self) -> WorkbenchDomainChanges {
-                self.toggle_field(|s| &mut s.$field, WorkbenchDomainChanges::$changes()).1
-            }
-        )*
-    };
-}
-
 impl WorkbenchController {
     pub(crate) fn commit_field<T: PartialEq + Clone>(
         &mut self,
@@ -319,15 +309,6 @@ impl WorkbenchController {
         }
         self.commit_settings_edit(PersistMode::Immediate, |s| project(s).clone_from(&next));
         Some(changes)
-    }
-
-    fn toggle_field(
-        &mut self,
-        project: impl Fn(&mut Settings) -> &mut bool,
-        changes: WorkbenchDomainChanges,
-    ) -> (bool, WorkbenchDomainChanges) {
-        let next = !*project(&mut self.settings);
-        (next, self.commit_field(project, next, changes))
     }
 
     pub(crate) fn set_theme_id(&mut self, theme_id: &str) -> WorkbenchDomainChanges {
@@ -370,6 +351,7 @@ impl WorkbenchController {
         pub set set_mono_font(font: &str) => mono_font = sanitize_font_name(font), theme;
         pub(crate) set set_audio_device(dev_name: String) => audio_device = dev_name, changed;
         pub set set_fullscreen_hide_ms(ms: u64) => fullscreen_hide_ms = ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS), changed;
+        pub set set_photo_filmstrip(enabled: bool) => photo_filmstrip = enabled, layout;
         pub set set_photo_default(val: PhotoDefault) => photo_default = val, changed;
         pub set set_photo_double_click_actual(val: bool) => photo_double_click_actual = val, changed;
         pub set set_photo_keep_view(keep_view: bool) => photo_keep_view = keep_view, changed;
@@ -378,17 +360,14 @@ impl WorkbenchController {
         pub set set_screenshot_format(format: ScreenshotFormat) => screenshot_format = format, changed;
         pub set set_telemetry_enabled(enabled: bool) => telemetry_enabled = enabled, changed;
         pub set set_telemetry_errors(enabled: bool) => telemetry_errors = enabled, changed;
-    }
-
-    workbench_bool_toggles! {
-        pub toggle toggle_single_window => single_window, changed;
-        pub toggle toggle_single_click_pause => single_click_pause, changed;
-        pub toggle toggle_resume_playback => resume_playback, changed;
-        pub toggle toggle_simultaneous_playback => simultaneous_playback, changed;
-        pub toggle toggle_hold_right_speed_boost => hold_right_speed_boost, changed;
-        pub toggle toggle_plugin_developer_mode => plugin_developer_mode, changed;
-        pub toggle toggle_screenshot_subs => screenshot_subs, changed;
-        pub toggle toggle_plugin_gestures => plugin_gestures, changed;
+        pub set set_single_window(enabled: bool) => single_window = enabled, changed;
+        pub set set_single_click_pause(enabled: bool) => single_click_pause = enabled, changed;
+        pub set set_resume_playback(enabled: bool) => resume_playback = enabled, changed;
+        pub set set_simultaneous_playback(enabled: bool) => simultaneous_playback = enabled, changed;
+        pub set set_hold_right_speed_boost(enabled: bool) => hold_right_speed_boost = enabled, changed;
+        pub set set_plugin_developer_mode(enabled: bool) => plugin_developer_mode = enabled, changed;
+        pub set set_screenshot_subs(enabled: bool) => screenshot_subs = enabled, changed;
+        pub set set_plugin_gestures(enabled: bool) => plugin_gestures = enabled, changed;
     }
 
     /// Atomically updates persisted `settings.window_frame` and `settings.dock_style`.
@@ -561,10 +540,6 @@ impl WorkbenchController {
             .should_pin(actively_playing)
     }
 
-    pub fn toggle_screenshot_copy_clipboard(&mut self) -> WorkbenchDomainChanges {
-        self.set_screenshot_copy_clipboard(!self.settings.screenshot_copy_clipboard)
-    }
-
     pub(crate) fn step_sub_scale(&mut self, delta: f64) -> (f64, WorkbenchDomainChanges) {
         let scale = (((self.settings.sub_scale + delta) * 100.).round() / 100.)
             .clamp(MIN_SUB_SCALE, MAX_SUB_SCALE);
@@ -583,10 +558,6 @@ impl WorkbenchController {
             WorkbenchDomainChanges::changed(),
         );
         (DEFAULT_SUB_SCALE, changes)
-    }
-
-    pub fn toggle_photo_filmstrip(&mut self) -> (bool, WorkbenchDomainChanges) {
-        self.toggle_field(|s| &mut s.photo_filmstrip, WorkbenchDomainChanges::layout())
     }
 
     pub(crate) fn set_sort_preference(

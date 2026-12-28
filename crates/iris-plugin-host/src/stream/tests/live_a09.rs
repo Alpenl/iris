@@ -671,11 +671,7 @@ fn a09_guest_virtual_hls_rolling_context_evolution_rollback_rejection_control_fa
     let bound = BoundRelay::bind().unwrap();
     let sess = StreamSession::new(
         sess_id,
-        Generation {
-            media: Id(0),
-            seek: Id(0),
-            context: Id(1),
-        },
+        crate::scope::test_generation(0, 0, 1),
         bound.authority().unwrap(),
         factory,
         Some(Arc::clone(&store)),

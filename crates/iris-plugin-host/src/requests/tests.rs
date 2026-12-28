@@ -42,6 +42,28 @@ fn page(entry: &str, next: Option<&str>) -> SourcePage {
     }
 }
 #[test]
+fn sibling_metadata_keeps_the_same_lease_as_an_equivalent_directory_row() {
+    let mut source = page("/videos", None);
+    source.entries[0].kind = iris_api::SourceEntryKind::Folder;
+    source.entries[0].subtitle = Some("x".repeat(1024));
+    let expected = estimate_page_bytes(&source).unwrap() * 32;
+    source.siblings = std::mem::take(&mut source.entries);
+    crate::validation::page(&source).unwrap();
+    let ledger = Ledger::default();
+    let mut table = SourceRequests::new(ledger.clone());
+    let (view, request) = table.open_view("owner", Id(1), target()).unwrap();
+    let accepted = table
+        .accept_page("owner", request.id, Id(1), source)
+        .unwrap();
+    let preview = accepted.lease.clone();
+    table.close_view("owner", view).unwrap();
+    drop((request, accepted));
+    assert_eq!(ledger.used(None, Resource::HostBytes), expected);
+    drop(preview);
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+}
+
+#[test]
 fn pages_require_owner_view_generation_and_exact_cursor_without_overwriting_on_rejection() {
     let ledger = Ledger::default();
     let mut table = SourceRequests::new(ledger.clone());
@@ -96,6 +118,29 @@ fn pages_require_owner_view_generation_and_exact_cursor_without_overwriting_on_r
     assert_eq!(ledger.used(None, Resource::Handle), 0);
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
 }
+#[test]
+fn expired_page_does_not_consume_the_cursor_or_its_entries() {
+    let mut table = SourceRequests::new(Ledger::default());
+    let (view, first) = table.open_view("owner", Id(1), target()).unwrap();
+    table
+        .accept_page("owner", first.id, Id(1), page("one", Some("p2")))
+        .unwrap();
+    let late = table.next_page("owner", view, "p2").unwrap();
+    table.views.get_mut(&view).unwrap().pending = Some((late.id, Instant::now()));
+    let reply = page("two", Some("p3"));
+    assert_eq!(
+        table
+            .accept_page("owner", late.id, Id(1), reply.clone())
+            .err(),
+        Some(ErrorCode::Timeout)
+    );
+    table.fail("owner", late.id, Id(1)).unwrap();
+    let retry = table.next_page("owner", view, "p2").unwrap();
+    let accepted = table.accept_page("owner", retry.id, Id(1), reply).unwrap();
+    assert_eq!(accepted.page.entries[0].id, "two");
+    assert!(table.next_page("owner", view, "p3").is_ok());
+}
+
 #[test]
 fn closing_a_view_cancels_in_flight_requests_and_keeps_actual_worker_reservations() {
     let ledger = Ledger::default();
@@ -233,7 +278,7 @@ fn summaries_keep_the_verified_installations_quota_after_raw_pages_are_released(
         .unwrap();
     let mut budget = accepted.lease.playlist_budget().unwrap();
     let entry = accepted.page.entries[0].as_playlist_entry("nas");
-    budget.charge(&[entry]).unwrap();
+    budget.charge(std::slice::from_ref(&entry), 0).unwrap();
     table.close_view("owner", view).unwrap();
     drop((first, accepted, table));
     let used = ledger.used(Some("owner"), Resource::HostBytes);
@@ -242,7 +287,11 @@ fn summaries_keep_the_verified_installations_quota_after_raw_pages_are_released(
     let mut oversized = page("B", None).entries[0].as_playlist_entry("nas");
     oversized.title = "b".repeat(64 * 1024);
     assert_eq!(
-        budget.charge(&vec![oversized; 128]),
+        budget.charge(&vec![oversized; 128], 0),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    assert_eq!(
+        budget.charge(&[entry], usize::MAX),
         Err(ErrorCode::QuotaExceeded)
     );
     assert_eq!(ledger.used(None, Resource::HostBytes), used);

@@ -3,9 +3,9 @@ mod coalescing;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
-use anyhow::Result;
+use crate::player::fixtures::TestStream;
 
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
@@ -23,25 +23,30 @@ use crate::player::model::{
     Command, PlayerActionError, RemoteMediaRequest, SessionEvent, SessionUpdate, SubtitleSlot,
 };
 use crate::player::relay::{PlaybackRelay, RelayWorkerBudget};
-use crate::player::scoped::{ScopedAttachment, ScopedPlayback, ScopedStream};
+use crate::player::scoped::{ScopedAttachment, ScopedPlayback};
 
-#[derive(Default)]
-struct FakeScopedStream {
-    stops: AtomicUsize,
-}
+const ROOT_MP4: &str = "http://127.0.0.1:9/root.mp4";
 
-impl ScopedStream for FakeScopedStream {
-    fn root_url(&self) -> Result<String> {
-        Ok("http://127.0.0.1:9/root.mp4".into())
+impl PlayerMachine {
+    #[track_caller]
+    fn apply_pure(&mut self, command: &Command) -> Vec<MpvOp> {
+        self.reduce_pure_command(command).unwrap().unwrap()
     }
-    fn is_cancelled(&self) -> bool {
-        self.stops.load(Ordering::SeqCst) > 0
+
+    fn begin_local(&mut self, id: i64, uri: &str, kind: Kind) -> Vec<MpvOp> {
+        self.begin_load(
+            id,
+            identity(uri, kind),
+            false,
+            OpeningTransport::Local,
+            false,
+        )
     }
-    fn advance_seek(&self) -> Result<()> {
-        Ok(())
-    }
-    fn stop(&self) {
-        self.stops.fetch_add(1, Ordering::SeqCst);
+
+    #[track_caller]
+    fn add_local_subtitle(&mut self, path: &str, slot: SubtitleSlot) -> Vec<MpvOp> {
+        self.queue_or_emit_local_subtitle(Path::new(path), slot, false, false)
+            .unwrap()
     }
 }
 
@@ -57,19 +62,12 @@ fn identity(uri: &str, kind: Kind) -> MediaIdentity {
 }
 
 fn scoped_playback(
-    stream: Arc<FakeScopedStream>,
+    stream: Arc<TestStream>,
     attachments: Vec<ScopedAttachment>,
 ) -> Arc<ScopedPlayback> {
     Arc::new(ScopedPlayback {
-        url: "http://127.0.0.1:9/root.mp4".into(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Scoped Clip".into(),
-        is_live: false,
-        photo: None,
         attachments,
-        chapters: None,
-        stream,
+        ..stream.playback("Scoped Clip")
     })
 }
 
@@ -80,13 +78,7 @@ fn audio_selection_changes_even_when_a_batch_returns_to_the_same_aid() {
         playlist_entry_id: Some(7),
         event: SessionEvent::Audio(aid.into()),
     };
-    machine.begin_load(
-        7,
-        identity("file:///clip.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(7, "file:///clip.mp4", Kind::Video);
     let mut apply = |update: SessionUpdate| {
         machine
             .reduce_update(&update, EnhancementView::default())
@@ -105,13 +97,7 @@ fn audio_selection_changes_even_when_a_batch_returns_to_the_same_aid() {
 #[test]
 fn paused_track_keeps_its_parameters_until_its_own_reconfiguration_arrives() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    machine.begin_load(
-        7,
-        identity("file:///clip.mka", Kind::Audio),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(7, "file:///clip.mka", Kind::Audio);
     let mut apply = |event| {
         let update = SessionUpdate {
             playlist_entry_id: Some(7),
@@ -153,13 +139,7 @@ fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
         )
     };
     for id in [4, 5] {
-        machine.begin_load(
-            id,
-            identity("file:///frame.jpg", Kind::Photo),
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        machine.begin_local(id, "file:///frame.jpg", Kind::Photo);
         for event in [SessionEvent::Loaded, SessionEvent::Reconfigured] {
             assert!(deliver(&mut machine, Some(id), event).is_none());
         }
@@ -193,13 +173,7 @@ fn photo_load_waits_for_its_own_restart_before_reading_backend_properties() {
     let (ops, _) = deliver(&mut machine, Some(5), SessionEvent::Reconfigured).unwrap();
     assert_eq!(ops, [MpvOp::SyncVideoParams]);
 
-    machine.begin_load(
-        6,
-        identity("file:///bad.png", Kind::Photo),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(6, "file:///bad.png", Kind::Photo);
     let (ops, _) = deliver(&mut machine, Some(6), SessionEvent::Error(-13)).unwrap();
     assert_eq!(ops, [MpvOp::LogError(-13)]);
     assert!(!machine.opening_local_photo());
@@ -223,13 +197,7 @@ fn reduce_update_fences_scoped_properties_and_effects_but_keeps_session_events()
     assert!(deliver(&mut machine, None, SessionEvent::Muted(true)).is_some());
     assert!(machine.state.muted);
 
-    machine.begin_load(
-        5,
-        identity("file:///new.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(5, "file:///new.mp4", Kind::Video);
     assert!(deliver(&mut machine, Some(5), SessionEvent::Loaded).is_some());
     assert_eq!(
         machine.take_deferred_refresh_ops(),
@@ -265,7 +233,7 @@ fn reduce_update_fences_scoped_properties_and_effects_but_keeps_session_events()
 #[test]
 fn load_and_rapid_switch_fence_stale_events_and_promote_scoped_tracks() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    let stream1 = Arc::new(FakeScopedStream::default());
+    let stream1 = TestStream::new(ROOT_MP4);
     let pb1 = scoped_playback(
         stream1.clone(),
         vec![ScopedAttachment {
@@ -299,7 +267,7 @@ fn load_and_rapid_switch_fence_stale_events_and_promote_scoped_tracks() {
     assert_eq!(stream1.stops.load(Ordering::SeqCst), 0);
 
     // Rapid switch to entry 11 before entry 10 finishes loading must stop stream1 once.
-    let stream2 = Arc::new(FakeScopedStream::default());
+    let stream2 = TestStream::new(ROOT_MP4);
     let tracks2 = vec![
         ScopedAttachment {
             id: "sub".into(),
@@ -394,23 +362,14 @@ fn load_and_rapid_switch_fence_stale_events_and_promote_scoped_tracks() {
 fn eof_stop_toggle_and_subsequent_open_unpause_without_libmpv() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
     machine.state.paused = true;
-    machine.begin_load(
-        1,
-        identity("file:///a.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(1, "file:///a.mp4", Kind::Video);
     machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
     machine.reduce_event(&SessionEvent::Ended(true), EnhancementView::default());
     assert!(machine.state.ended);
     assert!(machine.eof_paused());
 
     // TogglePlayback at EOF seeks to 0 and unpauses.
-    let toggle_ops = machine
-        .reduce_pure_command(&Command::TogglePlayback)
-        .unwrap()
-        .unwrap();
+    let toggle_ops = machine.apply_pure(&Command::TogglePlayback);
     assert_eq!(
         toggle_ops,
         vec![
@@ -420,10 +379,7 @@ fn eof_stop_toggle_and_subsequent_open_unpause_without_libmpv() {
     );
 
     // SetPaused(false) at EOF replays from 0; SetPaused(true) stays idempotently paused.
-    let replay_ops = machine
-        .reduce_pure_command(&Command::SetPaused(false))
-        .unwrap()
-        .unwrap();
+    let replay_ops = machine.apply_pure(&Command::SetPaused(false));
     assert_eq!(
         replay_ops,
         vec![
@@ -431,10 +387,7 @@ fn eof_stop_toggle_and_subsequent_open_unpause_without_libmpv() {
             MpvOp::cmd_async(&["set", "pause", "no"]),
         ]
     );
-    let stay_paused_ops = machine
-        .reduce_pure_command(&Command::SetPaused(true))
-        .unwrap()
-        .unwrap();
+    let stay_paused_ops = machine.apply_pure(&Command::SetPaused(true));
     assert_eq!(
         stay_paused_ops,
         vec![MpvOp::cmd_async(&["set", "pause", "yes"])]
@@ -443,17 +396,11 @@ fn eof_stop_toggle_and_subsequent_open_unpause_without_libmpv() {
     // During normal playback, SetPaused sets mpv pause explicitly without toggling.
     machine.state.ended = false;
     assert_eq!(
-        machine
-            .reduce_pure_command(&Command::SetPaused(false))
-            .unwrap()
-            .unwrap(),
+        machine.apply_pure(&Command::SetPaused(false)),
         vec![MpvOp::cmd_async(&["set", "pause", "no"])]
     );
     assert_eq!(
-        machine
-            .reduce_pure_command(&Command::SetPaused(true))
-            .unwrap()
-            .unwrap(),
+        machine.apply_pure(&Command::SetPaused(true)),
         vec![MpvOp::cmd_async(&["set", "pause", "yes"])]
     );
 
@@ -508,7 +455,7 @@ fn non_unicode_path() -> PathBuf {
 #[test]
 fn deferred_local_subtitles_reject_non_unicode_synchronously_and_flush_after_last_reply() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    let stream = Arc::new(FakeScopedStream::default());
+    let stream = TestStream::new(ROOT_MP4);
     let tracks = vec![ScopedAttachment {
         id: "s1".into(),
         url: "http://127.0.0.1:9/s1.vtt".into(),
@@ -544,14 +491,7 @@ fn deferred_local_subtitles_reject_non_unicode_synchronously_and_flush_after_las
     assert!(!machine.source.has_deferred_local_subs());
 
     // Valid UTF-8 path defers while receipt 1 is in flight.
-    let deferred = machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/user.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
+    let deferred = machine.add_local_subtitle("/subs/user.srt", SubtitleSlot::Primary);
     assert!(deferred.is_empty());
     assert!(machine.source.has_deferred_local_subs());
 
@@ -584,7 +524,7 @@ fn deferred_local_subtitles_reject_non_unicode_synchronously_and_flush_after_las
     assert_eq!(
         machine.resolve_pending_external_subtitles(),
         vec![
-            MpvOp::cmd_async(&["set", "sid", "7"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(7)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
         ]
     );
@@ -611,7 +551,7 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
         Some(&PlayerActionError::InvalidAbRange)
     );
 
-    let stream = Arc::new(FakeScopedStream::default());
+    let stream = TestStream::new(ROOT_MP4);
     let pb = scoped_playback(stream, Vec::new());
     machine.begin_load(
         9,
@@ -627,13 +567,10 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
     machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
     machine.reduce_event(&SessionEvent::Duration(10.0), EnhancementView::default());
 
-    let ab_ops = machine
-        .reduce_pure_command(&Command::SetAbLoop {
-            start: 2.0,
-            end: 6.0,
-        })
-        .unwrap()
-        .unwrap();
+    let ab_ops = machine.apply_pure(&Command::SetAbLoop {
+        start: 2.0,
+        end: 6.0,
+    });
     assert_eq!(ab_ops.len(), 4);
     assert!(matches!(
         &machine.source,
@@ -670,10 +607,7 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
     // VolumeBy updates volume optimistically and unmutes asynchronously without blocking mpv IPC.
     machine.state.volume = 50.0;
     machine.state.muted = true;
-    let vol_ops = machine
-        .reduce_pure_command(&Command::VolumeBy(15.0))
-        .unwrap()
-        .unwrap();
+    let vol_ops = machine.apply_pure(&Command::VolumeBy(15.0));
     assert_eq!(machine.state.volume, 65.0);
     assert!(!machine.state.muted);
     assert_eq!(
@@ -686,10 +620,7 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
             },
         ]
     );
-    let vol_ops_2 = machine
-        .reduce_pure_command(&Command::VolumeBy(50.0))
-        .unwrap()
-        .unwrap();
+    let vol_ops_2 = machine.apply_pure(&Command::VolumeBy(50.0));
     assert_eq!(machine.state.volume, 100.0);
     assert_eq!(
         vol_ops_2,
@@ -698,13 +629,7 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
             value: 100.0,
         }]
     );
-    assert!(
-        machine
-            .reduce_pure_command(&Command::VolumeBy(f64::NAN))
-            .unwrap()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(machine.apply_pure(&Command::VolumeBy(f64::NAN)).is_empty());
 
     // Coalescing collapses intermediate Position updates within a segment while keeping Seek barrier order.
     let coalesced = coalesce_updates(vec![
@@ -745,23 +670,17 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     let mut machine = PlayerMachine::new(CommandReceipts::new());
 
     // 1. Secondary subtitles select, clear, toggle, and backend events.
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSecondarySubtitle(Some(3)))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SelectSecondarySubtitle(Some(3)));
     assert_eq!(machine.state.secondary_sub, "3");
     assert!(machine.state.secondary_subs_visible);
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "3"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(3)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
         ]
     );
-    let toggle_ops = machine
-        .reduce_pure_command(&Command::ToggleSecondarySubtitles)
-        .unwrap()
-        .unwrap();
+    let toggle_ops = machine.apply_pure(&Command::ToggleSecondarySubtitles);
     assert!(!machine.state.secondary_subs_visible);
     assert_eq!(
         toggle_ops,
@@ -778,20 +697,14 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     );
     assert!(machine.state.secondary_sub.is_empty());
 
-    let clear_ops = machine
-        .reduce_pure_command(&Command::SelectSecondarySubtitle(None))
-        .unwrap()
-        .unwrap();
+    let clear_ops = machine.apply_pure(&Command::SelectSecondarySubtitle(None));
     assert_eq!(
         clear_ops,
-        vec![MpvOp::cmd_async(&["set", "secondary-sid", "no"])]
+        vec![MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, None)]
     );
 
     // 2. Audio delay rounding, clamping [-10, 10], and NaN handling.
-    let ad_ops = machine
-        .reduce_pure_command(&Command::AudioDelayBy(0.05))
-        .unwrap()
-        .unwrap();
+    let ad_ops = machine.apply_pure(&Command::AudioDelayBy(0.05));
     assert_eq!(machine.state.audio_delay, 0.05);
     assert_eq!(
         ad_ops,
@@ -800,10 +713,7 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
             value: 0.05,
         }]
     );
-    let ad_clamp = machine
-        .reduce_pure_command(&Command::SetAudioDelay(25.0))
-        .unwrap()
-        .unwrap();
+    let ad_clamp = machine.apply_pure(&Command::SetAudioDelay(25.0));
     assert_eq!(machine.state.audio_delay, 10.0);
     assert_eq!(
         ad_clamp,
@@ -814,40 +724,41 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     );
     assert!(
         machine
-            .reduce_pure_command(&Command::AudioDelayBy(f64::NAN))
-            .unwrap()
-            .unwrap()
+            .apply_pure(&Command::AudioDelayBy(f64::NAN))
             .is_empty()
     );
 
+    machine.apply_pure(&Command::SetAudioDelay(0.015));
+    machine.apply_pure(&Command::SetSubDelay(-0.005));
+    assert!(
+        machine
+            .apply_pure(&Command::SetAudioDelay(f64::NAN))
+            .is_empty()
+    );
+    assert!(
+        machine
+            .apply_pure(&Command::SetSubDelay(f64::INFINITY))
+            .is_empty()
+    );
+    assert_eq!(machine.state.audio_delay, 0.015);
+    assert_eq!(machine.state.sub_delay, -0.005);
+
     // 3. Sub-pos clamping [0, 150], matching mpv's lower-letterbox range.
-    let sp_ops = machine
-        .reduce_pure_command(&Command::SetSubPos(140))
-        .unwrap()
-        .unwrap();
+    let sp_ops = machine.apply_pure(&Command::SetSubPos(140));
     assert_eq!(machine.state.sub_pos, 140);
     assert_eq!(sp_ops, vec![MpvOp::cmd_async(&["set", "sub-pos", "140"])]);
-    let sp_ops_2 = machine
-        .reduce_pure_command(&Command::SetSubPos(-5))
-        .unwrap()
-        .unwrap();
+    let sp_ops_2 = machine.apply_pure(&Command::SetSubPos(-5));
     assert_eq!(machine.state.sub_pos, 0);
     assert_eq!(sp_ops_2, vec![MpvOp::cmd_async(&["set", "sub-pos", "0"])]);
 
     // 3b. Secondary position keeps its own clamp and targets `secondary-sub-pos`.
-    let ssp_ops = machine
-        .reduce_pure_command(&Command::SetSecondarySubPos(25))
-        .unwrap()
-        .unwrap();
+    let ssp_ops = machine.apply_pure(&Command::SetSecondarySubPos(25));
     assert_eq!(machine.state.secondary_sub_pos, 25);
     assert_eq!(
         ssp_ops,
         vec![MpvOp::cmd_async(&["set", "secondary-sub-pos", "25"])]
     );
-    let ssp_ops_2 = machine
-        .reduce_pure_command(&Command::SetSecondarySubPos(999))
-        .unwrap()
-        .unwrap();
+    let ssp_ops_2 = machine.apply_pure(&Command::SetSecondarySubPos(999));
     assert_eq!(machine.state.secondary_sub_pos, 150);
     assert_eq!(
         ssp_ops_2,
@@ -855,20 +766,14 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     );
 
     // 4. Softvol volume boost expands max_volume to 200% and clamps back to 100% on disable.
-    let boost_on = machine
-        .reduce_pure_command(&Command::SetVolumeBoost(true))
-        .unwrap()
-        .unwrap();
+    let boost_on = machine.apply_pure(&Command::SetVolumeBoost(true));
     assert_eq!(machine.state.max_volume, crate::settings::BOOST_MAX_VOLUME);
     assert_eq!(
         boost_on,
         vec![MpvOp::cmd_async(&["set", "volume-max", "200"])]
     );
     machine.state.volume = 100.0;
-    let boosted_vol = machine
-        .reduce_pure_command(&Command::VolumeBy(85.0))
-        .unwrap()
-        .unwrap();
+    let boosted_vol = machine.apply_pure(&Command::VolumeBy(85.0));
     assert_eq!(machine.state.volume, 185.0);
     assert_eq!(
         boosted_vol,
@@ -877,10 +782,7 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
             value: 185.0,
         }]
     );
-    let clamped_boost = machine
-        .reduce_pure_command(&Command::SetVolume(260.0))
-        .unwrap()
-        .unwrap();
+    let clamped_boost = machine.apply_pure(&Command::SetVolume(260.0));
     assert_eq!(machine.state.volume, 200.0);
     assert_eq!(
         clamped_boost,
@@ -891,10 +793,7 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     );
     // Resetting to 100% while muted and boosted clears mute and restores 100% cleanly.
     machine.state.muted = true;
-    let reset_from_boost_muted = machine
-        .reduce_pure_command(&Command::SetVolume(100.0))
-        .unwrap()
-        .unwrap();
+    let reset_from_boost_muted = machine.apply_pure(&Command::SetVolume(100.0));
     assert_eq!(machine.state.volume, 100.0);
     assert!(!machine.state.muted);
     assert_eq!(
@@ -909,10 +808,7 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     );
     // Re-boost above 100% before disabling so disable clamps back down to 100%.
     machine.state.volume = 185.0;
-    let boost_off = machine
-        .reduce_pure_command(&Command::SetVolumeBoost(false))
-        .unwrap()
-        .unwrap();
+    let boost_off = machine.apply_pure(&Command::SetVolumeBoost(false));
     assert_eq!(machine.state.max_volume, 100.0);
     assert_eq!(machine.state.volume, 100.0);
     assert_eq!(
@@ -927,10 +823,7 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     );
 
     // 5. Audio pitch correction toggle.
-    let pitch_off = machine
-        .reduce_pure_command(&Command::SetAudioPitchCorrection(false))
-        .unwrap()
-        .unwrap();
+    let pitch_off = machine.apply_pure(&Command::SetAudioPitchCorrection(false));
     assert_eq!(
         pitch_off,
         vec![MpvOp::cmd_async(&["set", "audio-pitch-correction", "no"])]
@@ -944,13 +837,7 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     machine.state.eq_gamma = -4;
     machine.state.secondary_sub = "2".into();
     machine.state.audio_delay = 0.5;
-    machine.begin_load(
-        1,
-        identity("file:///next.mkv", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(1, "file:///next.mkv", Kind::Video);
     assert!(machine.state.secondary_sub.is_empty());
     assert_eq!(machine.state.audio_delay, 0.0);
     assert_eq!(
@@ -974,10 +861,7 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
         (DeinterlaceMode::Yes, "yes"),
         (DeinterlaceMode::No, "no"),
     ] {
-        let ops = machine
-            .reduce_pure_command(&Command::SetDeinterlace(mode))
-            .unwrap()
-            .unwrap();
+        let ops = machine.apply_pure(&Command::SetDeinterlace(mode));
         assert_eq!(machine.state.deinterlace, mode);
         assert_eq!(
             ops,
@@ -991,10 +875,7 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
         (AudioChannelsMode::Stereo, "stereo"),
         (AudioChannelsMode::Mono, "mono"),
     ] {
-        let ops = machine
-            .reduce_pure_command(&Command::SetAudioChannels(mode))
-            .unwrap()
-            .unwrap();
+        let ops = machine.apply_pure(&Command::SetAudioChannels(mode));
         assert_eq!(machine.state.audio_channels, mode);
         assert_eq!(
             ops,
@@ -1004,10 +885,7 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
 
     // 3. Static lavfi audio EQ presets (zero runtime string interpolation).
     for preset in AudioEqPreset::ALL {
-        let ops = machine
-            .reduce_pure_command(&Command::SetAudioEqPreset(preset))
-            .unwrap()
-            .unwrap();
+        let ops = machine.apply_pure(&Command::SetAudioEqPreset(preset));
         assert_eq!(machine.state.audio_eq_preset, preset);
         assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "af", preset.mpv_af()])]);
     }
@@ -1015,10 +893,7 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
     // 4. Video EQ one-click profiles update all 4 channels and emit 4 async property writes.
     for profile in VideoEqProfile::ALL {
         let (b, c, s, g) = profile.eq_values();
-        let ops = machine
-            .reduce_pure_command(&Command::ApplyVideoEqProfile(profile))
-            .unwrap()
-            .unwrap();
+        let ops = machine.apply_pure(&Command::ApplyVideoEqProfile(profile));
         assert_eq!(
             (
                 machine.state.eq_brightness,
@@ -1052,16 +927,13 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
     }
 
     // 5. Subtitle styling sanitizes font (control + bidi), clamps numeric bounds, maps opacity to #AARRGGBB.
-    let sub_ops = machine
-        .reduce_pure_command(&Command::SetSubStyle {
-            font: "  Noto\u{202E}Sans\n\0SC  ".into(),
-            border_size: 99.0,
-            shadow_offset: -5.0,
-            back_opacity: 50,
-            ass_override: AssOverride::Force,
-        })
-        .unwrap()
-        .unwrap();
+    let sub_ops = machine.apply_pure(&Command::SetSubStyle {
+        font: "  Noto\u{202E}Sans\n\0SC  ".into(),
+        border_size: 99.0,
+        shadow_offset: -5.0,
+        back_opacity: 50,
+        ass_override: AssOverride::Force,
+    });
     assert_eq!(
         sub_ops,
         vec![
@@ -1081,16 +953,13 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
     );
 
     // Empty font falls back to mpv's built-in "sans-serif"; NaN falls back to defaults.
-    let fallback_ops = machine
-        .reduce_pure_command(&Command::SetSubStyle {
-            font: "  \u{202E}\n\t  ".into(),
-            border_size: f64::NAN,
-            shadow_offset: f64::INFINITY,
-            back_opacity: 200,
-            ass_override: AssOverride::Strip,
-        })
-        .unwrap()
-        .unwrap();
+    let fallback_ops = machine.apply_pure(&Command::SetSubStyle {
+        font: "  \u{202E}\n\t  ".into(),
+        border_size: f64::NAN,
+        shadow_offset: f64::INFINITY,
+        back_opacity: 200,
+        ass_override: AssOverride::Strip,
+    });
     assert_eq!(
         fallback_ops,
         vec![
@@ -1108,16 +977,13 @@ fn pro_sub_style_deinterlace_audio_processing_and_video_eq_profiles_reduce_safel
             MpvOp::cmd_async(&["set", "secondary-sub-ass-override", "strip"]),
         ]
     );
-    let original_ass_ops = machine
-        .reduce_pure_command(&Command::SetSubStyle {
-            font: "sans-serif".into(),
-            border_size: DEFAULT_SUB_BORDER_SIZE,
-            shadow_offset: DEFAULT_SUB_SHADOW_OFFSET,
-            back_opacity: 0,
-            ass_override: AssOverride::No,
-        })
-        .unwrap()
-        .unwrap();
+    let original_ass_ops = machine.apply_pure(&Command::SetSubStyle {
+        font: "sans-serif".into(),
+        border_size: DEFAULT_SUB_BORDER_SIZE,
+        shadow_offset: DEFAULT_SUB_SHADOW_OFFSET,
+        back_opacity: 0,
+        ass_override: AssOverride::No,
+    });
     assert!(
         original_ass_ops.contains(&MpvOp::cmd_async(&["set", "sub-ass-override", "no"]))
             && original_ass_ops.contains(&MpvOp::cmd_async(&[
@@ -1196,17 +1062,11 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
     assert!(!machine.state.is_live);
 
     // 3. PluginScoped stream preserves explicit plugin-declared is_live even when seekable (DVR).
-    let stream = Arc::new(FakeScopedStream::default());
+    let stream = TestStream::new(ROOT_MP4);
     let pb = Arc::new(ScopedPlayback {
         url: "http://127.0.0.1:9/live.m3u8".into(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Plugin Live".into(),
         is_live: true,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream,
+        ..stream.playback("Plugin Live")
     });
     machine.begin_load(
         3,
@@ -1227,10 +1087,7 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
     // 4. Command::SetVolume synchronously updates volume and clears mute.
     machine.state.muted = true;
     machine.state.volume = 0.0;
-    let set_vol_ops = machine
-        .reduce_pure_command(&Command::SetVolume(42.5))
-        .unwrap()
-        .unwrap();
+    let set_vol_ops = machine.apply_pure(&Command::SetVolume(42.5));
     assert_eq!(machine.state.volume, 42.5);
     assert!(!machine.state.muted);
     assert_eq!(
@@ -1260,13 +1117,7 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
         EnhancementView::default(),
     );
     assert_eq!(machine.state.volume, 20.0);
-    assert!(
-        machine
-            .reduce_pure_command(&Command::SetVolume(f64::NAN))
-            .unwrap()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(machine.apply_pure(&Command::SetVolume(f64::NAN)).is_empty());
 
     // A failed submission never exposes the requested speed to persistence.
     let before = machine.state.speed;
@@ -1275,20 +1126,12 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
         (9.5, vec![MpvOp::SetSpeed(4.0)]),
         (f64::NAN, vec![]),
     ] {
-        assert_eq!(
-            machine
-                .reduce_pure_command(&Command::SetSpeed(speed))
-                .unwrap()
-                .unwrap(),
-            ops
-        );
+        assert_eq!(machine.apply_pure(&Command::SetSpeed(speed)), ops);
         assert_eq!(machine.state.speed, before);
     }
 
-    let audio_device = machine
-        .reduce_pure_command(&Command::SetAudioDevice("BuiltIn\u{202e}Speaker".into()))
-        .unwrap()
-        .unwrap();
+    let audio_device =
+        machine.apply_pure(&Command::SetAudioDevice("BuiltIn\u{202e}Speaker".into()));
     assert_eq!(machine.state.audio_device, "auto");
     assert_eq!(
         audio_device,
@@ -1296,14 +1139,8 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
     );
 
     // 5. Command::SubDelayBy & SetSubDelay synchronously update, clamp [-60, 60], and reject NaN.
-    let sub_ops_1 = machine
-        .reduce_pure_command(&Command::SubDelayBy(0.1))
-        .unwrap()
-        .unwrap();
-    let sub_ops_2 = machine
-        .reduce_pure_command(&Command::SubDelayBy(0.1))
-        .unwrap()
-        .unwrap();
+    let sub_ops_1 = machine.apply_pure(&Command::SubDelayBy(0.1));
+    let sub_ops_2 = machine.apply_pure(&Command::SubDelayBy(0.1));
     assert_eq!(machine.state.sub_delay, 0.2);
     assert_eq!(
         sub_ops_1,
@@ -1331,61 +1168,33 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
             },
         ]
     );
-    let _ = machine
-        .reduce_pure_command(&Command::SetSubDelay(99.0))
-        .unwrap()
-        .unwrap();
+    let _ = machine.apply_pure(&Command::SetSubDelay(99.0));
     assert_eq!(machine.state.sub_delay, 60.0);
     assert!(
         machine
-            .reduce_pure_command(&Command::SubDelayBy(f64::NAN))
-            .unwrap()
-            .unwrap()
+            .apply_pure(&Command::SubDelayBy(f64::NAN))
             .is_empty()
     );
 
     // 6. Command::SeekRelative optimistically clamps time_pos on loaded VOD, skips live/NaN.
-    machine.begin_load(
-        4,
-        identity("file:///vod.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(4, "file:///vod.mp4", Kind::Video);
     machine.reduce_event(&SessionEvent::Loaded, EnhancementView::default());
     machine.reduce_event(&SessionEvent::Duration(30.0), EnhancementView::default());
     machine.reduce_event(&SessionEvent::Position(20.0), EnhancementView::default());
-    let _ = machine
-        .reduce_pure_command(&Command::SeekRelative(5.0))
-        .unwrap()
-        .unwrap();
-    let _ = machine
-        .reduce_pure_command(&Command::SeekRelative(10.0))
-        .unwrap()
-        .unwrap();
+    let _ = machine.apply_pure(&Command::SeekRelative(5.0));
+    let _ = machine.apply_pure(&Command::SeekRelative(10.0));
     assert_eq!(machine.state.time_pos, 30.0);
-    let _ = machine
-        .reduce_pure_command(&Command::SeekRelative(-50.0))
-        .unwrap()
-        .unwrap();
+    let _ = machine.apply_pure(&Command::SeekRelative(-50.0));
     assert_eq!(machine.state.time_pos, 0.0);
     assert!(
         machine
-            .reduce_pure_command(&Command::SeekRelative(f64::NAN))
-            .unwrap()
-            .unwrap()
+            .apply_pure(&Command::SeekRelative(f64::NAN))
             .is_empty()
     );
 
     machine.state.duration = 0.;
     machine.state.time_pos = f64::MAX;
-    assert!(
-        machine
-            .reduce_pure_command(&Command::SeekRelative(1e308))
-            .unwrap()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(machine.apply_pure(&Command::SeekRelative(1e308)).is_empty());
     assert_eq!(machine.state.time_pos, f64::MAX);
 
     // 7. MediaSourceState::is_failed() reflects Failed transition and clears on Idle.
@@ -1401,8 +1210,8 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
     use crate::player::model::Chapter;
 
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    let stream = Arc::new(FakeScopedStream::default());
-    let chapters = vec![
+    let stream = TestStream::new(ROOT_MP4);
+    let chapters: Arc<[Chapter]> = Arc::from([
         Chapter {
             title: "Intro".into(),
             time: 0.0,
@@ -1411,7 +1220,7 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
             title: "Main".into(),
             time: 30.0,
         },
-    ];
+    ]);
     let pb = scoped_playback(stream, Vec::new());
     machine.begin_load(
         20,
@@ -1457,7 +1266,7 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
     ));
 
     // >1000 chapters are ignored defensively even if passed directly to PlayerMachine.
-    let too_many: Vec<Chapter> = (0..1001)
+    let too_many: Arc<[Chapter]> = (0..1001)
         .map(|i| Chapter {
             title: format!("Ch {i}"),
             time: i as f64,
@@ -1523,15 +1332,102 @@ fn backend_property_events_keep_numeric_state_finite_and_bounded() {
 }
 
 #[test]
+fn malformed_chapters_keep_native_slots_for_selection_and_receipts() {
+    use crate::player::inspect::parse_chapter_list_json;
+    let mut m = PlayerMachine::new(CommandReceipts::new());
+    (m.state.chapters, m.native_chapter_slots) =
+        parse_chapter_list_json(r#"[null,{"time":5},{"time":3},{"time":null},{"time":9}]"#);
+    let event = |m: &mut PlayerMachine, slot| {
+        m.reduce_event(&SessionEvent::Chapter(slot), EnhancementView::default());
+    };
+    event(&mut m, 0);
+    assert_eq!(m.state.current_chapter, -1);
+    for (index, slot) in [(0, "1"), (1, "4")] {
+        let next = m
+            .resolve_chapter_command(Command::NextChapter, false)
+            .unwrap();
+        assert!(matches!(next, Command::SelectChapter(i) if i == index));
+        assert_eq!(
+            m.apply_pure(&next),
+            [MpvOp::cmd_async(&["set", "chapter", slot])]
+        );
+        m.state.track_submission(&next, index as u64 + 1);
+    }
+    event(&mut m, 1);
+    assert_eq!(m.state.current_chapter, 0);
+    assert_eq!(m.state.chapter_target, Some(1));
+    assert!(
+        m.resolve_chapter_command(Command::NextChapter, false)
+            .is_none()
+    );
+    event(&mut m, 4);
+    assert_eq!(m.state.current_chapter, 1);
+    assert_eq!(m.state.chapter_target, None);
+    assert!(matches!(
+        m.resolve_chapter_command(Command::PrevChapter, false),
+        Some(Command::SelectChapter(0))
+    ));
+    m.reduce_event(&SessionEvent::ChaptersChanged, EnhancementView::default());
+    assert!(
+        m.resolve_chapter_command(Command::SelectChapter(0), false)
+            .is_none()
+    );
+    assert!(m.native_chapter_slots.is_empty());
+    (m.state.chapters, m.native_chapter_slots) = parse_chapter_list_json(r#"[{"time":0}]"#);
+    event(&mut m, 0);
+    assert!(matches!(
+        m.resolve_chapter_command(Command::PrevChapter, false),
+        Some(Command::PrevChapter)
+    ));
+    assert!(
+        m.resolve_chapter_command(Command::NextChapter, false)
+            .is_none()
+    );
+}
+
+#[test]
+fn native_chapters_keep_late_targets_and_receipts_across_missing_slots() {
+    use crate::player::inspect::parse_chapter_list_json;
+
+    let mut rows: Vec<_> = (0..=1000)
+        .map(|n| serde_json::json!({"time": n, "title": format!("Section {n}")}))
+        .collect();
+    rows.insert(128, serde_json::Value::Null);
+    rows.insert(129, serde_json::json!({"time": 126}));
+    rows.insert(1002, serde_json::json!({"time": null}));
+    let mut m = PlayerMachine::new(CommandReceipts::new());
+    (m.state.chapters, m.native_chapter_slots) =
+        parse_chapter_list_json(&serde_json::to_string(&rows).unwrap());
+    assert_eq!(m.state.chapters.len(), 1001);
+    assert_eq!(m.state.chapters[1000].title, "Section 1000");
+    m.observe_native_chapter(127);
+    for (command, index, slot) in [
+        (Command::NextChapter, 128, 130),
+        (Command::SelectChapter(1000), 1000, 1003),
+    ] {
+        let target = m.resolve_chapter_command(command, false).unwrap();
+        assert!(matches!(target, Command::SelectChapter(i) if i == index));
+        assert_eq!(
+            m.apply_pure(&target),
+            [MpvOp::set_async("chapter", &slot.to_string())]
+        );
+        m.state.track_submission(&target, index as u64);
+        m.observe_native_chapter(slot - 1);
+        assert_eq!(m.state.chapter_target, Some(index));
+        m.observe_native_chapter(slot);
+        assert_eq!(m.state.current_chapter, index as i64);
+        assert_eq!(m.state.chapter_target, None);
+    }
+    assert!(
+        m.resolve_chapter_command(Command::NextChapter, false)
+            .is_none()
+    );
+}
+
+#[test]
 fn timeline_seeks_compose_with_relative_keys_once_duration_is_known() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    machine.begin_load(
-        1,
-        identity("file:///seek.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(1, "file:///seek.mp4", Kind::Video);
     let _ = machine.promote_opening_to_loaded();
     for (duration, live, cmd, value, flags) in [
         (
@@ -1581,7 +1477,7 @@ fn timeline_seeks_compose_with_relative_keys_once_duration_is_known() {
         machine.state.duration = duration;
         machine.state.is_live = live;
         assert_eq!(
-            machine.reduce_pure_command(&cmd).unwrap().unwrap(),
+            machine.apply_pure(&cmd),
             vec![MpvOp::cmd_async(&["seek", value, flags])]
         );
     }
@@ -1597,7 +1493,7 @@ fn non_finite_seek_commands_are_ignored_without_reaching_mpv() {
             Command::SeekPercent(bad),
             Command::SeekPercentFast(bad),
         ] {
-            let ops = machine.reduce_pure_command(&cmd).unwrap().unwrap();
+            let ops = machine.apply_pure(&cmd);
             assert!(
                 ops.is_empty(),
                 "non-finite seek ({bad}) must produce zero mpv ops"
@@ -1668,13 +1564,7 @@ fn on_eof_loop_file_property_and_optimistic_set_loop_across_all_five_modes() {
 
     // `begin_load` syncs `state.loop_file` from `on_eof` for non-live streams and disables for live.
     machine.on_eof = OnEof::Loop;
-    let _ = machine.begin_load(
-        1,
-        identity("file:///clip.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    let _ = machine.begin_local(1, "file:///clip.mp4", Kind::Video);
     assert!(machine.state.loop_file);
     let _ = machine.begin_load(
         2,
@@ -1686,10 +1576,7 @@ fn on_eof_loop_file_property_and_optimistic_set_loop_across_all_five_modes() {
     assert!(!machine.state.loop_file);
 
     // Live streams force `loop-file=no` even if `Command::SetLoop(true)` is issued.
-    let live_ops = machine
-        .reduce_pure_command(&Command::SetLoop(true))
-        .unwrap()
-        .unwrap();
+    let live_ops = machine.apply_pure(&Command::SetLoop(true));
     assert!(!machine.state.loop_file);
     assert_eq!(
         live_ops,
@@ -1699,24 +1586,12 @@ fn on_eof_loop_file_property_and_optimistic_set_loop_across_all_five_modes() {
     // Switching back to a non-live file allows `Command::SetLoop` to update `state.loop_file`
     // optimistically alongside emitting `MpvOp::cmd_async`.
     machine.on_eof = OnEof::Pause;
-    let _ = machine.begin_load(
-        3,
-        identity("file:///clip2.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    let _ = machine.begin_local(3, "file:///clip2.mp4", Kind::Video);
     assert!(!machine.state.loop_file);
-    let ops = machine
-        .reduce_pure_command(&Command::SetLoop(true))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SetLoop(true));
     assert!(machine.state.loop_file);
     assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "loop-file", "inf"])]);
-    let ops = machine
-        .reduce_pure_command(&Command::SetLoop(false))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SetLoop(false));
     assert!(!machine.state.loop_file);
     assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "loop-file", "no"])]);
 }
@@ -1730,13 +1605,7 @@ fn promote_opening_to_loaded_is_noop_when_idle_or_failed() {
     assert!(!machine.is_loaded());
     assert!(matches!(machine.source, MediaSourceState::Idle));
 
-    machine.begin_load(
-        7,
-        identity("file:///broken.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(7, "file:///broken.mp4", Kind::Video);
     machine.transition_to_failed(Default::default(), 0);
     assert!(machine.source.is_failed());
     assert!(!machine.is_loaded());
@@ -1761,13 +1630,7 @@ fn current_sub_text_updates_on_active_entry_and_clears_on_load_stop_and_error() 
         )
     };
 
-    machine.begin_load(
-        10,
-        identity("file:///ep01.mkv", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(10, "file:///ep01.mkv", Kind::Video);
     let _ = deliver(&mut machine, Some(10), SessionEvent::Loaded);
     assert_eq!(machine.state.current_sub_text, None);
 
@@ -1798,13 +1661,7 @@ fn current_sub_text_updates_on_active_entry_and_clears_on_load_stop_and_error() 
     );
 
     // Loading new media clears both texts immediately.
-    machine.begin_load(
-        11,
-        identity("file:///ep02.mkv", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(11, "file:///ep02.mkv", Kind::Video);
     assert_eq!(machine.state.current_sub_text, None);
     assert_eq!(machine.state.secondary_sub_text, None);
 
@@ -1822,13 +1679,7 @@ fn current_sub_text_updates_on_active_entry_and_clears_on_load_stop_and_error() 
     assert_eq!(machine.state.current_sub_text, None);
 
     // Error transition also clears current_sub_text.
-    machine.begin_load(
-        12,
-        identity("file:///ep03.mkv", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(12, "file:///ep03.mkv", Kind::Video);
     let _ = deliver(
         &mut machine,
         Some(12),
@@ -1879,10 +1730,10 @@ fn exit_transitions_reset_all_per_media_fields_symmetrically_and_capture_failed_
             external_path: None,
             is_text_codec: true,
         });
-        machine.state.chapters.push(Chapter {
+        machine.state.chapters = Arc::from([Chapter {
             title: "Ch1".into(),
             time: 0.0,
-        });
+        }]);
         machine.state.current_chapter = 0;
         machine.state.photo_colour = Some("Display P3");
         machine.reduce_event(&SessionEvent::Seekable(true), EnhancementView::default());
@@ -1957,13 +1808,7 @@ fn screenshot_command_tracks_receipt_completion_errors_and_overflow_barriers() {
     use crate::player::model::ScreenshotCompletion;
 
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    machine.begin_load(
-        1,
-        identity("file:///clip.mkv", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(1, "file:///clip.mkv", Kind::Video);
     let _ = machine.promote_opening_to_loaded();
     if let MediaSourceState::Loaded { dirty, .. } = &mut machine.source {
         dirty.tracks = false;
@@ -1971,13 +1816,10 @@ fn screenshot_command_tracks_receipt_completion_errors_and_overflow_barriers() {
 
     // 1. With subtitles (`subtitles` flag) and without subtitles (`video` flag) allocate distinct receipts.
     let path_a = PathBuf::from("/tmp/Iris-a.png");
-    let ops_a = machine
-        .reduce_pure_command(&Command::Screenshot {
-            path: path_a.clone(),
-            with_subs: true,
-        })
-        .unwrap()
-        .unwrap();
+    let ops_a = machine.apply_pure(&Command::Screenshot {
+        path: path_a.clone(),
+        with_subs: true,
+    });
     let receipt_a = machine.take_last_screenshot_receipt().unwrap();
     assert_eq!(
         ops_a,
@@ -1989,13 +1831,10 @@ fn screenshot_command_tracks_receipt_completion_errors_and_overflow_barriers() {
     );
 
     let path_b = PathBuf::from("/tmp/Iris-b.jpg");
-    let ops_b = machine
-        .reduce_pure_command(&Command::Screenshot {
-            path: path_b.clone(),
-            with_subs: false,
-        })
-        .unwrap()
-        .unwrap();
+    let ops_b = machine.apply_pure(&Command::Screenshot {
+        path: path_b.clone(),
+        with_subs: false,
+    });
     let receipt_b = machine.take_last_screenshot_receipt().unwrap();
     assert_ne!(receipt_a, receipt_b);
     assert_eq!(
@@ -2108,13 +1947,10 @@ fn screenshot_command_tracks_receipt_completion_errors_and_overflow_barriers() {
 
     // 7. In-flight bound rejects bursts beyond MAX_PENDING_SCREENSHOTS.
     for i in 0..super::MAX_PENDING_SCREENSHOTS {
-        machine
-            .reduce_pure_command(&Command::Screenshot {
-                path: PathBuf::from(format!("/tmp/Iris-{i}.png")),
-                with_subs: false,
-            })
-            .unwrap()
-            .unwrap();
+        machine.apply_pure(&Command::Screenshot {
+            path: PathBuf::from(format!("/tmp/Iris-{i}.png")),
+            with_subs: false,
+        });
     }
     assert!(
         machine
@@ -2150,9 +1986,7 @@ fn withheld_subtitles_stay_out_of_the_picture_without_losing_the_users_choice() 
     let no = MpvOp::cmd_async(&["set", "sub-visibility", "no"]);
     let sec_yes = MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]);
     let sec_no = MpvOp::cmd_async(&["set", "secondary-sub-visibility", "no"]);
-    let run = |machine: &mut PlayerMachine, command: Command| {
-        machine.reduce_pure_command(&command).unwrap().unwrap()
-    };
+    let run = |machine: &mut PlayerMachine, command: Command| machine.apply_pure(&command);
 
     assert_eq!(machine.withhold_subtitles(false), Vec::<MpvOp>::new());
     assert_eq!(
@@ -2192,45 +2026,27 @@ fn mute_and_subtitle_visibility_commands_update_state_optimistically() {
     assert!(!machine.state.muted);
     assert!(machine.state.subs_visible);
 
-    let ops = machine
-        .reduce_pure_command(&Command::SetMute(true))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SetMute(true));
     assert!(machine.state.muted);
     assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "mute", "yes"])]);
 
-    let ops = machine
-        .reduce_pure_command(&Command::ToggleMute)
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::ToggleMute);
     assert!(!machine.state.muted);
     assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "mute", "no"])]);
 
-    let _ = machine
-        .reduce_pure_command(&Command::SetMute(true))
-        .unwrap()
-        .unwrap();
+    let _ = machine.apply_pure(&Command::SetMute(true));
     assert!(machine.state.muted);
-    let _ = machine
-        .reduce_pure_command(&Command::SetVolume(50.0))
-        .unwrap()
-        .unwrap();
+    let _ = machine.apply_pure(&Command::SetVolume(50.0));
     assert!(!machine.state.muted);
 
-    let ops = machine
-        .reduce_pure_command(&Command::SetSubVisibility(false))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SetSubVisibility(false));
     assert!(!machine.state.subs_visible);
     assert_eq!(
         ops,
         vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]
     );
 
-    let ops = machine
-        .reduce_pure_command(&Command::ToggleSubtitles)
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::ToggleSubtitles);
     assert!(machine.state.subs_visible);
     assert_eq!(
         ops,
@@ -2240,34 +2056,25 @@ fn mute_and_subtitle_visibility_commands_update_state_optimistically() {
         ]
     );
 
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSubtitle(None))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SelectSubtitle(None));
     assert!(machine.state.subs_visible);
-    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "sid", "no"])]);
+    assert_eq!(
+        ops,
+        vec![MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, None)]
+    );
 
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSubtitle(Some(3)))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SelectSubtitle(Some(3)));
     assert!(machine.state.subs_visible);
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "sid", "3"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(3)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
         ]
     );
 
-    let _ = machine
-        .reduce_pure_command(&Command::SetSubVisibility(false))
-        .unwrap()
-        .unwrap();
-    let ops = machine
-        .reduce_pure_command(&Command::NextSubtitle)
-        .unwrap()
-        .unwrap();
+    let _ = machine.apply_pure(&Command::SetSubVisibility(false));
+    let ops = machine.apply_pure(&Command::NextSubtitle);
     assert!(machine.state.subs_visible);
     assert_eq!(
         ops,
@@ -2310,13 +2117,7 @@ fn push_external_sub_track(machine: &mut PlayerMachine, id: i64, path: &str, sel
 
 fn loaded_local_machine() -> PlayerMachine {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    machine.begin_load(
-        1,
-        identity("file:///movie.mkv", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(1, "file:///movie.mkv", Kind::Video);
     let _ = machine.promote_opening_to_loaded();
     assert!(machine.is_loaded());
     machine
@@ -2324,13 +2125,7 @@ fn loaded_local_machine() -> PlayerMachine {
 
 fn paused_audio() -> PlayerMachine {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
-    machine.begin_load(
-        1,
-        identity("file:///test.wav", Kind::Audio),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(1, "file:///test.wav", Kind::Audio);
     let _ = machine.promote_opening_to_loaded();
     machine.state.paused = true;
     machine.state.duration = 3.;
@@ -2414,13 +2209,7 @@ fn paused_audio_seek_respects_rejection_other_landings_and_new_commands() {
     land(&mut m, Command::SeekPercentFast(50.), 1.46);
     assert_eq!(m.state.time_pos, 1.46);
     land(&mut m, Command::SeekAbsolute(1.5), 1.499);
-    m.begin_load(
-        2,
-        identity("file:///next.wav", Kind::Audio),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    m.begin_local(2, "file:///next.wav", Kind::Audio);
     assert_eq!(m.state.paused_seek_target, None);
 }
 
@@ -2431,21 +2220,15 @@ fn subtitle_slots_are_exclusive_and_swap_when_cross_selected() {
         push_sub_track(&mut machine, id, false);
     }
 
-    let _ = machine
-        .reduce_pure_command(&Command::SelectSubtitle(Some(1)))
-        .unwrap()
-        .unwrap();
+    let _ = machine.apply_pure(&Command::SelectSubtitle(Some(1)));
     assert!(machine.state.subs_visible);
     assert!(machine.state.tracks[0].selected);
 
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSecondarySubtitle(Some(2)))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SelectSecondarySubtitle(Some(2)));
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "2"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(2)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
         ]
     );
@@ -2453,16 +2236,14 @@ fn subtitle_slots_are_exclusive_and_swap_when_cross_selected() {
     assert!(machine.state.tracks[0].selected);
 
     // Selecting the primary track into the secondary slot swaps both slots.
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSecondarySubtitle(Some(1)))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SelectSecondarySubtitle(Some(1)));
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "1"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, None),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(1)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
-            MpvOp::cmd_async(&["set", "sid", "2"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(2)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
         ]
     );
@@ -2471,16 +2252,14 @@ fn subtitle_slots_are_exclusive_and_swap_when_cross_selected() {
     assert!(!machine.state.tracks[0].selected);
 
     // Selecting the secondary track back into the primary slot swaps them again.
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSubtitle(Some(1)))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SelectSubtitle(Some(1)));
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "sid", "1"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, None),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(1)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
-            MpvOp::cmd_async(&["set", "secondary-sid", "2"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(2)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
         ]
     );
@@ -2489,11 +2268,11 @@ fn subtitle_slots_are_exclusive_and_swap_when_cross_selected() {
     assert!(!machine.state.tracks[1].selected);
 
     // Clearing the secondary slot leaves the primary selection untouched.
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSecondarySubtitle(None))
-        .unwrap()
-        .unwrap();
-    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "secondary-sid", "no"])]);
+    let ops = machine.apply_pure(&Command::SelectSecondarySubtitle(None));
+    assert_eq!(
+        ops,
+        vec![MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, None)]
+    );
     assert!(machine.state.secondary_sub.is_empty());
     assert!(machine.state.tracks[0].selected);
     assert!(machine.state.subs_visible);
@@ -2503,37 +2282,28 @@ fn subtitle_slots_are_exclusive_and_swap_when_cross_selected() {
 fn moving_the_only_track_between_slots_clears_the_vacated_slot() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
     push_sub_track(&mut machine, 1, false);
-    let _ = machine
-        .reduce_pure_command(&Command::SelectSubtitle(Some(1)))
-        .unwrap()
-        .unwrap();
+    let _ = machine.apply_pure(&Command::SelectSubtitle(Some(1)));
 
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSecondarySubtitle(Some(1)))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SelectSecondarySubtitle(Some(1)));
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "1"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, None),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(1)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
-            MpvOp::cmd_async(&["set", "sid", "no"]),
         ]
     );
     assert!(machine.state.secondary_sub == "1");
     assert!(machine.state.subs_visible);
     assert!(!machine.state.tracks[0].selected);
 
-    let ops = machine
-        .reduce_pure_command(&Command::SelectSubtitle(Some(1)))
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::SelectSubtitle(Some(1)));
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "sid", "1"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, None),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(1)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
-            MpvOp::cmd_async(&["set", "secondary-sid", "no"]),
         ]
     );
     assert!(machine.state.secondary_sub.is_empty());
@@ -2547,10 +2317,7 @@ fn toggle_subtitles_hides_and_shows_both_slots_together() {
     machine.state.secondary_sub = "2".into();
     machine.state.secondary_subs_visible = true;
 
-    let ops = machine
-        .reduce_pure_command(&Command::ToggleSubtitles)
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::ToggleSubtitles);
     assert_eq!(
         ops,
         vec![
@@ -2561,10 +2328,7 @@ fn toggle_subtitles_hides_and_shows_both_slots_together() {
     assert!(!machine.state.subs_visible);
     assert!(!machine.state.secondary_subs_visible);
 
-    let ops = machine
-        .reduce_pure_command(&Command::ToggleSubtitles)
-        .unwrap()
-        .unwrap();
+    let ops = machine.apply_pure(&Command::ToggleSubtitles);
     assert_eq!(
         ops,
         vec![
@@ -2582,14 +2346,7 @@ fn secondary_external_subtitle_resolves_from_track_list_and_reuses_existing_trac
     machine.state.subs_visible = false;
     use crate::player::model::{Track, TrackKind};
 
-    let ops = machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/en.srt"),
-            SubtitleSlot::Secondary,
-            false,
-            false,
-        )
-        .unwrap();
+    let ops = machine.add_local_subtitle("/subs/en.srt", SubtitleSlot::Secondary);
     assert_eq!(
         ops,
         vec![
@@ -2625,7 +2382,7 @@ fn secondary_external_subtitle_resolves_from_track_list_and_reuses_existing_trac
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "7"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(7)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
         ]
     );
@@ -2633,24 +2390,47 @@ fn secondary_external_subtitle_resolves_from_track_list_and_reuses_existing_trac
     assert!(machine.pending_external_subtitles.is_empty());
 
     // Dropping the same already-attached file again re-assigns the track without sub-add.
-    let ops = machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/en.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
+    let ops = machine.add_local_subtitle("/subs/en.srt", SubtitleSlot::Primary);
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "sid", "7"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, None),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(7)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
-            MpvOp::cmd_async(&["set", "secondary-sid", "no"]),
         ]
     );
     assert!(machine.state.subs_visible);
     assert!(machine.state.secondary_sub.is_empty());
+}
+
+#[test]
+fn off_menu_subtitle_resolves_swaps_and_is_forgotten_on_stop() {
+    let mut machine = loaded_local_machine();
+    push_sub_track(&mut machine, 1, true);
+    let path = "/subs/extra.srt";
+    machine.add_local_subtitle(path, SubtitleSlot::Secondary);
+    assert!(
+        machine
+            .take_deferred_refresh_ops()
+            .contains(&MpvOp::RefreshTracks)
+    );
+    push_external_sub_track(&mut machine, 64, path, false);
+    machine
+        .extra_tracks
+        .push(machine.state.tracks.pop().unwrap());
+    machine.resolve_pending_external_subtitles();
+    assert!(machine.pending_external_subtitles.is_empty());
+    assert_eq!(machine.state.secondary_sub, "64");
+
+    machine.add_local_subtitle(path, SubtitleSlot::Primary);
+    assert!(machine.take_deferred_refresh_ops().is_empty());
+    assert_eq!(machine.selected_primary_subtitle_id(), Some(64));
+    assert_eq!(machine.state.secondary_sub, "1");
+    machine.apply_pure(&Command::SelectSubtitle(Some(1)));
+    assert_eq!(machine.selected_primary_subtitle_id(), Some(1));
+    assert_eq!(machine.state.secondary_sub, "64");
+    machine.transition_to_idle(false);
+    assert!(machine.extra_tracks.is_empty());
 }
 
 #[test]
@@ -2692,22 +2472,8 @@ fn deferred_secondary_subtitle_keeps_its_slot_until_plugin_adds_settle() {
 #[test]
 fn pending_external_subtitles_resolve_both_slots_without_overwriting() {
     let mut machine = loaded_local_machine();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/a.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/b.srt"),
-            SubtitleSlot::Secondary,
-            false,
-            false,
-        )
-        .unwrap();
+    machine.add_local_subtitle("/subs/a.srt", SubtitleSlot::Primary);
+    machine.add_local_subtitle("/subs/b.srt", SubtitleSlot::Secondary);
     assert_eq!(
         machine
             .pending_external_subtitles
@@ -2726,9 +2492,9 @@ fn pending_external_subtitles_resolve_both_slots_without_overwriting() {
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "sid", "4"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(4)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
-            MpvOp::cmd_async(&["set", "secondary-sid", "5"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(5)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
         ]
     );
@@ -2740,22 +2506,8 @@ fn pending_external_subtitles_resolve_both_slots_without_overwriting() {
 #[test]
 fn pending_secondary_then_primary_subtitles_both_resolve() {
     let mut machine = loaded_local_machine();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/b.srt"),
-            SubtitleSlot::Secondary,
-            false,
-            false,
-        )
-        .unwrap();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/a.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
+    machine.add_local_subtitle("/subs/b.srt", SubtitleSlot::Secondary);
+    machine.add_local_subtitle("/subs/a.srt", SubtitleSlot::Primary);
 
     push_external_sub_track(&mut machine, 4, "/subs/a.srt", true);
     push_external_sub_track(&mut machine, 5, "/subs/b.srt", false);
@@ -2763,9 +2515,9 @@ fn pending_secondary_then_primary_subtitles_both_resolve() {
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "5"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(5)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
-            MpvOp::cmd_async(&["set", "sid", "4"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(4)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
         ]
     );
@@ -2777,22 +2529,8 @@ fn pending_secondary_then_primary_subtitles_both_resolve() {
 #[test]
 fn newer_pending_subtitle_in_same_slot_supersedes_the_older_file() {
     let mut machine = loaded_local_machine();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/a.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/c.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
+    machine.add_local_subtitle("/subs/a.srt", SubtitleSlot::Primary);
+    machine.add_local_subtitle("/subs/c.srt", SubtitleSlot::Primary);
     assert_eq!(
         machine
             .pending_external_subtitles
@@ -2811,7 +2549,7 @@ fn newer_pending_subtitle_in_same_slot_supersedes_the_older_file() {
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "sid", "7"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(7)),
             MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
         ]
     );
@@ -2888,7 +2626,7 @@ fn reselecting_an_unresolved_file_submits_it_only_once() {
         assert_eq!(
             machine.resolve_pending_external_subtitles(),
             vec![
-                MpvOp::cmd_async(&["set", "sid", "1"]),
+                MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(1)),
                 MpvOp::cmd_async(&["set", "sub-visibility", "yes"])
             ]
         );
@@ -2900,10 +2638,7 @@ fn reselecting_an_unresolved_file_submits_it_only_once() {
 fn failed_primary_add_keeps_hidden_subtitles_hidden_and_resolves_the_secondary() {
     let mut machine = loaded_local_machine();
     push_sub_track(&mut machine, 1, true);
-    machine
-        .reduce_pure_command(&Command::ToggleSubtitles)
-        .unwrap()
-        .unwrap();
+    machine.apply_pure(&Command::ToggleSubtitles);
     for (path, slot) in [
         ("/subs/broken.srt", SubtitleSlot::Primary),
         ("/subs/other.srt", SubtitleSlot::Secondary),
@@ -2919,7 +2654,7 @@ fn failed_primary_add_keeps_hidden_subtitles_hidden_and_resolves_the_secondary()
     assert_eq!(
         machine.resolve_pending_external_subtitles(),
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "2"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(2)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
         ]
     );
@@ -2932,14 +2667,7 @@ fn failed_primary_add_keeps_hidden_subtitles_hidden_and_resolves_the_secondary()
 fn hiding_subtitles_while_loading_preserves_both_pending_track_choices() {
     let mut machine = loaded_local_machine();
     push_sub_track(&mut machine, 1, true);
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/a.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
+    machine.add_local_subtitle("/subs/a.srt", SubtitleSlot::Primary);
     machine
         .queue_or_emit_local_subtitle(
             Path::new("/subs/b.srt"),
@@ -2948,18 +2676,15 @@ fn hiding_subtitles_while_loading_preserves_both_pending_track_choices() {
             true,
         )
         .unwrap();
-    machine
-        .reduce_pure_command(&Command::ToggleSubtitles)
-        .unwrap()
-        .unwrap();
+    machine.apply_pure(&Command::ToggleSubtitles);
     machine.drain_deferred_local_subs(false, true);
     push_external_sub_track(&mut machine, 2, "/subs/a.srt", false);
     push_external_sub_track(&mut machine, 3, "/subs/b.srt", false);
     assert_eq!(
         machine.resolve_pending_external_subtitles(),
         vec![
-            MpvOp::cmd_async(&["set", "sid", "2"]),
-            MpvOp::cmd_async(&["set", "secondary-sid", "3"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(2)),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(3)),
         ]
     );
     assert!(!machine.state.subs_visible);
@@ -2970,25 +2695,12 @@ fn hiding_subtitles_while_loading_preserves_both_pending_track_choices() {
 fn explicit_track_choices_supersede_pending_and_deferred_files() {
     let mut machine = loaded_local_machine();
     push_sub_track(&mut machine, 1, false);
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/a.srt"),
-            SubtitleSlot::Secondary,
-            false,
-            false,
-        )
-        .unwrap();
+    machine.add_local_subtitle("/subs/a.srt", SubtitleSlot::Secondary);
     machine
         .queue_or_emit_local_subtitle(Path::new("/subs/b.srt"), SubtitleSlot::Primary, true, true)
         .unwrap();
-    machine
-        .reduce_pure_command(&Command::SelectSecondarySubtitle(None))
-        .unwrap()
-        .unwrap();
-    machine
-        .reduce_pure_command(&Command::SelectSubtitle(Some(1)))
-        .unwrap()
-        .unwrap();
+    machine.apply_pure(&Command::SelectSecondarySubtitle(None));
+    machine.apply_pure(&Command::SelectSubtitle(Some(1)));
     let (ops, _) = machine.reduce_event(
         &SessionEvent::CommandReply { id: 1, error: 0 },
         EnhancementView {
@@ -3034,30 +2746,9 @@ fn literal_backslash_in_a_subtitle_filename_does_not_reuse_a_nested_file() {
 #[test]
 fn retargeting_the_same_pending_file_moves_it_between_slots_once() {
     let mut machine = loaded_local_machine();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/a.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/b.srt"),
-            SubtitleSlot::Secondary,
-            false,
-            false,
-        )
-        .unwrap();
-    let ops = machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/a.srt"),
-            SubtitleSlot::Secondary,
-            false,
-            false,
-        )
-        .unwrap();
+    machine.add_local_subtitle("/subs/a.srt", SubtitleSlot::Primary);
+    machine.add_local_subtitle("/subs/b.srt", SubtitleSlot::Secondary);
+    let ops = machine.add_local_subtitle("/subs/a.srt", SubtitleSlot::Secondary);
     assert!(ops.is_empty());
     assert_eq!(
         machine
@@ -3076,9 +2767,9 @@ fn retargeting_the_same_pending_file_moves_it_between_slots_once() {
     assert_eq!(
         ops,
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "4"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, None),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(4)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "yes"]),
-            MpvOp::cmd_async(&["set", "sid", "no"]),
         ]
     );
     assert_eq!(machine.state.secondary_sub, "4");
@@ -3113,22 +2804,16 @@ fn withhold_subtitles_suppresses_and_restores_both_slots_and_rollback_clears_fai
 
     // Slot selections while withheld keep both visibilities suppressed in mpv.
     assert_eq!(
-        machine
-            .reduce_pure_command(&Command::SelectSubtitle(Some(1)))
-            .unwrap()
-            .unwrap(),
+        machine.apply_pure(&Command::SelectSubtitle(Some(1))),
         vec![
-            MpvOp::cmd_async(&["set", "sid", "1"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Primary, Some(1)),
             MpvOp::cmd_async(&["set", "sub-visibility", "no"]),
         ]
     );
     assert_eq!(
-        machine
-            .reduce_pure_command(&Command::SelectSecondarySubtitle(Some(2)))
-            .unwrap()
-            .unwrap(),
+        machine.apply_pure(&Command::SelectSecondarySubtitle(Some(2))),
         vec![
-            MpvOp::cmd_async(&["set", "secondary-sid", "2"]),
+            MpvOp::SetSubtitleTrack(SubtitleSlot::Secondary, Some(2)),
             MpvOp::cmd_async(&["set", "secondary-sub-visibility", "no"]),
         ]
     );
@@ -3142,22 +2827,8 @@ fn withhold_subtitles_suppresses_and_restores_both_slots_and_rollback_clears_fai
     );
 
     // Failed sub-add rolls back its pending slot entry cleanly.
-    let _ = machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/broken.srt"),
-            SubtitleSlot::Secondary,
-            false,
-            false,
-        )
-        .unwrap();
-    machine
-        .queue_or_emit_local_subtitle(
-            Path::new("/subs/other.srt"),
-            SubtitleSlot::Primary,
-            false,
-            false,
-        )
-        .unwrap();
+    let _ = machine.add_local_subtitle("/subs/broken.srt", SubtitleSlot::Secondary);
+    machine.add_local_subtitle("/subs/other.srt", SubtitleSlot::Primary);
     machine.rollback_pending_external_subtitle("/subs/broken.srt");
     assert_eq!(machine.pending_external_subtitles.len(), 1);
     assert_eq!(
@@ -3172,13 +2843,7 @@ fn effective_hwdec_uses_auto_copy_for_mpv_photos_under_auto_safe() {
     machine.user_hwdec = Hwdec::AutoSafe;
     assert_eq!(machine.effective_hwdec_str(false), "auto-safe");
 
-    machine.begin_load(
-        1,
-        identity("file:///o1.avif", Kind::Photo),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(1, "file:///o1.avif", Kind::Photo);
     assert_eq!(machine.effective_hwdec_str(false), "auto-copy");
     assert_eq!(machine.effective_hwdec_str(true), "auto-copy");
 
@@ -3187,13 +2852,7 @@ fn effective_hwdec_uses_auto_copy_for_mpv_photos_under_auto_safe() {
     assert_eq!(machine.effective_hwdec_str(true), "no");
 
     machine.user_hwdec = Hwdec::AutoSafe;
-    machine.begin_load(
-        2,
-        identity("file:///clip.mp4", Kind::Video),
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    machine.begin_local(2, "file:///clip.mp4", Kind::Video);
     assert_eq!(machine.effective_hwdec_str(false), "auto-safe");
     machine.state.hflip = true;
     assert_eq!(machine.effective_hwdec_str(false), "auto-copy");
@@ -3213,10 +2872,7 @@ fn audio_channel_expansion_passthrough_downmix_and_gain_reduce_cleanly() {
         (AudioChannelsMode::Surround51, "5.1"),
         (AudioChannelsMode::Surround71, "7.1"),
     ] {
-        let ops = machine
-            .reduce_pure_command(&Command::SetAudioChannels(mode))
-            .unwrap()
-            .unwrap();
+        let ops = machine.apply_pure(&Command::SetAudioChannels(mode));
         assert_eq!(machine.state.audio_channels, mode);
         assert_eq!(
             ops,
@@ -3229,10 +2885,7 @@ fn audio_channel_expansion_passthrough_downmix_and_gain_reduce_cleanly() {
         (AudioPassthroughMode::All, "ac3,eac3,dts,dts-hd,truehd"),
         (AudioPassthroughMode::Off, ""),
     ] {
-        let ops = machine
-            .reduce_pure_command(&Command::SetAudioPassthrough(mode))
-            .unwrap()
-            .unwrap();
+        let ops = machine.apply_pure(&Command::SetAudioPassthrough(mode));
         assert_eq!(machine.state.audio_passthrough, mode);
         assert_eq!(
             ops,
@@ -3240,33 +2893,24 @@ fn audio_channel_expansion_passthrough_downmix_and_gain_reduce_cleanly() {
         );
     }
 
-    let norm_on = machine
-        .reduce_pure_command(&Command::SetAudioNormalizeDownmix(true))
-        .unwrap()
-        .unwrap();
+    let norm_on = machine.apply_pure(&Command::SetAudioNormalizeDownmix(true));
     assert!(machine.state.audio_normalize_downmix);
     assert_eq!(
         norm_on,
         vec![MpvOp::cmd_async(&["set", "audio-normalize-downmix", "yes"])]
     );
-    let norm_off = machine
-        .reduce_pure_command(&Command::SetAudioNormalizeDownmix(false))
-        .unwrap()
-        .unwrap();
+    let norm_off = machine.apply_pure(&Command::SetAudioNormalizeDownmix(false));
     assert!(!machine.state.audio_normalize_downmix);
     assert_eq!(
         norm_off,
         vec![MpvOp::cmd_async(&["set", "audio-normalize-downmix", "no"])]
     );
 
-    let swr_ops = machine
-        .reduce_pure_command(&Command::SetAudioDownmixLevels {
-            center_db: 20.0,
-            surround_db: -20.0,
-            lfe_downmix: true,
-        })
-        .unwrap()
-        .unwrap();
+    let swr_ops = machine.apply_pure(&Command::SetAudioDownmixLevels {
+        center_db: 20.0,
+        surround_db: -20.0,
+        lfe_downmix: true,
+    });
     assert_eq!(machine.state.audio_center_mix_db, 12.0);
     assert_eq!(machine.state.audio_surround_mix_db, -12.0);
     assert!(machine.state.audio_lfe_downmix);
@@ -3281,14 +2925,11 @@ fn audio_channel_expansion_passthrough_downmix_and_gain_reduce_cleanly() {
         }
         other => panic!("unexpected op: {other:?}"),
     }
-    let swr_reset = machine
-        .reduce_pure_command(&Command::SetAudioDownmixLevels {
-            center_db: f64::NAN,
-            surround_db: -0.01,
-            lfe_downmix: false,
-        })
-        .unwrap()
-        .unwrap();
+    let swr_reset = machine.apply_pure(&Command::SetAudioDownmixLevels {
+        center_db: f64::NAN,
+        surround_db: -0.01,
+        lfe_downmix: false,
+    });
     assert_eq!(machine.state.audio_center_mix_db, 0.0);
     assert_eq!(machine.state.audio_surround_mix_db, 0.0);
     assert!(!machine.state.audio_lfe_downmix);
@@ -3297,19 +2938,13 @@ fn audio_channel_expansion_passthrough_downmix_and_gain_reduce_cleanly() {
         vec![MpvOp::cmd_async(&["set", "audio-swresample-o", ""])]
     );
 
-    let gain_ops = machine
-        .reduce_pure_command(&Command::SetAudioGainDb(4.5))
-        .unwrap()
-        .unwrap();
+    let gain_ops = machine.apply_pure(&Command::SetAudioGainDb(4.5));
     assert_eq!(machine.state.audio_gain_db, 4.5);
     assert_eq!(
         gain_ops,
         vec![MpvOp::cmd_async(&["set", "af", "lavfi=[volume=4.5dB]"])]
     );
-    let eq_with_gain = machine
-        .reduce_pure_command(&Command::SetAudioEqPreset(AudioEqPreset::Voice))
-        .unwrap()
-        .unwrap();
+    let eq_with_gain = machine.apply_pure(&Command::SetAudioEqPreset(AudioEqPreset::Voice));
     assert_eq!(
         eq_with_gain,
         vec![MpvOp::cmd_async(&[
@@ -3318,10 +2953,7 @@ fn audio_channel_expansion_passthrough_downmix_and_gain_reduce_cleanly() {
             &format!("{},lavfi=[volume=4.5dB]", AudioEqPreset::Voice.mpv_af()),
         ])]
     );
-    let gain_cleared = machine
-        .reduce_pure_command(&Command::SetAudioGainDb(f64::NAN))
-        .unwrap()
-        .unwrap();
+    let gain_cleared = machine.apply_pure(&Command::SetAudioGainDb(f64::NAN));
     assert_eq!(machine.state.audio_gain_db, 0.0);
     assert_eq!(
         gain_cleared,

@@ -1,6 +1,7 @@
 //! Native tools are scoped to a live document and an explicit user gesture.
 //! The plugin sees submitted Markdown and opaque references, never a path or a frame buffer.
 use super::*;
+use crate::ui::strings::feedback;
 use anyhow::{Context as _, Result as AnyResult, ensure};
 use iris_api::{
     MarkdownOptions, SpeechService,
@@ -91,11 +92,27 @@ fn quote(s: &str) -> String {
 pub(super) struct Notebook {
     job: Option<Job>,
     consent: Option<Clip>,
-    pub(super) lines: Vec<Line>,
+    pub(super) lines: Vec<(u64, Line)>,
     pub(super) revision: u64,
     message: Option<&'static str>,
 }
 impl Notebook {
+    // Clicks can outlive the front of the rolling buffer, or even the media.
+    // The revision that introduced a line remains its key until eviction.
+    fn push_line(&mut self, line: Line) {
+        if self.lines.len() == 64 {
+            self.lines.remove(0);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.lines.push((self.revision, line));
+    }
+
+    fn line(&self, id: u64) -> Option<&Line> {
+        self.lines
+            .iter()
+            .find_map(|(key, line)| (*key == id).then_some(line))
+    }
+
     fn reset_media(&mut self) {
         let next_rev = self.revision.wrapping_add(1);
         *self = Self {
@@ -294,13 +311,7 @@ impl WindowShell {
     }
     pub(in crate::ui) fn note_highlight(&mut self, seconds: f64, cx: &mut Context<Self>) {
         if self.settings().privacy_mode || self.media_load_pending() {
-            return self.show_error_toast(
-                self.ui_locale().pick(
-                    "隐私模式或加载期间无法记笔记",
-                    "Cannot add a note while loading or in private mode",
-                ),
-                cx,
-            );
+            return self.show_error_toast(feedback::notes_unavailable(self.ui_locale()), cx);
         }
         self.open_notes(true, cx);
         let Some((&id, _)) = self.panels.docs.iter().find(|(_, doc)| {
@@ -537,17 +548,12 @@ impl WindowShell {
                             return false;
                         };
                         if !result.text.is_empty() {
-                            let lines = &mut d.notebook.lines;
-                            if lines.len() >= 64 {
-                                lines.remove(0);
-                            }
-                            lines.push(Line {
+                            d.notebook.push_line(Line {
                                 ms: (pos * 1000.).round() as u64,
                                 media: clip.source.media.clone(),
                                 text: result.text,
                                 summary: result.summary,
                             });
-                            d.notebook.revision = d.notebook.revision.wrapping_add(1);
                             shell.notify_ui(cx);
                         }
                         true
@@ -623,12 +629,12 @@ impl WindowShell {
             d.notebook.reset_media();
         }
     }
-    pub(super) fn insert_transcript(&mut self, id: Id, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn insert_transcript(&mut self, id: Id, line_id: u64, cx: &mut Context<Self>) {
         let Some(line) = self
             .panels
             .docs
             .get(&id)
-            .and_then(|d| d.notebook.lines.get(index))
+            .and_then(|d| d.notebook.line(line_id))
         else {
             return;
         };
@@ -860,7 +866,8 @@ pub(super) fn tools(
             .w_full()
             .max_h(px(138.))
             .overflow_y_scroll();
-        for (i, line) in n.lines.iter().enumerate().rev() {
+        for (key, line) in n.lines.iter().rev() {
+            let line_id = *key;
             let ms = line.ms;
             let media = line.media.clone();
             transcript = transcript.child(
@@ -873,7 +880,7 @@ pub(super) fn tools(
                     .child(
                         hstack(6.)
                             .child(
-                                Button::ghost(format!("note-at-{}-{i}", id.0), t)
+                                Button::ghost(format!("note-at-{}-{line_id}", id.0), t)
                                     .h(t.control_h_sm)
                                     .px(px(7.))
                                     .text_color(t.accent)
@@ -882,9 +889,9 @@ pub(super) fn tools(
                                         s.note_seek(id, ms, Some(&media), cx)
                                     })),
                             )
-                            .child(button(&format!("add-{i}"), "加入笔记").on_click(
+                            .child(button(&format!("add-{line_id}"), "加入笔记").on_click(
                                 model_listener(model, move |s, _, _, cx| {
-                                    s.insert_transcript(id, i, cx)
+                                    s.insert_transcript(id, line_id, cx)
                                 }),
                             )),
                     )
@@ -908,18 +915,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transcript_clicks_follow_the_same_line_across_eviction_and_expire_on_reset() {
+        let mut book = Notebook {
+            revision: u64::MAX - 1,
+            ..Default::default()
+        };
+        let line = |ms| Line {
+            ms,
+            media: "a".into(),
+            text: ms.to_string(),
+            summary: None,
+        };
+        for ms in 0..64 {
+            book.push_line(line(ms));
+        }
+        let first = book.lines[0].0;
+        let second = book.lines[1].0;
+        book.push_line(line(64));
+        assert!(book.line(first).is_none());
+        assert_eq!(book.line(second).unwrap().ms, 1);
+        book.reset_media();
+        book.push_line(line(65));
+        assert!(book.line(second).is_none());
+    }
+
+    #[test]
     fn reset_media_clears_state_while_monotonically_advancing_revision() {
         let mut nb = Notebook::default();
         assert_eq!(nb.revision, 0);
 
-        nb.lines.push(Line {
+        nb.push_line(Line {
             ms: 1_200,
             media: "media-a".into(),
             text: "Media A transcript".into(),
             summary: Some("A".into()),
         });
         nb.message = Some("转写完成");
-        nb.revision = nb.revision.wrapping_add(1);
         let media_a_rev = nb.revision;
         assert_eq!(media_a_rev, 1);
 

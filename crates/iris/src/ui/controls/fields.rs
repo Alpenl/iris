@@ -9,7 +9,6 @@ use gpui::{
 use iris_core::{library::Kind, settings::OnEof};
 
 use super::super::WindowShell;
-use super::super::actions::CyclePlaybackMode;
 use super::super::kit::{Button, ellipsis_text, hstack, icon, text_button, tip};
 use super::super::plugin_ui::overlay::resolve_overlay_color;
 use super::super::plugin_ui::plugin_icon_svg;
@@ -331,10 +330,10 @@ pub(super) fn playback_mode_button(
                     return;
                 }
                 if this.overlays.popover.take().is_some() {
-                    this.overlays.popover_index = None;
+                    this.overlays.popover_selection = None;
                     this.touch_dock_if_visible(cx);
                 }
-                this.cycle_playback_mode(&CyclePlaybackMode, w, cx);
+                this.cycle_playback_mode(w, cx);
             }),
         );
     anchor_wrap(m.chrome.probes.popover_slot(PopoverKind::PlaybackMode), btn)
@@ -365,7 +364,7 @@ pub(super) fn speed_button(
             }),
             model_listener(model, |this, _, _, cx| {
                 if this.overlays.popover.take().is_some() {
-                    this.overlays.popover_index = None;
+                    this.overlays.popover_selection = None;
                     this.touch_dock_if_visible(cx);
                 }
                 let (out, wb) = this.app.reset_speed();

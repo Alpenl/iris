@@ -96,10 +96,14 @@ pub(crate) unsafe fn decode_event(ev: &sys::mpv_event) -> Option<Event> {
     let event = match ev.event_id {
         sys::MPV_EVENT_NONE => return None,
         sys::MPV_EVENT_SHUTDOWN => Event::Shutdown,
-        sys::MPV_EVENT_COMMAND_REPLY if ev.reply_userdata != 0 => Event::CommandReply {
-            id: ev.reply_userdata,
-            error: ev.error,
-        },
+        sys::MPV_EVENT_COMMAND_REPLY | sys::MPV_EVENT_SET_PROPERTY_REPLY
+            if ev.reply_userdata != 0 =>
+        {
+            Event::CommandReply {
+                id: ev.reply_userdata,
+                error: ev.error,
+            }
+        }
         sys::MPV_EVENT_GET_PROPERTY_REPLY if ev.reply_userdata != 0 => {
             if ev.error < 0 || ev.data.is_null() {
                 Event::GetPropertyReply {
@@ -454,6 +458,27 @@ mod tests {
             );
         }
 
+        for id in [0, 42] {
+            let reply = sys::mpv_event {
+                event_id: sys::MPV_EVENT_SET_PROPERTY_REPLY,
+                error: -10,
+                reply_userdata: id,
+                data: ptr::null_mut(),
+            };
+            // SAFETY: Property set replies have no payload.
+            let event = unsafe { decode_event(&reply) };
+            if id == 0 {
+                assert!(matches!(
+                    event,
+                    Some(Event::Other(sys::MPV_EVENT_SET_PROPERTY_REPLY))
+                ));
+            } else {
+                assert!(matches!(
+                    event,
+                    Some(Event::CommandReply { id: 42, error: -10 })
+                ));
+            }
+        }
         let prop_reply = sys::mpv_event {
             event_id: sys::MPV_EVENT_GET_PROPERTY_REPLY,
             error: -10,

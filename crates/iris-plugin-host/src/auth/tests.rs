@@ -10,15 +10,7 @@ use std::{
 };
 
 fn context(ledger: &Ledger) -> TaskContext {
-    TaskContext {
-        instance_id: Id(20),
-        window: None,
-        owner: "auth-tests".into(),
-        role: Role::Control,
-        generation: Generation::default(),
-        cancel: HttpCancel::default(),
-        ledger: ledger.clone(),
-    }
+    TaskContext::test_control(20, "auth-tests", ledger)
 }
 fn setup() -> (AuthExecutor, NetworkGrant, Ledger, mpsc::Receiver<String>) {
     let ledger = Ledger::default();
@@ -255,21 +247,9 @@ fn expired_auth_is_not_opened_and_query_rejects_ambiguous_encoding() {
 fn auth_transaction_survives_media_switch_and_cancels_on_context_change() {
     let (auth, _network, ledger, _browser) = setup();
     let pool = IoPool::new().unwrap();
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_ctx = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(2),
-    };
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_next_media = crate::scope::test_generation(2, 0, 1);
+    let gen_next_ctx = crate::scope::test_generation(2, 0, 2);
     let (tx, rx) = mpsc::sync_channel(4);
     auth.open_window(
         Id(7),
@@ -315,14 +295,7 @@ fn auth_transaction_survives_media_switch_and_cancels_on_context_change() {
     assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
 
     // Another media switch while waiting for browser callback still keeps it alive.
-    auth.window_changed(
-        Id(7),
-        Some(Generation {
-            media: Id(3),
-            seek: Id(0),
-            context: Id(1),
-        }),
-    );
+    auth.window_changed(Id(7), Some(crate::scope::test_generation(3, 0, 1)));
     assert!(pending.try_recv().is_err());
 
     // Context change cancels the pending OAuth transaction.

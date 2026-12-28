@@ -8,7 +8,7 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
-    section_label, surface_card, vstack,
+    section_label, surface_card, text_label, vstack,
 };
 use super::super::strings::settings as s_str;
 use super::updates::render_update_section;
@@ -46,12 +46,7 @@ fn render_about_header(loc: UiLocale, t: ThemeTokens, cx: &App) -> AnyElement {
                 .child(badge_pill(ver, true, t, cx))
                 .child(badge_pill(api_badge, false, t, cx)),
         )
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(s_str::about_tagline(loc)),
-        )
+        .child(text_label(s_str::about_tagline(loc), t.text_sm, t.text_dim))
         .into_any_element()
 }
 
@@ -70,18 +65,8 @@ fn render_link_row(link: AboutLink, loc: UiLocale, t: ThemeTokens, cx: &App) -> 
                     vstack(2.)
                         .flex_1()
                         .min_w(px(0.))
-                        .child(
-                            div()
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(link.title),
-                        )
-                        .child(
-                            div()
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .child(link.desc),
-                        )
+                        .child(text_label(link.title, t.text_md, t.text))
+                        .child(text_label(link.desc, t.text_xs, t.text_faint))
                         .child(
                             hstack(0.).w_full().child(
                                 ellipsis_text(url)

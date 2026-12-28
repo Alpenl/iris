@@ -269,11 +269,12 @@ fn parse_lrc(text: &str) -> Option<Vec<LyricLine>> {
         if first == lines.len() {
             continue;
         }
-        let sung = strip_word_times(rest);
+        let sung = strip_annotations(rest, true);
         remaining = remaining.checked_sub(sung.len().checked_mul(lines.len() - first)?)?;
-        for line in &mut lines[first..] {
+        for line in &mut lines[first + 1..] {
             line.text.clone_from(&sung);
         }
+        lines[first].text = sung;
     }
     if offset.is_finite() {
         // A positive offset shows the lyrics earlier.
@@ -284,28 +285,44 @@ fn parse_lrc(text: &str) -> Option<Vec<LyricLine>> {
     Some(lines)
 }
 
-/// Removes per-word times such as `<00:12.34>` from enhanced LRC.
-fn strip_word_times(text: &str) -> String {
+/// Remove enhanced LRC word times or subtitle styling. Only inspect the
+/// span up to the next delimiter of the same kind so "<3 <i>" keeps the heart.
+fn strip_annotations(text: &str, word_times: bool) -> String {
+    let (left, right) = if word_times {
+        (b'[', b']')
+    } else {
+        (b'{', b'}')
+    };
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find(['<', '[']) {
-        let close = if rest.as_bytes()[open] == b'<' {
-            '>'
-        } else {
-            ']'
+    let mut from = 0;
+    for (i, open) in text.bytes().enumerate() {
+        if i < from || (open != b'<' && open != left) {
+            continue;
+        }
+        let close = if open == b'<' { b'>' } else { right };
+        let tail = &text[i + 1..];
+        let Some(end) = tail.bytes().position(|b| b == open || b == close) else {
+            continue;
         };
-        let (before, tail) = rest.split_at(open);
-        out.push_str(before);
-        match tail[1..].split_once(close) {
-            Some((inner, after)) if parse_time(inner, false).is_some() => rest = after,
-            _ => {
-                out.push_str(&tail[..1]);
-                rest = &tail[1..];
-            }
+        if tail.as_bytes()[end] != close {
+            continue;
+        }
+        let inner = &tail[..end];
+        let remove = if word_times {
+            parse_time(inner, false).is_some()
+        } else {
+            (open == b'{' && inner.starts_with('\\'))
+                || inner.starts_with(|ch: char| ch == '/' || ch.is_ascii_alphanumeric())
+        };
+        if remove {
+            out.push_str(&text[from..i]);
+            from = i + end + 2;
         }
     }
-    out.push_str(rest);
-    out.trim().to_owned()
+    out.push_str(&text[from..]);
+    out.truncate(out.trim_end().len());
+    out.drain(..out.len() - out.trim_start().len());
+    out
 }
 
 struct RawCue {
@@ -328,11 +345,11 @@ fn parse_cues(text: &str) -> Option<Vec<RawCue>> {
         };
         let mut joined = String::new();
         for cue_line in raw.by_ref().take_while(|line| !line.trim().is_empty()) {
-            let stripped = strip_markup(cue_line);
-            if !stripped.is_empty() {
-                if !joined.is_empty() {
-                    joined.push('\n');
-                }
+            let stripped = strip_annotations(cue_line, false);
+            if joined.is_empty() {
+                joined = stripped;
+            } else if !stripped.is_empty() {
+                joined.push('\n');
                 joined.push_str(&stripped);
             }
         }
@@ -383,27 +400,6 @@ fn cue_lines(mut cues: Vec<RawCue>) -> Option<Vec<LyricLine>> {
         at = next;
     }
     Some(lines)
-}
-
-fn strip_markup(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find(['<', '{']) {
-        let (before, tail) = rest.split_at(open);
-        out.push_str(before);
-        let markup = tail.starts_with("{\\")
-            || tail[1..].starts_with(|ch: char| ch == '/' || ch.is_ascii_alphanumeric());
-        let close = if tail.starts_with('<') { '>' } else { '}' };
-        match tail[1..].split_once(close) {
-            Some((_, after)) if markup => rest = after,
-            _ => {
-                out.push_str(&tail[..1]);
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out.trim().to_owned()
 }
 
 /// Orders the lines, joins those sharing a time, and keeps only real interludes.
@@ -497,6 +493,14 @@ mod tests {
         assert_eq!(timed(srt), lines);
         let vtt = "WEBVTT\n\n00:01.500 --> 00:03.000 align:start\n<v Ann>Hi\n";
         assert_eq!(timed(vtt), owned(&[(1.5, "Hi")]));
+    }
+
+    #[test]
+    fn literal_openers_do_not_consume_later_styles_or_word_times() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\n<3 I love you <3 <i>Always</i>\n";
+        assert_eq!(timed(srt), owned(&[(1., "<3 I love you <3 Always")]));
+        let lrc = "[00:01.00]开头 [ [00:01.50]歌词 <3 <00:01.80>继续";
+        assert_eq!(timed(lrc), owned(&[(1., "开头 [ 歌词 <3 继续")]));
     }
 
     #[test]

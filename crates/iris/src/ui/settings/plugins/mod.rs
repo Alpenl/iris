@@ -7,9 +7,8 @@ mod installed;
 mod permissions;
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, PathPromptOptions, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, ElementId, Entity, IntoElement, ParentElement,
+    PathPromptOptions, SharedString, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_api::v2::Manifest;
 use iris_app::{PluginThemeStatus, RegistryKind};
@@ -22,15 +21,15 @@ use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hstack, icon, section_label,
-    surface_card, vstack,
+    surface_card, text_label, vstack,
 };
-use super::super::state::{BuiltinDialog, PluginsView, SettingsTab};
-use super::super::strings::settings::{account, workspace as s_ws};
+use super::super::state::{BuiltinDialog, PluginInstallTarget, PluginsView, SettingsTab};
+use super::super::strings::settings::{self as s_str, account, workspace as s_ws};
 use super::super::views::model_listener;
 use super::{SubViewTabStrip, render_sub_view_tabs, wb_toggle_row};
 use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
-use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_XS, ThemeFonts, ThemeTokens};
 use crate::ui::kit::IconSize;
 
 const VIEWS: [PluginsView; 3] = [
@@ -67,14 +66,7 @@ impl WindowShell {
         if self.app.is_safe_mode() {
             return;
         }
-        if self
-            .plugins()
-            .list()
-            .iter()
-            .any(|info| info.id == plugin_id)
-        {
-            self.open_plugin_detail(plugin_id, window, cx);
-        } else {
+        if !self.open_plugin_detail(plugin_id, window, cx) {
             self.show_plugins_view(PluginsView::Discover, window, cx);
         }
     }
@@ -113,10 +105,19 @@ impl WindowShell {
         plugin_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if !self
+            .plugins()
+            .list()
+            .iter()
+            .any(|info| info.id == plugin_id)
+        {
+            return false;
+        }
         self.overlays.plugins_view = PluginsView::Installed;
         self.overlays.plugin_detail = Some(plugin_id.to_owned());
         self.switch_settings_sub_view(window, cx);
+        true
     }
 }
 
@@ -161,7 +162,7 @@ pub(super) fn settings_plugins(
                 view_ix: |v| v as usize,
                 on_select: WindowShell::show_plugins_view,
             },
-            |v| s_ws::plugins_view_label(loc, v),
+            |v| s_str::plugins_view_label(loc, v),
             |v| (v == PluginsView::Installed).then(|| SharedString::from(installed.to_string())),
             t,
             cx,
@@ -374,18 +375,16 @@ fn render_discover(
     let manual = surface_card(8., t)
         .child(
             vstack(2.)
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .child(s_ws::manual_install_title(loc)),
-                )
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(s_ws::manual_install_hint(loc)),
-                ),
+                .child(text_label(
+                    s_ws::manual_install_title(loc),
+                    t.text_md,
+                    t.text,
+                ))
+                .child(text_label(
+                    s_ws::manual_install_hint(loc),
+                    t.text_xs,
+                    t.text_faint,
+                )),
         )
         .child(
             div()
@@ -441,7 +440,7 @@ fn render_discover(
             m.settings().plugin_developer_mode,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_plugin_developer_mode(),
+            |this, next| this.app.workbench_mut().set_plugin_developer_mode(next),
         ))
         .when_some(dev_open_dir_button(model, m, loc, t), |d, btn| {
             d.child(div().flex().child(btn))
@@ -461,16 +460,14 @@ fn render_discover(
 
 pub(super) fn plugin_enabled_listener(
     model: &Entity<WindowShell>,
-    plugin_id: String,
+    target: PluginInstallTarget,
 ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     model_listener(model, move |this, &next, _, cx| {
-        if this
-            .plugins()
-            .list()
-            .iter()
-            .any(|info| info.id == plugin_id && info.enabled != next)
+        if target
+            .current(this.plugins().list())
+            .is_some_and(|info| info.enabled != next)
         {
-            this.toggle_plugin_enabled(&plugin_id, next, cx);
+            this.toggle_plugin_enabled(&target.plugin_id, next, cx);
         }
     })
 }
@@ -486,13 +483,7 @@ pub(super) fn render_plugins_dir_row(
         hstack(6.)
             .w_full()
             .px(px(PAD_TIGHT))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .child(s_ws::plugins_dir_label(loc)),
-            )
+            .child(text_label(s_ws::plugins_dir_label(loc), t.text_xs, t.text_faint).flex_none())
             .child(
                 ellipsis_text(shown)
                     .flex_1()
@@ -524,49 +515,10 @@ pub(super) fn a11y_action_button(
     aria_label: impl Into<SharedString>,
     variant: ButtonVariant,
     t: ThemeTokens,
-) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(aria_label)
-        .h(t.control_h_sm)
-        .px(px(SPACE_SM))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
+) -> Button {
+    Button::text(id, label, variant, ButtonSize::Sm, t)
         .gap(px(GAP_CHIP))
-        .rounded(t.radius_sm)
-        .text_size(t.text_sm)
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(label.into());
-    match variant {
-        ButtonVariant::Primary => base
-            .border_1()
-            .bg(t.accent)
-            .border_color(t.accent)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.accent_text)
-            .hover(|s| s.opacity(0.9))
-            .active(|s| s.opacity(0.8)),
-        ButtonVariant::Secondary | ButtonVariant::Chip => base
-            .border_1()
-            .bg(t.panel)
-            .border_color(t.line_strong)
-            .text_color(t.text_muted)
-            .hover(|s| s.bg(t.hover).text_color(t.text))
-            .active(|s| s.bg(t.selected)),
-        ButtonVariant::Danger => base
-            .border_1()
-            .bg(t.window_bg)
-            .border_color(t.danger)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.danger)
-            .hover(|s| s.bg(t.danger).text_color(t.window_bg))
-            .active(|s| s.opacity(0.8)),
-    }
+        .aria_label(aria_label)
 }
 
 pub(super) fn render_source_summary_chips(
@@ -599,6 +551,18 @@ pub(super) fn render_source_summary_chips(
             ))
         })
         .into_any_element()
+}
+
+pub(super) fn rows_card(rows: impl IntoIterator<Item = impl IntoElement>, t: ThemeTokens) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(t.radius_md)
+        .bg(t.card_bg)
+        .border_1()
+        .border_color(t.line)
+        .children(rows)
 }
 
 pub(super) fn detail_section(
@@ -743,12 +707,14 @@ pub(in crate::ui) fn dependency_warnings(
             if iris_app::dependency_status(dep, Some(target))
                 == iris_app::DependencyStatus::Available
             {
-                lines.push(div().text_size(t.text_sm).text_color(t.text_dim).child(
+                lines.push(text_label(
                     s_ws::plugin_feature_impact(
                         loc,
                         &manifest.name,
                         dep.display_feature(loc == UiLocale::En),
                     ),
+                    t.text_sm,
+                    t.text_dim,
                 ));
             }
         }

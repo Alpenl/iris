@@ -79,7 +79,6 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) buffers: TextInputBuffers,
     pub(in crate::ui) draft_prompt_pending: bool,
     pub(in crate::ui) modal_scroll: ScrollHandle,
-    modal_scroll_tag: RefCell<Option<(u64, String)>>,
 }
 
 impl Deref for TextInputHub {
@@ -107,23 +106,7 @@ impl TextInputHub {
             buffers: TextInputBuffers::default(),
             draft_prompt_pending: false,
             modal_scroll: ScrollHandle::new(),
-            modal_scroll_tag: RefCell::new(None),
         }
-    }
-
-    /// Returns the shared plugin-modal scroll handle, resetting scroll offset to the top
-    /// whenever the active modal identity OR modal session generation changes.
-    pub(in crate::ui) fn modal_scroll_for(&self, tag: &str) -> ScrollHandle {
-        let gen_id = self.buffers.modal_session_gen();
-        let mut cur = self.modal_scroll_tag.borrow_mut();
-        if cur
-            .as_ref()
-            .is_none_or(|(g, t)| *g != gen_id || t.as_str() != tag)
-        {
-            *cur = Some((gen_id, tag.to_owned()));
-            self.modal_scroll.set_offset(point(px(0.), px(0.)));
-        }
-        self.modal_scroll.clone()
     }
 
     pub(in crate::ui) fn reveal_modal_input(&self, pid: &str, modal: &iris_api::PluginModal) {
@@ -172,10 +155,6 @@ impl TextInputHub {
 
     pub(in crate::ui) fn form_belongs_here(&self, window: &Window) -> bool {
         self.form_belongs_to(window.window_handle().window_id())
-    }
-
-    pub(in crate::ui) fn clear_form_key_here(&mut self, window: &Window) -> bool {
-        self.form_belongs_here(window) && self.clear_active_form()
     }
 
     pub(in crate::ui) fn form_focused_here(&self, window: &Window) -> bool {
@@ -364,37 +343,43 @@ fn capture_text_field_snapshot(
     };
 
     let is_empty = state_ref.is_empty();
-    let projection = state_ref.projection();
+    let projection = state_ref.projection().cloned();
+    let view = projection.as_deref();
     let defer_doc_text = state_ref.area.is_some() && !state_ref.is_secret();
-    let shown = if projection.is_some() || defer_doc_text {
+    let shown = if defer_doc_text {
         SharedString::default()
     } else {
         SharedString::from(state_ref.display_text())
     };
-    let shown_len = if let Some(v) = projection {
+    let shown_len = if let Some(v) = view {
         v.shown.len()
     } else if defer_doc_text {
         state_ref.text().len()
     } else {
         shown.len()
     };
-    let caret_display = state_ref.display_caret_index();
-    let sel_display = state_ref.display_range(&state_ref.selected_range);
+    let sel_display = state_ref.display_range(&state_ref.selected_range, view);
+    let caret_display = if state_ref.selection_reversed {
+        sel_display.start
+    } else {
+        sel_display.end
+    };
     let all_selected = !is_empty && sel_display == (0..shown_len);
     let scroll_offset_cell = state_ref.scroll_offset_cell();
     let marked_display = state_ref
         .marked_range
         .as_ref()
-        .map(|r| state_ref.display_range(r));
+        .map(|r| state_ref.display_range(r, view));
     let marked_text = marked_display
         .as_ref()
+        .filter(|_| defer_doc_text)
         .and_then(|r| state_ref.slice_display(r));
 
     TextFieldSnapshot {
         upstream: state_ref.draft.as_ref().is_some_and(|d| d.upstream),
         reveal_caret: state_ref.draft.as_ref().map(|d| d.reveal_caret.clone()),
         focused,
-        projection: state_ref.projection().cloned(),
+        projection,
         area: state_ref.area.clone(),
         focus_handle,
         ctx_tag,
@@ -611,7 +596,7 @@ fn render_input(
     let min_field_h = shell.text_field_min_height(&spec.kind, t);
     let accent_ring = snap.focused
         && window.is_none_or(Window::is_window_active)
-        && !(snap.slot_id == ActiveSlot::Search && shell.catalog_ui.dir_focus_index.is_some());
+        && !(snap.slot_id == ActiveSlot::Search && shell.directory_focus_index().is_some());
 
     let field_layout: Rc<RefCell<Option<PaintedTextLayout>>> = Rc::new(RefCell::new(None));
     let text_el = if let Some(state) = &snap.area {
@@ -755,7 +740,8 @@ fn render_input(
     }
     let drag_target_click = (snap.slot_id, snap.form_key_for_layout);
     let submit_keys = area.as_ref().map(|a| a.submit_keys);
-    let kind_click = spec.kind.clone();
+    let keyboard_kind = snap.focused.then(|| spec.kind.clone());
+    let kind_click = spec.kind;
     let weak_click = model.downgrade();
     let place_cursor = move |ev: &MouseDownEvent, w: &mut Window, cx: &mut App| {
         let layout = field_layout.borrow().clone();
@@ -787,14 +773,14 @@ fn render_input(
         el.on_mouse_down(MouseButton::Left, place_cursor)
     };
 
-    if snap.focused {
+    if let Some(kind) = keyboard_kind {
         el = WindowShell::attach_focused_text_field_handlers(
             el,
             model,
             &snap.focus_handle,
             snap.ctx_tag,
             snap.slot_id,
-            spec.kind,
+            kind,
             submit_keys,
         );
     }

@@ -16,7 +16,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, bordered_button, ellipsis_text, hbetween,
-    hstack, section_label, vstack,
+    hstack, section_label, text_label, vstack,
 };
 use super::super::state::{BuiltinDialog, GeneralView, PortableImportPromptMode};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
@@ -57,6 +57,18 @@ impl WindowShell {
         self.overlays.portable_import_probe = iris_core::portable_import::probe_manual_import();
     }
 
+    pub(super) fn refresh_general_controls(&mut self, cx: &mut Context<Self>) {
+        match self.overlays.general_view {
+            GeneralView::Basic => {
+                self.overlays.file_association_status =
+                    Some(crate::platform::file_association_status());
+                self.refresh_thumbnails(cx);
+            }
+            GeneralView::DataBackup => self.refresh_portable_import_probe(),
+            GeneralView::Account => {}
+        }
+    }
+
     pub(super) fn show_general_view(
         &mut self,
         view: GeneralView,
@@ -64,17 +76,12 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.general_view = view;
-        if view == GeneralView::Basic {
-            self.overlays.file_association_status =
-                Some(crate::platform::file_association_status());
-            self.refresh_thumbnails(cx);
-        } else if view == GeneralView::Account {
+        self.refresh_general_controls(cx);
+        if view == GeneralView::Account {
             super::super::window_manager::WindowManager::account_action(
                 iris_app::account::Action::Restore,
                 cx,
             );
-        } else {
-            self.refresh_portable_import_probe();
         }
         self.switch_settings_sub_view(window, cx);
     }
@@ -278,12 +285,11 @@ fn data_section(
             let notice = s_str::log_write_notice(loc, status);
             Some(row.when_some(notice, |row, message| {
                 let active = status.is_none_or(|s| s.last_write_failed);
-                row.child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(if active { t.danger } else { t.text_faint })
-                        .child(message),
-                )
+                row.child(text_label(
+                    message,
+                    t.text_xs,
+                    if active { t.danger } else { t.text_faint },
+                ))
             }))
         });
 
@@ -345,12 +351,11 @@ fn data_section(
             .when(is_portable, |d| {
                 d.child(badge_pill(s_str::portable_mode_badge(loc), true, t, cx))
             })
-            .child(
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(if is_portable { t.accent } else { t.text_faint })
-                    .child(s_str::portable_mode_hint(loc, is_portable, IS_MACOS)),
-            ),
+            .child(text_label(
+                s_str::portable_mode_hint(loc, is_portable, IS_MACOS),
+                t.text_xs,
+                if is_portable { t.accent } else { t.text_faint },
+            )),
     );
 
     let portable_import_row = is_portable

@@ -1,9 +1,10 @@
 //! A multi-page Wasm source and authorized loopback stream, with no external media.
+use crate::test_support::{command_reply, command_spec};
+use std::sync::Arc;
 use std::time::Instant;
 
-use iris_api::CommandSpec;
 use iris_api::v2::{
-    Capability, HostCommand, Id, Reply,
+    Capability, HostCommand, Id,
     source::{PlaybackStart, SourceDescriptor},
 };
 use serde_json::json;
@@ -16,8 +17,7 @@ use super::{
 const PLUGIN: &str = "demo.multi";
 
 fn reply(cmd: HostCommand) -> String {
-    serde_json::to_string(&Reply::Ok { ok: vec![cmd] })
-        .unwrap()
+    command_reply(vec![cmd])
         .replace("999999991", "{{REQ}}")
         .replace("999999992", "{{GRANT}}")
 }
@@ -98,13 +98,7 @@ fn first_page(
             Capability::NetHttp,
             Capability::UiModal,
         ],
-        &["auth_org", "add_demo"].map(|id| CommandSpec {
-            id: id.into(),
-            title: id.into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }),
+        &["auth_org", "add_demo"].map(|id| command_spec(id, id)),
         &[],
         None,
         &wat,
@@ -121,8 +115,7 @@ fn first_page(
         ..Default::default()
     });
     rig.ctrl.browse_visit(visit, None, Instant::now());
-    wait_until("first album page", || {
-        rig.poll(Instant::now());
+    rig.poll_until("first album page", |rig| {
         rig.ctrl.catalog_visits.visit(visit).unwrap().next_cursor() == Some("cursor02")
     });
     (rig, visit)
@@ -152,8 +145,7 @@ fn group_visit() -> (LoopbackMediaServer, AppRig, u64, crate::CatalogEntryKey) {
     let (mut rig, visit) = first_page(&server, &first, &[(b"cursor02", &last)]);
     rig.ctrl
         .browse_visit(visit, Some("cursor02".into()), Instant::now());
-    wait_until("last album page", || {
-        rig.poll(Instant::now());
+    rig.poll_until("last album page", |rig| {
         rig.ctrl.catalog_visits.visit(visit).unwrap().is_exhausted()
     });
     let key = rig
@@ -182,25 +174,98 @@ fn loaded_group() -> (LoopbackMediaServer, AppRig) {
     );
     assert_eq!(rig.ctrl.playback_group_progress(), Some(0));
     rig.ctrl.catalog_visits.close_visit(visit);
-    wait_until(
+    rig.poll_until(
         "complete album starts resolving independently of the closed tab",
-        || {
-            rig.poll(Instant::now());
-            rig.ctrl.stream.opening.is_some()
-        },
+        |rig| rig.ctrl.stream.opening.is_some(),
     );
     assert_eq!(rig.ctrl.playback_group_progress(), Some(3));
     assert_eq!(rig.ctrl.playlist_revision(), before);
-    assert!(rig.ctrl.stream.playlist_budget.is_none());
+    assert!(rig.ctrl.stream.group_source.is_none());
     assert!(rig.confirm_loaded());
     assert_eq!(rig.ctrl.playback_group_progress(), None);
-    assert!(rig.ctrl.stream.playlist_budget.is_some());
-    assert_eq!(
-        rig.ctrl.stream.playlist_snapshot.as_deref(),
-        Some("snapshot-1")
-    );
+    let source = rig.ctrl.stream.group_source.as_ref().unwrap();
+    assert_eq!(source.revision.as_deref(), Some("snapshot-1"));
     assert_ne!(rig.ctrl.playlist_revision(), before);
     (server, rig)
+}
+
+#[test]
+fn visit_page_timeout_cannot_discard_a_committed_continuation() {
+    let server = LoopbackMediaServer::start(vec![]);
+    let first = page(json!([]), Some("cursor02"));
+    let last = page(json!([{"kind":"audio","id":"song-A","name":"A"}]), None);
+    let (mut rig, id) = first_page(&server, &first, &[(b"cursor02", &last)]);
+    let view = rig
+        .ctrl
+        .catalog_visits
+        .visit(id)
+        .unwrap()
+        .page_view()
+        .unwrap();
+    let now = Instant::now();
+    let out = rig.ctrl.browse_visit(id, Some("cursor02".into()), now);
+    let [
+        PluginSideEffect::ScheduleBrowseTimeout {
+            request_id,
+            timeout,
+            ..
+        },
+    ] = out.effects.as_slice()
+    else {
+        panic!("expected a continuation timeout")
+    };
+    wait_until("host accepted the visit page", || {
+        rig.ctrl.window().next_page(PLUGIN, view, "never-issued")
+            == Err(iris_api::v2::ErrorCode::StaleHandle)
+    });
+    let timer = rig
+        .ctrl
+        .on_source_request_timeout(&mut rig.active_source, PLUGIN, *request_id);
+    assert!(!timer.domain.workbench_region_changed);
+    let _ = rig.poll(now + *timeout);
+    let visit = rig.ctrl.catalog_visits.visit(id).unwrap();
+    assert!(visit.is_exhausted() && !visit.loading());
+    assert_eq!(visit.entries[0].entry.id, "song-A");
+    assert!(visit.page_view().is_none());
+}
+
+#[test]
+fn visit_retains_directory_metadata_once_and_only_pages_adding_rows() {
+    let server = LoopbackMediaServer::start(vec![]);
+    let metadata = |cursor: &str, title: &str| {
+        let page = json!({
+            "source_id":"album", "folder_id":"disc", "revision":"snapshot-1", "title":"Album",
+            "entries":[], "next_page":cursor,
+            "siblings":[{"kind":"folder", "id":"disc", "name":title}]
+        });
+        reply(HostCommand::ProvideSourcePage {
+            request_id: Id(999_999_991),
+            page: Box::new(serde_json::from_value(page).unwrap()),
+        })
+    };
+    let first = metadata("cursor02", "Season");
+    let repeated = metadata("cursor03", "Other");
+    let last = page(json!([{"kind":"audio","id":"song-A","name":"A"}]), None);
+    let (mut rig, id) = first_page(
+        &server,
+        &first,
+        &[(b"cursor02", &repeated), (b"cursor03", &last)],
+    );
+    let preview = rig.ctrl.catalog_visits.visit(id).unwrap().clone();
+    for (cursor, expected) in [("cursor02", 1), ("cursor03", 2)] {
+        rig.ctrl
+            .browse_visit(id, Some(cursor.into()), Instant::now());
+        rig.poll_until("continuation accepted", |rig| {
+            let v = rig.ctrl.catalog_visits.visit(id).unwrap();
+            !v.loading() && v.error().is_none() && v.next_cursor() != Some(cursor)
+        });
+        let v = rig.ctrl.catalog_visits.visit(id).unwrap();
+        assert_eq!(v.siblings[0].name, "Season");
+        assert_eq!(v.retained_page_count(), expected);
+    }
+    assert!(rig.ctrl.catalog_visits.close_visit(id));
+    assert_eq!(preview.retained_page_count(), 1);
+    assert!(preview.binding(&rig.ctrl).is_some());
 }
 
 #[test]
@@ -240,13 +305,10 @@ fn manual_next_returns_from_a_cut_in_to_a_single_occurrence() {
         .clone();
     rig.ctrl
         .begin_playback_group(&mut rig.player, id, &key, None, Instant::now());
-    wait_until("solo album", || {
-        rig.poll(Instant::now());
-        rig.ctrl.stream.opening.is_some()
-    });
+    rig.poll_until("solo album", |rig| rig.ctrl.stream.opening.is_some());
     assert!(rig.confirm_loaded());
     assert_eq!(rig.ctrl.playlist().len(), 1);
-    let mut catalog = catalog_for_visit(&rig);
+    let mut catalog = rig.catalog();
     let anchor = rig.player.uri.clone().unwrap();
     let cut = MediaUri::Local("interlude.mp3".into());
     let next =
@@ -276,8 +338,7 @@ fn manual_next_returns_from_a_cut_in_to_a_single_occurrence() {
         next(&mut catalog, &mut rig, &cut),
         StepAction::PluginPlaylist(_)
     ));
-    wait_until("return to solo album", || {
-        rig.poll(Instant::now());
+    rig.poll_until("return to solo album", |rig| {
         rig.ctrl.stream.opening.is_some()
     });
     assert!(rig.confirm_loaded());
@@ -311,7 +372,7 @@ fn playback_group_keeps_occurrences_and_transfers_summary_budget_only_on_loaded(
     assert_eq!(details.collection.as_deref(), Some("Collection"));
     check_live_cover(&mut rig);
     rig.ctrl.stream.clear_playlist();
-    assert!(rig.ctrl.stream.playlist_budget.is_none());
+    assert!(rig.ctrl.stream.group_source.is_none());
 }
 
 #[test]
@@ -345,7 +406,7 @@ fn playback_group_replacement_timeout_and_manual_cancel_discard_late_pages() {
     assert!(!rig.ctrl.is_browse_pending(timed));
     assert!(rig.ctrl.playback_group_progress().is_none());
     assert!(rig.ctrl.stream.opening.is_none());
-    assert!(rig.ctrl.stream.playlist_budget.is_none());
+    assert!(rig.ctrl.stream.group_source.is_none());
     assert!(!rig.ctrl.has_pending_resolve());
     assert!(rig.ctrl.catalog_visits.visit(visit).unwrap().is_exhausted());
 }
@@ -357,8 +418,7 @@ fn cancelling_or_superseding_a_group_before_loaded_releases_the_candidate() {
         rig.ctrl
             .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
         let view = rig.ctrl.playback_group_view().unwrap();
-        wait_until("candidate stream admitted", || {
-            rig.poll(Instant::now());
+        rig.poll_until("candidate stream admitted", |rig| {
             rig.ctrl.stream.opening.is_some()
         });
         assert_eq!(rig.ctrl.playback_group_view(), Some(view));
@@ -383,6 +443,43 @@ fn cancelling_or_superseding_a_group_before_loaded_releases_the_candidate() {
 }
 
 #[test]
+fn peer_retirement_revokes_stream_access_without_consuming_a_playback_stop() {
+    for uninstall in [false, true] {
+        let (_server, mut rig) = loaded_group();
+        let mut peer = attached_sibling(&rig);
+        let media = rig.ctrl.window().generation().media;
+        let stream = rig.player.scoped.as_ref().unwrap().stream.clone();
+        assert!(!stream.is_cancelled());
+        assert!(rig.ctrl.active_stream_meta().is_some());
+        if uninstall {
+            let _ = peer
+                .ctrl
+                .uninstall_plugin(test_context!(peer), PLUGIN, false, Instant::now());
+        } else {
+            let _ =
+                peer.ctrl
+                    .toggle_plugin_enabled(test_context!(peer), PLUGIN, false, Instant::now());
+        }
+        wait_until("retired provider no longer offers playback", || {
+            let out = rig.poll(Instant::now());
+            assert!(!out.effects.contains(&PluginSideEffect::PlaybackStopped));
+            rig.ctrl
+                .list()
+                .iter()
+                .find(|p| p.id == PLUGIN)
+                .map(|p| p.enabled)
+                == (!uninstall).then_some(false)
+        });
+        assert!(stream.is_cancelled());
+        assert!(!rig.ctrl.window().has_active_stream_for(Some(PLUGIN)));
+        assert!(rig.ctrl.active_stream_meta().is_none());
+        assert!(rig.ctrl.playlist().is_empty());
+        assert_eq!(rig.ctrl.window().generation().media, media);
+        assert!(rig.player.loaded);
+    }
+}
+
+#[test]
 fn preset_disable_releases_a_scoped_url_after_its_host_admission_has_gone() {
     let (_server, mut rig) = loaded_group();
     // URL-resolver playback can have neither a plugin URI nor stream metadata.
@@ -398,18 +495,9 @@ fn preset_disable_releases_a_scoped_url_after_its_host_admission_has_gone() {
             .contains(PLUGIN)
     );
     for pid in ["another.provider", PLUGIN] {
-        let out = rig.ctrl.cleanup_playback(
-            &mut super::PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
-            Some(pid),
-            None,
-            Instant::now(),
-        );
+        let out =
+            rig.ctrl
+                .cleanup_playback(&mut test_context!(rig), Some(pid), None, Instant::now());
         assert_eq!(
             out.effects.contains(&PluginSideEffect::PlaybackStopped),
             pid == PLUGIN
@@ -428,13 +516,7 @@ fn withdrawing_interrupted_source_keeps_the_local_cut_in_playing() {
     rig.ctrl.sync_media_open_state(&rig.player, true);
     assert_eq!(rig.ctrl.playlist().len(), 3);
     let out = rig.ctrl.cleanup_playback(
-        &mut super::PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        &mut test_context!(rig),
         Some(PLUGIN),
         Some("album"),
         Instant::now(),
@@ -442,7 +524,7 @@ fn withdrawing_interrupted_source_keeps_the_local_cut_in_playing() {
     assert!(!out.effects.contains(&PluginSideEffect::PlaybackStopped));
     assert!(rig.player.loaded);
     assert!(rig.ctrl.playlist().is_empty());
-    assert!(rig.ctrl.stream.playlist_budget.is_none());
+    assert!(rig.ctrl.stream.group_source.is_none());
 }
 
 fn check_live_cover(rig: &mut AppRig) {
@@ -518,24 +600,35 @@ fn check_live_cover(rig: &mut AppRig) {
     assert!(cache.playback_cover(&rig.ctrl, None, 8).is_none());
 }
 
+fn replace_last_target(
+    visits: &mut crate::CatalogVisitManager,
+    id: u64,
+    target: &str,
+) -> crate::CatalogEntryKey {
+    let visit = visits.visit(id).unwrap();
+    let mut rows: Vec<_> = visit.entries.iter().map(|row| row.entry.clone()).collect();
+    rows.last_mut().unwrap().playback_id = Some(target.into());
+    visits.apply_page(id, visit.page_generation(), None, rows, None);
+    visits
+        .visit(id)
+        .unwrap()
+        .entries
+        .last()
+        .unwrap()
+        .key
+        .clone()
+}
+
 #[test]
 fn playback_group_rejects_a_changed_target_and_a_revoked_provider() {
-    let (_server, mut rig, visit, key) = group_visit();
+    let (_server, mut rig, visit, _) = group_visit();
     let before = rig.ctrl.playlist_revision();
     let previous = rig.ctrl.catalog_visits.visit(visit).unwrap().entries[1]
         .entry
         .as_playlist_entry("album");
     rig.ctrl.stream.playlist = vec![previous.clone()];
     // The selection came from a different snapshot than the refreshed row.
-    rig.ctrl
-        .catalog_visits
-        .visit_mut(visit)
-        .unwrap()
-        .entries
-        .last_mut()
-        .unwrap()
-        .entry
-        .playback_id = Some("earlier-target".into());
+    let key = replace_last_target(&mut rig.ctrl.catalog_visits, visit, "earlier-target");
     rig.ctrl
         .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
     wait_until("changed target discarded before resolve", || {
@@ -552,22 +645,12 @@ fn playback_group_rejects_a_changed_target_and_a_revoked_provider() {
     rig.ctrl
         .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
     assert!(rig.ctrl.playback_group_progress().is_some());
-    let _ = rig.ctrl.toggle_plugin_enabled(
-        super::PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        PLUGIN,
-        false,
-        Instant::now(),
-    );
-    wait_until(
+    let _ = rig
+        .ctrl
+        .toggle_plugin_enabled(test_context!(rig), PLUGIN, false, Instant::now());
+    rig.poll_until(
         "revocation releases collection and prevents late resolve",
-        || {
-            rig.poll(Instant::now());
+        |rig| {
             rig.ctrl.plugin_identity(PLUGIN).is_none()
                 && rig.ctrl.playback_group_progress().is_none()
         },
@@ -575,33 +658,13 @@ fn playback_group_rejects_a_changed_target_and_a_revoked_provider() {
     assert!(!rig.ctrl.has_pending_resolve());
 }
 
-fn catalog_for_visit(rig: &AppRig) -> crate::catalog::CatalogController {
-    use iris_core::bookmarks::LocationStore;
-    use iris_core::catalog::SidebarMode;
-    use iris_core::library::{SortBy, SortOrder};
-    use iris_core::store::Store;
-
-    crate::catalog::CatalogController::with_stores(
-        LocationStore::load_from(&rig.dir.0.join("locations.json")),
-        Store::load_from_dir(&rig.dir.0),
-        SidebarMode::Playlist,
-        SortBy::Name,
-        SortOrder::Asc,
-    )
-}
-
-#[test]
-fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_queue_and_history() {
-    use crate::plugins::{PluginContext, ResolveEntryParams, SourceBrowseParams};
-    use iris_core::catalog::QueueItem;
-    use iris_core::media_uri::MediaUri;
-
-    let (_server, mut rig, visit, key) = group_visit();
-    let mut catalog = catalog_for_visit(&rig);
+fn browse_native_album(rig: &mut AppRig) {
     for (cursor, expected) in [(None, 4), (Some("cursor02".into()), 5)] {
+        let prior = rig.ctrl.live_browse_view(&rig.active_source);
+        let append = cursor.is_some();
         let (started, _) = rig.ctrl.browse_source(
             &mut rig.active_source,
-            SourceBrowseParams {
+            crate::plugins::SourceBrowseParams {
                 plugin_id: PLUGIN,
                 source_id: "album",
                 folder_id: Some("disc".into()),
@@ -611,11 +674,71 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
             Instant::now(),
         );
         assert!(started);
-        wait_until("native album page", || {
-            rig.poll(Instant::now());
+        assert_eq!(
+            rig.ctrl.live_browse_view(&rig.active_source),
+            prior.filter(|_| append)
+        );
+        rig.poll_until("native album page", |rig| {
             rig.ctrl.source_entries("album").count() == expected
         });
+        let current = rig.ctrl.live_browse_view(&rig.active_source).unwrap();
+        assert_eq!(prior == Some(current), append);
     }
+}
+
+#[test]
+fn group_occurrences_retain_their_directory_rows_across_aliases_and_pages() {
+    use crate::playback::SessionPort;
+    use iris_core::media_uri::MediaUri;
+
+    let (_server, mut rig, visit, key) = group_visit();
+    browse_native_album(&mut rig);
+    let mut app = queue_model(&mut rig);
+    app.catalog
+        .with_plugin_parts(|_, source| *source = rig.active_source.clone());
+    app.catalog.rebuild_rows(&app.plugins, None, None);
+    let v = app.plugins.catalog_visits.visit(visit).unwrap();
+    assert_eq!(v.playing_index("song-A", None), None);
+    assert_eq!(v.playing_index("song-B", None), Some(2));
+    app.begin_playback_group(visit, &key, None, Instant::now());
+    for (step, (index, expected)) in [(2, "row-3"), (1, "row-2"), (0, "row-1"), (2, "row-3")]
+        .into_iter()
+        .enumerate()
+    {
+        if step > 0 {
+            app.play_playlist_occurrence(index, Instant::now());
+        }
+        wait_for_queued_open(&mut app);
+        confirm_queued_open(&mut app);
+        let uri = app.playback.session().current_media_uri().unwrap();
+        let slot = app.catalog.current_row_index(Some(&uri)).unwrap();
+        let Some(crate::DirRow::Item(item)) = app.catalog.row_at(slot) else {
+            panic!("missing native album row")
+        };
+        assert!(
+            matches!(item.row_uri(), MediaUri::Plugin { entry_id, .. } if entry_id == expected)
+        );
+        let v = app.plugins.catalog_visits.visit(visit).unwrap();
+        let playing = app.playing_visit_entry_index(v).unwrap();
+        assert_eq!(v.entries[playing].entry.id, expected);
+    }
+    // The refreshed row now points elsewhere. The first alias still plays
+    // song-A but it did not originate this occurrence.
+    replace_last_target(&mut app.plugins.catalog_visits, visit, "song-B");
+    let v = app.plugins.catalog_visits.visit(visit).unwrap();
+    assert!(v.find_entry(&key).is_none());
+    assert_eq!(app.playing_visit_entry_index(v), None);
+}
+
+#[test]
+fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_queue_and_history() {
+    use crate::plugins::ResolveEntryParams;
+    use iris_core::catalog::{QueueItem, QueueOrder};
+    use iris_core::media_uri::MediaUri;
+
+    let (_server, mut rig, visit, key) = group_visit();
+    let mut catalog = rig.catalog();
+    browse_native_album(&mut rig);
     catalog.with_plugin_parts(|_, source| *source = rig.active_source.clone());
     catalog.rebuild_rows(&rig.ctrl, None, None);
     let find = |title: &str| {
@@ -629,8 +752,30 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     let (first, second, hidden) = (find("A1"), find("A2"), find("Hidden"));
     assert_ne!(first.row_uri(), second.row_uri());
     assert_eq!(first.uri, second.uri);
+    assert!(
+        rig.ctrl
+            .source_entry_for_target(second.row_uri(), &second.uri)
+            .is_some()
+    );
+    assert!(
+        rig.ctrl
+            .source_entry_for_target(second.row_uri(), &hidden.uri)
+            .is_none()
+    );
     assert!(QueueItem::from_catalog_item(&hidden).is_none());
+    catalog.set_queue_order(QueueOrder::Shuffle);
+    let mut expected = catalog.queue().clone();
+    expected.extend(
+        catalog
+            .items()
+            .iter()
+            .filter_map(QueueItem::from_catalog_item),
+    );
     assert_eq!(catalog.extend_queue_from_catalog(&rig.ctrl), 2);
+    assert_eq!(catalog.queue(), &expected);
+    assert_eq!(catalog.extend_queue_from_catalog(&rig.ctrl), 0);
+    assert_eq!(catalog.queue().revision(), expected.revision());
+    catalog.set_queue_order(QueueOrder::Sequential);
     assert!(catalog.queue().contains(&second.uri));
     assert!(!catalog.queue().contains(second.row_uri()));
     let (queued, folder) = catalog.queue_visit_metadata(&rig.ctrl, &first.uri).unwrap();
@@ -656,6 +801,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     );
     assert_eq!(added, 1);
     assert_eq!(auto_open.unwrap().uri, second.uri);
+    assert_eq!(catalog.extend_queue_from_catalog(&rig.ctrl), 0);
     let (queued, _) = catalog
         .queue_visit_metadata(&rig.ctrl, &second.uri)
         .unwrap();
@@ -692,13 +838,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
         panic!("native plugin target");
     };
     let _ = rig.ctrl.resolve_source_item(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         ResolveEntryParams {
             plugin_id,
             source_id,
@@ -710,8 +850,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
         None,
         Instant::now(),
     );
-    wait_until("native alias opened", || {
-        rig.poll(Instant::now());
+    rig.poll_until("native alias opened", |rig| {
         rig.ctrl.stream.opening.is_some()
     });
     rig.player.simulate_loaded();
@@ -737,7 +876,7 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     catalog.rebuild_rows(&rig.ctrl, Some(&second.uri), None);
     let row_index = catalog.current_row_index(Some(&second.uri)).unwrap();
     assert!(
-        matches!(&catalog.rows()[row_index], crate::DirRow::Item(item) if item.row_uri() == second.row_uri())
+        matches!(catalog.row_at(row_index), Some(crate::DirRow::Item(item)) if item.row_uri() == second.row_uri())
     );
     let (_, source, position) = catalog.play_source_view(Some(&second.uri)).unwrap();
     assert_eq!(source.len(), 3);
@@ -761,6 +900,14 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     assert!(
         matches!(prev, crate::catalog::StepAction::OpenCatalogItem(item) if item.row_uri() == second.row_uri())
     );
+    // A same-folder refresh keeps the old rows visible, but only the new
+    // view may submit actions after the first page replaces them.
+    let original = rig.ctrl.live_browse_view(&rig.active_source).unwrap();
+    browse_native_album(&mut rig);
+    assert_ne!(
+        rig.ctrl.live_browse_view(&rig.active_source),
+        Some(original)
+    );
 }
 
 #[test]
@@ -769,7 +916,7 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
     use iris_core::media_uri::MediaUri;
 
     let (_server, mut rig, visit, key) = group_visit();
-    let mut catalog = catalog_for_visit(&rig);
+    let mut catalog = rig.catalog();
     catalog
         .queue_visit_entry(&rig.ctrl, visit, &key, false, None)
         .unwrap();
@@ -779,8 +926,7 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
     rig.ctrl
         .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
     let opened = |rig: &mut AppRig| {
-        wait_until("selected group starts load", || {
-            rig.poll(Instant::now());
+        rig.poll_until("selected group starts load", |rig| {
             rig.ctrl.stream.opening.is_some()
         });
     };
@@ -816,22 +962,13 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
 #[test]
 fn wasm_queue_add_preserves_scoped_metadata_order_and_revocation_without_persisting_grants() {
     let (_server, mut rig, visit, key) = group_visit();
-    let mut catalog = catalog_for_visit(&rig);
+    let mut catalog = rig.catalog();
     catalog
         .queue_visit_entry(&rig.ctrl, visit, &key, false, None)
         .unwrap();
-    let _ = rig.ctrl.invoke_command(
-        super::PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        PLUGIN,
-        "add_demo",
-        Instant::now(),
-    );
+    let _ = rig
+        .ctrl
+        .invoke_command(test_context!(rig), PLUGIN, "add_demo", Instant::now());
     let mut effect = None;
     wait_until("authorized Wasm QueueAdd", || {
         effect = rig
@@ -904,20 +1041,10 @@ fn wasm_queue_add_preserves_scoped_metadata_order_and_revocation_without_persist
             .queue_cover(&rig.ctrl, &uri, entry, 0)
             .is_none()
     );
-    let _ = rig.ctrl.toggle_plugin_enabled(
-        super::PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        PLUGIN,
-        false,
-        Instant::now(),
-    );
-    wait_until("disabled queue provider", || {
-        rig.poll(Instant::now());
+    let _ = rig
+        .ctrl
+        .toggle_plugin_enabled(test_context!(rig), PLUGIN, false, Instant::now());
+    rig.poll_until("disabled queue provider", |rig| {
         rig.ctrl.plugin_identity(PLUGIN).is_none()
     });
     assert!(catalog.queue_visit_metadata(&rig.ctrl, &uri).is_none());
@@ -933,7 +1060,7 @@ fn explicit_queue_from_completed_visit_deduplicates_and_keeps_authorized_metadat
     use iris_core::library::Kind;
 
     let (_server, mut rig, visit, key) = group_visit();
-    let mut catalog = catalog_for_visit(&rig);
+    let mut catalog = rig.catalog();
     let revision = catalog.queue().revision();
     assert_eq!(
         catalog.replace_queue_from_visit(&rig.ctrl, visit, revision),
@@ -984,8 +1111,7 @@ fn explicit_queue_from_completed_visit_deduplicates_and_keeps_authorized_metadat
     );
     assert_eq!(catalog.queue().revision(), rev);
     // Settle page allocations before measuring the queue's own reservation.
-    wait_until("refreshed album page", || {
-        rig.poll(Instant::now());
+    rig.poll_until("refreshed album page", |rig| {
         rig.ctrl.catalog_visits.visit(visit).unwrap().next_cursor() == Some("cursor02")
     });
     rig.ctrl.catalog_visits.close_visit(visit);
@@ -1005,19 +1131,10 @@ fn explicit_queue_from_completed_visit_deduplicates_and_keeps_authorized_metadat
 }
 
 fn select_occurrence(rig: &mut AppRig, index: usize) {
-    let _ = rig.ctrl.resolve_playlist_occurrence(
-        super::PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        index,
-        Instant::now(),
-    );
-    wait_until("target occurrence opened", || {
-        rig.poll(Instant::now());
+    let _ = rig
+        .ctrl
+        .resolve_playlist_occurrence(test_context!(rig), index, Instant::now());
+    rig.poll_until("target occurrence opened", |rig| {
         rig.ctrl.stream.opening.is_some()
     });
     assert!(rig.confirm_loaded());
@@ -1027,7 +1144,7 @@ fn select_occurrence(rig: &mut AppRig, index: usize) {
 #[test]
 fn delayed_cover_does_not_replace_another_item_or_a_new_revision_of_the_same_item() {
     use futures::executor::block_on;
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
     use std::time::Duration;
     let (_server, mut rig) = loaded_group();
     let mut cache = crate::ThumbnailCache::<Arc<Vec<u8>>>::default();
@@ -1119,36 +1236,21 @@ fn delayed_cover_does_not_replace_another_item_or_a_new_revision_of_the_same_ite
 }
 
 fn attached_sibling(rig: &AppRig) -> AppRig {
-    use std::sync::Arc;
-    let (ctrl, wake_rx) = crate::PluginController::open_shared_window(
-        rig.ctrl.shared_host(),
-        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
-        &[],
-        "graphite",
-        Instant::now(),
-    );
-    let dir = super::support::TempDir::new("cover-sibling");
-    let mut sibling = AppRig {
-        store: iris_core::store::Store::load_from_dir(&dir.0),
-        dir,
-        ctrl,
-        wake_rx,
-        player: Default::default(),
-        settings: Default::default(),
-        active_source: super::ActiveSource::Local,
-    };
+    let mut sibling = rig.sibling();
     let _ = sibling
         .ctrl
         .activate_plugin(PLUGIN, &sibling.player, &sibling.store);
-    wait_until("second window attached to the same installation", || {
-        sibling.poll(Instant::now());
-        sibling
-            .ctrl
-            .window()
-            .media_sources()
-            .iter()
-            .any(|(pid, _, _)| *pid == PLUGIN)
-    });
+    sibling.poll_until(
+        "second window attached to the same installation",
+        |sibling| {
+            sibling
+                .ctrl
+                .window()
+                .media_sources()
+                .iter()
+                .any(|(pid, _, _)| *pid == PLUGIN)
+        },
+    );
     sibling
 }
 
@@ -1200,20 +1302,10 @@ fn reinstalling_the_same_package_cannot_adopt_old_cover_grants_or_late_completio
         .begin_cover_fetch(&rig.ctrl, first, Instant::now(), |b, _| Some(b.len()))
         .unwrap();
     let result = block_on(pending.rx);
-    let _ = rig.ctrl.uninstall_plugin(
-        super::PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        PLUGIN,
-        false,
-        Instant::now(),
-    );
-    wait_until("old installation removed", || {
-        rig.poll(Instant::now());
+    let _ = rig
+        .ctrl
+        .uninstall_plugin(test_context!(rig), PLUGIN, false, Instant::now());
+    rig.poll_until("old installation removed", |rig| {
         rig.ctrl.list().iter().all(|p| p.id != PLUGIN)
     });
     assert!(!pending.binding.is_live());
@@ -1257,8 +1349,7 @@ fn playback_group_collects_more_than_one_wire_message_before_resolving_and_cross
         .clone();
     rig.ctrl
         .begin_playback_group(&mut rig.player, visit, &key, None, Instant::now());
-    wait_until("full three-page snapshot resolved", || {
-        rig.poll(Instant::now());
+    rig.poll_until("full three-page snapshot resolved", |rig| {
         if rig.ctrl.playback_group_progress().is_some_and(|n| n < 96) {
             assert!(!rig.ctrl.has_pending_resolve());
         }
@@ -1334,7 +1425,6 @@ fn refresh_retires_a_pressed_target_even_when_the_new_page_reuses_its_row_id() {
     let (_server, mut rig, id, _) = group_visit();
     let original = rig.ctrl.catalog_visits.visit_mut(id).unwrap();
     original.revision = Some("snapshot-0".into());
-    original.entries[1].entry.playback_id = Some("song-B".into());
     rig.ctrl.catalog_visits.record_visit_error(id, "retry");
     assert!(rig.ctrl.catalog_visits.retry_visit(id));
     rig.ctrl.browse_visit(id, None, Instant::now());
@@ -1351,8 +1441,7 @@ fn refresh_retires_a_pressed_target_even_when_the_new_page_reuses_its_row_id() {
     let old = button(&rig);
     let mut state = crate::WorkbenchButtonState::default();
     state.press(old.clone());
-    wait_until("new album snapshot", || {
-        rig.poll(Instant::now());
+    rig.poll_until("new album snapshot", |rig| {
         rig.ctrl
             .catalog_visits
             .visit(id)
@@ -1376,8 +1465,7 @@ fn refresh_retires_a_pressed_target_even_when_the_new_page_reuses_its_row_id() {
     state.press(fresh.clone());
     rig.ctrl
         .browse_visit(id, Some("cursor02".into()), Instant::now());
-    wait_until("continued album snapshot", || {
-        rig.poll(Instant::now());
+    rig.poll_until("continued album snapshot", |rig| {
         rig.ctrl.catalog_visits.visit(id).unwrap().is_exhausted()
     });
     assert_eq!(
@@ -1390,14 +1478,14 @@ fn queue_model(rig: &mut AppRig) -> crate::model::AppModel<super::support::FakeP
     let now = Instant::now();
     let (idle, _) = crate::PluginController::open_shared_window(
         rig.ctrl.shared_host(),
-        std::sync::Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
         &[],
         "graphite",
         now,
     );
     crate::model::AppModel::from_parts(
         crate::playback::PlaybackOrchestrator::new(std::mem::take(&mut rig.player), now),
-        catalog_for_visit(rig),
+        rig.catalog(),
         std::mem::replace(&mut rig.ctrl, idle),
         crate::workbench::WorkbenchController::new(rig.settings.clone(), Default::default()),
     )
@@ -1963,8 +2051,7 @@ fn previous_restores_the_consumed_source_row_even_if_its_uri_was_queued_again() 
             }
             DisableSource => {
                 app.toggle_plugin_enabled(PLUGIN, false, Instant::now());
-                wait_until("disabled queue provider", || {
-                    app.poll_plugins(Instant::now());
+                app.poll_plugins_until("disabled queue provider", |app| {
                     app.plugins.plugin_identity(PLUGIN).is_none()
                 });
             }
@@ -2685,8 +2772,7 @@ fn check_resolved_cover(queued: bool, different_row_cover: bool) {
             ..Default::default()
         });
     app.plugins.browse_visit(id, None, Instant::now());
-    wait_until("revised album", || {
-        app.poll_plugins(Instant::now());
+    app.poll_plugins_until("revised album", |app| {
         app.plugins
             .catalog_visits
             .visit(id)
@@ -2739,9 +2825,9 @@ fn queue_cover_shares_the_visit_snapshot_and_drops_late_replies_after_replacemen
     use futures::executor::block_on;
 
     let (_server, mut rig, id, _) = group_visit();
-    let mut catalog = catalog_for_visit(&rig);
+    let mut catalog = rig.catalog();
     let mut cache = crate::ThumbnailCache::<Vec<u8>>::default();
-    let rows = &mut rig.ctrl.catalog_visits.visit_mut(id).unwrap().entries;
+    let rows = Arc::make_mut(&mut rig.ctrl.catalog_visits.visit_mut(id).unwrap().entries);
     let key = rows[1].key.clone();
     let mut details = rows.last().unwrap().entry.details.clone().unwrap();
     details.cover_revision = None;
@@ -2832,7 +2918,8 @@ fn visit_thumbnail_resolves_without_a_native_page_and_rechecks_the_live_row_on_c
         .begin_cover_fetch(&rig.ctrl, cover, now, decode)
         .unwrap();
     let result = block_on(fetch.rx);
-    let row = &mut rig.ctrl.catalog_visits.visit_mut(id).unwrap().entries[1].entry;
+    let row =
+        &mut Arc::make_mut(&mut rig.ctrl.catalog_visits.visit_mut(id).unwrap().entries)[1].entry;
     row.details.as_mut().unwrap().cover_revision = Some("v2".into());
     let changed = cache.visit_cover(&rig.ctrl, id, &alias, 1).unwrap();
     assert_ne!(changed.key(), fetch.key.thumb_key());
@@ -3191,8 +3278,7 @@ fn cancel_playback_group_during_opening_stream_stops_player_and_active_playing_t
     let (_server, mut rig, visit, key) = group_visit();
     let mut app = queue_model(&mut rig);
     app.begin_playback_group(visit, &key, None, Instant::now());
-    wait_until("group stream admitted and opening", || {
-        app.poll_plugins(Instant::now());
+    app.poll_plugins_until("group stream admitted and opening", |app| {
         app.plugins.stream.opening.is_some()
     });
 
@@ -3232,8 +3318,7 @@ fn cancel_playback_group_during_opening_stream_stops_player_and_active_playing_t
 
     // Re-opening and confirming `Loaded` normally must NOT tear down the newly confirmed stream.
     app.begin_playback_group(visit, &key, None, Instant::now());
-    wait_until("second group stream admitted", || {
-        app.poll_plugins(Instant::now());
+    app.poll_plugins_until("second group stream admitted", |app| {
         app.plugins.stream.opening.is_some()
     });
     app.playback.session_mut().simulate_loaded();

@@ -448,7 +448,7 @@ impl WindowSession {
             return None;
         }
         self.enhance.media_announced = Some(media);
-        Some(self.broadcast(&HostEvent::MediaOpened {
+        Some(self.broadcast(HostEvent::MediaOpened {
             generation: self.generation(),
             snapshot,
         }))
@@ -473,15 +473,12 @@ impl WindowSession {
     /// queues the media-scoped grant and wakes the plugin on demand so `SelectionGranted`
     /// is delivered as soon as the plugin attaches.
     pub fn grant_annotations(&mut self, plugin: &str, uris: Vec<MediaUri>) -> Option<PollReport> {
+        let seen = self.catalog.active_plugin(plugin).ok()?;
+        if !seen.has_capability(Capability::Annotations) || uris.is_empty() {
+            return None;
+        }
+        let count = u32::try_from(uris.len()).ok()?;
         let Ok(access) = self.client.access(plugin) else {
-            let eligible = self.catalog.plugins.iter().any(|p| {
-                p.id == plugin
-                    && self.is_info_available(p)
-                    && p.has_capability(Capability::Annotations)
-            });
-            if !eligible || uris.is_empty() || u32::try_from(uris.len()).is_err() {
-                return None;
-            }
             let current_media = self.generation().media;
             self.enhance
                 .pending_annotation_grants
@@ -493,20 +490,20 @@ impl WindowSession {
             self.sync_retained_dependencies();
             return Some(Self::sent(Some(plugin), wake_res));
         };
-        if !access.capabilities.contains(&Capability::Annotations) {
+        // Access may have advanced to a new controller under the same package.
+        let catalog = self.client.catalog();
+        let current = catalog.active_plugin(plugin).ok()?;
+        let binding = current.binding.as_ref()?;
+        if !seen.same_activation(current)
+            || access.owner != binding.installed.installation_id
+            || !access.capabilities.contains(&Capability::Annotations)
+        {
             return None;
         }
         self.enhance.pending_annotation_grants.remove(plugin);
-        if let Some(binding) = self
-            .client
-            .catalog()
-            .plugins
-            .iter()
-            .find(|p| p.id == plugin)
-            .and_then(|p| p.binding.clone())
-        {
-            self.enhance.bindings.insert(access.owner.clone(), binding);
-        }
+        self.enhance
+            .bindings
+            .insert(access.owner.clone(), binding.clone());
         let grants = self
             .enhance
             .selections
@@ -519,7 +516,6 @@ impl WindowSession {
                 )
             });
         grants.revoke();
-        let count = u32::try_from(uris.len()).ok()?;
         let selection = grants
             .approve(access.instance, access.generation.media, uris)
             .ok()?;

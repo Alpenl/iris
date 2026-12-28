@@ -17,7 +17,7 @@ use iris_app::debug_json_string;
 use iris_core::locale::UiLocale;
 
 use super::WindowShell;
-use super::kit::{badge_pill, hstack, section_label, surface_card, vstack};
+use super::kit::{badge_pill, hstack, section_label, surface_card, text_label, vstack};
 use super::views::model_listener;
 use crate::theme::{BUILTIN_THEMES, ThemeFonts, ThemeTokens};
 
@@ -669,28 +669,26 @@ pub(in crate::ui) fn render_devtools_mock_panel(
     let font_tag = |scoped: bool| if scoped { "scoped" } else { "host" };
     let diag_card = surface_card(4., t)
         .w_full()
-        .child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_muted)
-                .child(format!(
-                    "WB: {} · page: {}",
-                    diag.active_workbench.as_deref().unwrap_or("none"),
-                    diag.active_page.as_deref().unwrap_or("-")
-                )),
-        )
-        .child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_muted)
-                .child(format!(
-                    "Dir: {} · Locale: {} · VP: {:.0}×{:.0}",
-                    diag.effective_direction.as_str().to_ascii_uppercase(),
-                    diag.effective_locale,
-                    diag.window_size[0],
-                    diag.window_size[1],
-                )),
-        )
+        .child(text_label(
+            format!(
+                "WB: {} · page: {}",
+                diag.active_workbench.as_deref().unwrap_or("none"),
+                diag.active_page.as_deref().unwrap_or("-")
+            ),
+            t.text_xs,
+            t.text_muted,
+        ))
+        .child(text_label(
+            format!(
+                "Dir: {} · Locale: {} · VP: {:.0}×{:.0}",
+                diag.effective_direction.as_str().to_ascii_uppercase(),
+                diag.effective_locale,
+                diag.window_size[0],
+                diag.window_size[1],
+            ),
+            t.text_xs,
+            t.text_muted,
+        ))
         .child(
             div()
                 .font_family(builtin_fonts.mono.clone())
@@ -739,12 +737,11 @@ pub(in crate::ui) fn render_devtools_mock_panel(
                         .justify_between()
                         .child(
                             hstack(6.)
-                                .child(
-                                    div()
-                                        .text_size(t.text_sm)
-                                        .text_color(t.text)
-                                        .child(loc.pick("模拟场景面板", "Mock Scenarios")),
-                                )
+                                .child(text_label(
+                                    loc.pick("模拟场景面板", "Mock Scenarios"),
+                                    t.text_sm,
+                                    t.text,
+                                ))
                                 .child(badge_pill(
                                     if mock.is_active() { "MOCK" } else { "LIVE" },
                                     mock.is_active(),

@@ -27,14 +27,14 @@ pub use iris_core::safe_mode::{
 pub use iris_core::text::{CaseInsensitiveNeedle, contains_lowercased_needle};
 
 pub use catalog::{
-    BookmarkAction, CatalogController, CatalogCounts, CompletedFavoriteScan, DirRow,
-    DirectStreamTarget, FavoriteScanJob, LocalRefreshOutcome, LocalRefreshTicket, OpenBatchPlan,
-    OpenMediaBatchAction, PhotoColorFilter, PhotoFilter, PhotoRatingFilter, PlaylistExportOutcome,
-    PlaylistImportOutcome, QueueOrder, StepAction, StepOptions, StoreFlushIntent,
-    StoreFlushReceipt, TrashedPhotoOutcome, can_step_queue, default_playlist_export_dir,
-    export_queue_to_m3u8_file, fav_uri_to_catalog_item, load_playlist_from_path,
-    parse_direct_stream_input, plan_open_paths, playlist_entries_to_queue_items,
-    resolve_queue_paths,
+    BookmarkAction, CatalogController, CatalogCounts, CatalogPage, CompletedFavoriteScan,
+    DirParent, DirRow, DirectStreamTarget, FavoriteScanJob, LocalRefreshOutcome,
+    LocalRefreshTicket, OpenBatchPlan, OpenMediaBatchAction, PhotoColorFilter, PhotoFilter,
+    PhotoRatingFilter, PlaylistExportOutcome, PlaylistImportOutcome, QueueOrder, StepAction,
+    StepOptions, StoreFlushIntent, StoreFlushReceipt, TrashedPhotoOutcome, can_step_queue,
+    default_playlist_export_dir, export_queue_to_m3u8_file, fav_uri_to_catalog_item,
+    load_playlist_from_path, parse_direct_stream_input, plan_open_paths,
+    playlist_entries_to_queue_items, resolve_queue_paths,
 };
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{

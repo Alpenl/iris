@@ -183,11 +183,7 @@ mod tests {
 
     use super::capability_label;
 
-    fn has_cjk(s: &str) -> bool {
-        s.chars().any(|c| {
-            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c)
-        })
-    }
+    use super::super::has_cjk;
 
     #[test]
     fn pin_action_labels_follow_the_requested_mode_even_when_playback_changes() {
@@ -248,23 +244,6 @@ mod tests {
                 !has_cjk(empty_en),
                 "unexpected CJK in EN empty filter label: {empty_en}"
             );
-        }
-        for (zh, en) in [
-            (
-                super::media_filter_show_all_label(UiLocale::ZhHans),
-                super::media_filter_show_all_label(UiLocale::En),
-            ),
-            (
-                super::media_filter_reset_label(UiLocale::ZhHans),
-                super::media_filter_reset_label(UiLocale::En),
-            ),
-            (
-                super::media_filter_no_matches_label(UiLocale::ZhHans),
-                super::media_filter_no_matches_label(UiLocale::En),
-            ),
-        ] {
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
-            assert!(!has_cjk(en), "unexpected CJK in EN filter button: {en}");
         }
     }
 

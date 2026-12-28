@@ -221,9 +221,7 @@ impl PinnedFile {
         bytes: &mut [u8],
         cancel: &HttpCancel,
     ) -> Result<usize, ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         if stamp(&file)? != self.initial {
             return Err(ErrorCode::StaleHandle);
@@ -237,9 +235,7 @@ impl PinnedFile {
         if stamp(&file)? != self.initial {
             return Err(ErrorCode::StaleHandle);
         }
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         Ok(read)
     }
 }

@@ -449,6 +449,7 @@ pub(crate) fn prepare_content(
 }
 pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
     use HostCommand::*;
+    use iris_core::settings::{MAX_AUDIO_DELAY, MAX_SUB_DELAY};
     match command {
         CollectionBatch { batch } => collection::validate_batch(batch),
         CollectionChanged { mount_id } => check_arg(mount_id.0 > 0),
@@ -493,7 +494,8 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         SelectSubtitleTrack { id }
         | SelectSecondarySubtitleTrack { id }
         | SelectAudioTrack { id } => check_arg(id.is_none_or(|v| (1..=1024).contains(&v))),
-        SetSubtitleDelay { seconds } | SetAudioDelay { seconds } => finite(*seconds, -60., 60.),
+        SetSubtitleDelay { seconds } => finite(*seconds, -MAX_SUB_DELAY, MAX_SUB_DELAY),
+        SetAudioDelay { seconds } => finite(*seconds, -MAX_AUDIO_DELAY, MAX_AUDIO_DELAY),
         SetSubtitlePosition { pos } => check_arg(
             (iris_core::settings::MIN_SUB_POS..=iris_core::settings::MAX_SUB_POS).contains(pos),
         ),
@@ -1075,14 +1077,14 @@ mod tests {
             command(&HostCommand::SelectAudioTrack { id: Some(2000) }),
             Err(ErrorCode::InvalidArgument)
         );
-        assert_eq!(
-            command(&HostCommand::SetSubtitleDelay { seconds: -12.5 }),
-            Ok(())
-        );
-        assert_eq!(
-            command(&HostCommand::SetSubtitleDelay { seconds: 90.0 }),
-            Err(ErrorCode::InvalidArgument)
-        );
+        for sign in [-1., 1.] {
+            let audio = |s| command(&HostCommand::SetAudioDelay { seconds: sign * s });
+            let subtitle = |s| command(&HostCommand::SetSubtitleDelay { seconds: sign * s });
+            assert_eq!(audio(10.), Ok(()));
+            assert_eq!(audio(10.001), Err(ErrorCode::InvalidArgument));
+            assert_eq!(subtitle(60.), Ok(()));
+            assert_eq!(subtitle(60.001), Err(ErrorCode::InvalidArgument));
+        }
         assert_eq!(
             command(&HostCommand::SetTheme {
                 theme: Some(Box::new(iris_api::UiThemeSpec {

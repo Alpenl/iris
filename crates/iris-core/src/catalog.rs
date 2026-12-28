@@ -15,7 +15,7 @@ use crate::text::CaseInsensitiveNeedle;
 
 /// Active sidebar page. Stored names belong to the preset format, independently
 /// of the names presented in the UI or in the plugin API.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Hash, Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum SidebarMode {
     #[serde(rename = "queue")]
     Playlist,
@@ -328,15 +328,18 @@ impl QueueItem {
     }
 
     pub fn from_catalog_item(item: &CatalogItem) -> Option<Self> {
+        Self::from_catalog_if(item, |_| true)
+    }
+
+    fn from_catalog_if(
+        item: &CatalogItem,
+        accept: impl FnOnce(&CatalogItem) -> bool,
+    ) -> Option<Self> {
         if item.unavailable {
             return None;
         }
         let kind = item.media_kind()?;
-        Some(Self {
-            uri: item.uri.clone(),
-            title: item.name.clone(),
-            kind,
-        })
+        accept(item).then(|| Self::new(item.uri.clone(), &item.name, kind))
     }
 
     pub fn from_local_entry(entry: &Entry) -> Self {
@@ -886,6 +889,38 @@ impl PlayQueue {
                 self.items.push(item);
             }
         }
+        self.finish_insert(at, start)
+    }
+
+    /// Append the first accepted occurrence of each playable media URI.
+    /// Rejected rows leave the target available for a later alias.
+    pub fn extend_catalog_if<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = &'a CatalogItem>,
+        mut accept: impl FnMut(&CatalogItem) -> bool,
+    ) -> usize {
+        let start = self.len();
+        for row in rows {
+            if let Some(item) =
+                QueueItem::from_catalog_if(row, |row| !self.contains(&row.uri) && accept(row))
+            {
+                self.uri_index.insert(item.uri.clone(), self.items.len());
+                self.items.push(item);
+            }
+        }
+        self.finish_insert(start, start)
+    }
+
+    /// Append playable catalog rows in display order, deduplicating by media URI.
+    pub fn extend_catalog<'a>(&mut self, rows: impl IntoIterator<Item = &'a CatalogItem>) -> usize {
+        // A fresh local directory normally has distinct URIs. Hash each only once.
+        if self.is_empty() {
+            return self.extend(rows.into_iter().filter_map(QueueItem::from_catalog_item));
+        }
+        self.extend_catalog_if(rows, |_| true)
+    }
+
+    fn finish_insert(&mut self, at: usize, start: usize) -> usize {
         let added = self.len() - start;
         if added == 0 {
             return 0;
@@ -920,15 +955,6 @@ impl PlayQueue {
             self.removed_shuffle.shift_for_insert(slot, added);
         }
         added
-    }
-
-    /// Appends all media items from `catalog_items` (skipping folders), deduplicating by `uri`.
-    pub fn extend_catalog(&mut self, catalog_items: &[CatalogItem]) -> usize {
-        self.extend(
-            catalog_items
-                .iter()
-                .filter_map(QueueItem::from_catalog_item),
-        )
     }
 
     /// Replaces the entire queue from local [`Entry`] items.
@@ -1347,9 +1373,8 @@ mod tests {
         assert_eq!(SidebarMode::default(), SidebarMode::Browse);
     }
 
-    #[test]
-    fn catalog_sort_pins_folders_first_and_filters_cleanly() {
-        let mut items = vec![
+    fn mixed_catalog() -> Vec<CatalogItem> {
+        vec![
             CatalogItem::from_local_entry(&Entry {
                 path: PathBuf::from("/v/ep10.mkv"),
                 name: "ep10.mkv".into(),
@@ -1385,8 +1410,55 @@ mod tests {
                 is_live: false,
                 variants: Vec::new(),
             },
-        ];
+        ]
+    }
 
+    #[test]
+    fn catalog_queue_skips_folders_unavailable_rows_and_existing_items() {
+        let mut rows = mixed_catalog();
+        rows[2].unavailable = true;
+        rows.push(rows[3].clone());
+        rows[4].name = "Duplicate".into();
+        let mut queue = PlayQueue::new();
+        queue.set_order_with_seed(QueueOrder::Shuffle, 7);
+        assert_eq!(queue.extend_catalog(&rows[..1]), 1);
+        rows[0].name = "Changed".into();
+        assert_eq!(queue.extend_catalog(&rows), 1);
+        assert_eq!(queue.items()[0].title, "ep10.mkv");
+        assert_eq!(queue.items()[1].title, "OST Track 1.flac");
+        let revision = queue.revision();
+        assert_eq!(queue.extend_catalog(&rows), 0);
+        assert_eq!(queue.revision(), revision);
+        assert_eq!(queue.shuffle_order(), Some([0, 1].as_slice()));
+    }
+
+    #[test]
+    fn catalog_batch_retries_a_rejected_alias_and_shuffles_the_accepted_suffix_once() {
+        let rows = mixed_catalog();
+        let mut rejected = rows[3].clone();
+        rejected.name = "Rejected".into();
+        let mut queue = PlayQueue::new();
+        queue.set_order_with_seed(QueueOrder::Shuffle, 0);
+        queue.extend_catalog(&rows[..1]);
+        queue.select(Some(rows[0].uri.clone()));
+        let mut expected = queue.clone();
+        expected.extend(rows[2..].iter().filter_map(QueueItem::from_catalog_item));
+
+        let input = rows[..3].iter().chain([&rejected, &rows[3], &rows[2]]);
+        let mut attempts = Vec::new();
+        let added = queue.extend_catalog_if(input, |row| {
+            attempts.push(row.name.clone());
+            row.name != "Rejected"
+        });
+        assert_eq!(attempts, ["ep2.mkv", "Rejected", "OST Track 1.flac"]);
+        assert_eq!(added, 2);
+        assert_eq!(queue, expected);
+        assert_eq!(queue.revision(), expected.revision());
+    }
+
+    #[test]
+    fn catalog_sort_pins_folders_first_and_filters_cleanly() {
+        let mut items = mixed_catalog();
         sort_catalog_items(&mut items, SortBy::Name, true);
         assert_eq!(items[0].name, "Extras");
         assert_eq!(items[1].name, "ep2.mkv");

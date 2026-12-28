@@ -2,13 +2,14 @@
 //! `MediaSource` plugins, bookmarks, direct HTTP(S) streams, remote photo header
 //! probing, and `step` navigation to [`iris_app::AppModel`].
 
+use crate::ui::strings::feedback;
 use std::time::Instant;
 
 use gpui::{Context, Window};
 use iris_api::SourceManageAction;
 use iris_app::{
-    ActiveSource, BookmarkAction, DirectStreamTarget, MediaOpenCommit, StepAction,
-    parse_direct_stream_input,
+    BookmarkAction, CatalogPage, DirParent, DirectStreamTarget, MediaOpenCommit, StepAction,
+    UiLocale, parse_direct_stream_input,
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
@@ -16,10 +17,16 @@ use iris_core::library::{self, Kind};
 use iris_core::media_uri::MediaUri;
 use iris_core::photo;
 use iris_core::player::RemoteMediaRequest;
+use iris_core::portable_import::PortableProfileFile;
 
 use super::WindowShell;
-use super::state::AutoLoadMoreKey;
 use super::window_manager::WindowManager;
+
+// Browsing a folder is independent of whether the provider can play it.
+fn catalog_open_error(item: &CatalogItem, locale: UiLocale) -> Option<&'static str> {
+    (!item.is_folder() && !item.is_playable())
+        .then_some(locale.pick("播放项不可用", "Playback item unavailable"))
+}
 
 impl WindowShell {
     /// Cancels in-flight remote/plugin media loads without interrupting directory browsing.
@@ -36,32 +43,19 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_search_on_navigation(&mut self) {
+        if self.catalog().filter() == MediaFilter::FavoritesOnly {
+            self.app.set_filter(MediaFilter::All);
+        }
         if !self.text_inputs.search_input.is_empty() || !self.catalog().search_query().is_empty() {
             self.text_inputs.search_input.clear();
             self.app.set_search_query(String::new());
         }
     }
 
-    fn auto_load_more_key(
-        &self,
-        plugin_id: &str,
-        source_id: &str,
-        folder_id: Option<String>,
-        next_page: String,
-    ) -> AutoLoadMoreKey {
-        AutoLoadMoreKey {
-            dir_generation: self.catalog().dir_generation(),
-            plugin_id: plugin_id.to_owned(),
-            source_id: source_id.to_owned(),
-            folder_id,
-            next_page,
-        }
-    }
-
     pub(super) fn browse_local_source(&mut self, cx: &mut Context<Self>) {
         self.clear_search_on_navigation();
         self.cancel_inline_plugin_form(None, cx);
-        self.catalog_ui.dir_focus_index = None;
+        self.catalog_ui.dir_focus = None;
         self.catalog_ui.auto_load_more_key = None;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.reset_directory_scroll();
@@ -79,7 +73,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if self.reload_plugin_source(plugin_id, source_id, cx) {
-            self.catalog_ui.dir_focus_index = None;
+            self.catalog_ui.dir_focus = None;
             self.reset_directory_scroll();
         }
     }
@@ -93,18 +87,10 @@ impl WindowShell {
         source_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let query = if self.text_inputs.search_open {
-            self.text_inputs.search_input.text().to_owned()
-        } else {
-            String::new()
-        };
-        let Some((_, out)) = self.app.refresh_plugin_source(
-            plugin_id,
-            source_id,
-            query,
-            self.text_inputs.search_open,
-            Instant::now(),
-        ) else {
+        let Some((_, out)) = self
+            .app
+            .refresh_plugin_source(plugin_id, source_id, Instant::now())
+        else {
             return false;
         };
         self.catalog_ui.auto_load_more_key = None;
@@ -128,18 +114,12 @@ impl WindowShell {
                 let wid = self.window_id;
                 cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
                 self.notify_ui(cx);
-                self.show_toast(loc.pick("已重置该项播放进度", "Item progress reset"), cx);
+                self.show_toast(feedback::progress_reset(loc), cx);
             }
             Ok(false) => {}
             Err(err) => {
                 log::warn!("resetting playback progress failed: {err}");
-                self.show_toast(
-                    loc.pick(
-                        "无法重置播放进度，请检查记录文件后重试",
-                        "Could not reset progress. Check the records file and retry.",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::progress_reset_failed(loc), cx);
             }
         }
     }
@@ -162,10 +142,8 @@ impl WindowShell {
     pub(super) fn remove_bookmark(&mut self, bookmark: &PinnedBookmark, cx: &mut Context<Self>) {
         match self.app.catalog_mut().remove_bookmark(bookmark) {
             Ok(()) => {
-                let wid = self.window_id;
-                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-                self.notify_ui(cx);
-                self.show_toast(self.ui_locale().pick("已移除书签", "Bookmark removed"), cx);
+                self.bookmark_saved(cx);
+                self.show_toast(feedback::bookmark_removed(self.ui_locale()), cx);
             }
             Err(msg) => self.show_toast(msg, cx),
         }
@@ -176,6 +154,13 @@ impl WindowShell {
         self.finish_pin_bookmark(result, cx);
     }
 
+    fn bookmark_saved(&mut self, cx: &mut Context<Self>) {
+        WindowManager::profile_imports(cx).saved(&[PortableProfileFile::Bookmarks]);
+        let wid = self.window_id;
+        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+        self.notify_ui(cx);
+    }
+
     fn finish_pin_bookmark(
         &mut self,
         result: Result<PinnedBookmark, &'static str>,
@@ -183,9 +168,7 @@ impl WindowShell {
     ) {
         match result {
             Ok(bm) => {
-                let wid = self.window_id;
-                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-                self.notify_ui(cx);
+                self.bookmark_saved(cx);
                 let prefix = self.ui_locale().pick("已固定书签", "Pinned bookmark");
                 self.show_toast(format!("{prefix} · {}", bm.name), cx);
             }
@@ -224,7 +207,7 @@ impl WindowShell {
                 folder_id,
             } => {
                 self.sync_view_timer(cx);
-                self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
+                self.browse_plugin_source(&plugin_id, &source_id, folder_id, cx);
             }
             BookmarkAction::OpenDirectStream { url, title } => {
                 self.open_direct_stream_url(&url, title, cx);
@@ -262,6 +245,11 @@ impl WindowShell {
     }
 
     pub(super) fn open_catalog_item(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
+        // A disabled row must not preempt a pending open or change its selection.
+        if let Some(message) = catalog_open_error(&item, self.ui_locale()) {
+            self.show_error_toast(message, cx);
+            return;
+        }
         if !item.is_folder() && !matches!(item.uri, MediaUri::Plugin { .. }) {
             self.app
                 .catalog_mut()
@@ -287,7 +275,7 @@ impl WindowShell {
                 },
             ) => {
                 let fid = folder_id.or(Some(entry_id));
-                self.browse_plugin_source(&plugin_id, &source_id, fid, None, None, cx);
+                self.browse_plugin_source(&plugin_id, &source_id, fid, cx);
             }
             (
                 CatalogItemKind::Media(_),
@@ -311,78 +299,83 @@ impl WindowShell {
         }
     }
 
+    pub(super) fn open_directory_parent(&mut self, parent: &DirParent, cx: &mut Context<Self>) {
+        self.catalog_ui.dir_focus = None;
+        match parent {
+            DirParent::Local(path) => {
+                self.clear_search_on_navigation();
+                self.open_path(path, cx);
+            }
+            DirParent::Plugin {
+                plugin_id,
+                source_id,
+                folder_id,
+            } => self.browse_plugin_source(plugin_id, source_id, folder_id.clone(), cx),
+        }
+    }
+
+    pub(super) fn activate_directory_item(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
+        let folder = item.is_folder();
+        if folder {
+            self.catalog_ui.dir_focus = None;
+        }
+        self.open_catalog_item(item, cx);
+        if !folder {
+            self.dismiss_floating_sidebar_if_open(cx);
+        }
+    }
+
     pub(super) fn browse_plugin_source(
         &mut self,
         plugin_id: &str,
         source_id: &str,
         folder_id: Option<String>,
-        page: Option<String>,
-        query: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let is_new_view = page.is_none();
-        if is_new_view && query.is_none() {
-            self.clear_search_on_navigation();
-        }
-        if is_new_view {
-            self.cancel_inline_plugin_form(None, cx);
-        }
-        let next_key = page.as_ref().map(|next_page| {
-            self.auto_load_more_key(plugin_id, source_id, folder_id.clone(), next_page.clone())
-        });
+        self.clear_search_on_navigation();
+        self.cancel_inline_plugin_form(None, cx);
         let (_, out) = self.app.browse_plugin_source(
             plugin_id,
             source_id,
             folder_id,
-            page,
-            query,
+            None,
+            None,
             Instant::now(),
         );
-        if is_new_view {
-            self.catalog_ui.dir_focus_index = None;
-            self.catalog_ui.source_tab_dropdown_open = false;
-            self.reset_directory_scroll();
-            self.refresh_gallery(cx);
-        }
-        self.catalog_ui.auto_load_more_key = next_key;
+        self.catalog_ui.dir_focus = None;
+        self.catalog_ui.auto_load_more_key = None;
+        self.catalog_ui.source_tab_dropdown_open = false;
+        self.reset_directory_scroll();
+        self.refresh_gallery(cx);
         self.apply_plugin_outcome(out, None, cx);
     }
 
-    /// Triggers automatic next-page pagination once per `(dir_generation, plugin, source, folder, page)`
-    /// while the active plugin source is unfiltered, unsearched, idle, and error-free.
-    pub(super) fn auto_load_more_plugin_source(
-        &mut self,
-        plugin_id: String,
-        source_id: String,
-        folder_id: Option<String>,
-        next_page: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.catalog().filter() != MediaFilter::All
-            || !self.catalog().search_query().trim().is_empty()
-        {
+    /// Both scheduling and deferred dispatch must still see the same unrequested page.
+    pub(super) fn automatic_page(&self) -> Option<(u64, &CatalogPage)> {
+        let generation = self.catalog().dir_generation();
+        let page = self.catalog().automatic_page(self.plugins())?;
+        let sent = self
+            .catalog_ui
+            .auto_load_more_key
+            .as_ref()
+            .is_some_and(|(g, p)| *g == generation && p == page);
+        (!sent).then_some((generation, page))
+    }
+
+    pub(super) fn load_catalog_page(&mut self, page: &CatalogPage, cx: &mut Context<Self>) {
+        if self.catalog().available_page() != Some(page) {
             return;
         }
-        let ActiveSource::Plugin(ps) = self.catalog().active_source() else {
-            return;
-        };
-        if ps.plugin_id != plugin_id
-            || ps.source_id != source_id
-            || ps.folder_id != folder_id
-            || ps.next_page.as_deref() != Some(next_page.as_str())
-            || ps.loading
-            || ps.error.is_some()
-            || ps.remote_search_query.is_some()
-        {
-            return;
-        }
-        let key =
-            self.auto_load_more_key(&plugin_id, &source_id, folder_id.clone(), next_page.clone());
-        if self.catalog_ui.auto_load_more_key.as_ref() == Some(&key) {
-            return;
-        }
-        self.catalog_ui.auto_load_more_key = Some(key);
-        self.browse_plugin_source(&plugin_id, &source_id, folder_id, Some(next_page), None, cx);
+        self.catalog_ui.auto_load_more_key = Some((self.catalog().dir_generation(), page.clone()));
+        let (_, out) = self.app.browse_plugin_source(
+            &page.plugin_id,
+            &page.source_id,
+            page.folder_id.clone(),
+            Some(page.next_page.clone()),
+            None,
+            Instant::now(),
+        );
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     pub(super) fn manage_plugin_source(
@@ -444,13 +437,7 @@ impl WindowShell {
             DirectStreamTarget::Empty => {}
             DirectStreamTarget::LocalPath(path) => self.open_path(&path, cx),
             DirectStreamTarget::InvalidScheme => {
-                self.show_toast(
-                    loc.pick(
-                        "仅支持合法的 http:// 或 https:// 媒体地址",
-                        "Only valid http:// or https:// media URLs are supported",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::invalid_media_url(loc), cx);
             }
             DirectStreamTarget::Remote(req) => {
                 let out = self.app.prepare_direct_remote_entry();
@@ -588,19 +575,30 @@ impl WindowShell {
             StepAction::EndOfQueue => {
                 if !wrap {
                     let loc = self.ui_locale();
-                    self.show_toast(loc.pick("已播完播放队列", "Reached end of play queue"), cx);
+                    self.show_toast(feedback::queue_finished(loc), cx);
                 }
             }
             StepAction::EndOfList => {
                 if !wrap {
                     let loc = self.ui_locale();
-                    self.show_toast(
-                        loc.pick("已播完当前列表", "Reached end of current list"),
-                        cx,
-                    );
+                    self.show_toast(feedback::list_finished(loc), cx);
                 }
             }
             StepAction::Noop => {}
         }
     }
+}
+
+#[test]
+fn unavailable_media_is_rejected_before_open_but_folders_remain_browsable() {
+    let uri = MediaUri::parse("iris-plugin://demo/drive/clip");
+    let mut item = iris_app::fav_uri_to_catalog_item((uri, None));
+    assert_eq!(catalog_open_error(&item, UiLocale::En), None);
+    item.unavailable = true;
+    assert_eq!(
+        catalog_open_error(&item, UiLocale::En),
+        Some("Playback item unavailable")
+    );
+    item.kind = CatalogItemKind::Folder { folder_id: None };
+    assert_eq!(catalog_open_error(&item, UiLocale::En), None);
 }

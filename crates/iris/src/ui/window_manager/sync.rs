@@ -1,12 +1,17 @@
 //! Cross-window state synchronization, singleton updater mirroring, exclusive timed-media
 //! playback claims, and macOS Now Playing / media-key arbitration.
 
+use crate::ui::strings::feedback;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::App;
+use gpui::{App, BorrowAppContext};
 use iris_app::updater::UpdaterToast;
-use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent};
+use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent, WorkbenchController};
+use iris_core::backup::{BackupSelection, BackupSummary};
+use iris_core::portable_import::PortableProfileFile;
+use iris_core::settings::Settings;
 
 use super::placement::{resolve_playback_claim_winner, select_macos_now_playing_owner};
 use super::{STARTUP_UPDATE_CHECK_DELAY, WindowManager};
@@ -32,13 +37,153 @@ fn periodic_check_when_empty(shutting_down: bool, pending_opens: usize) -> Perio
 #[derive(Clone, Debug)]
 pub(in crate::ui) enum PluginLifecycleBroadcast {
     Disabled(String),
-    PresetDisabled(std::sync::Arc<iris_app::PresetPeerStops>),
+    PresetDisabled(Arc<iris_app::PresetPeerStops>),
     Uninstalled(String),
     Reloaded(Vec<String>),
     ResetAppearance(Vec<String>),
 }
 
+/// File reads may finish out of order, even across windows. A successful
+/// restore or edit supersedes older requests only for the sections it saved.
+#[derive(Default)]
+pub(in crate::ui) struct ProfileImports {
+    issued: u64,
+    settings: u64,
+    saved_settings: Option<Arc<Settings>>,
+    keymap: u64,
+    bookmarks: u64,
+    presets: u64,
+}
+
+/// Only a pending presets restore needs the references that were live at
+/// launch. Each custom preset can have up to four shortcuts plus the selection.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum PresetReference {
+    Active(String),
+    Shortcut(String, String),
+}
+
+pub(in crate::ui) struct ProfileRequest {
+    id: u64,
+    pub(in crate::ui) selected: BackupSelection,
+    references: BTreeSet<PresetReference>,
+}
+
+fn preset_references(
+    wb: &WorkbenchController,
+    settings: bool,
+    keymap: bool,
+) -> BTreeSet<PresetReference> {
+    let custom = |id: &str| wb.presets().get(id).is_some_and(|p| p.is_custom());
+    let mut refs = BTreeSet::new();
+    let active = &wb.saved_settings().active_preset;
+    if settings && custom(active) {
+        refs.insert(PresetReference::Active(active.clone()));
+    }
+    if keymap {
+        for (id, key) in wb.keymap().bindings().preset_bindings() {
+            if custom(id) {
+                refs.insert(PresetReference::Shortcut(id.to_owned(), key.to_owned()));
+            }
+        }
+    }
+    refs
+}
+
+impl ProfileImports {
+    pub(in crate::ui) fn begin(
+        &mut self,
+        wb: &WorkbenchController,
+        selected: BackupSelection,
+    ) -> ProfileRequest {
+        self.observe_settings(self.issued, wb);
+        self.issued += 1;
+        ProfileRequest {
+            id: self.issued,
+            selected,
+            references: preset_references(wb, selected.presets, selected.presets),
+        }
+    }
+
+    fn observe_settings(&mut self, request: u64, wb: &WorkbenchController) {
+        let saved = wb.saved_settings();
+        if let Some(before) = &self.saved_settings {
+            if Arc::ptr_eq(before, saved) {
+                return;
+            }
+            if before != saved {
+                self.settings = self.settings.max(request);
+            }
+        }
+        self.saved_settings = Some(Arc::clone(saved));
+    }
+
+    pub(in crate::ui) fn remaining(
+        &self,
+        request: &ProfileRequest,
+        wb: &WorkbenchController,
+    ) -> Option<BackupSelection> {
+        let mut selected = request.selected;
+        let settings_saved = self.settings >= request.id;
+        let keymap_saved = self.keymap >= request.id;
+        selected.settings &= !settings_saved;
+        selected.keymap &= !keymap_saved;
+        selected.bookmarks &= self.bookmarks < request.id;
+        selected.presets &= self.presets < request.id;
+        // A prior file must not delete a newly selected or newly bound preset.
+        // Unchanged or removed references do not block an explicit replacement.
+        if selected.presets && (settings_saved || keymap_saved) {
+            selected.presets =
+                preset_references(wb, settings_saved, keymap_saved).is_subset(&request.references);
+        }
+        selected.any().then_some(selected)
+    }
+
+    pub(in crate::ui) fn restored(
+        &mut self,
+        request: &ProfileRequest,
+        summary: &BackupSummary,
+        wb: &WorkbenchController,
+    ) {
+        // Reconciliation can save a new selection even on a presets-only
+        // restore. Attribute it to the original request, never to a later read.
+        let request = request.id;
+        self.observe_settings(request, wb);
+        if summary.has_settings {
+            self.settings = request;
+        }
+        if summary.keymap_override_count.is_some() {
+            self.keymap = request;
+        }
+        if summary.bookmark_count.is_some() {
+            self.bookmarks = request;
+        }
+        if summary.preset_count.is_some() {
+            self.presets = request;
+        }
+    }
+
+    pub(in crate::ui) fn saved(&mut self, files: &[PortableProfileFile]) {
+        use PortableProfileFile as File;
+        // Direct edits and portable copies commit synchronously on the UI thread.
+        let request = self.issued;
+        for file in files {
+            match file {
+                File::Settings => self.settings = request,
+                File::Keymap => self.keymap = request,
+                File::Bookmarks => self.bookmarks = request,
+                File::Presets => self.presets = request,
+                _ => {}
+            }
+        }
+    }
+}
+
 impl WindowManager {
+    pub(in crate::ui) fn profile_imports(cx: &mut App) -> &mut ProfileImports {
+        &mut cx.global_mut::<Self>().profile_imports
+    }
+
     /// Commit the shared preferences before the next edit can read a sibling.
     /// A queued snapshot could skip a privacy edge or undo an unrelated edit
     /// made in the same GPUI update. Only the window presentation may wait.
@@ -49,6 +194,10 @@ impl WindowManager {
         let mgr = cx.global_mut::<Self>();
         if mgr.shutting_down_app {
             return;
+        }
+        let imports = &mut mgr.profile_imports;
+        if imports.issued != 0 {
+            imports.observe_settings(imports.issued, source.app.workbench());
         }
         if let Some((telemetry, _)) = &mgr.telemetry {
             telemetry.configure(source.app.telemetry_policy());
@@ -391,10 +540,7 @@ impl WindowManager {
                     shell.notify_ui(cx);
                 } else {
                     let loc = shell.ui_locale();
-                    shell.show_toast(
-                        loc.pick("正在执行更新任务，请稍候…", "Update task already running…"),
-                        cx,
-                    );
+                    shell.show_toast(feedback::updater_busy(loc), cx);
                 }
             });
         }
@@ -418,13 +564,7 @@ impl WindowManager {
             {
                 shell.update(cx, |shell, cx| {
                     let loc = shell.ui_locale();
-                    shell.show_toast(
-                        loc.pick(
-                            "正在后台下载并校验新版本更新包…",
-                            "Downloading and verifying update in background…",
-                        ),
-                        cx,
-                    );
+                    shell.show_toast(feedback::downloading_update(loc), cx);
                     shell.notify_ui(cx);
                 });
             }
@@ -623,44 +763,26 @@ impl WindowManager {
         {
             return;
         }
-        let windows = Self::live_windows(cx);
-        let current_owner = cx.global::<Self>().now_playing_owner;
-        let mut candidates = Vec::with_capacity(windows.len());
-        let mut snapshots = Vec::with_capacity(windows.len());
-        for w in &windows {
-            if let Some(shell) = w.shell.upgrade() {
-                let m = shell.read(cx);
-                let view = m.playback_view();
-                let np = iris_app::compute_now_playing(view);
-                let loaded = view.is_loaded();
-                let st = view.state().clone();
-                let has_media = np.is_some();
-                let playing = has_media && m.playback().holds_active_playback_claim();
-                candidates.push((w.id, has_media, playing));
-                snapshots.push((w.id, np, loaded, st));
-            }
-        }
-        let next_owner = select_macos_now_playing_owner(current_owner, &candidates);
-        let chosen = next_owner.and_then(|owner_id| {
-            snapshots
-                .into_iter()
-                .find(|(id, _, _, _)| *id == owner_id)
-                .and_then(|(_, np, loaded, st)| np.map(|info| (info, loaded, st)))
-        });
-
-        let mgr = cx.global_mut::<Self>();
-        mgr.now_playing_owner = next_owner;
-        if let Some(bridge) = mgr.media_keys.as_mut() {
-            let media = chosen
-                .as_ref()
-                .map(|(info, loaded, st)| platform::NowPlaying {
-                    title: std::borrow::Cow::Borrowed(info.title.as_str()),
-                    is_video: info.is_video,
-                    loaded: *loaded,
-                    state: st,
+        cx.update_global::<Self, _>(|manager, cx| {
+            let candidates = manager
+                .windows
+                .iter()
+                .filter(|w| w.is_live())
+                .filter_map(|w| {
+                    let shell = w.shell.upgrade()?;
+                    let model = shell.read(cx);
+                    let view = model.playback_view();
+                    let media = iris_app::compute_now_playing(view)
+                        .map(|info| platform::NowPlaying::new(info, view));
+                    let playing = media.is_some() && model.playback().holds_active_playback_claim();
+                    Some((w.id, playing, media))
                 });
-            bridge.update_now_playing(media);
-        }
+            let chosen = select_macos_now_playing_owner(manager.now_playing_owner, candidates);
+            manager.now_playing_owner = chosen.as_ref().map(|(id, _)| *id);
+            if let Some(bridge) = &mut manager.media_keys {
+                bridge.update_now_playing(chosen.map(|(_, media)| media));
+            }
+        });
     }
 
     pub(super) fn dispatch_macos_media_key(key: platform::MediaKey, cx: &mut App) {
@@ -691,10 +813,152 @@ const fn should_yield_siblings_on_playback_claim(
 
 #[cfg(test)]
 mod tests {
+    use iris_app::WorkbenchController;
+    use iris_core::bookmarks::LocationStore;
+
     use super::{
-        PeriodicCheckOutcome, STARTUP_UPDATE_CHECK_DELAY, periodic_check_when_empty,
+        BackupSelection, PeriodicCheckOutcome, PortableProfileFile, ProfileImports,
+        STARTUP_UPDATE_CHECK_DELAY, periodic_check_when_empty,
         should_yield_siblings_on_playback_claim,
     };
+
+    #[test]
+    fn profile_imports_supersede_only_sections_committed_by_newer_requests() {
+        let mut wb = WorkbenchController::new(Default::default(), Default::default());
+        let mut locations = LocationStore::default();
+        let all = BackupSelection::all();
+        let scope = |bits: u8| BackupSelection {
+            settings: bits & 1 != 0,
+            keymap: bits & 2 != 0,
+            bookmarks: bits & 4 != 0,
+            presets: bits & 8 != 0,
+        };
+        for bits in 1..16 {
+            let mut imports = ProfileImports::default();
+            let mut file = imports.begin(&wb, all);
+            let paste = imports.begin(&wb, all);
+            // Starting, cancelling or failing another request is not a commit.
+            assert_eq!(imports.remaining(&file, &wb), Some(all));
+            let bytes = wb
+                .export_profile_bundle_json("1", scope(bits), &[])
+                .unwrap();
+            // The UI selected everything, but the bundle contains a subset.
+            let result = wb
+                .import_profile_bundle_bytes(bytes.as_bytes(), all, &mut locations)
+                .unwrap();
+            imports.restored(&paste, &result.summary, &wb);
+            for requested in 1..16 {
+                file.selected = scope(requested);
+                let expected = scope(requested & !bits);
+                assert_eq!(
+                    imports.remaining(&file, &wb),
+                    expected.any().then_some(expected)
+                );
+            }
+            let next = imports.begin(&wb, all);
+            assert_eq!(imports.remaining(&next, &wb), Some(all));
+        }
+    }
+
+    #[test]
+    fn profile_imports_track_portable_copies_without_suppressing_unrelated_sections() {
+        use PortableProfileFile as File;
+
+        let wb = WorkbenchController::new(Default::default(), Default::default());
+        let mut imports = ProfileImports::default();
+        let all = BackupSelection::all();
+        let old = imports.begin(&wb, all);
+        imports.saved(&[File::Queue, File::Records]);
+        assert_eq!(imports.remaining(&old, &wb), Some(all));
+        imports.saved(&[File::Presets, File::Settings]);
+        let remaining = BackupSelection {
+            settings: false,
+            presets: false,
+            ..all
+        };
+        assert_eq!(imports.remaining(&old, &wb), Some(remaining));
+        let fresh = imports.begin(&wb, all);
+        imports.saved(&[File::Bookmarks, File::Keymap]);
+        assert_eq!(imports.remaining(&old, &wb), None);
+        assert_eq!(
+            imports.remaining(&fresh, &wb),
+            Some(BackupSelection {
+                bookmarks: false,
+                keymap: false,
+                ..all
+            })
+        );
+    }
+
+    #[test]
+    fn profile_imports_protect_new_custom_preset_references_only_from_older_reads() {
+        let all = BackupSelection::all();
+        let presets = BackupSelection {
+            settings: false,
+            keymap: false,
+            bookmarks: false,
+            presets: true,
+        };
+        let custom = br#"{"schema_version":1,"app_version":"1","sections":{"presets":[{"id":"desk","name":"Desk"}]}}"#;
+        let shortcut = |key: &str| {
+            format!(r#"{{"scheme":"iris_default","overrides":{{"preset:desk":"{key}"}}}}"#)
+        };
+        for (previous, selected, old_key, new_key, protect) in [
+            ("default", "desk", "alt-1", "alt-1", true),
+            ("desk", "desk", "", "alt-1", true),
+            ("desk", "desk", "alt-1", "alt-2", true),
+            ("desk", "desk", "alt-1", "alt-1", false),
+            ("desk", "desk", "alt-1", "", false),
+            ("desk", "cinema", "", "", false),
+            ("desk", "plugin:reader", "", "", false),
+        ] {
+            let mut wb = WorkbenchController::new(
+                super::Settings {
+                    active_preset: previous.into(),
+                    ..Default::default()
+                },
+                Default::default(),
+            );
+            let mut locations = LocationStore::default();
+            wb.import_profile_bundle_bytes(custom, all, &mut locations)
+                .unwrap();
+            wb.import_keymap_json(&shortcut(old_key)).unwrap();
+            let mut imports = ProfileImports::default();
+            let file = imports.begin(&wb, all);
+            let earlier_presets = imports.begin(&wb, presets);
+            // Same values from another window and a rejected edit install nothing.
+            let peer = WorkbenchController::new(wb.settings().clone(), Default::default());
+            imports.observe_settings(imports.issued, &peer);
+            assert!(wb.import_keymap_json("{").is_err());
+            assert_eq!(imports.remaining(&file, &wb), Some(all));
+            wb.import_keymap_json(&shortcut(new_key)).unwrap();
+            imports.saved(&[PortableProfileFile::Keymap]);
+            let json = format!(
+                r#"{{"schema_version":1,"app_version":"1","sections":{{"settings_conf":"active_preset = {selected}\nui_font = Menlo\n"}}}}"#
+            );
+            wb.import_profile_bundle_bytes(json.as_bytes(), all, &mut locations)
+                .unwrap();
+            imports.observe_settings(imports.issued, &wb);
+            let remaining = BackupSelection {
+                settings: false,
+                keymap: false,
+                presets: !protect,
+                ..all
+            };
+            assert_eq!(imports.remaining(&file, &wb), Some(remaining));
+            assert_eq!(
+                imports.remaining(&earlier_presets, &wb),
+                (!protect).then_some(presets)
+            );
+            // A new explicit presets-only restore can still remove the active preset.
+            let fresh = imports.begin(&wb, presets);
+            assert_eq!(imports.remaining(&fresh, &wb), Some(presets));
+            let empty = br#"{"schema_version":1,"app_version":"1","sections":{"presets":[]}}"#;
+            wb.import_profile_bundle_bytes(empty, presets, &mut locations)
+                .unwrap();
+            assert!(wb.presets().get("desk").is_none());
+        }
+    }
 
     #[test]
     fn simultaneous_playback_skips_sibling_yield_without_breaking_exclusive_default() {

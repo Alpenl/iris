@@ -1,5 +1,6 @@
 //! Per-window user requests. Image and screenshot work follows the visible
 //! media. A folder export owns a frozen selection, independent of navigation.
+use crate::ui::strings::feedback;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +27,7 @@ use crate::platform::{
 // Original-file copies stream independently with a small fixed buffer.
 static PIXELS: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Hash, Clone, Copy, Debug)]
 pub(super) enum CopyPhoto {
     Image,
     File,
@@ -77,34 +78,12 @@ impl CancelSlot {
     }
 
     fn complete(&mut self, flag: &Arc<AtomicBool>) -> bool {
-        if flag.load(Ordering::Acquire) {
+        if !self.is_active(flag) {
             return false;
         }
-        if self
-            .0
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, flag))
-        {
-            self.0 = None;
-            true
-        } else {
-            false
-        }
+        self.0 = None;
+        true
     }
-}
-
-#[derive(Default)]
-enum ExportState {
-    #[default]
-    Idle,
-    Running {
-        id: u64,
-        cancelled: Arc<AtomicBool>,
-    },
-    Cancelling {
-        id: u64,
-        cancelled: Arc<AtomicBool>,
-    },
 }
 
 enum ExportOutcome {
@@ -151,108 +130,65 @@ const fn screenshot_failed_toast(loc: UiLocale) -> &'static str {
 }
 
 const fn trash_succeeded_toast(loc: UiLocale, is_macos: bool) -> &'static str {
-    if is_macos {
-        loc.pick("已移至废纸篓", "Moved to Trash")
-    } else {
-        loc.pick("已移至回收站", "Moved to Trash")
-    }
+    loc.pick(
+        if is_macos {
+            "已移至废纸篓"
+        } else {
+            "已移至回收站"
+        },
+        "Moved to Trash",
+    )
 }
 
 const fn trash_privacy_toast(loc: UiLocale, is_macos: bool) -> &'static str {
-    if is_macos {
-        loc.pick(
-            "隐私模式下无法移至废纸篓",
-            "Cannot move to Trash in Privacy Mode",
-        )
-    } else {
-        loc.pick(
-            "隐私模式下无法移至回收站",
-            "Cannot move to Trash in Privacy Mode",
-        )
-    }
+    loc.pick(
+        if is_macos {
+            "隐私模式下无法移至废纸篓"
+        } else {
+            "隐私模式下无法移至回收站"
+        },
+        "Cannot move to Trash in Privacy Mode",
+    )
 }
 
 const fn trash_failed_toast(loc: UiLocale, err: TrashError, is_macos: bool) -> &'static str {
-    match err {
-        TrashError::NotLocal => {
+    let (zh_mac, zh_windows, en) = match err {
+        TrashError::NotLocal => (
+            "仅本地照片支持移至废纸篓",
+            "仅本地照片支持移至回收站",
+            "Only local photos can be moved to Trash",
+        ),
+        TrashError::UnsupportedVolume => (
+            "当前磁盘不支持废纸篓，未删除文件",
+            "当前磁盘不支持回收站，未删除文件",
             if is_macos {
-                loc.pick(
-                    "仅本地照片支持移至废纸篓",
-                    "Only local photos can be moved to Trash",
-                )
+                "This volume does not support Trash; file kept"
             } else {
-                loc.pick(
-                    "仅本地照片支持移至回收站",
-                    "Only local photos can be moved to Trash",
-                )
-            }
-        }
-        TrashError::UnsupportedVolume => {
-            if is_macos {
-                loc.pick(
-                    "当前磁盘不支持废纸篓，未删除文件",
-                    "This volume does not support Trash; file kept",
-                )
-            } else {
-                loc.pick(
-                    "当前磁盘不支持回收站，未删除文件",
-                    "This drive does not support the Recycle Bin; file kept",
-                )
-            }
-        }
-        TrashError::InUse => {
-            if is_macos {
-                loc.pick(
-                    "照片正被占用，无法移至废纸篓",
-                    "Photo is in use and cannot be moved to Trash",
-                )
-            } else {
-                loc.pick(
-                    "照片正被占用，无法移至回收站",
-                    "Photo is in use and cannot be moved to Trash",
-                )
-            }
-        }
-        TrashError::PermissionDenied => {
-            if is_macos {
-                loc.pick(
-                    "没有权限移至废纸篓",
-                    "Permission denied moving photo to Trash",
-                )
-            } else {
-                loc.pick(
-                    "没有权限移至回收站",
-                    "Permission denied moving photo to Trash",
-                )
-            }
-        }
-        TrashError::Changed => {
-            if is_macos {
-                loc.pick(
-                    "无法移至废纸篓，请检查原图",
-                    "Could not move to Trash. Check the original photo.",
-                )
-            } else {
-                loc.pick(
-                    "无法移至回收站，请检查原图",
-                    "Could not move to Trash. Check the original photo.",
-                )
-            }
-        }
-        TrashError::Failed | TrashError::Cancelled => {
-            if is_macos {
-                loc.pick(
-                    "移至废纸篓失败，请稍后重试",
-                    "Failed to move photo to Trash",
-                )
-            } else {
-                loc.pick(
-                    "移至回收站失败，请稍后重试",
-                    "Failed to move photo to Trash",
-                )
-            }
-        }
-    }
+                "This drive does not support the Recycle Bin; file kept"
+            },
+        ),
+        TrashError::InUse => (
+            "照片正被占用，无法移至废纸篓",
+            "照片正被占用，无法移至回收站",
+            "Photo is in use and cannot be moved to Trash",
+        ),
+        TrashError::PermissionDenied => (
+            "没有权限移至废纸篓",
+            "没有权限移至回收站",
+            "Permission denied moving photo to Trash",
+        ),
+        TrashError::Changed => (
+            "无法移至废纸篓，请检查原图",
+            "无法移至回收站，请检查原图",
+            "Could not move to Trash. Check the original photo.",
+        ),
+        TrashError::Failed | TrashError::Cancelled => (
+            "移至废纸篓失败，请稍后重试",
+            "移至回收站失败，请稍后重试",
+            "Failed to move photo to Trash",
+        ),
+    };
+    loc.pick(if is_macos { zh_mac } else { zh_windows }, en)
 }
 
 fn is_local_trashable_photo_path(path: &Path) -> bool {
@@ -273,8 +209,7 @@ pub(super) struct PhotoTransfer {
     desktop: CancelSlot,
     trash: CancelSlot,
     video_screenshots: BTreeMap<u64, PendingVideoScreenshot>,
-    export: ExportState,
-    next_export_id: u64,
+    export: CancelSlot,
 }
 
 impl PhotoTransfer {
@@ -312,12 +247,7 @@ impl PhotoTransfer {
     pub(super) fn clear(&mut self) {
         self.cancel_current();
         self.video_screenshots.clear();
-        match std::mem::take(&mut self.export) {
-            ExportState::Idle => {}
-            ExportState::Running { cancelled, .. } | ExportState::Cancelling { cancelled, .. } => {
-                cancelled.store(true, Ordering::Release);
-            }
-        }
+        self.export.cancel();
     }
 
     fn register_video_screenshot(&mut self, receipt: u64, epoch: u64, board: Option<Clipboard>) {
@@ -337,57 +267,30 @@ impl PhotoTransfer {
     }
 
     pub(super) fn exporting(&self) -> bool {
-        !matches!(self.export, ExportState::Idle)
+        self.export.0.is_some()
     }
 
     pub(super) fn export_cancelling(&self) -> bool {
-        matches!(self.export, ExportState::Cancelling { .. })
+        self.export
+            .0
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
-    fn begin_export(&mut self) -> (u64, Arc<AtomicBool>) {
-        self.next_export_id = self.next_export_id.wrapping_add(1).max(1);
-        let id = self.next_export_id;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.export = ExportState::Running {
-            id,
-            cancelled: cancelled.clone(),
-        };
-        (id, cancelled)
-    }
-
-    /// Requests cancellation of an in-flight batch export while keeping the job
-    /// tracked in `Cancelling` state until completion reports partial counts.
-    /// Returns `true` when transitioning from `Running` -> `Cancelling`.
+    /// Keep the export until its worker reports partial counts. Clearing the
+    /// window instead drops the slot and ignores any later completion.
     pub(super) fn cancel_export(&mut self) -> bool {
-        match std::mem::take(&mut self.export) {
-            ExportState::Running { id, cancelled } => {
-                cancelled.store(true, Ordering::Release);
-                self.export = ExportState::Cancelling { id, cancelled };
-                true
-            }
-            other => {
-                self.export = other;
-                false
-            }
-        }
+        self.export
+            .0
+            .as_ref()
+            .is_some_and(|flag| !flag.swap(true, Ordering::AcqRel))
     }
 
-    /// Completes the export job matching `id` and returns whether cancellation
-    /// was requested (`Some(was_cancelled)`), or `None` if already cleared.
-    fn finish_export(&mut self, id: u64) -> Option<bool> {
-        let matches = match &self.export {
-            ExportState::Running { id: active, .. }
-            | ExportState::Cancelling { id: active, .. } => *active == id,
-            ExportState::Idle => false,
-        };
-        if !matches {
-            return None;
-        }
-        match std::mem::take(&mut self.export) {
-            ExportState::Running { cancelled, .. } => Some(cancelled.load(Ordering::Acquire)),
-            ExportState::Cancelling { .. } => Some(true),
-            ExportState::Idle => None,
-        }
+    fn finish_export(&mut self, flag: &Arc<AtomicBool>) -> Option<bool> {
+        self.export
+            .0
+            .take_if(|active| Arc::ptr_eq(active, flag))
+            .map(|flag| flag.load(Ordering::Acquire))
     }
 }
 
@@ -444,7 +347,7 @@ impl WindowShell {
         };
         self.photo_transfer.clipboard.cancel();
         let Some(board) = Clipboard::snapshot() else {
-            self.show_error_toast(loc.pick("剪贴板不可用", "Clipboard unavailable"), cx);
+            self.show_error_toast(feedback::clipboard_unavailable(loc), cx);
             return;
         };
         let generation = self.playback().load_generation();
@@ -497,13 +400,7 @@ impl WindowShell {
                     return;
                 }
                 let Some(data) = data else {
-                    this.show_error_toast(
-                        loc.pick(
-                            "复制失败，请检查原图",
-                            "Copy failed. Check the original photo.",
-                        ),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::copy_source_failed(loc), cx);
                     return;
                 };
                 if board.publish(window, data) {
@@ -513,13 +410,7 @@ impl WindowShell {
                     };
                     this.show_toast(message, cx);
                 } else {
-                    this.show_error_toast(
-                        loc.pick(
-                            "复制失败，剪贴板已更改或不可用",
-                            "Copy failed. Clipboard changed or unavailable.",
-                        ),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::copy_clipboard_failed(loc), cx);
                 }
             });
         })
@@ -849,15 +740,9 @@ impl WindowShell {
                     return;
                 }
                 if done {
-                    this.show_toast(loc.pick("已设为桌面背景", "Desktop background updated"), cx);
+                    this.show_toast(feedback::wallpaper_set(loc), cx);
                 } else {
-                    this.show_error_toast(
-                        loc.pick(
-                            "无法设为桌面背景，请检查原图",
-                            "Could not set the desktop background. Check the original photo.",
-                        ),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::wallpaper_failed(loc), cx);
                 }
             });
         })
@@ -978,10 +863,7 @@ impl WindowShell {
     ) {
         let loc = self.ui_locale();
         if !self.can_copy_photo_pixels() || self.photos.comparing() {
-            self.show_error_toast(
-                loc.pick("当前图片无法截图", "Screenshot unavailable for this photo"),
-                cx,
-            );
+            self.show_error_toast(feedback::screenshot_unavailable(loc), cx);
             return;
         }
         let Some((current, version)) = self.local_photo_identity() else {
@@ -1047,13 +929,7 @@ impl WindowShell {
                     if let Some((_, clip_flag)) = clipboard {
                         let _ = this.photo_transfer.clipboard.complete(&clip_flag);
                     }
-                    this.show_error_toast(
-                        loc.pick(
-                            "截图失败，请检查原图或保存目录",
-                            "Screenshot failed. Check the original or destination.",
-                        ),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::screenshot_save_failed(loc), cx);
                     return;
                 };
                 let allow_publish = window.is_window_active() && this.can_copy_photo();
@@ -1073,57 +949,50 @@ impl WindowShell {
 
     pub(super) fn can_export_photos(&self) -> bool {
         let session = self.playback_view();
-        let gallery_has_local = self.gallery_open()
-            && !self.catalog().active_source().is_archive()
-            && !self.app.filtered_local_photos().is_empty();
         !self.settings().privacy_mode
             && !self.media_load_pending()
             && !self.plugins().host_annotation_in_flight()
-            && (gallery_has_local || session.current().is_some())
-            && (session.current().is_none() || session.may_share_current_identity())
+            && if session.current().is_some() {
+                session.may_share_current_identity()
+            } else {
+                self.gallery_open()
+                    && !self.catalog().active_source().is_archive()
+                    && self.app.iter_filtered_local_photos().next().is_some()
+            }
     }
 
     pub(super) fn export_filtered_photos(&mut self, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         if self.photo_transfer.export_cancelling() {
-            self.show_toast(loc.pick("正在取消复制…", "Cancelling copy…"), cx);
+            self.show_toast(feedback::cancelling_copy(loc), cx);
             return;
         }
         if self.photo_transfer.exporting() {
-            self.show_toast(loc.pick("正在复制照片…", "Copying photos…"), cx);
+            self.show_toast(feedback::copying_photos(loc), cx);
             return;
         }
         if !self.can_export_photos() {
-            self.show_error_toast(
-                loc.pick(
-                    "当前无法复制筛选结果",
-                    "Cannot copy the selection right now",
-                ),
-                cx,
-            );
+            self.show_error_toast(feedback::cannot_copy_filter(loc), cx);
             return;
         }
         let paths = self.app.filtered_local_photos();
         if paths.is_empty() {
-            self.show_toast(
-                loc.pick("没有符合条件的本地照片", "No matching local photos"),
-                cx,
-            );
+            self.show_toast(feedback::no_local_photos(loc), cx);
             return;
         }
         let Some(destination) = Target::resolve() else {
-            self.show_error_toast(loc.pick("无法选择文件夹", "Folder picker unavailable"), cx);
+            self.show_error_toast(feedback::choose_folder_failed(loc), cx);
             return;
         };
         let current = self.local_photo_identity();
         let epoch = self.app.privacy_epoch();
         let total = paths.len();
-        let (export_id, flag) = self.photo_transfer.begin_export();
+        let flag = self.photo_transfer.export.arm();
         let cancelled = flag.clone();
         let selection = cx
             .background_executor()
             .spawn(async move { Selection::capture(paths, current, &cancelled) });
-        self.show_toast(loc.pick("正在检查原图…", "Checking originals…"), cx);
+        self.show_toast(feedback::checking_originals(loc), cx);
         cx.spawn(async move |this, cx| {
             let selection = selection.await;
             let outcome = async {
@@ -1173,7 +1042,7 @@ impl WindowShell {
                 }
                 if this
                     .update(cx, |this, cx| {
-                        this.show_toast(loc.pick("正在复制照片…", "Copying photos…"), cx)
+                        this.show_toast(feedback::copying_photos(loc), cx)
                     })
                     .is_err()
                 {
@@ -1191,12 +1060,12 @@ impl WindowShell {
                 if this.app.privacy_epoch() != epoch {
                     return;
                 }
-                let Some(was_cancelled) = this.photo_transfer.finish_export(export_id) else {
+                let Some(was_cancelled) = this.photo_transfer.finish_export(&flag) else {
                     return;
                 };
                 match outcome {
                     ExportOutcome::Cancelled => {
-                        this.show_toast(loc.pick("已取消复制", "Copy cancelled"), cx);
+                        this.show_toast(feedback::copy_cancelled(loc), cx);
                     }
                     ExportOutcome::Finished(report) => {
                         let message = export_message(loc, &report, was_cancelled);
@@ -1319,7 +1188,7 @@ mod tests {
         let other = PhotoTransfer::default();
         let single = current.clipboard.arm();
         let shot = current.screenshot.arm();
-        let (export_id, batch) = current.begin_export();
+        let batch = current.export.arm();
         drop(other);
         assert!(!single.load(Ordering::Acquire));
 
@@ -1342,21 +1211,21 @@ mod tests {
         );
         assert!(current.exporting() && !batch.load(Ordering::Acquire));
 
-        // User cancel transitions Running -> Cancelling until completion reports partial counts.
+        // The worker still owns partial counts after a user cancel.
         assert!(current.cancel_export());
         assert!(!current.cancel_export());
         assert!(current.exporting() && current.export_cancelling());
         assert!(batch.load(Ordering::Acquire));
-        assert_eq!(current.finish_export(export_id), Some(true));
+        assert_eq!(current.finish_export(&batch), Some(true));
         assert!(!current.exporting() && !current.export_cancelling());
 
         // Privacy / clear drops export immediately so stale completion is ignored.
-        let (cleared_id, cleared) = current.begin_export();
+        let cleared = current.export.arm();
         current.clear();
         assert!(!current.exporting() && cleared.load(Ordering::Acquire));
-        assert_eq!(current.finish_export(cleared_id), None);
+        assert_eq!(current.finish_export(&cleared), None);
 
-        let (_, late) = current.begin_export();
+        let late = current.export.arm();
         drop(current);
         assert!(late.load(Ordering::Acquire));
     }
@@ -1401,13 +1270,11 @@ mod tests {
 
     #[test]
     fn screenshot_toast_copy_preserves_saved_prefix_and_distinguishes_clipboard_outcomes() {
-        for outcome in [
-            ScreenshotClipboardOutcome::Copied,
-            ScreenshotClipboardOutcome::Disabled,
-            ScreenshotClipboardOutcome::PrivacyBlocked,
-            ScreenshotClipboardOutcome::Skipped,
-        ] {
-            let en_photo = screenshot_saved_toast(UiLocale::En, None, outcome);
+        use ScreenshotClipboardOutcome::{Copied, Disabled, PrivacyBlocked, Skipped};
+
+        let native = |locale, outcome| screenshot_saved_toast(locale, None, outcome);
+        for outcome in [Copied, Disabled, PrivacyBlocked, Skipped] {
+            let en_photo = native(UiLocale::En, outcome);
             assert!(
                 en_photo.starts_with("Screenshot saved"),
                 "unexpected EN native toast: {en_photo}"
@@ -1420,35 +1287,21 @@ mod tests {
             assert!(zh_video.ends_with(" · Iris-clip.png"));
         }
         assert_eq!(
-            screenshot_saved_toast(UiLocale::En, None, ScreenshotClipboardOutcome::Copied),
+            native(UiLocale::En, Copied),
             "Screenshot saved and copied to clipboard"
         );
+        assert_eq!(native(UiLocale::ZhHans, Copied), "截图已保存并复制到剪贴板");
+        assert_eq!(native(UiLocale::En, Disabled), "Screenshot saved");
         assert_eq!(
-            screenshot_saved_toast(UiLocale::ZhHans, None, ScreenshotClipboardOutcome::Copied),
-            "截图已保存并复制到剪贴板"
-        );
-        assert_eq!(
-            screenshot_saved_toast(UiLocale::En, None, ScreenshotClipboardOutcome::Disabled),
-            "Screenshot saved"
-        );
-        assert_eq!(
-            screenshot_saved_toast(
-                UiLocale::En,
-                None,
-                ScreenshotClipboardOutcome::PrivacyBlocked
-            ),
+            native(UiLocale::En, PrivacyBlocked),
             "Screenshot saved (clipboard paused in Privacy Mode)"
         );
         assert_eq!(
-            screenshot_saved_toast(
-                UiLocale::ZhHans,
-                None,
-                ScreenshotClipboardOutcome::PrivacyBlocked
-            ),
+            native(UiLocale::ZhHans, PrivacyBlocked),
             "截图已保存（无痕模式未写入剪贴板）"
         );
         assert_eq!(
-            screenshot_saved_toast(UiLocale::En, None, ScreenshotClipboardOutcome::Skipped),
+            native(UiLocale::En, Skipped),
             "Screenshot saved (clipboard skipped)"
         );
     }
@@ -1587,11 +1440,14 @@ mod tests {
 
         let mut transfer = PhotoTransfer::default();
 
+        let save = |name: &str| {
+            let out = dir.join(name);
+            source.save_screenshot(&out, &encoded, &cancelled).unwrap();
+            out
+        };
+
         // 1. Enabled: saves screenshot file AND publishes ClipboardData::image(&rgba).
-        let out_enabled = dir.join("shot-enabled.png");
-        source
-            .save_screenshot(&out_enabled, &encoded, &cancelled)
-            .unwrap();
+        let out_enabled = save("shot-enabled.png");
         let clip_flag = transfer.clipboard.arm();
         let mut published = 0usize;
         let outcome = resolve_native_screenshot_clipboard(
@@ -1610,10 +1466,7 @@ mod tests {
         assert_eq!(published, 1);
 
         // 2. Disabled: saves screenshot file and never touches clipboard publisher.
-        let out_disabled = dir.join("shot-disabled.png");
-        source
-            .save_screenshot(&out_disabled, &encoded, &cancelled)
-            .unwrap();
+        let out_disabled = save("shot-disabled.png");
         let mut disabled_published = false;
         let outcome_disabled = resolve_native_screenshot_clipboard(
             &mut transfer,
@@ -1631,10 +1484,7 @@ mod tests {
         assert!(!disabled_published);
 
         // 3. Clipboard publish failure preserves the saved screenshot file on disk.
-        let out_fallback = dir.join("shot-fallback.png");
-        source
-            .save_screenshot(&out_fallback, &encoded, &cancelled)
-            .unwrap();
+        let out_fallback = save("shot-fallback.png");
         let clip_flag_fail = transfer.clipboard.arm();
         let outcome_fallback = resolve_native_screenshot_clipboard(
             &mut transfer,
@@ -1649,10 +1499,7 @@ mod tests {
         assert_eq!(outcome_fallback, ScreenshotClipboardOutcome::Skipped);
 
         // 4. Inactive window or missing clipboard snapshot skips clipboard without losing saved file.
-        let out_inactive = dir.join("shot-inactive.png");
-        source
-            .save_screenshot(&out_inactive, &encoded, &cancelled)
-            .unwrap();
+        let out_inactive = save("shot-inactive.png");
         let outcome_inactive = resolve_native_screenshot_clipboard(
             &mut transfer,
             true,

@@ -1,5 +1,4 @@
-//! Settings -> Plugins sub-pages backed by read-only registry and audit state: the
-//! community directory on `Discover` and the capability audit on `Permissions`.
+//! Settings -> Plugins -> Discover. Community directory and registry controls.
 //!
 //! All user-facing copy lives in `ui/strings/settings/workspace.rs` (zero CJK literals here).
 
@@ -15,133 +14,26 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, vstack};
+use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, text_label, vstack};
 use super::super::state::settings_keys;
 use super::super::strings::chrome::capability_label;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
-use super::plugins::danger_pill;
+use super::plugins::{MIN_COL_MD, PAD_CARD, PAD_COMPACT, danger_pill};
 use crate::assets::Icon;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
 const DIR_SEARCH_KEY: &str = settings_keys::PLUGIN_DIR_SEARCH;
-const PAD_COMPACT: f32 = 6.;
-const PAD_CARD: f32 = 10.;
-const MIN_COL_SM: f32 = 120.;
-const MIN_COL_MD: f32 = 160.;
 
 #[inline]
 fn directory_action_element_id(kind: &str, entry_id: &str) -> SharedString {
     SharedString::from(format!("{kind}:{entry_id}"))
 }
 
-/// `Permissions`: installed plugins grouped by high-signal capability; each plugin chip
-/// opens that plugin's detail page.
-pub(super) fn render_capability_audit(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    let rows: Vec<AnyElement> = m
-        .plugins()
-        .capability_audit_summary()
-        .into_iter()
-        .enumerate()
-        .map(|(gi, bucket)| {
-            let count = bucket.entries.len();
-            let items: Vec<AnyElement> = if bucket.entries.is_empty() {
-                vec![
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(s_ws::audit_none_label(loc))
-                        .into_any_element(),
-                ]
-            } else {
-                bucket
-                    .entries
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ei, entry)| {
-                        let label =
-                            s_ws::audit_plugin_pill_label(loc, &entry.plugin_name, entry.enabled);
-                        let pid = entry.plugin_id;
-                        chip_button(
-                            ("audit-plugin", gi * 1000 + ei),
-                            label,
-                            entry.enabled && !entry.official,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, w, cx| {
-                                this.open_plugin_detail(&pid, w, cx);
-                            },
-                        ))
-                    })
-                    .collect()
-            };
-            hbetween(8.)
-                .w_full()
-                .flex_wrap()
-                .gap_y(px(PAD_COMPACT))
-                .px(px(PAD_CARD))
-                .py(px(SPACE_SM))
-                .when(gi > 0, |d| d.border_t_1().border_color(t.line))
-                .child(
-                    hstack(6.)
-                        .flex_none()
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text)
-                                .child(s_ws::audit_group_label(loc, bucket.group)),
-                        )
-                        .child(badge_pill(count.to_string(), count > 0, t, cx)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(MIN_COL_SM))
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(SPACE_XS))
-                        .children(items),
-                )
-                .into_any_element()
-        })
-        .collect();
-
-    vstack(10.)
-        .w_full()
-        .child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-                .child(s_ws::capability_audit_hint(loc)),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .rounded(t.radius_md)
-                .bg(t.card_bg)
-                .border_1()
-                .border_color(t.line)
-                .children(rows),
-        )
-        .into_any_element()
-}
-
 fn render_directory_header(
     model: &Entity<WindowShell>,
     loading: bool,
-    updated_at: Option<String>,
+    updated_at: Option<&str>,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -155,27 +47,25 @@ fn render_directory_header(
                 .child(
                     hstack(6.)
                         .flex_wrap()
-                        .child(
-                            div()
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(s_ws::plugin_directory_title(loc)),
-                        )
+                        .child(text_label(
+                            s_ws::plugin_directory_title(loc),
+                            t.text_md,
+                            t.text,
+                        ))
                         .when_some(updated_at, |d, date| {
                             d.child(badge_pill(
-                                s_ws::plugin_dir_updated_label(loc, &date),
+                                s_ws::plugin_dir_updated_label(loc, date),
                                 false,
                                 t,
                                 cx,
                             ))
                         }),
                 )
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(s_ws::plugin_directory_hint(loc)),
-                ),
+                .child(text_label(
+                    s_ws::plugin_directory_hint(loc),
+                    t.text_xs,
+                    t.text_faint,
+                )),
         )
         .child(
             chip_button(
@@ -240,7 +130,7 @@ fn render_directory_filter_row(
 
 struct DirectoryCardCtx<'a> {
     m: &'a WindowShell,
-    installed_owners: &'a BTreeMap<String, Option<String>>,
+    installed_owners: BTreeMap<&'a str, Option<&'a str>>,
     gh_installing: bool,
     loc: UiLocale,
     mono_font: SharedString,
@@ -255,17 +145,15 @@ fn render_directory_entry_action(
 ) -> AnyElement {
     let loc = ctx.loc;
     let t = ctx.t;
-    let installed_entry = ctx.installed_owners.get(&entry.id);
-    let installed = installed_entry.is_some();
-    let entry_owner = entry.github_owner();
-    let source_migration = matches!(
-        (installed_entry, entry_owner.as_deref()),
-        (Some(Some(cur_owner)), Some(target_owner))
-            if !cur_owner.eq_ignore_ascii_case(target_owner)
-    );
+    let installed = ctx.installed_owners.get(entry.id.as_str());
+    let source_migration = installed.copied().flatten().is_some_and(|owner| {
+        entry
+            .github_owner()
+            .is_some_and(|target| !owner.eq_ignore_ascii_case(&target))
+    });
     let entry_id = entry.id.clone();
 
-    if installed && !source_migration {
+    if installed.is_some() && !source_migration {
         return chip_button(
             directory_action_element_id("plugin-dir-open", &entry.id),
             s_ws::plugin_dir_installed_btn(loc),
@@ -330,7 +218,7 @@ fn render_directory_entry_action(
 
 fn render_directory_entry_card(
     model: &Entity<WindowShell>,
-    entry: RegistryEntry,
+    entry: &RegistryEntry,
     ctx: &DirectoryCardCtx<'_>,
     cx: &App,
 ) -> AnyElement {
@@ -339,12 +227,7 @@ fn render_directory_entry_card(
     let prefer_en = loc == UiLocale::En;
     let title = entry.display_name(prefer_en).to_owned();
     let summary = entry.display_summary(prefer_en).to_owned();
-    let perm_pills: Vec<AnyElement> = entry
-        .permissions_hint
-        .iter()
-        .map(|cap| badge_pill(capability_label(loc, *cap), false, t, cx).into_any_element())
-        .collect();
-    let action_el = render_directory_entry_action(model, &entry, ctx, cx);
+    let action_el = render_directory_entry_action(model, entry, ctx, cx);
 
     vstack(6.)
         .w_full()
@@ -377,45 +260,37 @@ fn render_directory_entry_card(
                             t,
                             cx,
                         ))
-                        .when_some(entry.author, |d, author| {
-                            d.child(
-                                div()
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
-                                    .child(author),
-                            )
+                        .when_some(entry.author.clone(), |d, author| {
+                            d.child(text_label(author, t.text_xs, t.text_faint))
                         }),
                 )
                 .child(action_el),
         )
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(summary),
-        )
+        .child(text_label(summary, t.text_sm, t.text_dim))
         .children(entry.dependencies.iter().map(|dep| {
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(s_ws::plugin_dependency_label(loc, dep))
+            text_label(
+                s_ws::plugin_dependency_label(loc, dep),
+                t.text_sm,
+                t.text_dim,
+            )
         }))
         .child(
             hstack(0.).w_full().child(
-                ellipsis_text(entry.github_spec)
+                ellipsis_text(entry.github_spec.clone())
                     .flex_1()
                     .font_family(ctx.mono_font.clone())
                     .text_size(t.text_xs)
                     .text_color(t.text_faint),
             ),
         )
-        .when(!perm_pills.is_empty(), |d| {
+        .when(!entry.permissions_hint.is_empty(), |d| {
             d.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(SPACE_XS))
-                    .children(perm_pills),
+                div().flex().flex_wrap().gap(px(SPACE_XS)).children(
+                    entry
+                        .permissions_hint
+                        .iter()
+                        .map(|cap| badge_pill(capability_label(loc, *cap), false, t, cx)),
+                ),
             )
         })
         .into_any_element()
@@ -435,30 +310,11 @@ pub(super) fn render_plugin_directory(
     let loading = dir.loading;
     let last_error = dir.last_error.clone();
     let active_cat = dir.category_filter;
-    let updated_at = dir.registry.as_ref().and_then(|r| r.updated_at.clone());
+    let updated_at = dir.registry.as_ref().and_then(|r| r.updated_at.as_deref());
     let has_registry = dir.registry.is_some();
-    let query = m.form_value(DIR_SEARCH_KEY).trim().to_string();
-    let installed_owners: BTreeMap<String, Option<String>> = m
+    let entries = m
         .plugins()
-        .list()
-        .iter()
-        .map(|info| {
-            let owner = info
-                .installed
-                .as_ref()
-                .or_else(|| info.binding.as_ref().map(|b| &b.installed))
-                .and_then(|ins| ins.github.as_deref())
-                .map(|gh| gh.owner.clone());
-            (info.id.clone(), owner)
-        })
-        .collect();
-    let gh_installing = m.plugins().is_github_installing().is_some();
-    let entries: Vec<RegistryEntry> = m
-        .plugins()
-        .filtered_directory_entries(&query)
-        .into_iter()
-        .cloned()
-        .collect();
+        .filtered_directory_entries(m.form_value(DIR_SEARCH_KEY));
 
     let search_input = render_text_field(
         model,
@@ -525,8 +381,21 @@ pub(super) fn render_plugin_directory(
 
     let card_ctx = DirectoryCardCtx {
         m,
-        installed_owners: &installed_owners,
-        gh_installing,
+        installed_owners: m
+            .plugins()
+            .list()
+            .iter()
+            .map(|info| {
+                let owner = info
+                    .installed
+                    .as_ref()
+                    .or_else(|| info.binding.as_ref().map(|b| &b.installed))
+                    .and_then(|ins| ins.github.as_deref())
+                    .map(|gh| gh.owner.as_str());
+                (info.id.as_str(), owner)
+            })
+            .collect(),
+        gh_installing: m.plugins().is_github_installing().is_some(),
         loc,
         mono_font: ThemeFonts::of(cx).mono,
         t,

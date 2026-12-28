@@ -188,86 +188,36 @@ impl TemporarySpeedBoost {
     /// Transitions state for a cancel/interrupt reason, returning the speed to restore (if any)
     /// and whether an active boost HUD was cleared.
     pub(super) fn cancel(&mut self, reason: SpeedBoostCancelReason) -> (Option<f64>, bool) {
-        let prev = std::mem::replace(&mut self.state, SpeedBoostState::Idle);
-        match (prev, reason) {
-            (SpeedBoostState::Idle, _) => (None, false),
-            (SpeedBoostState::PendingRightHold { .. }, SpeedBoostCancelReason::ResetToIdle) => {
-                (None, false)
-            }
-            (
-                SpeedBoostState::PendingRightHold { key, .. },
-                SpeedBoostCancelReason::SuppressUntilRelease
-                | SpeedBoostCancelReason::SupersededByExplicitSpeedChange,
-            ) => {
-                self.state = SpeedBoostState::SuppressedUntilRelease {
+        let restore = self.pre_boost_speed();
+        self.state = match (std::mem::take(&mut self.state), reason) {
+            (_, SpeedBoostCancelReason::ResetToIdle) => SpeedBoostState::Idle,
+            (SpeedBoostState::PendingRightHold { key, .. }, _) => {
+                SpeedBoostState::SuppressedUntilRelease {
                     trigger: SpeedBoostTrigger::HoldRight,
                     key,
-                };
-                (None, false)
+                }
             }
-            (
-                SpeedBoostState::Active {
-                    pre_boost_speed, ..
-                },
-                SpeedBoostCancelReason::ResetToIdle,
-            ) => (Some(pre_boost_speed), true),
-            (
-                SpeedBoostState::Active {
-                    trigger,
-                    key,
-                    pre_boost_speed,
-                    ..
-                },
-                SpeedBoostCancelReason::SuppressUntilRelease,
-            ) => {
-                self.state = SpeedBoostState::SuppressedUntilRelease { trigger, key };
-                (Some(pre_boost_speed), true)
+            (SpeedBoostState::Active { trigger, key, .. }, _) => {
+                SpeedBoostState::SuppressedUntilRelease { trigger, key }
             }
-            (
-                SpeedBoostState::Active { trigger, key, .. },
-                SpeedBoostCancelReason::SupersededByExplicitSpeedChange,
-            ) => {
-                self.state = SpeedBoostState::SuppressedUntilRelease { trigger, key };
-                (None, true)
-            }
-            (
-                SpeedBoostState::SuppressedUntilRelease { .. },
-                SpeedBoostCancelReason::ResetToIdle,
-            ) => (None, false),
-            (
-                SpeedBoostState::SuppressedUntilRelease { trigger, key },
-                SpeedBoostCancelReason::SuppressUntilRelease
-                | SpeedBoostCancelReason::SupersededByExplicitSpeedChange,
-            ) => {
-                self.state = SpeedBoostState::SuppressedUntilRelease { trigger, key };
-                (None, false)
-            }
-        }
+            (other, _) => other,
+        };
+        let was_active = restore.is_some();
+        let restore =
+            restore.filter(|_| reason != SpeedBoostCancelReason::SupersededByExplicitSpeedChange);
+        (restore, was_active)
     }
 
-    /// Reconciles active/pending state against updated settings or keymap bindings, returning
-    /// `(restore_speed, was_active)` if the current hold must terminate.
-    pub(super) fn reconcile(
-        &mut self,
+    pub(super) fn binding_invalid(
+        &self,
         hold_right_enabled: bool,
         seek_forward_allows_hold: bool,
         keymap_changed: bool,
-    ) -> (Option<f64>, bool) {
-        let invalidate = match &self.state {
-            SpeedBoostState::Idle => false,
-            SpeedBoostState::PendingRightHold { .. } => {
-                !(hold_right_enabled && seek_forward_allows_hold)
-            }
-            SpeedBoostState::Active { trigger, .. }
-            | SpeedBoostState::SuppressedUntilRelease { trigger, .. } => match trigger {
-                SpeedBoostTrigger::HoldRight => !(hold_right_enabled && seek_forward_allows_hold),
-                SpeedBoostTrigger::HoldShortcut => keymap_changed,
-            },
-        };
-        if invalidate {
-            self.cancel(SpeedBoostCancelReason::ResetToIdle)
+    ) -> bool {
+        if self.hold_right_key().is_some() {
+            !(hold_right_enabled && seek_forward_allows_hold)
         } else {
-            (None, false)
+            !matches!(self.state, SpeedBoostState::Idle) && keymap_changed
         }
     }
 }

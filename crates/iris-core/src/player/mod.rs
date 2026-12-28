@@ -5,6 +5,8 @@ mod audio;
 mod backend;
 mod enhance;
 mod events;
+#[cfg(test)]
+mod fixtures;
 mod inspect;
 mod loudness;
 mod machine;
@@ -152,6 +154,15 @@ impl VisualTransform {
     }
 }
 
+#[derive(Default)]
+struct AdjustmentReceipts {
+    primary_track: Option<u64>,
+    secondary_track: Option<u64>,
+    speed: Option<u64>,
+    sub_delay: Option<u64>,
+    audio_delay: Option<u64>,
+}
+
 pub struct Session {
     mpv: Arc<Mpv>,
     mpv_has_zlib: bool,
@@ -160,6 +171,7 @@ pub struct Session {
     next_analysis_id: u64,
     event_rx: RefCell<Option<UnboundedReceiver<SessionUpdate>>>,
     receipts: CommandReceipts,
+    adjustments: AdjustmentReceipts,
     relay_budget: relay::RelayWorkerBudget,
     video_recovery: VideoRecoveryHandle,
     machine: PlayerMachine,
@@ -208,6 +220,7 @@ impl Session {
             machine: PlayerMachine::new(receipts.clone()),
             enhancements: PluginEnhancements::new(receipts.clone()),
             receipts,
+            adjustments: AdjustmentReceipts::default(),
             relay_budget: relay::RelayWorkerBudget::default(),
             video_recovery,
             visual: VisualTransform::default(),
@@ -881,6 +894,35 @@ impl Session {
     /// Applies current-playback and session-wide events, returning the event
     /// only when the UI should act on it.
     pub fn apply_update<'a>(&mut self, update: &'a SessionUpdate) -> Option<&'a SessionEvent> {
+        // Property observations can lag behind repeated key presses. A receipt
+        // for the latest submission lets the next native change through even
+        // when mpv coalesces changes back to the original value.
+        let pending = &mut self.adjustments;
+        match &update.event {
+            SessionEvent::SubtitleTrack(_) if pending.primary_track.is_some() => return None,
+            SessionEvent::SecondarySubtitleTrack(_) if pending.secondary_track.is_some() => {
+                return None;
+            }
+            SessionEvent::Speed(_) if pending.speed.is_some() => return None,
+            SessionEvent::SubDelay(_) if pending.sub_delay.is_some() => return None,
+            SessionEvent::AudioDelay(_) if pending.audio_delay.is_some() => return None,
+            SessionEvent::CommandReply { id, .. } => {
+                for slot in [
+                    &mut pending.primary_track,
+                    &mut pending.secondary_track,
+                    &mut pending.speed,
+                    &mut pending.sub_delay,
+                    &mut pending.audio_delay,
+                ] {
+                    if *slot == Some(*id) {
+                        *slot = None;
+                        return None;
+                    }
+                }
+            }
+            SessionEvent::QueueOverflow => *pending = AdjustmentReceipts::default(),
+            _ => {}
+        }
         let event = self.machine.current_event(update)?;
         self.apply(event);
         Some(event)
@@ -930,6 +972,37 @@ impl Drop for Session {
 }
 
 #[cfg(test)]
+impl Session {
+    fn begin_test_video(
+        &mut self,
+        id: i64,
+        uri: &str,
+        unpause_after_eof: bool,
+    ) -> Vec<machine::MpvOp> {
+        self.machine.begin_load(
+            id,
+            MediaIdentity {
+                local_path: None,
+                uri: uri.into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Video,
+                photo: None,
+            },
+            false,
+            OpeningTransport::Local,
+            unpause_after_eof,
+        )
+    }
+
+    fn drain_test_events(&mut self, events: &mut UnboundedReceiver<SessionUpdate>) {
+        while let Ok(update) = events.try_recv() {
+            self.apply_update(&update);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
@@ -940,6 +1013,51 @@ mod tests {
     use super::{
         MediaSourceState, PlaybackRelay, RemoteMediaRequest, Session, SessionEvent, SessionUpdate,
     };
+
+    #[test]
+    fn speed_and_delay_repeats_ignore_stale_observations_until_their_own_reply() {
+        use super::Command;
+
+        fn accepts(session: &mut Session, event: SessionEvent) -> bool {
+            session
+                .apply_update(&SessionUpdate {
+                    playlist_entry_id: None,
+                    event,
+                })
+                .is_some()
+        }
+
+        let mut session = Session::new_headless(true).unwrap();
+        session.execute(Command::SetSpeed(1.01)).unwrap();
+        let old = session.adjustments.speed.unwrap();
+        session.execute(Command::SetSpeed(1.02)).unwrap();
+        session.execute(Command::SetSubDelay(0.2)).unwrap();
+        session.execute(Command::SetAudioDelay(0.1)).unwrap();
+        accepts(
+            &mut session,
+            SessionEvent::CommandReply { id: old, error: 0 },
+        );
+
+        for (id, observation) in [
+            (session.adjustments.speed, SessionEvent::Speed(1.01)),
+            (session.adjustments.sub_delay, SessionEvent::SubDelay(0.1)),
+            (
+                session.adjustments.audio_delay,
+                SessionEvent::AudioDelay(0.05),
+            ),
+        ] {
+            assert!(!accepts(&mut session, observation.clone()));
+            let reply = SessionEvent::CommandReply {
+                id: id.unwrap(),
+                error: 0,
+            };
+            assert!(!accepts(&mut session, reply));
+            assert!(accepts(&mut session, observation));
+        }
+        assert_eq!(session.state().speed, 1.01);
+        assert_eq!(session.state().sub_delay, 0.1);
+        assert_eq!(session.state().audio_delay, 0.05);
+    }
 
     #[test]
     fn stale_playback_updates_do_not_change_state_or_consume_subtitles() {
@@ -1302,20 +1420,7 @@ mod tests {
                 .loadfile_with_options(&clip, "replace", &[("pause", "yes")])
                 .unwrap();
             session.prepare_enhancements_for_load();
-            session.machine.begin_load(
-                entry_id,
-                MediaIdentity {
-                    local_path: None,
-                    uri: "memory://clip".into(),
-                    title: None,
-                    private_identity: false,
-                    kind: Kind::Video,
-                    photo: None,
-                },
-                false,
-                OpeningTransport::Local,
-                false,
-            );
+            session.begin_test_video(entry_id, "memory://clip", false);
             // `video-params` can arrive after `file-loaded`, so wait for both. A reload that
             // dropped the size never gets it back: mpv does not resend unchanged params.
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1381,20 +1486,7 @@ mod tests {
             event: SessionEvent::QueueOverflow,
         };
         let begin = |session: &mut Session, id| {
-            session.machine.begin_load(
-                id,
-                MediaIdentity {
-                    local_path: None,
-                    uri: "memory://clip".into(),
-                    title: None,
-                    private_identity: false,
-                    kind: Kind::Video,
-                    photo: None,
-                },
-                false,
-                OpeningTransport::Local,
-                false,
-            );
+            session.begin_test_video(id, "memory://clip", false);
         };
 
         assert!(matches!(session.machine.source, MediaSourceState::Idle));

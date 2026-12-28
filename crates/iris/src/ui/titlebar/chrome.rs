@@ -9,7 +9,6 @@ use gpui::{
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
-use super::super::actions::{ToggleAlwaysOnTop, ToggleFullscreen};
 use super::super::kit::{Button, icon_px, tip};
 use super::super::views::model_listener;
 use super::WIN_TOP_RESIZE_EDGE;
@@ -287,7 +286,7 @@ fn bind_pin(model: &Entity<WindowShell>, m: &WindowShell, button: Button) -> Any
         )
         .on_click(model_listener(model, move |this, _, w, cx| {
             if !blocked(this) && mode == this.settings().always_on_top_mode {
-                this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx);
+                this.toggle_always_on_top(w, cx);
             }
         }))
 }
@@ -406,7 +405,7 @@ impl WinCaption {
         }
         match self {
             Self::Minimize => shell.minimize_window(window, cx),
-            Self::Size => shell.toggle_fullscreen(&ToggleFullscreen, window, cx),
+            Self::Size => shell.toggle_fullscreen(window, cx),
             Self::Close => shell.close_window(window, cx),
         }
     }
@@ -489,7 +488,7 @@ pub(super) fn win_controls(
     t: ThemeTokens,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
-    let maximized = WindowShell::is_window_maximized(window);
+    let maximized = crate::ui::state::is_window_maximized(window);
     let rest_fg = if window.is_window_active() {
         t.text_muted
     } else {

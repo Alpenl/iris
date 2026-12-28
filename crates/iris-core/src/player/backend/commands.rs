@@ -1,14 +1,17 @@
 use anyhow::Result;
 
 use crate::library::Kind;
-use crate::player::{SeekStatus, TransportEffect, machine::MpvOp};
+use crate::player::{
+    SeekStatus, TrackKind, TransportEffect,
+    machine::{MediaSourceState, MpvOp},
+};
 
 use super::{Command, PlayerActionError, Session};
 
 impl Session {
     pub fn execute(&mut self, command: Command) -> Result<TransportEffect> {
         let Some(command) = self
-            .state()
+            .machine
             .resolve_chapter_command(command, self.enhancements.timeline_owner.is_some())
         else {
             return Ok(TransportEffect::None);
@@ -37,7 +40,8 @@ impl Session {
         // mpv can accept a queued seek and then reject it in the demuxer
         // without sending a Seek event. Do not retire the current handoff.
         if (effect == TransportEffect::Seek
-            || effect == TransportEffect::Step && !matches!(command, Command::FrameStep))
+            || effect == TransportEffect::Step && !matches!(command, Command::FrameStep)
+            || matches!(command, Command::CycleAbLoop | Command::SetAbLoop { .. }))
             && self.seekable() == Some(false)
         {
             return Err(PlayerActionError::NotSeekable.into());
@@ -48,6 +52,30 @@ impl Session {
             && let Some(playback) = self.machine.source.scoped_playback()
         {
             playback.stream.advance_seek()?;
+        }
+
+        // mpv silently disables playback of a track when given a stale id.
+        // Leave native selection available while new tracks are being added.
+        let track = match command {
+            Command::SelectAudio(Some(id)) => Some((TrackKind::Audio, id)),
+            Command::SelectSubtitle(Some(id)) | Command::SelectSecondarySubtitle(Some(id)) => {
+                Some((TrackKind::Sub, id))
+            }
+            _ => None,
+        };
+        if let Some((kind, id)) = track
+            && self.machine.tracks_complete
+            && matches!(&self.machine.source, MediaSourceState::Loaded { dirty, .. } if !dirty.tracks)
+            && !self.enhancements.tracks.has_pending_adds()
+            && !self.machine.source.has_in_flight_scoped_adds()
+            && self.machine.pending_external_subtitles.is_empty()
+            && !self
+                .state()
+                .tracks
+                .iter()
+                .any(|t| t.kind == kind && t.id == id)
+        {
+            return Ok(TransportEffect::None);
         }
 
         // mpv can coalesce 1 → 2 → 1 before emitting any aid notification.

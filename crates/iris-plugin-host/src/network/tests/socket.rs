@@ -5,9 +5,7 @@ use crate::{
     ledger::{Ledger, Resource},
     pool::IoPool,
 };
-use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostRule, Id, NetworkDeclaration, Role, task::Task,
-};
+use iris_api::v2::{Capability, ErrorCode, HostRule, Id, NetworkDeclaration, Role, task::Task};
 use iris_base::net::http_client::HttpCancel;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,15 +16,7 @@ use std::{
 };
 
 fn context(ledger: &Ledger) -> TaskContext {
-    TaskContext {
-        instance_id: Id(10),
-        window: None,
-        owner: "socket-tests".into(),
-        role: Role::Control,
-        generation: Generation::default(),
-        cancel: HttpCancel::default(),
-        ledger: ledger.clone(),
-    }
+    TaskContext::test_control(10, "socket-tests", ledger)
 }
 fn setup(port: u16, ws: bool) -> (NetworkGrant, NetworkExecutor, Id, Ledger) {
     let ledger = Ledger::default();
@@ -442,15 +432,7 @@ fn tcp_connect_succeeds_via_approved_origin_grant_without_static_tcp_targets() {
         let executor =
             NetworkExecutor::new(grant.clone(), ledger.clone(), BTreeSet::new()).unwrap();
         let pool = IoPool::new().unwrap();
-        let ctx = || TaskContext {
-            instance_id: Id(10),
-            window: None,
-            owner: owner.clone(),
-            role: Role::Control,
-            generation: Generation::default(),
-            cancel: HttpCancel::default(),
-            ledger: ledger.clone(),
-        };
+        let ctx = || TaskContext::test_control(10, &owner, &ledger);
 
         // OriginLookup works with both http:// and tcp:// syntax.
         for lookup_str in [format!("http://127.0.0.1:{port}"), raw_origin.clone()] {

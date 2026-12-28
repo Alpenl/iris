@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
     StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px,
 };
-use iris_api::{Color, RemoteResource, Widget};
+use iris_api::{RemoteResource, Widget};
 
 use super::super::super::views::model_listener;
 use super::super::overlay::{finite_clamp, resolve_overlay_color};
@@ -15,8 +15,8 @@ use super::super::{
     InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM, custom_plugin_icon,
 };
 use super::{
-    RowMode, WidgetCx, WidgetRenderCtx, WidgetSurface, hstack, render_widget_node, trunc_txt, txt,
-    vstack, widget_element_id,
+    RowMode, WidgetCx, WidgetRenderCtx, WidgetSurface, hstack, render_widget_node, text_label,
+    trunc_txt, vstack, widget_element_id,
 };
 
 const BADGE_PAD_X: f32 = 6.;
@@ -124,17 +124,6 @@ pub(super) fn resolve_image_dimensions(
     }
 }
 
-pub(super) struct ImageSpec {
-    pub(super) remote: Option<RemoteResource>,
-    pub(super) svg: Option<String>,
-    pub(super) width: Option<f32>,
-    pub(super) height: Option<f32>,
-    pub(super) aspect_ratio: Option<f32>,
-    pub(super) radius: Option<f32>,
-    pub(super) caption: Option<String>,
-    pub(super) action_id: Option<String>,
-}
-
 /// In narrow sidebars (`< 272px`), 3+ column plugin card/poster rows collapse to a 2-column grid
 /// so posters and cards remain legible instead of clipping horizontally.
 pub(super) fn narrow_poster_row_columns(
@@ -154,22 +143,6 @@ fn widget_is_card_or_poster(widget: &Widget) -> bool {
             .any(|c| matches!(c, Widget::Image { .. } | Widget::Card { .. })),
         _ => false,
     }
-}
-
-pub(super) struct CardSpec {
-    pub(super) title: Option<String>,
-    pub(super) children: Vec<Widget>,
-    pub(super) bg: Option<Color>,
-    pub(super) border: Option<Color>,
-    pub(super) accent: bool,
-}
-
-pub(super) struct BadgeSpec {
-    pub(super) text: String,
-    pub(super) color: Option<Color>,
-    pub(super) bg: Option<Color>,
-    pub(super) icon_name: Option<String>,
-    pub(super) action_id: Option<String>,
 }
 
 fn render_children(
@@ -313,15 +286,19 @@ pub(super) fn render_card(
     parent_scope: &str,
     rctx: &mut WidgetRenderCtx<'_>,
     depth: usize,
-    spec: CardSpec,
+    widget: Widget,
 ) -> AnyElement {
-    let CardSpec {
+    let Widget::Card {
         title,
         children,
         bg,
         border,
         accent,
-    } = spec;
+        ..
+    } = widget
+    else {
+        return div().into_any_element();
+    };
     let t = rctx.t;
     let bg_col = bg
         .as_ref()
@@ -372,14 +349,17 @@ pub(super) fn render_card(
         .into_any_element()
 }
 
-pub(super) fn render_badge(ctx: &WidgetCx<'_>, row_mode: RowMode, spec: BadgeSpec) -> AnyElement {
-    let BadgeSpec {
+pub(super) fn render_badge(ctx: &WidgetCx<'_>, row_mode: RowMode, widget: Widget) -> AnyElement {
+    let Widget::Badge {
         text,
         color,
         bg,
-        icon_name,
+        icon: icon_name,
         action_id,
-    } = spec;
+    } = widget
+    else {
+        return div().into_any_element();
+    };
     let t = ctx.t;
     let fg_col = color
         .as_ref()
@@ -498,12 +478,8 @@ fn schedule_missing_inline_svg(
     if !can_schedule {
         return;
     }
-    let window = match rctx.surface {
-        WidgetSurface::Sidebar { window, .. }
-        | WidgetSurface::Panel { window, .. }
-        | WidgetSurface::Row { window, .. }
-        | WidgetSurface::Modal { window, .. } => *window,
-    };
+    let window = rctx.surface.window();
+
     let weak = rctx.model.downgrade();
     let req = InlineSvgRequest {
         owner: rctx.pid.to_string(),
@@ -524,8 +500,21 @@ fn schedule_missing_inline_svg(
 pub(super) fn render_image(
     scope: &str,
     rctx: &mut WidgetRenderCtx<'_>,
-    spec: ImageSpec,
+    widget: Widget,
 ) -> AnyElement {
+    let Widget::Image {
+        remote,
+        svg,
+        width,
+        height,
+        aspect_ratio,
+        radius,
+        caption,
+        action_id,
+    } = widget
+    else {
+        return div().into_any_element();
+    };
     let t = rctx.t;
     let (default_w, narrow_sidebar) = match rctx.surface {
         WidgetSurface::Panel { width, .. }
@@ -547,26 +536,21 @@ pub(super) fn render_image(
         }
     };
     let clamped_width = if narrow_sidebar {
-        spec.width.map(|w| w.min(default_w))
+        width.map(|w| w.min(default_w))
     } else {
-        spec.width
+        width
     };
     let (resolved_w, resolved_h) =
-        resolve_image_dimensions(clamped_width, spec.height, spec.aspect_ratio, default_w);
-    let rad = spec
-        .radius
+        resolve_image_dimensions(clamped_width, height, aspect_ratio, default_w);
+    let rad = radius
         .filter(|r| r.is_finite())
         .map_or(t.radius_md, |r| px(r.clamp(0., 64.)));
 
-    let content: Option<AnyElement> = if let Some(resource) = spec.remote {
+    let content: Option<AnyElement> = if let Some(resource) = remote {
         resolve_remote_image_content(rctx, resource)
-    } else if let Some(svg_doc) = spec.svg {
-        let window = match rctx.surface {
-            WidgetSurface::Sidebar { window, .. }
-            | WidgetSurface::Panel { window, .. }
-            | WidgetSurface::Row { window, .. }
-            | WidgetSurface::Modal { window, .. } => *window,
-        };
+    } else if let Some(svg_doc) = svg {
+        let window = rctx.surface.window();
+
         let scale = window.scale_factor();
         let scale = if scale.is_finite() && scale > 0. {
             scale.clamp(1.0, 2.0)
@@ -584,7 +568,7 @@ pub(super) fn render_image(
         None
     };
 
-    let action = spec.action_id.filter(|a| !a.is_empty());
+    let action = action_id.filter(|a| !a.is_empty());
     let clickable = action.is_some();
     let pid_owned = rctx.target();
     let frame = div()
@@ -613,13 +597,13 @@ pub(super) fn render_image(
         })
         .children(content);
 
-    if let Some(cap) = spec.caption.filter(|s| !s.trim().is_empty()) {
+    if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
         vstack(4.)
             .flex_none()
             .when_some(resolved_w, |d, w| d.w(px(w)).max_w_full())
             .when(resolved_w.is_none(), |d| d.w_full())
             .child(frame)
-            .child(txt(cap, t.text_xs, t.text_dim))
+            .child(text_label(cap, t.text_xs, t.text_dim))
             .into_any_element()
     } else {
         frame.into_any_element()

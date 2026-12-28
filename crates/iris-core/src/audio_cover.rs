@@ -12,13 +12,16 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::audio_container::{
+    Id3Tag, MAX_ID3_BYTES, MAX_ID3_TAGS, decode_synchsafe_u32, read_exact_array, read_id3_tag,
+    read_mp4_box_header, read_up_to,
+};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 
 /// Strict upper bound on extracted raw cover image payload bytes (16 MiB).
 pub const MAX_AUDIO_COVER_BYTES: usize = 16 * 1024 * 1024;
-/// Upper bound on total ID3v2 tag bytes scanned (24 MiB).
-const MAX_ID3_TAG_BYTES: u64 = 24 * 1024 * 1024;
 /// Maximum number of frames / metadata blocks / container chunks visited per file.
 const MAX_CONTAINER_ITEMS: usize = 512;
 /// Maximum MP4 box nesting depth (`moov -> udta -> meta -> ilst -> covr -> data`).
@@ -68,19 +71,14 @@ pub fn extract_embedded_cover_from_reader<R: Read + Seek>(r: &mut R) -> Option<E
 
     // 1. ID3v2 header (MP3, AAC, or ID3v2-prepended FLAC).
     if &magic[..3] == b"ID3" {
-        let (cover, after_id3) = parse_id3v2_at(r, 0, file_len);
-        if let Some(cover) = cover {
-            return Some(cover);
+        let (pos, cover) = parse_id3v2_at(r, 0, file_len)?;
+        if cover.is_some() {
+            return cover;
         }
-        // Some FLAC files carry a leading ID3v2 tag followed by the `fLaC` stream.
-        if let Some(next_off) = after_id3
-            && next_off + 4 <= file_len
-            && r.seek(SeekFrom::Start(next_off)).is_ok()
-        {
-            let mut sig = [0u8; 4];
-            if r.read_exact(&mut sig).is_ok() && &sig == b"fLaC" {
-                return parse_flac(r, next_off, file_len);
-            }
+        // A FLAC stream may follow the complete ID3 prefix.
+        r.seek(SeekFrom::Start(pos)).ok()?;
+        if read_exact_array::<4, _>(r)? == *b"fLaC" {
+            return parse_flac(r, pos, file_len);
         }
         return None;
     }
@@ -116,25 +114,6 @@ pub fn extract_embedded_cover_from_reader<R: Read + Seek>(r: &mut R) -> Option<E
     }
 
     None
-}
-
-fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> Option<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match r.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(k) => total += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-    Some(total)
-}
-
-fn read_exact_array<const N: usize, R: Read>(r: &mut R) -> Option<[u8; N]> {
-    let mut buf = [0u8; N];
-    r.read_exact(&mut buf).ok()?;
-    Some(buf)
 }
 
 fn read_bounded_vec<R: Read>(r: &mut R, len: usize, max_len: usize) -> Option<Vec<u8>> {
@@ -186,18 +165,6 @@ fn validate_cover_slice(bytes: &[u8]) -> Option<EmbeddedCover> {
     })
 }
 
-fn decode_synchsafe_u32(b: [u8; 4]) -> Option<u32> {
-    if (b[0] | b[1] | b[2] | b[3]) & 0x80 != 0 {
-        return None;
-    }
-    Some(
-        ((u32::from(b[0])) << 21)
-            | ((u32::from(b[1])) << 14)
-            | ((u32::from(b[2])) << 7)
-            | u32::from(b[3]),
-    )
-}
-
 fn remove_id3_unsync(raw: &[u8], max_out: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len().min(max_out));
     let mut i = 0;
@@ -241,88 +208,68 @@ fn skip_id3_text(data: &[u8], offset: usize, encoding: u8) -> Option<usize> {
     }
 }
 
-/// Parses an ID3v2.2 / v2.3 / v2.4 tag starting at `start_off` within `limit_end`.
-/// Returns `(Option<EmbeddedCover>, Option<tag_end_offset>)`.
+/// Returns the offset after the last inspected tag and the first embedded cover.
+/// The byte and frame budgets span all tags, including consecutive tags on MP3s.
 fn parse_id3v2_at<R: Read + Seek>(
     r: &mut R,
-    start_off: u64,
-    limit_end: u64,
-) -> (Option<EmbeddedCover>, Option<u64>) {
-    if start_off + 10 > limit_end || r.seek(SeekFrom::Start(start_off)).is_err() {
-        return (None, None);
-    }
-    let Some(header) = read_exact_array::<10, _>(r) else {
-        return (None, None);
-    };
-    if &header[..3] != b"ID3" {
-        return (None, None);
-    }
-    let major = header[3];
-    if !matches!(major, 2..=4) || header[4] == 0xFF {
-        return (None, None);
-    }
-    let Some(tag_body_size) = decode_synchsafe_u32([header[6], header[7], header[8], header[9]])
-    else {
-        return (None, None);
-    };
-    let tag_end = match start_off.checked_add(10 + u64::from(tag_body_size)) {
-        Some(end) if end <= limit_end => end,
-        _ => return (None, None),
-    };
-    if u64::from(tag_body_size) > MAX_ID3_TAG_BYTES {
-        return (None, Some(tag_end));
-    }
-
-    let flags = header[5];
-    let tag_unsync = (flags & 0x80) != 0;
-    let has_ext_header = (flags & 0x40) != 0;
-
-    // For ID3v2.2/v2.3 with whole-tag unsynchronisation, decode the tag body in memory once.
-    if tag_unsync && major < 4 {
-        let Some(raw) = read_bounded_vec(r, tag_body_size as usize, MAX_ID3_TAG_BYTES as usize)
-        else {
-            return (None, Some(tag_end));
+    mut pos: u64,
+    limit: u64,
+) -> Option<(u64, Option<EmbeddedCover>)> {
+    let mut scanned = 0;
+    let mut visited = 0;
+    for _ in 0..MAX_ID3_TAGS {
+        let Some(tag) = read_id3_tag(r, pos, limit).ok()? else {
+            break;
         };
-        let Some(clean) = remove_id3_unsync(&raw, MAX_ID3_TAG_BYTES as usize) else {
-            return (None, Some(tag_end));
-        };
-        let mut cursor = Cursor::new(clean.as_slice());
-        let cover = parse_id3_frames(
-            &mut cursor,
-            0,
-            clean.len() as u64,
-            major,
-            has_ext_header,
-            false,
+        pos = tag.end;
+        // Skip oversized bodies but still look for a native FLAC picture after them.
+        scanned += tag.body.end - tag.body.start;
+        if scanned <= MAX_ID3_BYTES
+            && let Some(cover) = parse_id3_cover(r, tag, &mut visited)
+        {
+            return Some((pos, Some(cover)));
+        }
+    }
+    Some((pos, None))
+}
+
+fn parse_id3_cover<R: Read + Seek>(
+    r: &mut R,
+    tag: Id3Tag,
+    visited: &mut usize,
+) -> Option<EmbeddedCover> {
+    // v2.2/v2.3 apply unsynchronisation to the entire tag, v2.4 to individual frames.
+    if tag.flags & 0x80 != 0 && tag.major < 4 {
+        let size = (tag.body.end - tag.body.start) as usize;
+        r.seek(SeekFrom::Start(tag.body.start)).ok()?;
+        let raw = read_bounded_vec(r, size, MAX_ID3_BYTES as usize)?;
+        let clean = remove_id3_unsync(&raw, MAX_ID3_BYTES as usize)?;
+        return parse_id3_frames(
+            &mut Cursor::new(&clean),
+            0..clean.len() as u64,
+            tag.major,
+            tag.flags & !0x80,
+            visited,
         );
-        return (cover, Some(tag_end));
     }
-
-    let cover = parse_id3_frames(
-        r,
-        start_off + 10,
-        tag_end,
-        major,
-        has_ext_header,
-        tag_unsync,
-    );
-    (cover, Some(tag_end))
+    parse_id3_frames(r, tag.body, tag.major, tag.flags, visited)
 }
 
 fn parse_id3_frames<R: Read + Seek>(
     r: &mut R,
-    mut pos: u64,
-    tag_end: u64,
+    body: std::ops::Range<u64>,
     major: u8,
-    has_ext_header: bool,
-    tag_unsync: bool,
+    flags: u8,
+    visited: &mut usize,
 ) -> Option<EmbeddedCover> {
-    if r.seek(SeekFrom::Start(pos)).is_err() {
-        return None;
-    }
+    let mut pos = body.start;
+    let tag_end = body.end;
+    let tag_unsync = flags & 0x80 != 0;
+    let has_ext_header = flags & 0x40 != 0;
+    r.seek(SeekFrom::Start(pos)).ok()?;
     // Skip optional extended header (v2.3 / v2.4).
     if has_ext_header && major >= 3 {
-        if pos + 4 > tag_end {
+        if tag_end - pos < 4 {
             return None;
         }
         let ext_raw = read_exact_array::<4, _>(r)?;
@@ -345,11 +292,12 @@ fn parse_id3_frames<R: Read + Seek>(
 
     let mut fallback_cover: Option<EmbeddedCover> = None;
 
-    for _ in 0..MAX_CONTAINER_ITEMS {
+    while *visited < MAX_CONTAINER_ITEMS {
         let frame_header_len = if major == 2 { 6u64 } else { 10u64 };
-        if pos + frame_header_len > tag_end {
+        if tag_end - pos < frame_header_len {
             break;
         }
+        *visited += 1;
         if r.seek(SeekFrom::Start(pos)).is_err() {
             break;
         }
@@ -381,16 +329,9 @@ fn parse_id3_frames<R: Read + Seek>(
             let raw_size = [fh[4], fh[5], fh[6], fh[7]];
             let size = if major == 4 {
                 // Spec uses synchsafe u32, but some encoders write plain big-endian u32.
-                if let Some(ss) = decode_synchsafe_u32(raw_size) {
-                    let ss_u64 = u64::from(ss);
-                    if pos + 10 + ss_u64 <= tag_end {
-                        ss_u64
-                    } else {
-                        u64::from(u32::from_be_bytes(raw_size))
-                    }
-                } else {
-                    u64::from(u32::from_be_bytes(raw_size))
-                }
+                u64::from(
+                    decode_synchsafe_u32(raw_size).unwrap_or_else(|| u32::from_be_bytes(raw_size)),
+                )
             } else {
                 u64::from(u32::from_be_bytes(raw_size))
             };
@@ -575,41 +516,6 @@ fn parse_mp4<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<EmbeddedCover> 
     find_mp4_cover_in_range(r, 0, file_len, 0, &mut visited)
 }
 
-fn read_mp4_box_header<R: Read + Seek>(
-    r: &mut R,
-    pos: u64,
-    range_end: u64,
-) -> Option<([u8; 4], u64, u64)> {
-    if pos + 8 > range_end {
-        return None;
-    }
-    r.seek(SeekFrom::Start(pos)).ok()?;
-    let head = read_exact_array::<8, _>(r)?;
-    let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-    let box_type = [head[4], head[5], head[6], head[7]];
-    let (header_len, total_size) = match size32 {
-        0 => (8u64, range_end.checked_sub(pos)?),
-        1 => {
-            if pos + 16 > range_end {
-                return None;
-            }
-            let ext = read_exact_array::<8, _>(r)?;
-            let size64 = u64::from_be_bytes(ext);
-            if size64 < 16 {
-                return None;
-            }
-            (16u64, size64)
-        }
-        s if s >= 8 => (8u64, u64::from(s)),
-        _ => return None,
-    };
-    let box_end = pos.checked_add(total_size)?;
-    if box_end > range_end || box_end <= pos {
-        return None;
-    }
-    Some((box_type, pos + header_len, box_end))
-}
-
 fn find_mp4_cover_in_range<R: Read + Seek>(
     r: &mut R,
     range_start: u64,
@@ -621,7 +527,7 @@ fn find_mp4_cover_in_range<R: Read + Seek>(
         return None;
     }
     let mut pos = range_start;
-    while pos + 8 <= range_end && *visited < MAX_CONTAINER_ITEMS {
+    while range_end - pos >= 8 && *visited < MAX_CONTAINER_ITEMS {
         *visited += 1;
         let Some((box_type, content_start, box_end)) = read_mp4_box_header(r, pos, range_end)
         else {
@@ -638,7 +544,7 @@ fn find_mp4_cover_in_range<R: Read + Seek>(
             b"meta" => {
                 // ISO BMFF `meta` is a FullBox (4 bytes version+flags before child boxes),
                 // while some legacy QuickTime writers omit those 4 bytes.
-                if content_start + 12 <= box_end
+                if box_end - content_start >= 12
                     && let Some(cover) =
                         find_mp4_cover_in_range(r, content_start + 4, box_end, depth + 1, visited)
                 {
@@ -669,13 +575,13 @@ fn parse_mp4_covr_children<R: Read + Seek>(
     visited: &mut usize,
 ) -> Option<EmbeddedCover> {
     let mut pos = range_start;
-    while pos + 8 <= range_end && *visited < MAX_CONTAINER_ITEMS {
+    while range_end - pos >= 8 && *visited < MAX_CONTAINER_ITEMS {
         *visited += 1;
         let Some((box_type, content_start, box_end)) = read_mp4_box_header(r, pos, range_end)
         else {
             break;
         };
-        if &box_type == b"data" && content_start + 8 < box_end {
+        if &box_type == b"data" && box_end - content_start > 8 {
             // `data` box payload: [type_indicator:4][locale:4][image_bytes...]
             let img_start = content_start + 8;
             let img_len = (box_end - img_start) as usize;
@@ -879,11 +785,10 @@ fn parse_riff_or_iff_id3<R: Read + Seek>(
         if chunk_end > file_len {
             break;
         }
-        if head[..4].eq_ignore_ascii_case(b"id3 ") {
-            let (cover, _) = parse_id3v2_at(r, data_start, chunk_end);
-            if cover.is_some() {
-                return cover;
-            }
+        if head[..4].eq_ignore_ascii_case(b"id3 ")
+            && let Some((_, Some(cover))) = parse_id3v2_at(r, data_start, chunk_end)
+        {
+            return Some(cover);
         }
         let padded = chunk_len.checked_add(chunk_len & 1)?;
         pos = data_start.checked_add(padded)?;
@@ -1164,6 +1069,14 @@ mod tests {
         out
     }
 
+    fn id3_with_footer(frames: &[u8]) -> Vec<u8> {
+        let mut tag = wrap_id3(4, 0x10, frames);
+        tag.truncate(10 + frames.len()); // Remove the mock audio frame.
+        tag.extend_from_slice(b"3DI");
+        tag.extend_from_within(3..10);
+        tag
+    }
+
     fn build_flac_picture_bytes(pic_type: u32, mime: &[u8], img: &[u8]) -> Vec<u8> {
         let mut block = Vec::new();
         block.extend_from_slice(&pic_type.to_be_bytes());
@@ -1264,6 +1177,48 @@ mod tests {
         prefixed.extend_from_slice(&flac);
         let after_id3 = extract_embedded_cover_from_reader(&mut Cursor::new(&prefixed)).unwrap();
         assert_eq!(after_id3.bytes, png);
+
+        let mut tagged = id3_with_footer(b"TIT2\0\0\0\x02\0\0\x03A");
+        tagged.extend_from_slice(&flac);
+        let after_footer = extract_embedded_cover_from_reader(&mut Cursor::new(tagged)).unwrap();
+        assert_eq!(after_footer.bytes, png);
+    }
+
+    #[test]
+    fn id3_footer_is_required_but_cannot_complete_a_short_apic() {
+        let image = sample_png();
+        let apic = build_id3v23_apic(3, b"image/png", &image);
+        let mut tag = id3_with_footer(&apic);
+        let cover = |bytes: &[u8]| extract_embedded_cover_from_reader(&mut Cursor::new(bytes));
+        assert_eq!(cover(&tag).unwrap().bytes, image);
+        for cut in 1..=10 {
+            assert!(cover(&tag[..tag.len() - cut]).is_none());
+        }
+        let footer = tag.len() - 10;
+        for index in [footer, footer + 3, footer + 5, footer + 9] {
+            tag[index] ^= 1;
+            assert!(cover(&tag).is_none());
+            tag[index] ^= 1;
+        }
+        tag[17] += 1; // APIC claims the first byte of the footer.
+        assert!(cover(&tag).is_none());
+    }
+
+    #[test]
+    fn consecutive_id3_tags_share_frame_and_tag_limits() {
+        let image = sample_png();
+        let last = wrap_id3(3, 0, &build_id3v23_apic(3, b"image/png", &image));
+        let title = b"TIT2\0\0\0\x02\0\0\x03A";
+        let cover = |mut prefix: Vec<u8>| {
+            prefix.extend_from_slice(&last);
+            extract_embedded_cover_from_reader(&mut Cursor::new(prefix))
+        };
+        let tag = id3_with_footer(title);
+        assert_eq!(cover(tag.repeat(MAX_ID3_TAGS - 1)).unwrap().bytes, image);
+        assert!(cover(tag.repeat(MAX_ID3_TAGS)).is_none());
+        let many = |n| id3_with_footer(&title.repeat(n));
+        assert_eq!(cover(many(MAX_CONTAINER_ITEMS - 1)).unwrap().bytes, image);
+        assert!(cover(many(MAX_CONTAINER_ITEMS)).is_none());
     }
 
     #[test]

@@ -35,9 +35,7 @@ pub(crate) trait Reader: Send + Sync {
     }
 }
 pub(crate) fn check_read(offset: u64, len: u32, cancel: &HttpCancel) -> Result<(), ErrorCode> {
-    if cancel.is_cancelled() {
-        return Err(ErrorCode::Cancelled);
-    }
+    crate::check_cancelled(cancel)?;
     if len == 0 || len as usize > CHUNK_LIMIT || offset.checked_add(u64::from(len)).is_none() {
         return Err(ErrorCode::RangeInvalid);
     }
@@ -67,9 +65,7 @@ impl MemoryReader {
 }
 impl Reader for MemoryReader {
     fn size(&self, cancel: &HttpCancel) -> Result<Option<u64>, ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         Ok(Some(self.bytes.len() as u64))
     }
     fn read_at(&self, offset: u64, len: u32, cancel: &HttpCancel) -> Result<ReadResult, ErrorCode> {

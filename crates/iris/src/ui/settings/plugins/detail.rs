@@ -15,21 +15,23 @@ use iris_plugin_host::{PluginInfo, PluginStatus, RuntimeState};
 use super::super::super::WindowShell;
 use super::super::super::kit::form::{chip_button, toggle};
 use super::super::super::kit::{
-    ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, section_label, surface_card, vstack,
+    ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, section_label, stable_element_id,
+    surface_card, text_label, vstack,
 };
 use super::super::super::state::{
-    AppearanceView, BrowsePage, BuiltinDialog, PluginsView, SettingsTab, settings_keys,
+    AppearanceView, BrowsePage, BuiltinDialog, PluginInstallTarget, PluginsView, SettingsTab,
+    settings_keys,
 };
 use super::super::super::strings::chrome::capability_label;
 use super::super::super::strings::presets as p_str;
-use super::super::super::strings::settings::workspace as s_ws;
+use super::super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::super::views::model_listener;
 use super::super::plugin_diagnostics::render_plugin_diagnostics_panel;
 use super::super::plugin_github::{PluginGithubRow, render_plugin_github_row};
 use super::{
     ACCENT_DOT, MIN_COL_MD, PAD_CARD, PAD_CARD_INSET, PAD_COMPACT, PAD_PANEL_Y, PAD_TIGHT,
     PluginFacts, a11y_action_button, danger_pill, detail_section, dev_reload_chip, kind_tile,
-    plugin_enabled_listener, render_source_summary_chips,
+    plugin_enabled_listener, render_source_summary_chips, rows_card,
 };
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
@@ -65,6 +67,7 @@ pub(super) fn render_plugin_detail(
 ) -> AnyElement {
     let loc = m.ui_locale();
     let f = PluginFacts::new(m, info);
+    let target = PluginInstallTarget::capture(info);
     let pid = info.id.as_str();
     let diag_open = m.is_plugin_diagnostics_open(pid);
 
@@ -112,11 +115,14 @@ pub(super) fn render_plugin_detail(
     let api_incompat_msg = iris_plugin_host::format_api_incompatibility(&f.api_compat, loc);
 
     vstack(14.)
+        .id(stable_element_id("plugin-detail", &target))
         .w_full()
         .child(div().flex().child(back))
-        .child(render_detail_header(model, m, &f, t, cx))
+        .child(render_detail_header(model, m, &f, target.clone(), t, cx))
         .children(super::dependency_warnings(m, info, t))
-        .when_some(optional_features(model, m, &f, t), |d, el| d.child(el))
+        .when_some(optional_features(model, m, &f, &target, t), |d, el| {
+            d.child(el)
+        })
         .when(f.fault_suspended, |d| {
             d.child(render_fault_suspended_banner(model, &f, diag_open, loc, t))
         })
@@ -138,7 +144,7 @@ pub(super) fn render_plugin_detail(
         .child(render_diagnostics_section(
             model, m, pid, diag_open, loc, t, cx,
         ))
-        .child(render_removal(model, &f, loc, t))
+        .child(render_removal(model, &f, target, loc, t))
         .into_any_element()
 }
 
@@ -161,11 +167,12 @@ fn workbench_toggle_button(
     if f.is_active_workbench(m) {
         let label = s_ws::plugin_workbench_exit_btn(loc);
         Some(
-            a11y_action_button(exit_id, label, label, exit_variant, t)
-                .on_click(player_listener(model, |this, _, w, cx| {
+            a11y_action_button(exit_id, label, label, exit_variant, t).on_click(player_listener(
+                model,
+                |this, _, w, cx| {
                     this.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, w, cx);
-                }))
-                .into_any_element(),
+                },
+            )),
         )
     } else if f.info.enabled && !f.needs_attention() {
         let pid_wb = f.info.id.clone();
@@ -176,12 +183,13 @@ fn workbench_toggle_button(
             label.to_owned()
         };
         Some(
-            a11y_action_button(open_id, label, aria, open_variant, t)
-                .on_click(player_listener(model, move |this, _, w, cx| {
+            a11y_action_button(open_id, label, aria, open_variant, t).on_click(player_listener(
+                model,
+                move |this, _, w, cx| {
                     this.close_settings_panel();
                     this.open_custom_workbench_from_ui(&pid_wb, w, cx);
-                }))
-                .into_any_element(),
+                },
+            )),
         )
     } else {
         None
@@ -239,8 +247,7 @@ fn detail_header_actions(
                     );
                 }
                 this.notify_ui(cx);
-            }))
-            .into_any_element(),
+            })),
         );
     }
 
@@ -271,8 +278,7 @@ fn detail_header_actions(
                     );
                 }
                 this.notify_ui(cx);
-            }))
-            .into_any_element(),
+            })),
         );
     }
 
@@ -299,8 +305,7 @@ fn detail_header_actions(
                 this.reconcile_input_focus(w, cx);
                 this.touch_dock_if_visible(cx);
                 this.notify_ui(cx);
-            }))
-            .into_any_element(),
+            })),
         );
     }
 
@@ -358,6 +363,7 @@ fn render_detail_header(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     f: &PluginFacts<'_>,
+    target: PluginInstallTarget,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
@@ -497,16 +503,11 @@ fn render_detail_header(
                     enabled,
                     t,
                     None,
-                    plugin_enabled_listener(model, f.info.id.clone()),
+                    plugin_enabled_listener(model, target),
                 )),
         )
         .when_some(description, |d, desc| {
-            d.child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(desc.to_owned()),
-            )
+            d.child(text_label(desc.to_owned(), t.text_sm, t.text_dim))
         })
         .when_some(trigger_controls, |d, row| d.child(row))
         .when(!actions.is_empty(), |d| {
@@ -523,11 +524,12 @@ fn diag_toggle_button(
     t: ThemeTokens,
 ) -> AnyElement {
     let diag_label = s_ws::plugin_view_diag_btn(loc);
-    a11y_action_button(id, diag_label, diag_label, ButtonVariant::Chip, t)
-        .on_click(model_listener(model, move |this, _, _, cx| {
+    a11y_action_button(id, diag_label, diag_label, ButtonVariant::Chip, t).on_click(model_listener(
+        model,
+        move |this, _, _, cx| {
             this.toggle_plugin_diagnostics(&pid, cx);
-        }))
-        .into_any_element()
+        },
+    ))
 }
 
 fn status_alert_card(
@@ -547,14 +549,7 @@ fn status_alert_card(
             .bg(t.panel)
             .border_1()
             .border_color(tone)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(t.text_sm)
-                    .text_color(tone)
-                    .child(title.into()),
-            )
+            .child(text_label(title.into(), t.text_sm, tone).flex_1().min_w_0())
             .when_some(inline_action, |d, el| d.child(el))
             .into_any_element();
     }
@@ -572,12 +567,7 @@ fn status_alert_card(
                         .child(title.into()),
                 )
                 .when_some(desc, |d, text| {
-                    d.child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim)
-                            .child(text),
-                    )
+                    d.child(text_label(text, t.text_xs, t.text_dim))
                 }),
         )
         .when_some(footer_actions, |d, row| d.child(row))
@@ -836,15 +826,7 @@ fn render_contributions(
     }
     Some(detail_section(
         s_ws::plugin_contrib_title(loc),
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .rounded(t.radius_md)
-            .bg(t.card_bg)
-            .border_1()
-            .border_color(t.line)
-            .children(rows),
+        rows_card(rows, t),
         t,
     ))
 }
@@ -868,13 +850,8 @@ fn contribution_row(
             vstack(2.)
                 .flex_1()
                 .min_w(px(MIN_COL_MD))
-                .child(div().text_size(t.text_sm).text_color(t.text).child(title))
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(desc.into()),
-                )
+                .child(text_label(title, t.text_sm, t.text))
+                .child(text_label(desc.into(), t.text_xs, t.text_faint))
                 .when_some(extra, |d, el| {
                     d.child(div().pt(px(PAD_CARD_INSET)).child(el))
                 }),
@@ -890,11 +867,7 @@ fn render_permissions(f: &PluginFacts<'_>, loc: UiLocale, t: ThemeTokens, cx: &A
         .flat_map(|ins| ins.grants.iter().copied())
         .collect();
     let body = if grants.is_empty() {
-        div()
-            .text_size(t.text_sm)
-            .text_color(t.text_faint)
-            .child(s_ws::plugin_no_perms(loc))
-            .into_any_element()
+        text_label(s_ws::plugin_no_perms(loc), t.text_sm, t.text_faint).into_any_element()
     } else {
         div()
             .w_full()
@@ -949,9 +922,7 @@ fn render_diagnostics_section(
                         t,
                     )
                     .aria_expanded(open)
-                    .when(open, |d| {
-                        d.bg(t.selected).border_color(t.accent).text_color(t.text)
-                    })
+                    .selected(open)
                     .on_click(model_listener(model, move |this, _, _, cx| {
                         this.toggle_plugin_diagnostics(&pid_toggle, cx);
                     })),
@@ -966,17 +937,14 @@ fn render_diagnostics_section(
 fn render_removal(
     model: &Entity<WindowShell>,
     f: &PluginFacts<'_>,
+    target: PluginInstallTarget,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
     if f.official {
-        return div()
-            .text_size(t.text_xs)
-            .text_color(t.text_faint)
-            .child(s_ws::plugin_official_note(loc))
+        return text_label(s_ws::plugin_official_note(loc), t.text_xs, t.text_faint)
             .into_any_element();
     }
-    let pid = f.info.id.clone();
     let name = f.name.clone();
     let remove_label = s_ws::plugin_remove_btn(loc);
     let remove_aria = format!("{remove_label} · {}", f.name);
@@ -991,18 +959,16 @@ fn render_removal(
             vstack(2.)
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text)
-                        .child(s_ws::plugin_remove_title(loc)),
-                )
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(s_ws::plugin_remove_hint(loc)),
-                ),
+                .child(text_label(
+                    s_ws::plugin_remove_title(loc),
+                    t.text_sm,
+                    t.text,
+                ))
+                .child(text_label(
+                    s_ws::plugin_remove_hint(loc),
+                    t.text_xs,
+                    t.text_faint,
+                )),
         )
         .when(f.removable(), |d| {
             d.child(
@@ -1014,9 +980,12 @@ fn render_removal(
                     t,
                 )
                 .on_click(model_listener(model, move |this, _, w, cx| {
+                    if target.current(this.plugins().list()).is_none() {
+                        return;
+                    }
                     this.open_builtin_dialog(
                         BuiltinDialog::ConfirmUninstallPlugin {
-                            plugin_id: pid.clone(),
+                            target: target.clone(),
                             plugin_name: name.clone(),
                             keep_data: true,
                         },
@@ -1033,6 +1002,7 @@ fn optional_features(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     f: &PluginFacts<'_>,
+    owner: &PluginInstallTarget,
     t: ThemeTokens,
 ) -> Option<AnyElement> {
     let deps = &f.manifest?.dependencies;
@@ -1041,7 +1011,7 @@ fn optional_features(
     }
     let loc = m.ui_locale();
     let mut rows = vstack(8.).w_full();
-    for (idx, dep) in deps.iter().enumerate() {
+    for dep in deps {
         let target = m
             .plugins()
             .list()
@@ -1054,7 +1024,7 @@ fn optional_features(
             description.push_str(" · ");
             description.push_str(facts.origin_label(loc));
         }
-        let id = target.map(|p| p.id.clone());
+        let target = target.map(PluginInstallTarget::capture);
         let direct = match status {
             iris_app::DependencyStatus::Missing if dep.github_spec.is_some() => {
                 Some(s_ws::plugin_dir_install_btn(loc))
@@ -1065,13 +1035,23 @@ fn optional_features(
             iris_app::DependencyStatus::Disabled => Some(s_ws::dependency_enable(loc)),
             _ => None,
         };
+        let button = stable_element_id(
+            "plugin-feature",
+            (
+                &dep.id,
+                &target,
+                std::mem::discriminant(&status),
+                direct.is_some(),
+            ),
+        );
+        let owner = owner.clone();
         let dep = dep.clone();
         let action = if let Some(action) = direct {
             action
-        } else if id.is_some() {
+        } else if target.is_some() {
             s_ws::dependency_view(loc)
         } else {
-            s_ws::plugins_view_label(loc, PluginsView::Discover)
+            s_str::plugins_view_label(loc, PluginsView::Discover)
         };
         rows = rows.child(
             hbetween(6.)
@@ -1081,31 +1061,34 @@ fn optional_features(
                     vstack(3.)
                         .flex_1()
                         .min_w(px(MIN_COL_MD))
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text)
-                                .child(s_ws::plugin_dependency_label(loc, &dep)),
-                        )
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(description),
-                        ),
+                        .child(text_label(
+                            s_ws::plugin_dependency_label(loc, &dep),
+                            t.text_sm,
+                            t.text,
+                        ))
+                        .child(text_label(description, t.text_sm, t.text_dim)),
                 )
                 .child(
-                    chip_button(("plugin-feature", idx), action, false, t).on_click(
-                        model_listener(model, move |this, _, w, cx| {
+                    chip_button(button, action, false, t).on_click(model_listener(
+                        model,
+                        move |this, _, w, cx| {
+                            let plugins = this.plugins().list();
+                            let live = plugins.iter().find(|p| p.id.eq_ignore_ascii_case(&dep.id));
+                            if owner.current(plugins).is_none()
+                                || live.map(PluginInstallTarget::capture) != target
+                                || iris_app::dependency_status(&dep, live) != status
+                            {
+                                return;
+                            }
                             if direct.is_some() {
                                 this.process_dependency(dep.clone(), cx);
-                            } else if let Some(id) = &id {
-                                this.open_plugin_detail(id, w, cx);
+                            } else if let Some(target) = &target {
+                                this.open_plugin_detail(&target.plugin_id, w, cx);
                             } else {
                                 this.show_plugins_view(PluginsView::Discover, w, cx);
                             }
-                        }),
-                    ),
+                        },
+                    )),
                 ),
         );
     }

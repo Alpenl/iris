@@ -15,7 +15,7 @@ use iris_plugin_host::PluginLifecycleSnapshot;
 use super::super::WindowShell;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::chip_button;
-use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, vstack};
+use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, text_label, vstack};
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
@@ -216,12 +216,9 @@ fn render_lifecycle_telemetry(
                 .flex_wrap()
                 .gap_y(px(SPACE_XS))
                 .child(
-                    div()
+                    text_label(s_ws::diag_lifecycle_heading(loc), t.text_xs, t.text_faint)
                         .flex_1()
-                        .min_w_0()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(s_ws::diag_lifecycle_heading(loc)),
+                        .min_w_0(),
                 )
                 .child(badge_pill(
                     s_ws::diag_lifecycle_safe_mode_badge(loc, tel.safe_mode_active),
@@ -437,12 +434,11 @@ pub(super) fn render_plugin_diagnostics_panel(
             d.child(
                 vstack(SPACE_XS)
                     .w_full()
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(s_ws::diag_quotas_heading(loc)),
-                    )
+                    .child(text_label(
+                        s_ws::diag_quotas_heading(loc),
+                        t.text_xs,
+                        t.text_faint,
+                    ))
                     .child(
                         div()
                             .w_full()
@@ -462,16 +458,17 @@ pub(super) fn render_plugin_diagnostics_panel(
                         .flex_wrap()
                         .gap_y(px(SPACE_XS))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .child(s_ws::diag_recent_logs_heading(
+                            text_label(
+                                s_ws::diag_recent_logs_heading(
                                     loc,
                                     log_count,
                                     MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
-                                )),
+                                ),
+                                t.text_xs,
+                                t.text_faint,
+                            )
+                            .flex_1()
+                            .min_w_0(),
                         )
                         .when(dropped_logs > 0, |row| {
                             row.child(badge_pill(

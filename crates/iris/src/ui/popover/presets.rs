@@ -22,7 +22,7 @@ use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::kit::list_row::with_kb_focus_ring;
 use crate::ui::kit::modal::menu_divider;
-use crate::ui::kit::{badge_pill, ellipsis_text, hstack, icon};
+use crate::ui::kit::{badge_pill, ellipsis_text, hstack, icon, vstack};
 use crate::ui::strings::presets as p_str;
 use crate::ui::views::model_listener;
 
@@ -289,12 +289,9 @@ fn render_preset_row(
                 t,
             ))
             .child(
-                div()
+                vstack(PRESET_ROW_GAP_TIGHT)
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(PRESET_ROW_GAP_TIGHT))
                     .child(
                         hstack(5.)
                             .w_full()
@@ -403,7 +400,8 @@ pub(super) fn render_presets_popover(
     let cycle_hint = m
         .key_hint("cycle_preset")
         .map(|key| format!("{} {key}", loc.pick("轮换", "Cycle")).into());
-    let parts = presets_model.into_render_parts(m.overlays.popover_index);
+    let focused = presets_model.focused_index(m);
+    let parts = presets_model.into_render_parts(focused);
 
     let scroll_children: Vec<AnyElement> = parts
         .scroll

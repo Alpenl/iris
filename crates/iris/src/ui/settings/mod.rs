@@ -37,18 +37,17 @@ use super::kit::list_row::select_row;
 use super::kit::text_field::{FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, hbetween, hstack, surface_card, tab_strip_item,
-    vstack,
+    text_label, vstack,
 };
 use super::nav::ListCursor;
-use super::state::{SettingsSubView, SettingsTab, ShortcutFilter, settings_keys};
+use super::state::{SettingsTab, SettingsTarget, ShortcutFilter, settings_keys};
 use super::strings::settings::{self as s_str, SettingsSearchEntry};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
 use crate::theme::ThemeTokens;
 
-/// Painted bounds of the language, shortcut scheme, update mode and check
-/// controls. A newly opened settings window can exist before its first frame.
+/// Page-specific controls (0–3) and global search (4) can paint later than the window.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 fn settings_probe(model: &Entity<WindowShell>, index: usize) -> impl IntoElement + use<> {
     let weak = model.downgrade();
@@ -76,17 +75,10 @@ pub(in crate::ui) const SETTINGS_TABS: [SettingsTab; 7] = [
 ];
 
 pub(in crate::ui) fn settings_tab_for_digit(key: &str) -> Option<SettingsTab> {
-    let idx = match key {
-        "1" => 0,
-        "2" => 1,
-        "3" => 2,
-        "4" => 3,
-        "5" => 4,
-        "6" => 5,
-        "7" => 6,
-        _ => return None,
-    };
-    SETTINGS_TABS.get(idx).copied()
+    let [digit] = key.as_bytes() else { return None };
+    SETTINGS_TABS
+        .get(usize::from(digit.checked_sub(b'1')?))
+        .copied()
 }
 
 pub(in crate::ui) fn step_settings_tab(current: SettingsTab, delta: isize) -> SettingsTab {
@@ -210,7 +202,7 @@ pub(super) fn wb_toggle_row(
 pub(super) fn wb_segmented_row<T: Copy + PartialEq + 'static>(
     model: &Entity<WindowShell>,
     id: &'static str,
-    (title, hint): (&'static str, &'static str),
+    (title, hint): (impl Into<SharedString>, impl Into<SharedString>),
     options: &[(&'static str, T)],
     current: T,
     t: ThemeTokens,
@@ -235,6 +227,7 @@ pub(super) fn pb_toggle_row(
     t: ThemeTokens,
     mutate: impl Fn(
         &mut WindowShell,
+        bool,
     ) -> (
         iris_app::PlaybackActionOutcome,
         iris_app::WorkbenchDomainChanges,
@@ -248,8 +241,8 @@ pub(super) fn pb_toggle_row(
             checked,
             t,
             None,
-            model_listener(model, move |this, _, w, cx| {
-                let (out, wb) = mutate(this);
+            model_listener(model, move |this, &next, w, cx| {
+                let (out, wb) = mutate(this, next);
                 this.apply_playback_action(out, cx);
                 this.apply_workbench_changes(wb, Some(w), cx);
             }),
@@ -425,13 +418,8 @@ pub(super) fn font_section_header(
             vstack(2.)
                 .flex_1()
                 .min_w(px(160.))
-                .child(div().text_size(t.text_md).text_color(t.text).child(title))
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_faint)
-                        .child(hint),
-                ),
+                .child(text_label(title, t.text_md, t.text))
+                .child(text_label(hint, t.text_sm, t.text_faint)),
         )
         .child(
             hstack(6.)
@@ -485,42 +473,25 @@ pub(super) fn font_text_field(
     )
 }
 
-fn settings_entry_matches(entry: &SettingsSearchEntry, tokens: &[String]) -> bool {
-    let sub_zh = entry
-        .sub_view
-        .map_or("", |sv| s_str::sub_view_label(UiLocale::ZhHans, sv));
-    let sub_en = entry
-        .sub_view
-        .map_or("", |sv| s_str::sub_view_label(UiLocale::En, sv));
-    let fields = [
-        entry.title_zh,
-        entry.title_en,
-        entry.keywords,
-        s_str::tab_label(UiLocale::ZhHans, entry.tab),
-        s_str::tab_label(UiLocale::En, entry.tab),
-        sub_zh,
-        sub_en,
-    ];
-    super::fields_match_query_tokens(tokens, &fields)
-}
-
-fn parse_search_tokens(query: &str) -> Vec<String> {
-    query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn matching_settings_entries_count(query: &str) -> usize {
-    let tokens = parse_search_tokens(query);
-    if tokens.is_empty() {
-        return 0;
-    }
-    s_str::SETTINGS_SEARCH_INDEX
-        .iter()
-        .filter(|entry| settings_entry_matches(entry, &tokens))
-        .count()
+fn settings_hits(query: &str) -> impl Iterator<Item = &'static SettingsSearchEntry> + use<> {
+    let mut query = super::SearchQuery::new(query);
+    let entries = if query.is_empty() {
+        &[]
+    } else {
+        s_str::SETTINGS_SEARCH_INDEX
+    };
+    entries.iter().filter(move |entry| {
+        let target = entry.target;
+        query.matches([
+            entry.title_zh,
+            entry.title_en,
+            entry.keywords,
+            s_str::tab_label(UiLocale::ZhHans, target.tab()),
+            s_str::tab_label(UiLocale::En, target.tab()),
+            s_str::sub_view_label(UiLocale::ZhHans, target).unwrap_or_default(),
+            s_str::sub_view_label(UiLocale::En, target).unwrap_or_default(),
+        ])
+    })
 }
 
 #[cfg(test)]
@@ -528,27 +499,12 @@ pub(in crate::ui) fn matching_settings_entries(
     loc: UiLocale,
     query: &str,
 ) -> Vec<(SettingsTab, &'static str, String)> {
-    matching_settings_entries_with_target(loc, query)
-        .into_iter()
-        .map(|(entry, badge_label)| (entry.tab, entry.title(loc), badge_label))
-        .collect()
-}
-
-fn matching_settings_entries_with_target(
-    loc: UiLocale,
-    query: &str,
-) -> Vec<(&'static SettingsSearchEntry, String)> {
-    let tokens = parse_search_tokens(query);
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    s_str::SETTINGS_SEARCH_INDEX
-        .iter()
-        .filter(|entry| settings_entry_matches(entry, &tokens))
+    settings_hits(query)
         .map(|entry| {
             (
-                entry,
-                s_str::search_target_badge(loc, entry.tab, entry.sub_view),
+                entry.target.tab(),
+                entry.title(loc),
+                s_str::search_target_badge(loc, entry.target).to_owned(),
             )
         })
         .collect()
@@ -580,26 +536,23 @@ fn render_save_warning(
                 .flex_1()
                 .min_w(px(160.))
                 .when(!blocked.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(t.text_sm)
-                            .text_color(safe.danger)
-                            .child(s_str::write_blocked_title(loc, &names)),
-                    )
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(safe.text_muted)
-                            .child(s_str::write_blocked_desc(loc)),
-                    )
+                    d.child(text_label(
+                        s_str::write_blocked_title(loc, &names),
+                        t.text_sm,
+                        safe.danger,
+                    ))
+                    .child(text_label(
+                        s_str::write_blocked_desc(loc),
+                        t.text_xs,
+                        safe.text_muted,
+                    ))
                 })
                 .when(pending, |d| {
-                    d.child(
-                        div()
-                            .text_size(t.text_sm)
-                            .text_color(safe.danger)
-                            .child(s_str::settings_not_saved(loc)),
-                    )
+                    d.child(text_label(
+                        s_str::settings_not_saved(loc),
+                        t.text_sm,
+                        safe.danger,
+                    ))
                 }),
         )
         .when(pending, |d| {
@@ -655,44 +608,43 @@ fn render_save_warning(
 }
 
 fn render_global_search_results(
+    header: gpui::Div,
     model: &Entity<WindowShell>,
     query: &str,
-    focused_index: Option<usize>,
-    loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
 ) -> Vec<AnyElement> {
-    let matches = matching_settings_entries_with_target(loc, query);
-    let focused_ix = ListCursor::clamp(focused_index, matches.len());
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let matches: Vec<_> = settings_hits(query).collect();
+    let focused_ix = ListCursor::clamp(m.overlays.settings_search_index, matches.len());
     let mut items = Vec::with_capacity(matches.len() + 2);
-    items.push(
-        hbetween(8.)
-            .w_full()
-            .flex_wrap()
-            .gap_y(px(6.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(t.text_md)
-                    .text_color(t.text)
-                    .child(s_str::search_results_heading(loc, matches.len())),
+    let heading = hbetween(8.)
+        .w_full()
+        .flex_wrap()
+        .gap_y(px(6.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .child(s_str::search_results_heading(loc, matches.len())),
+        )
+        .child(
+            chip_button(
+                "clear-settings-search",
+                s_str::clear_search_label(loc),
+                false,
+                t,
             )
-            .child(
-                chip_button(
-                    "clear-settings-search",
-                    s_str::clear_search_label(loc),
-                    false,
-                    t,
-                )
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.set_form_value(settings_keys::GLOBAL_SEARCH, "");
-                    this.overlays.settings_search_index = None;
-                    this.notify_ui(cx);
-                })),
-            )
-            .into_any_element(),
-    );
+            .on_click(model_listener(model, |this, _, _, cx| {
+                this.set_form_value(settings_keys::GLOBAL_SEARCH, "");
+                this.overlays.reset_settings_scroll();
+                this.notify_ui(cx);
+            })),
+        );
+    items.push(header.child(heading).into_any_element());
     if matches.is_empty() {
         items.push(
             div()
@@ -703,62 +655,46 @@ fn render_global_search_results(
                 .into_any_element(),
         );
     } else {
-        items.extend(
-            matches
-                .into_iter()
-                .enumerate()
-                .map(|(ix, (entry, badge_label))| {
-                    let kb_focused = focused_ix == Some(ix);
-                    let tab = entry.tab;
-                    let sub_view = entry.sub_view;
-                    let title = entry.title(loc);
-                    surface_card(4., t)
-                        // The query can change between mouse-down and mouse-up. Keep the
-                        // element identity tied to the immutable search entry so GPUI cannot
-                        // deliver a pending click for the old row to a different result that
-                        // moved into the same visible index.
-                        .id(settings_search_entry_element_id(entry))
-                        .cursor_pointer()
-                        .when(kb_focused, |d| d.bg(t.hover).border_color(t.accent))
-                        .when(!kb_focused, |d| {
-                            d.hover(|s| s.bg(t.hover).border_color(t.accent))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            this.jump_to_settings_search_target(tab, sub_view, false, w, cx);
-                        }))
+        items.extend(matches.into_iter().enumerate().map(|(ix, entry)| {
+            let kb_focused = focused_ix == Some(ix);
+            let target = entry.target;
+            let badge_label = s_str::search_target_badge(loc, target);
+            let title = entry.title(loc);
+            surface_card(4., t)
+                .flex_none()
+                // The query can change between mouse-down and mouse-up. Keep the
+                // element identity tied to the immutable search entry so GPUI cannot
+                // deliver a pending click for the old row to a different result that
+                // moved into the same visible index.
+                .id(entry.id)
+                .cursor_pointer()
+                .when(kb_focused, |d| d.bg(t.hover).border_color(t.accent))
+                .when(!kb_focused, |d| {
+                    d.hover(|s| s.bg(t.hover).border_color(t.accent))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.jump_to_settings_search_target(target, false, w, cx);
+                }))
+                .child(
+                    hbetween(8.)
+                        .w_full()
+                        .flex_wrap()
+                        .gap_y(px(4.))
                         .child(
-                            hbetween(8.)
-                                .w_full()
-                                .flex_wrap()
-                                .gap_y(px(4.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .text_size(t.text_md)
-                                        .text_color(t.text)
-                                        .child(title),
-                                )
-                                .child(hstack(4.).child(badge_pill(
-                                    badge_label,
-                                    kb_focused,
-                                    t,
-                                    cx,
-                                ))),
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(t.text_md)
+                                .text_color(t.text)
+                                .child(title),
                         )
-                        .into_any_element()
-                }),
-        );
+                        .child(hstack(4.).child(badge_pill(badge_label, kb_focused, t, cx))),
+                )
+                .into_any_element()
+        }));
     }
     items
-}
-
-fn settings_search_entry_element_id(entry: &SettingsSearchEntry) -> SharedString {
-    SharedString::from(format!(
-        "settings-search-hit:{:?}:{}",
-        entry.tab, entry.title_en
-    ))
 }
 
 impl WindowShell {
@@ -772,16 +708,17 @@ impl WindowShell {
         settings_keys::clear_transient(&mut self.text_inputs);
     }
 
-    fn scroll_settings_search_hit(&self, ix: usize) {
-        let base = usize::from(
-            !self.app.write_blocked_configs().is_empty()
-                || self.app.workbench().settings_save_pending(),
-        ) + 1;
+    fn select_settings_hit(&mut self, next: Option<usize>, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = next else {
+            return false;
+        };
         if ix == 0 {
-            self.overlays.settings_scroll.scroll_to_top_of_item(0);
-        } else {
-            self.overlays.settings_scroll.scroll_to_item(base + ix);
+            self.overlays.reset_settings_scroll();
         }
+        self.overlays.settings_search_index = Some(ix);
+        self.overlays.settings_scroll.scroll_to_item(ix + 1);
+        self.notify_ui(cx);
+        true
     }
 
     pub(in crate::ui) fn open_settings_tab(
@@ -828,47 +765,7 @@ impl WindowShell {
         self.overlays.close_settings();
     }
 
-    fn jump_to_settings_search_target(
-        &mut self,
-        tab: SettingsTab,
-        sub_view: Option<SettingsSubView>,
-        kb_focused: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.clear_settings_transient_fields();
-        self.overlays.recording_shortcut = None;
-        self.overlays.shortcut_conflict = None;
-        self.overlays.shortcut_filter = ShortcutFilter::All;
-        self.overlays.settings_tab = tab;
-        self.overlays.settings_search_index = None;
-        self.overlays.settings_tab_kb_focused = kb_focused;
-        self.overlays.reset_settings_scroll();
-        self.reconcile_input_focus(window, cx);
-        if tab == SettingsTab::General {
-            self.overlays.file_association_status =
-                Some(crate::platform::file_association_status());
-            self.refresh_thumbnails(cx);
-            self.refresh_portable_import_probe();
-        }
-        match sub_view {
-            Some(SettingsSubView::General(view)) => {
-                self.show_general_view(view, window, cx);
-                return;
-            }
-            Some(SettingsSubView::Appearance(view)) => self.overlays.appearance_view = view,
-            Some(SettingsSubView::Playback(view)) => self.overlays.playback_view = view,
-            Some(SettingsSubView::Tracks(view)) => self.overlays.tracks_view = view,
-            Some(SettingsSubView::Plugins(view)) => {
-                self.show_plugins_view(view, window, cx);
-                return;
-            }
-            None => {}
-        }
-        self.notify_ui(cx);
-    }
-
-    pub(in crate::ui) fn switch_settings_tab(
+    fn select_settings_tab(
         &mut self,
         tab: SettingsTab,
         kb_focused: bool,
@@ -879,18 +776,43 @@ impl WindowShell {
         self.overlays.recording_shortcut = None;
         self.overlays.shortcut_conflict = None;
         self.overlays.shortcut_filter = ShortcutFilter::All;
-        self.overlays.settings_search_index = None;
         self.overlays.settings_tab = tab;
         self.overlays.settings_tab_kb_focused = kb_focused;
         self.overlays.reset_settings_scroll();
         if let Some(w) = window {
             self.reconcile_input_focus(w, cx);
         }
+    }
+
+    pub(in crate::ui) fn switch_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        kb_focused: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_settings_tab(tab, kb_focused, window, cx);
         if tab == SettingsTab::General {
-            self.overlays.file_association_status =
-                Some(crate::platform::file_association_status());
-            self.refresh_thumbnails(cx);
-            self.refresh_portable_import_probe();
+            self.refresh_general_controls(cx);
+        }
+        self.notify_ui(cx);
+    }
+
+    fn jump_to_settings_search_target(
+        &mut self,
+        target: SettingsTarget,
+        kb_focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_settings_tab(target.tab(), kb_focused, Some(window), cx);
+        match target {
+            SettingsTarget::General(view) => return self.show_general_view(view, window, cx),
+            SettingsTarget::Plugins(view) => return self.show_plugins_view(view, window, cx),
+            SettingsTarget::Appearance(view) => self.overlays.appearance_view = view,
+            SettingsTarget::Playback(view) => self.overlays.playback_view = view,
+            SettingsTarget::Tracks(view) => self.overlays.tracks_view = view,
+            SettingsTarget::Shortcuts | SettingsTarget::About => {}
         }
         self.notify_ui(cx);
     }
@@ -900,19 +822,9 @@ impl WindowShell {
         delta: isize,
         cx: &mut Context<Self>,
     ) -> bool {
-        let query = self
-            .form_value(settings_keys::GLOBAL_SEARCH)
-            .trim()
-            .to_string();
-        let len = matching_settings_entries_count(&query);
-        let Some(next) = ListCursor::move_by(self.overlays.settings_search_index, delta, len)
-        else {
-            return false;
-        };
-        self.overlays.settings_search_index = Some(next);
-        self.scroll_settings_search_hit(next);
-        self.notify_ui(cx);
-        true
+        let len = settings_hits(self.form_value(settings_keys::GLOBAL_SEARCH)).count();
+        let next = ListCursor::move_by(self.overlays.settings_search_index, delta, len);
+        self.select_settings_hit(next, cx)
     }
 
     pub(in crate::ui) fn activate_settings_search_hit(
@@ -920,17 +832,13 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let query = self
-            .form_value(settings_keys::GLOBAL_SEARCH)
-            .trim()
-            .to_string();
-        let matches = matching_settings_entries_with_target(self.ui_locale(), &query);
-        if matches.is_empty() {
+        let hits = settings_hits(self.form_value(settings_keys::GLOBAL_SEARCH));
+        // The visible cursor clamps to the final hit when the query shrinks.
+        let ix = self.overlays.settings_search_index.unwrap_or(0);
+        let Some(entry) = hits.take(ix.saturating_add(1)).last() else {
             return false;
-        }
-        let ix = ListCursor::clamp(self.overlays.settings_search_index, matches.len()).unwrap_or(0);
-        let (entry, _) = matches[ix];
-        self.jump_to_settings_search_target(entry.tab, entry.sub_view, true, window, cx);
+        };
+        self.jump_to_settings_search_target(entry.target, true, window, cx);
         true
     }
 
@@ -968,18 +876,8 @@ impl WindowShell {
                 self.move_settings_search_focus(delta, cx)
             }
             "home" | "end" => {
-                let query = self
-                    .form_value(settings_keys::GLOBAL_SEARCH)
-                    .trim()
-                    .to_string();
-                let len = matching_settings_entries_count(&query);
-                let Some(next) = ListCursor::edge(key == "end", len) else {
-                    return false;
-                };
-                self.overlays.settings_search_index = Some(next);
-                self.scroll_settings_search_hit(next);
-                self.notify_ui(cx);
-                true
+                let len = settings_hits(self.form_value(settings_keys::GLOBAL_SEARCH)).count();
+                self.select_settings_hit(ListCursor::edge(key == "end", len), cx)
             }
             "enter" => self.activate_settings_search_hit(window, cx),
             _ => false,
@@ -1001,16 +899,26 @@ pub(in crate::ui) fn render_settings(
     let recorder_focus = m.text_inputs.recorder_focus.clone();
     let blocked_configs = m.app.write_blocked_configs();
     let pending_save = m.app.workbench().settings_save_pending();
-    let global_query = m
-        .form_value(settings_keys::GLOBAL_SEARCH)
-        .trim()
-        .to_string();
-    let search_focused_ix = m.overlays.settings_search_index;
+    let global_query = m.form_value(settings_keys::GLOBAL_SEARCH).trim();
     let tab_kb_focused = m.overlays.settings_tab_kb_focused;
 
     let searching = !global_query.is_empty();
-    let page_items: Vec<AnyElement> = if searching {
-        render_global_search_results(model, &global_query, search_focused_ix, loc, t, cx)
+    // GPUI indexes direct scroll children. Keep the optional warning and heading
+    // together at index zero so a pending save cannot shift a selected result.
+    let header = vstack(if searching { 8. } else { 14. })
+        .w_full()
+        .flex_none()
+        .when(!blocked_configs.is_empty() || pending_save, |d| {
+            d.child(render_save_warning(
+                model,
+                m,
+                pending_save,
+                &blocked_configs,
+                t,
+            ))
+        });
+    let page_items = if searching {
+        render_global_search_results(header, model, global_query, t, cx)
     } else {
         let page = match cur_tab {
             SettingsTab::General => general::settings_general(model, t, cx).into_any_element(),
@@ -1027,7 +935,7 @@ pub(in crate::ui) fn render_settings(
             }
             SettingsTab::About => about::settings_about(model, t, cx).into_any_element(),
         };
-        vec![page]
+        vec![header.child(page).into_any_element()]
     };
 
     let nav_search = div()
@@ -1057,6 +965,9 @@ pub(in crate::ui) fn render_settings(
             Some(window),
             cx,
         ));
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let nav_search = nav_search.relative().child(settings_probe(model, 4));
 
     let nav_rail = div()
         .id("settings-nav-rail")
@@ -1144,25 +1055,9 @@ pub(in crate::ui) fn render_settings(
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .p(px(18.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(if searching { 8. } else { 14. }))
-                        .when(!blocked_configs.is_empty() || pending_save, |d| {
-                            d.child(render_save_warning(
-                                model,
-                                m,
-                                pending_save,
-                                &blocked_configs,
-                                t,
-                            ))
-                        })
-                        .children(page_items),
-                ),
+                .p(px(18.))
+                .gap(px(8.))
+                .children(page_items),
         );
 
     let mut content = div()
@@ -1190,8 +1085,8 @@ pub(in crate::ui) fn render_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::matching_settings_entries_with_target;
-    use crate::ui::state::{GeneralView, SettingsSubView};
+    use super::settings_hits;
+    use crate::ui::state::{GeneralView, SettingsTarget};
     use iris_core::locale::UiLocale;
 
     #[test]
@@ -1202,25 +1097,21 @@ mod tests {
             (UiLocale::En, "telemetry"),
             (UiLocale::ZhHans, "上传 错误"),
         ] {
-            let matches = matching_settings_entries_with_target(locale, query);
+            let mut matches = settings_hits(query);
             assert_eq!(
-                matches.first().and_then(|(entry, _)| entry.sub_view),
-                Some(SettingsSubView::General(GeneralView::Account)),
-                "{query}"
+                matches.next().map(|entry| entry.target),
+                Some(SettingsTarget::General(GeneralView::Account)),
+                "{query} ({locale:?})"
             );
         }
     }
 
     #[test]
     fn settings_search_matches_bilingual_multi_token_queries_and_rejects_empty() {
-        assert!(matching_settings_entries_with_target(UiLocale::En, "   ").is_empty());
-        assert!(!matching_settings_entries_with_target(UiLocale::En, "THEME").is_empty());
-        assert!(!matching_settings_entries_with_target(UiLocale::ZhHans, "快捷键").is_empty());
-        assert!(
-            !matching_settings_entries_with_target(UiLocale::En, "preset workspace").is_empty()
-        );
-        assert!(
-            matching_settings_entries_with_target(UiLocale::En, "nonexistent_xyz_token").is_empty()
-        );
+        assert!(settings_hits("   ").next().is_none());
+        assert!(settings_hits("THEME").next().is_some());
+        assert!(settings_hits("快捷键").next().is_some());
+        assert!(settings_hits("preset workspace").next().is_some());
+        assert!(settings_hits("nonexistent_xyz_token").next().is_none());
     }
 }

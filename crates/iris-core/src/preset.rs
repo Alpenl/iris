@@ -8,6 +8,7 @@
 
 mod runtime;
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use crate::fs_util;
 use crate::locale::UiLocale;
 use crate::player::AspectMode;
 use crate::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, DockStyle,
+    AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, DockStyle,
     FitWindowToVideoPreference, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY,
     MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH,
     MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
@@ -105,10 +106,45 @@ pub struct LayoutPatch {
     pub directory_open: Option<bool>,
     pub sidebar_mode: Option<SidebarMode>,
     pub window_size: Option<(f32, f32)>,
-    pub always_on_top: Option<bool>,
+    #[serde(with = "preset_pin")]
+    pub always_on_top: Option<AlwaysOnTopMode>,
     pub photo_filmstrip: Option<bool>,
     pub osd_anchor: Option<OsdAnchor>,
     pub ui_size: Option<UiSize>,
+}
+
+/// A fixed pin is a JSON boolean. Only the playback-dependent policy uses a string.
+mod preset_pin {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_json::Value;
+
+    use super::AlwaysOnTopMode::{self, Always, Never, WhilePlaying};
+
+    const WHILE_PLAYING: &str = "while_playing";
+
+    pub fn serialize<S: Serializer>(
+        mode: &Option<AlwaysOnTopMode>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match mode {
+            None => serializer.serialize_none(),
+            Some(Never) => serializer.serialize_bool(false),
+            Some(Always) => serializer.serialize_bool(true),
+            Some(WhilePlaying) => serializer.serialize_str(WHILE_PLAYING),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<AlwaysOnTopMode>, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Null => Ok(None),
+            Value::Bool(false) => Ok(Some(Never)),
+            Value::Bool(true) => Ok(Some(Always)),
+            Value::String(mode) if mode == WHILE_PLAYING => Ok(Some(WhilePlaying)),
+            _ => Err(serde::de::Error::custom("invalid preset pin policy")),
+        }
+    }
 }
 
 /// Sparse playback, subtitle, audio, and photo policy patch.
@@ -266,16 +302,30 @@ pub struct PresetTransition {
     pub disable_plugins: Vec<String>,
 }
 
+// Each bit names the settings it compares and restores. Only measured window
+// geometry tolerates rounding. An explicit playback edit can be arbitrarily small.
 macro_rules! def_preset_bits {
-    ($(($idx:expr, $name:ident, $eq:expr, $cp:expr)),+ $(,)?) => {
+    ($(($idx:literal, $name:ident, $($field:ident),+)),+ $(,)?) => {
         pub(super) mod mask { $(pub const $name: u64 = 1u64 << $idx;)+ }
         pub(super) const ALL_BITS: &[u64] = &[$(mask::$name),+];
         pub(super) fn field_matches(bit: u64, a: &Settings, b: &Settings) -> bool {
-            match bit { $(mask::$name => ($eq as fn(&Settings, &Settings) -> bool)(a, b),)+ _ => true }
+            match bit {
+                $(mask::$name => def_preset_bits!(@matches a, b, $($field),+),)+
+                _ => true,
+            }
         }
         pub(super) fn copy_masked_fields(bits: u64, dst: &mut Settings, src: &Settings) {
-            $(if bits & mask::$name != 0 { ($cp as fn(&mut Settings, &Settings))(dst, src); })+
+            $(if bits & mask::$name != 0 { $(dst.$field.clone_from(&src.$field);)+ })+
         }
+    };
+    (@matches $a:ident, $b:ident, $field:ident) => { $a.$field == $b.$field };
+    (@matches $a:ident, $b:ident, directory_width, directory_width_auto) => {
+        ($a.directory_width - $b.directory_width).abs() <= 0.5
+            && $a.directory_width_auto == $b.directory_width_auto
+    };
+    (@matches $a:ident, $b:ident, window_width, window_height) => {
+        opt_f32_matches($a.window_width, $b.window_width, 1.0)
+            && opt_f32_matches($a.window_height, $b.window_height, 1.0)
     };
 }
 
@@ -286,44 +336,37 @@ fn opt_f32_matches(a: Option<f32>, b: Option<f32>, tol: f32) -> bool {
     }
 }
 
-fn opt_f64_matches(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => (a - b).abs() <= tol,
-        _ => a == b,
-    }
-}
-
 def_preset_bits! {
-    (0, DIR_SIDE, |a, b| a.directory_side == b.directory_side, |d, s| d.directory_side = s.directory_side),
-    (1, DIR_WIDTH, |a, b| (a.directory_width - b.directory_width).abs() <= 0.5 && a.directory_width_auto == b.directory_width_auto, |d, s| { d.directory_width = s.directory_width; d.directory_width_auto = s.directory_width_auto; }),
-    (2, DIR_OPEN, |a, b| a.directory_open == b.directory_open, |d, s| d.directory_open = s.directory_open),
-    (3, WIN_SIZE, |a, b| opt_f32_matches(a.window_width, b.window_width, 1.0) && opt_f32_matches(a.window_height, b.window_height, 1.0), |d, s| { d.window_width = s.window_width; d.window_height = s.window_height; }),
-    (4, ON_TOP, |a, b| a.always_on_top_mode == b.always_on_top_mode, |d, s| d.always_on_top_mode = s.always_on_top_mode),
-    (5, FILMSTRIP, |a, b| a.photo_filmstrip == b.photo_filmstrip, |d, s| d.photo_filmstrip = s.photo_filmstrip),
-    (6, THEME, |a, b| a.theme_id == b.theme_id, |d, s| d.theme_id.clone_from(&s.theme_id)),
-    (7, WINDOW_FRAME, |a, b| a.window_frame == b.window_frame, |d, s| d.window_frame = s.window_frame),
-    (8, FIT_WINDOW, |a, b| a.fit_window_to_video == b.fit_window_to_video, |d, s| d.fit_window_to_video = s.fit_window_to_video),
-    (9, OSD_ANCHOR, |a, b| a.osd_anchor == b.osd_anchor, |d, s| d.osd_anchor = s.osd_anchor),
-    (10, UI_SIZE, |a, b| a.ui_size == b.ui_size, |d, s| d.ui_size = s.ui_size),
-    (11, SPEED, |a, b| opt_f64_matches(a.speed, b.speed, 0.005), |d, s| d.speed = s.speed),
-    (12, ON_EOF, |a, b| a.on_eof == b.on_eof, |d, s| d.on_eof = s.on_eof),
-    (13, SEEK_STEP, |a, b| (a.seek_step - b.seek_step).abs() <= 0.01, |d, s| d.seek_step = s.seek_step),
-    (14, SUB_SCALE, |a, b| (a.sub_scale - b.sub_scale).abs() <= 0.005, |d, s| d.sub_scale = s.sub_scale),
-    (15, SUB_POS, |a, b| a.sub_pos == b.sub_pos, |d, s| d.sub_pos = s.sub_pos),
-    (16, SUB_FONT, |a, b| a.sub_font == b.sub_font, |d, s| d.sub_font.clone_from(&s.sub_font)),
-    (17, SUB_BORDER, |a, b| (a.sub_border_size - b.sub_border_size).abs() <= 0.01, |d, s| d.sub_border_size = s.sub_border_size),
-    (18, SUB_SHADOW, |a, b| (a.sub_shadow_offset - b.sub_shadow_offset).abs() <= 0.01, |d, s| d.sub_shadow_offset = s.sub_shadow_offset),
-    (19, SUB_BACK_OPACITY, |a, b| a.sub_back_opacity == b.sub_back_opacity, |d, s| d.sub_back_opacity = s.sub_back_opacity),
-    (20, SUB_ASS_OVERRIDE, |a, b| a.sub_ass_override == b.sub_ass_override, |d, s| d.sub_ass_override = s.sub_ass_override),
-    (21, DEINTERLACE, |a, b| a.deinterlace == b.deinterlace, |d, s| d.deinterlace = s.deinterlace),
-    (22, AUDIO_CHANNELS, |a, b| a.audio_channels == b.audio_channels, |d, s| d.audio_channels = s.audio_channels),
-    (23, AUDIO_EQ, |a, b| a.audio_eq_preset == b.audio_eq_preset, |d, s| d.audio_eq_preset = s.audio_eq_preset),
-    (24, VOLUME_BOOST, |a, b| a.volume_boost == b.volume_boost, |d, s| d.volume_boost = s.volume_boost),
-    (25, AUDIO_PITCH, |a, b| a.audio_pitch_correction == b.audio_pitch_correction, |d, s| d.audio_pitch_correction = s.audio_pitch_correction),
-    (26, PHOTO_DEFAULT, |a, b| a.photo_default == b.photo_default, |d, s| d.photo_default = s.photo_default),
-    (27, SINGLE_CLICK_PAUSE, |a, b| a.single_click_pause == b.single_click_pause, |d, s| d.single_click_pause = s.single_click_pause),
-    (28, DOCK_STYLE, |a, b| a.dock_style == b.dock_style, |d, s| d.dock_style = s.dock_style),
-    (29, DOCK_PRECISION_CONTROLS, |a, b| a.dock_precision_controls == b.dock_precision_controls, |d, s| d.dock_precision_controls = s.dock_precision_controls),
+    (0, DIR_SIDE, directory_side),
+    (1, DIR_WIDTH, directory_width, directory_width_auto),
+    (2, DIR_OPEN, directory_open),
+    (3, WIN_SIZE, window_width, window_height),
+    (4, ON_TOP, always_on_top_mode),
+    (5, FILMSTRIP, photo_filmstrip),
+    (6, THEME, theme_id),
+    (7, WINDOW_FRAME, window_frame),
+    (8, FIT_WINDOW, fit_window_to_video),
+    (9, OSD_ANCHOR, osd_anchor),
+    (10, UI_SIZE, ui_size),
+    (11, SPEED, speed),
+    (12, ON_EOF, on_eof),
+    (13, SEEK_STEP, seek_step),
+    (14, SUB_SCALE, sub_scale),
+    (15, SUB_POS, sub_pos),
+    (16, SUB_FONT, sub_font),
+    (17, SUB_BORDER, sub_border_size),
+    (18, SUB_SHADOW, sub_shadow_offset),
+    (19, SUB_BACK_OPACITY, sub_back_opacity),
+    (20, SUB_ASS_OVERRIDE, sub_ass_override),
+    (21, DEINTERLACE, deinterlace),
+    (22, AUDIO_CHANNELS, audio_channels),
+    (23, AUDIO_EQ, audio_eq_preset),
+    (24, VOLUME_BOOST, volume_boost),
+    (25, AUDIO_PITCH, audio_pitch_correction),
+    (26, PHOTO_DEFAULT, photo_default),
+    (27, SINGLE_CLICK_PAUSE, single_click_pause),
+    (28, DOCK_STYLE, dock_style),
+    (29, DOCK_PRECISION_CONTROLS, dock_precision_controls),
 }
 
 pub(super) fn set_plugin_disabled(list: &mut Vec<String>, id: &str, disabled: bool) {
@@ -450,10 +493,7 @@ pub fn sanitize_preset(preset: &mut WorkspacePreset) {
 
 /// Returns the default user presets file path (`IRIS_PRESETS` or `<data_dir>/presets.json`).
 pub fn presets_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("IRIS_PRESETS") {
-        return Some(PathBuf::from(p));
-    }
-    fs_util::data_dir().map(|d| d.join("presets.json"))
+    crate::profile_restore::PortableProfileFile::Presets.path()
 }
 
 /// Manages built-in and persisted custom workspace presets (`presets.json`) with Fail-Closed
@@ -606,7 +646,7 @@ impl PresetManager {
                     dock_style: Some(DockStyle::Standard),
                     fit_window_to_video: Some(FitWindowToVideoPreference::On),
                     directory_open: Some(false),
-                    always_on_top: Some(true),
+                    always_on_top: Some(AlwaysOnTopMode::Always),
                     window_size: Some((640., 360.)),
                     ..Default::default()
                 }),
@@ -699,8 +739,7 @@ impl PresetManager {
                     (!active.directory_width_auto).then_some(active.directory_width);
                 lp.directory_open = Some(active.directory_open);
                 lp.sidebar_mode = Some(layout_snap.sidebar_mode);
-                lp.always_on_top =
-                    Some(active.always_on_top_mode == crate::settings::AlwaysOnTopMode::Always);
+                lp.always_on_top = Some(active.always_on_top_mode);
                 lp.photo_filmstrip = Some(active.photo_filmstrip);
                 lp.osd_anchor = Some(active.osd_anchor);
                 lp.ui_size = Some(active.ui_size);
@@ -770,22 +809,14 @@ impl PresetManager {
         preset.id = self.allocate_custom_id(&preset.id, &preset.name);
         sanitize_preset(&mut preset);
         let id = preset.id.clone();
-        self.presets.push(preset);
-        if let Err(err) = self.save() {
-            self.presets.pop();
-            return Err(err);
-        }
+        self.commit(|next| next.push(preset))?;
         Ok(id)
     }
 
-    /// Overwrites an existing custom preset's patches from live state, keeping its ID/name/description.
-    pub fn update_from_current(
+    fn edit_custom(
         &mut self,
         id: &str,
-        scope: PresetCaptureScope,
-        active: &Settings,
-        runtime: &PresetRuntime,
-        layout_snap: &PresetLayout,
+        edit: impl FnOnce(&mut Vec<WorkspacePreset>, usize),
     ) -> Result<bool, String> {
         if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
@@ -797,24 +828,32 @@ impl PresetManager {
         else {
             return Ok(false);
         };
-        let existing = &self.presets[ix];
-        let mut updated = Self::capture_from_current(
-            &existing.id,
-            &existing.name,
-            existing.description.clone(),
-            scope,
-            active,
-            runtime,
-            layout_snap,
-            Some(existing),
-        );
-        updated.origin = PresetOrigin::Custom;
-        let prev = std::mem::replace(&mut self.presets[ix], updated);
-        if let Err(err) = self.save() {
-            self.presets[ix] = prev;
-            return Err(err);
-        }
+        self.commit(|next| edit(next, ix))?;
         Ok(true)
+    }
+
+    /// Overwrites an existing custom preset's patches from live state, keeping its ID/name/description.
+    pub fn update_from_current(
+        &mut self,
+        id: &str,
+        scope: PresetCaptureScope,
+        active: &Settings,
+        runtime: &PresetRuntime,
+        layout_snap: &PresetLayout,
+    ) -> Result<bool, String> {
+        self.edit_custom(id, |next, ix| {
+            let existing = &next[ix];
+            next[ix] = Self::capture_from_current(
+                &existing.id,
+                &existing.name,
+                existing.description.clone(),
+                scope,
+                active,
+                runtime,
+                layout_snap,
+                Some(existing),
+            );
+        })
     }
 
     /// Updates a custom preset's display name and description.
@@ -831,22 +870,10 @@ impl PresetManager {
         if clean_name.is_empty() {
             return Err("preset name cannot be empty".into());
         }
-        let clean_desc = sanitize_preset_text(description, 160);
-        let Some(ix) = self
-            .presets
-            .iter()
-            .position(|p| p.id == id && p.is_custom())
-        else {
-            return Ok(false);
-        };
-        let prev_name = std::mem::replace(&mut self.presets[ix].name, clean_name);
-        let prev_desc = std::mem::replace(&mut self.presets[ix].description, clean_desc);
-        if let Err(err) = self.save() {
-            self.presets[ix].name = prev_name;
-            self.presets[ix].description = prev_desc;
-            return Err(err);
-        }
-        Ok(true)
+        self.edit_custom(id, |next, ix| {
+            next[ix].name = clean_name;
+            next[ix].description = sanitize_preset_text(description, 160);
+        })
     }
 
     /// Clones any preset (built-in, plugin, or custom) into a new editable custom preset.
@@ -864,22 +891,9 @@ impl PresetManager {
 
     /// Deletes a custom preset by ID. Built-in presets cannot be deleted.
     pub fn delete_custom(&mut self, id: &str) -> Result<bool, String> {
-        if self.is_write_blocked() {
-            return Err("presets.json is write-blocked".into());
-        }
-        let Some(ix) = self
-            .presets
-            .iter()
-            .position(|p| p.id == id && p.is_custom())
-        else {
-            return Ok(false);
-        };
-        let removed = self.presets.remove(ix);
-        if let Err(err) = self.save() {
-            self.presets.insert(ix, removed);
-            return Err(err);
-        }
-        Ok(true)
+        self.edit_custom(id, |next, ix| {
+            next.remove(ix);
+        })
     }
 
     /// Prepare the replacement without changing the live manager or writing to disk.
@@ -896,33 +910,69 @@ impl PresetManager {
         })
     }
 
+    fn commit(&mut self, change: impl FnOnce(&mut Vec<WorkspacePreset>)) -> Result<(), String> {
+        self.presets = self.write_change(change)?;
+        Ok(())
+    }
+
     pub fn save(&self) -> Result<(), String> {
+        self.write_change(|_| {}).map(drop)
+    }
+
+    // Indices and slugs were resolved against the full displayed list. Under the
+    // profile lock, validate that same list, then publish the edit only on success.
+    fn write_change(
+        &self,
+        change: impl FnOnce(&mut Vec<WorkspacePreset>),
+    ) -> Result<Vec<WorkspacePreset>, String> {
         if self.is_write_blocked() {
             return Err("presets.json is write-blocked".into());
         }
-        let Some(ref path) = self.backing_path else {
-            return Ok(());
+        let Some(path) = &self.backing_path else {
+            let mut next = self.presets.clone();
+            change(&mut next);
+            return Ok(next);
         };
         save_fail_closed_json(
             path,
             &self.write_guard,
             "presets.json",
             MAX_PRESETS_FILE_BYTES,
-            |existing| self.to_persisted_json(existing),
+            |existing| {
+                let mut next = Self::builtin_presets();
+                Self::read_original(existing, &mut next)?;
+                if next != self.presets {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "presets.json changed since load",
+                    ));
+                }
+                change(&mut next);
+                Ok((Self::encode(&next)?, next))
+            },
         )
         .map_err(|e| e.to_string())
     }
 
-    /// Validate a restore's original file with the same parser used at startup.
-    pub fn to_persisted_json(&self, original: Option<&str>) -> std::io::Result<String> {
+    fn read_original(original: Option<&str>, out: &mut Vec<WorkspacePreset>) -> io::Result<()> {
         if let Some(text) = original {
-            read_custom_presets(text.as_bytes(), &mut Vec::new())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            read_custom_presets(text.as_bytes(), out)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         }
-        let custom: Vec<&WorkspacePreset> = self.presets.iter().filter(|p| p.is_custom()).collect();
-        let json = serde_json::to_string_pretty(&custom).map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    /// Explicit restore replaces a validated original, even if the list differs.
+    pub fn to_persisted_json(&self, original: Option<&str>) -> io::Result<String> {
+        Self::read_original(original, &mut Vec::new())?;
+        Self::encode(&self.presets)
+    }
+
+    fn encode(presets: &[WorkspacePreset]) -> io::Result<String> {
+        let custom: Vec<_> = presets.iter().filter(|p| p.is_custom()).collect();
+        let json = serde_json::to_string_pretty(&custom).map_err(io::Error::other)?;
         if json.len() > MAX_PRESETS_FILE_BYTES {
-            return Err(std::io::Error::other(format!(
+            return Err(io::Error::other(format!(
                 "presets.json exceeds {MAX_PRESETS_FILE_BYTES} bytes"
             )));
         }
@@ -1004,10 +1054,172 @@ mod tests {
     use crate::catalog::SidebarMode;
     use crate::player::AspectMode;
     use crate::settings::{
-        AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
-        DockStyle, FitWindowToVideoPreference, OnEof, Settings, Side, WindowFrame,
+        AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH,
+        DeinterlaceMode, DockStyle, FitWindowToVideoPreference, OnEof, Settings, Side, WindowFrame,
     };
     use crate::test_util::TestDir;
+
+    #[test]
+    fn small_playback_edits_survive_preset_revert_and_reload() {
+        let dir = TestDir::new("preset-small-edits");
+        let path = dir.join("settings.conf");
+        let mut live = Settings {
+            speed: Some(1.75),
+            seek_step: 12.,
+            sub_scale: 1.25,
+            sub_border_size: 2.,
+            sub_shadow_offset: 1.,
+            ..Settings::default()
+        };
+        let mut rt = PresetRuntime::new(live.clone(), Some(path.clone()), Default::default());
+        let preset = PresetManager::capture_from_current(
+            "small-edits",
+            "Small edits",
+            String::new(),
+            PresetCaptureScope::default(),
+            &Settings {
+                seek_step: 3.01,
+                sub_scale: 1.004,
+                sub_border_size: 2.99,
+                sub_shadow_offset: 0.01,
+                sub_pos: 80,
+                ..Settings::default()
+            },
+            &rt,
+            &PresetLayout {
+                speed: 1.004,
+                ..Default::default()
+            },
+            None,
+        );
+        rt.switch_to_preset(
+            &preset.id,
+            Some(&preset),
+            &mut live,
+            PresetLayout {
+                speed: 1.75,
+                ..Default::default()
+            },
+        );
+        assert_eq!(live.speed, Some(1.004));
+        assert!(!rt.is_modified(&live));
+        rt.record_user_edit(&mut live, PersistMode::Immediate, |s| s.seek_step = 3.);
+        assert!(rt.is_modified(&live));
+        assert_eq!(Settings::load_from(&path).seek_step, 3.);
+        assert_eq!(rt.baseline().sub_shadow_offset, 1.);
+
+        rt.record_user_edit(&mut live, PersistMode::Immediate, |s| {
+            s.speed = Some(1.);
+            s.sub_scale = 1.;
+            s.sub_border_size = 3.;
+            s.sub_shadow_offset = 0.;
+        });
+        assert_eq!(live.sub_pos, 80);
+        let values = |s: &Settings| {
+            (
+                s.speed,
+                s.seek_step,
+                s.sub_scale,
+                s.sub_border_size,
+                s.sub_shadow_offset,
+                s.sub_pos,
+            )
+        };
+        let expected = (Some(1.), 3., 1., 3., 0., 100);
+        assert_eq!(values(&Settings::load_from(&path)), expected);
+        rt.switch_to_preset("default", None, &mut live, PresetLayout::default());
+        assert_eq!(values(&live), expected);
+        assert_eq!(values(&Settings::load_from(&path)), expected);
+    }
+
+    #[test]
+    fn captured_pin_policies_survive_save_activation_restart_and_revert() {
+        use AlwaysOnTopMode::{Always, Never, WhilePlaying};
+        use serde_json::json;
+
+        let dir = TestDir::new("preset-pin");
+        for (policy, encoded, previous) in [
+            (Never, json!(false), WhilePlaying),
+            (Always, json!(true), Never),
+            (WhilePlaying, json!("while_playing"), Always),
+        ] {
+            let path = dir.join(format!("{policy:?}.json"));
+            let mut settings = Settings {
+                always_on_top_mode: previous,
+                ..Settings::default()
+            };
+            let mut rt = PresetRuntime::new(settings.clone(), None, Default::default());
+            let captured = PresetManager::capture_from_current(
+                "custom-pin",
+                "Pin",
+                String::new(),
+                PresetCaptureScope::default(),
+                &Settings {
+                    always_on_top_mode: policy,
+                    ..settings.clone()
+                },
+                &rt,
+                &PresetLayout::default(),
+                None,
+            );
+            let id = PresetManager::load_from(&path)
+                .save_custom(captured)
+                .unwrap();
+            let raw: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(raw[0]["layout"]["always_on_top"], encoded);
+            let stored = PresetManager::load_from(&path);
+            assert!(!stored.is_write_blocked());
+            let preset = stored.get(&id).unwrap();
+            rt.switch_to_preset(&id, Some(preset), &mut settings, PresetLayout::default());
+            assert_eq!(settings.always_on_top_mode, policy);
+            let mut cold = rt.baseline().clone();
+            assert_eq!(cold.always_on_top_mode, previous);
+            let mut startup = PresetRuntime::new(cold.clone(), None, Default::default());
+            startup.apply_startup_preset(preset, &mut cold, PresetLayout::default());
+            assert_eq!(cold.always_on_top_mode, policy);
+            rt.switch_to_preset("default", None, &mut settings, PresetLayout::default());
+            assert_eq!(settings.always_on_top_mode, previous);
+        }
+    }
+
+    #[test]
+    fn absent_preset_pin_is_sparse_and_invalid_values_block_overwrites() {
+        use serde_json::json;
+
+        for raw in [r#"{}"#, r#"{"always_on_top":null}"#] {
+            assert_eq!(
+                serde_json::from_str::<LayoutPatch>(raw)
+                    .unwrap()
+                    .always_on_top,
+                None
+            );
+        }
+        let dir = TestDir::new("preset-pin-invalid");
+        let path = dir.join("presets.json");
+        let earlier = PresetManager::load_from(&path);
+        for invalid in [
+            json!("always"),
+            json!("never"),
+            json!("true"),
+            json!("WhilePlaying"),
+            json!(0),
+            json!(1),
+            json!({}),
+            json!([]),
+        ] {
+            let raw = json!([{
+                "id": "custom-pin", "name": "Pin", "layout": {"always_on_top": invalid}
+            }])
+            .to_string();
+            std::fs::write(&path, &raw).unwrap();
+            let loaded = PresetManager::load_from(&path);
+            assert!(loaded.is_write_blocked(), "{invalid}");
+            assert!(loaded.save().is_err());
+            assert!(earlier.save().is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
 
     #[test]
     fn corrupt_presets_file_blocks_writes_instead_of_overwriting() {
@@ -1516,6 +1728,34 @@ mod tests {
     }
 
     #[test]
+    fn stale_preset_edits_never_overwrite_a_new_or_changed_list() {
+        let dir = TestDir::new("stale-presets");
+        let path = dir.join("presets.json");
+        let mut first = PresetManager::load_from(&path);
+        let mut second = first.clone();
+        let mut source = first.get("study").unwrap().clone();
+        // A value that requires correctly rounded JSON -> f64 conversion.
+        source.playback.as_mut().unwrap().speed = Some(1.0593082811131607);
+        let id = first.duplicate_as_custom(&source, "Alpha").unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(second.duplicate_as_custom(&source, "Bravo").is_err());
+        assert!(second.custom_presets().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut second = PresetManager::load_from(&path);
+        assert_eq!(first.list(), second.list());
+        assert!(first.rename_custom(&id, "New", "").unwrap());
+        let renamed = std::fs::read(&path).unwrap();
+        assert!(second.rename_custom(&id, "Late", "").is_err());
+        assert!(second.delete_custom(&id).is_err());
+        assert!(second.save().is_err());
+        assert!(!second.is_write_blocked());
+        assert_eq!(second.get(&id).unwrap().name, "Alpha");
+        assert_eq!(std::fs::read(&path).unwrap(), renamed);
+        assert!(first.delete_custom(&id).unwrap());
+        assert!(PresetManager::load_from(&path).custom_presets().is_empty());
+    }
+
+    #[test]
     fn preset_manager_save_fails_closed_on_late_disk_corruption_or_future_unknown_field() {
         let dir = TestDir::new("presets-late-corrupt");
         let path = dir.join("presets.json");
@@ -1789,7 +2029,7 @@ mod tests {
             layout: Some(LayoutPatch {
                 theme_id: Some("oled".into()),
                 directory_open: Some(false),
-                always_on_top: Some(true),
+                always_on_top: Some(AlwaysOnTopMode::Always),
                 window_size: Some((640., 360.)),
                 sidebar_mode: Some(SidebarMode::Browse),
                 ..Default::default()

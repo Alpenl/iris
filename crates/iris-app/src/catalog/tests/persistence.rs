@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use iris_core::bookmarks::LocationStore;
-use iris_core::catalog::LocalDirectory;
 use iris_core::media_uri::MediaUri;
 use iris_core::portable_import::probe_portable_import_in;
 use iris_core::store::Store;
@@ -22,16 +21,7 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
 
     assert!(rig.catalog.pin_current_location().is_err());
 
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(movies_dir.clone()),
-            entries: Vec::new(),
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        None,
-        None,
-    );
+    rig.show_directory(movies_dir.clone(), Vec::new(), None, None);
     let bm1 = rig.catalog.pin_current_location().expect("pin local dir");
     assert_eq!(bm1.id, "bm-1");
     assert_eq!(bm1.name, "Movies");
@@ -474,16 +464,7 @@ fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_re
     );
 
     // Enable privacy_mode == true: opening files, folders, and flushing progress must NOT write.
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(secret_folder.clone()),
-            entries: Vec::new(),
-            subfolders: Vec::new(),
-        },
-        &rig.plugins,
-        None,
-        None,
-    );
+    rig.show_directory(secret_folder.clone(), Vec::new(), None, None);
     rig.catalog.bind_media_privacy(true);
     rig.catalog
         .record_media_opened(Some(secret_uri.clone()), true, None);
@@ -532,20 +513,12 @@ fn leaving_privacy_mode_reopens_history_writes_before_the_next_media_open() {
 
 #[test]
 fn bookmark_edits_merge_across_windows_and_reject_reused_ids() {
-    use super::{CatalogController, SidebarMode, SortBy, SortOrder};
+    use super::CatalogController;
 
     for reverse in [false, true] {
         let rig = CatalogRig::new("catalog-bookmark-peers");
         let path = rig.locations_file();
-        let window = || {
-            CatalogController::with_stores(
-                LocationStore::load_from(&path),
-                Store::load_from_dir(&rig.data_dir()),
-                SidebarMode::Browse,
-                SortBy::Name,
-                SortOrder::Asc,
-            )
-        };
+        let window = || super::open_catalog(&path, &rig.data_dir());
         let mut a = window();
         let mut b = window();
         let pin = |catalog: &mut CatalogController, name: &str| {
@@ -673,19 +646,13 @@ fn portable_import_retires_only_replaced_progress_and_fences_old_receipts() {
 
 #[test]
 fn portable_import_retires_peer_edits_before_workers_and_store_sync_can_replay_them() {
-    use super::{CatalogController, SidebarMode, SortBy, SortOrder};
+    use super::CatalogController;
 
     let mut rig = CatalogRig::new("portable-import-peers");
     let target = rig.data_dir();
     let source = rig.dir.0.join("standard");
     std::fs::create_dir(&source).unwrap();
-    let mut peer = CatalogController::with_stores(
-        LocationStore::load_from(&rig.locations_file()),
-        Store::load_from_dir(&target),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
-    );
+    let mut peer = super::open_catalog(&rig.locations_file(), &target);
     let movie = rig.dir.0.join("movie.mp4");
     let flush = |peer: &mut CatalogController, path: &std::path::Path, pos| {
         assert!(peer.store.remember_path(path, pos, 120., false));

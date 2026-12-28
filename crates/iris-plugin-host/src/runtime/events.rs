@@ -17,7 +17,7 @@ pub(super) fn project_snapshot(
     let read_chapters = grants.contains(&Capability::ReadChapters);
     if read_state {
         if !read_chapters {
-            snapshot.chapters.clear();
+            snapshot.chapters = Vec::new();
         }
         Some(snapshot)
     } else if read_chapters {
@@ -86,13 +86,9 @@ pub(super) fn filter(
     sources: &[SourceDescriptor],
     subscribe_events: &[String],
 ) -> Result<Option<HostEvent<serde_json::Value>>, ErrorCode> {
-    if let Some(name) = opt_in_event_name(&event)
-        && !subscribe_events.iter().any(|s| s == name)
-    {
+    if !accepts_broadcast(&event, grants, subscribe_events) {
         return Ok(None);
     }
-    let read = grants.contains(&Capability::ReadState);
-    let read_chapters = grants.contains(&Capability::ReadChapters);
     let required = match &mut event {
         HostEvent::DependencyAvailability { .. }
         | HostEvent::ReceiveText { .. }
@@ -144,43 +140,26 @@ pub(super) fn filter(
         | HostEvent::StreamContextChanged { .. }
         | HostEvent::Unknown => return Err(ErrorCode::Denied),
         HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } => {
-            if !read && !read_chapters {
+            let Some(projected) = project_snapshot(std::mem::take(snapshot), grants) else {
                 return Ok(None);
-            }
-            if !read {
-                let chapters = std::mem::take(&mut snapshot.chapters);
-                let duration = snapshot.duration;
-                *snapshot = PlaybackSnapshot {
-                    duration,
-                    chapters,
-                    ..PlaybackSnapshot::default()
-                };
-            } else if !read_chapters {
-                snapshot.chapters.clear();
-            }
+            };
+            *snapshot = projected;
             None
         }
-        HostEvent::MediaClosed { .. } => {
-            if !read && !read_chapters {
-                return Ok(None);
-            }
-            None
-        }
-        HostEvent::MediaEnded { .. }
+        HostEvent::MediaClosed { .. }
+        | HostEvent::MediaEnded { .. }
         | HostEvent::Seeked { .. }
         | HostEvent::WorkspaceChanged { .. }
-        | HostEvent::QueueChanged { .. } => {
-            if !read {
-                return Ok(None);
-            }
-            None
-        }
+        | HostEvent::QueueChanged { .. }
+        | HostEvent::Tick { .. } => None,
         HostEvent::DockPanelOpened { .. } | HostEvent::DockPanelClosed { .. } => {
             Some(Capability::UiDockPanel)
         }
-        HostEvent::DockPanelAction { snapshot, .. } => {
+        HostEvent::DockPanelAction { snapshot, .. }
+        | HostEvent::Command { snapshot, .. }
+        | HostEvent::Action { snapshot, .. } => {
             *snapshot = snapshot.take().and_then(|s| project_snapshot(s, grants));
-            Some(Capability::UiDockPanel)
+            matches!(event, HostEvent::DockPanelAction { .. }).then_some(Capability::UiDockPanel)
         }
         HostEvent::TextAreaSubmit {
             cause: iris_api::TextSubmitCause::Change,
@@ -190,22 +169,7 @@ pub(super) fn filter(
         | HostEvent::TextAreaClosed { .. }
         | HostEvent::TextAreaSubmit { .. }
         | HostEvent::TextAreaWriteResult { .. } => None,
-        HostEvent::Command { snapshot, .. } | HostEvent::Action { snapshot, .. } => {
-            *snapshot = snapshot
-                .take()
-                .and_then(|snap| project_snapshot(snap, grants));
-            None
-        }
         HostEvent::PresetActivated | HostEvent::PresetDeactivated => None,
-        HostEvent::Tick { .. } => {
-            if !read
-                && !grants.contains(&Capability::UiOverlay)
-                && !grants.contains(&Capability::MediaEnhance)
-            {
-                return Ok(None);
-            }
-            None
-        }
         HostEvent::ModalSubmit { id, action, .. } => {
             crate::validation::identifier(id)?;
             if let Some(action_id) = action {

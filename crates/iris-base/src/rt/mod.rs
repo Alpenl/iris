@@ -489,120 +489,58 @@ impl Drop for CancelCallbackRegistration {
     }
 }
 
-/// Complete enumeration of OS thread roles permitted in production builds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(usize)]
-pub enum ThreadRole {
-    ControlPipe = 0,
-    SingleInstanceIpc = 1,
-    VideoSurface = 2,
-    MpvEventPump = 3,
-    MediaRelayListener = 4,
-    MediaRelayReaper = 5,
-    MediaRelayWorker = 6,
-    SystemDnsWorker = 7,
-    WasmEpochTimer = 8,
-    ArtifactCleanup = 9,
-    PluginCoordinator = 10,
-    PluginStoreActor = 11,
-    PluginPoolWorker = 12,
-    PluginAuthCallback = 13,
-    PluginOriginDns = 14,
-    PluginSocketPump = 15,
-    PluginRelayListener = 16,
-    PluginRelayWorker = 17,
-    AppUpdater = 18,
-    PluginUpdater = 19,
-    HlsProbeWorker = 20,
-    VideoPreviewWorker = 21,
+// Keep every role, its OS name and its admission policy in one place.
+// Derive the slot count from the same list used for the enum discriminants.
+macro_rules! thread_roles {
+    ($($role:ident => ($name:literal, $cap:expr)),+ $(,)?) => {
+        /// Complete enumeration of OS thread roles permitted in production builds.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[repr(usize)]
+        pub enum ThreadRole { $($role),+ }
+
+        impl ThreadRole {
+            pub const COUNT: usize = [$($name),+].len();
+
+            /// Canonical OS thread name (or prefix for suffixed actor/pool roles).
+            pub const fn base_name(self) -> &'static str {
+                match self { $(Self::$role => $name),+ }
+            }
+
+            /// A pool or ledger enforces the budget for roles without a process cap.
+            const fn process_cap(self) -> Option<usize> {
+                match self { $(Self::$role => $cap),+ }
+            }
+        }
+    };
 }
 
-impl ThreadRole {
-    pub const COUNT: usize = 22;
-
-    /// Canonical OS thread name (or prefix for suffixed actor/pool roles).
-    pub const fn base_name(self) -> &'static str {
-        match self {
-            Self::ControlPipe => "iris-control",
-            Self::SingleInstanceIpc => "iris-open-files",
-            Self::VideoSurface => "iris-video",
-            Self::MpvEventPump => "iris-mpv-events",
-            Self::MediaRelayListener => "iris-media-relay",
-            Self::MediaRelayReaper => "iris-relay-reap",
-            Self::MediaRelayWorker => "iris-media-request",
-            Self::SystemDnsWorker => "iris-http-dns",
-            Self::WasmEpochTimer => "iris-wasm-epoch",
-            Self::ArtifactCleanup => "iris-artifact-cleanup",
-            Self::PluginCoordinator => "iris-plugin-coordinator",
-            Self::PluginStoreActor => "iris-plugin-",
-            Self::PluginPoolWorker => "iris-plugin-",
-            Self::PluginAuthCallback => "iris-plugin-auth",
-            Self::PluginOriginDns => "iris-origin-dns",
-            Self::PluginSocketPump => "iris-plugin-socket",
-            Self::PluginRelayListener => "iris-plugin-relay",
-            Self::PluginRelayWorker => "iris-plugin-range",
-            Self::AppUpdater => "iris-updater",
-            Self::PluginUpdater => "iris-plugin-updater",
-            Self::HlsProbeWorker => "iris-hls-probe",
-            Self::VideoPreviewWorker => "iris-video-preview",
-        }
-    }
-
-    /// Process-global thread cap enforced directly at spawn time for singleton
-    /// and unscoped roles. Subsystem/Ledger-admitted roles return `None` here
-    /// because their owning pool or `Ledger` enforces [`budget`] before spawn.
-    const fn process_cap(self) -> Option<usize> {
-        match self {
-            Self::ControlPipe => Some(budget::CONTROL_PIPE_THREADS),
-            Self::SingleInstanceIpc => Some(budget::SINGLE_INSTANCE_THREADS),
-            Self::AppUpdater => Some(budget::APP_UPDATER_THREADS),
-            Self::HlsProbeWorker => Some(budget::HLS_PROBE_WORKERS_GLOBAL),
-            Self::SystemDnsWorker => Some(budget::SYSTEM_DNS_WORKERS_GLOBAL),
-            Self::VideoSurface
-            | Self::MpvEventPump
-            | Self::VideoPreviewWorker
-            | Self::MediaRelayListener
-            | Self::MediaRelayReaper
-            | Self::MediaRelayWorker
-            | Self::WasmEpochTimer
-            | Self::ArtifactCleanup
-            | Self::PluginCoordinator
-            | Self::PluginStoreActor
-            | Self::PluginPoolWorker
-            | Self::PluginAuthCallback
-            | Self::PluginOriginDns
-            | Self::PluginSocketPump
-            | Self::PluginRelayListener
-            | Self::PluginRelayWorker
-            | Self::PluginUpdater => None,
-        }
-    }
+thread_roles! {
+    ControlPipe => ("iris-control", Some(budget::CONTROL_PIPE_THREADS)),
+    SingleInstanceIpc => ("iris-open-files", Some(budget::SINGLE_INSTANCE_THREADS)),
+    VideoSurface => ("iris-video", None),
+    MpvEventPump => ("iris-mpv-events", None),
+    MediaRelayListener => ("iris-media-relay", None),
+    MediaRelayReaper => ("iris-relay-reap", None),
+    MediaRelayWorker => ("iris-media-request", None),
+    SystemDnsWorker => ("iris-http-dns", Some(budget::SYSTEM_DNS_WORKERS_GLOBAL)),
+    WasmEpochTimer => ("iris-wasm-epoch", None),
+    ArtifactCleanup => ("iris-artifact-cleanup", None),
+    PluginCoordinator => ("iris-plugin-coordinator", None),
+    PluginStoreActor => ("iris-plugin-", None),
+    PluginPoolWorker => ("iris-plugin-", None),
+    PluginAuthCallback => ("iris-plugin-auth", None),
+    PluginOriginDns => ("iris-origin-dns", None),
+    PluginSocketPump => ("iris-plugin-socket", None),
+    PluginRelayListener => ("iris-plugin-relay", None),
+    PluginRelayWorker => ("iris-plugin-range", None),
+    AppUpdater => ("iris-updater", Some(budget::APP_UPDATER_THREADS)),
+    PluginUpdater => ("iris-plugin-updater", None),
+    HlsProbeWorker => ("iris-hls-probe", Some(budget::HLS_PROBE_WORKERS_GLOBAL)),
+    VideoPreviewWorker => ("iris-video-preview", None),
 }
 
-static LIVE_THREADS: [AtomicUsize; ThreadRole::COUNT] = [
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-];
+static LIVE_THREADS: [AtomicUsize; ThreadRole::COUNT] =
+    [const { AtomicUsize::new(0) }; ThreadRole::COUNT];
 
 struct ThreadLease(ThreadRole);
 

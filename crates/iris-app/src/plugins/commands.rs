@@ -51,7 +51,7 @@ pub enum PluginPlaylistStep {
     ReplayCurrent,
 }
 
-struct SourceMeta {
+pub(super) struct SourceMeta {
     plugin_id: String,
     plugin_name: String,
     source_id: String,
@@ -209,7 +209,7 @@ impl PluginController {
         if let Some(out) = self.visit_error(plugin_id, request_id, &error) {
             return (true, out);
         }
-        let Some(target) = self.browse.take_error(active_source, plugin_id, request_id) else {
+        let Some(target) = self.browse.take_error(plugin_id, request_id) else {
             return (false, out);
         };
         let toast_message = error.message.clone();
@@ -220,19 +220,12 @@ impl PluginController {
                 out.domain.playback_changed = true;
             }
             PendingSourceErrorTarget::Browse { source_id, append } => {
-                self.browse.mark_source_failed(plugin_id, &source_id);
                 if let ActiveSource::Plugin(ps) = active_source
                     && ps.plugin_id == plugin_id
                     && ps.source_id == source_id
                 {
-                    ps.error = Some(error);
-                    ps.next_page = None;
-                    let has_last_seen = self.browse.restore_last_seen(
-                        plugin_id,
-                        &source_id,
-                        ps.folder_id.as_deref(),
-                    );
-                    ps.stale_listing = has_last_seen;
+                    ps.loading = false;
+                    self.browse.fail_listing(ps, error, append);
                     out.domain.catalog_changed = true;
                     out.domain.catalog_pagination = append;
                 }
@@ -249,7 +242,9 @@ impl PluginController {
         plugin_id: &str,
         request_id: Id,
     ) -> PluginBatchOutcome {
-        let _ = self.window.cancel_request(plugin_id, request_id);
+        if !self.window.expire_source_request(plugin_id, request_id) {
+            return PluginBatchOutcome::default();
+        }
         let msg = self
             .locale
             .pick("数据源请求超时", "Source request timed out")
@@ -281,6 +276,12 @@ impl PluginController {
             query,
         } = params;
         let mut out = PluginBatchOutcome::default();
+        let same_location = matches!(&*active_source, ActiveSource::Plugin(ps)
+            if ps.matches_browse(plugin_id, source_id, folder_id.as_deref(), page.as_deref()));
+        let append = page.is_some();
+        if append && !same_location {
+            return (false, out);
+        }
         if self.safe_mode {
             out.push_toast(
                 self.locale.pick(
@@ -295,19 +296,7 @@ impl PluginController {
             out.push_toast(message, true);
             return (false, out);
         }
-        let media_source = self
-            .window
-            .media_sources()
-            .into_iter()
-            .find(|(pid, _, s)| *pid == plugin_id && s.id == source_id)
-            .map(|(pid, pname, s)| SourceMeta {
-                plugin_id: pid.to_owned(),
-                plugin_name: pname.to_owned(),
-                source_id: source_id.to_owned(),
-                source_name: s.name.clone(),
-                supports_search: s.supports_search,
-                auth_command_id: s.auth_command_id.clone(),
-            });
+        let media_source = self.source_meta(plugin_id, source_id);
 
         // Clicking a static summary entry (or manifest-declared source) of a Dormant/Loading
         // plugin wakes it on demand via `activate_plugin` + `ScopedPendingIntent`.
@@ -332,13 +321,6 @@ impl PluginController {
                 supports_search: false,
                 auth_command_id: None,
             });
-            let same_location = matches!(
-                &*active_source,
-                ActiveSource::Plugin(ps)
-                    if ps.plugin_id == meta.plugin_id
-                        && ps.source_id == source_id
-                        && ps.folder_id == folder_id
-            );
             if let Err(error) = self.enqueue_pending_intent_for_plugin(
                 &meta.plugin_id,
                 PendingIntentKind::BrowseSource {
@@ -358,10 +340,10 @@ impl PluginController {
                 return (false, out);
             }
             if !same_location {
-                self.retain_only_browse_intent_for(&meta.plugin_id);
                 out.merge(self.browse.close_view(&self.window, active_source));
             }
             out.domain.catalog_changed = true;
+            out.domain.catalog_pagination = append;
             if same_location && let ActiveSource::Plugin(ps) = active_source {
                 if has_live_descriptor {
                     meta.apply_to(ps);
@@ -386,79 +368,94 @@ impl PluginController {
             );
             return (false, out);
         };
-        let pid = meta.plugin_id.clone();
-        let same_location = matches!(
-            &*active_source,
-            ActiveSource::Plugin(ps)
-                if ps.plugin_id == pid && ps.source_id == source_id && ps.folder_id == folder_id
-        );
-        let append = page.is_some() && same_location;
-        let (preserved_filters, filters) = if same_location {
-            (
-                self.browse.source_filters.clone(),
-                self.browse.filter_values.clone(),
-            )
-        } else {
-            (Vec::new(), BTreeMap::new())
-        };
-        let query = query.and_then(|q| remote_search_query(meta.supports_search, &q));
-        let issued = if append {
-            self.browse
-                .view
-                .as_ref()
-                .filter(|(owner, _)| owner == &pid)
-                .ok_or(ErrorCode::StaleHandle)
-                .and_then(|(_, view)| {
-                    self.window
-                        .next_page(&pid, *view, page.as_deref().unwrap_or(""))
-                })
-                .map(|req| (None, req))
-        } else {
-            self.window
-                .browse(
-                    &pid,
-                    build_browse_target(
-                        source_id,
-                        folder_id.clone(),
-                        query.clone(),
-                        filters.clone(),
-                    ),
-                )
-                .map(|(view, req)| (Some(view), req))
-        };
-        let (new_view, req_id) = match issued {
-            Ok(pair) => pair,
+        match self.issue_browse(
+            active_source,
+            meta,
+            same_location,
+            folder_id.as_deref(),
+            page.as_deref(),
+            query.as_deref(),
+        ) {
+            Ok(issued) => (true, issued),
             Err(error) => {
-                log::warn!("browse request rejected for {pid}: {error:?}");
+                log::warn!("browse request rejected for {plugin_id}: {error:?}");
                 self.push_rejected_toast(
                     &mut out,
                     "目录请求未能提交",
                     "Browse request rejected",
                     error,
                 );
-                return (false, out);
+                (false, out)
             }
-        };
-        if let Some(view) = new_view {
-            let close_out = if same_location {
+        }
+    }
+
+    pub(super) fn source_meta(&self, plugin_id: &str, source_id: &str) -> Option<SourceMeta> {
+        self.window
+            .media_sources()
+            .into_iter()
+            .find(|(pid, _, s)| *pid == plugin_id && s.id == source_id)
+            .map(|(pid, pname, s)| SourceMeta {
+                plugin_id: pid.to_owned(),
+                plugin_name: pname.to_owned(),
+                source_id: source_id.to_owned(),
+                source_name: s.name.clone(),
+                supports_search: s.supports_search,
+                auth_command_id: s.auth_command_id.clone(),
+            })
+    }
+
+    /// The host must accept the new request before it can replace an existing listing.
+    pub(super) fn issue_browse(
+        &mut self,
+        active_source: &mut ActiveSource,
+        meta: SourceMeta,
+        same_location: bool,
+        folder_id: Option<&str>,
+        page: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<PluginBatchOutcome, ErrorCode> {
+        let pid = &meta.plugin_id;
+        let mut out = PluginBatchOutcome::default();
+        let append = page.is_some();
+        let query = query.and_then(|q| remote_search_query(meta.supports_search, q));
+        let req_id = if let Some(cursor) = page {
+            let (_, view) = self
+                .browse
+                .view
+                .as_ref()
+                .filter(|(owner, _)| owner == pid)
+                .ok_or(ErrorCode::StaleHandle)?;
+            self.window.next_page(pid, *view, cursor)?
+        } else {
+            let filters = if same_location {
+                self.browse.filter_values.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let target = build_browse_target(
+                &meta.source_id,
+                folder_id.map(str::to_owned),
+                query.clone(),
+                filters,
+            );
+            let (view, req_id) = self.window.browse(pid, target)?;
+            out = if same_location {
                 self.browse
                     .close_view_keeping_pages(&self.window, active_source)
             } else {
-                self.close_browse(active_source)
+                self.browse.close_view(&self.window, active_source)
             };
-            out.merge(close_out);
             self.browse.view = Some((pid.clone(), view));
-            self.browse.source_filters = preserved_filters;
-            self.browse.filter_values = filters;
-        }
+            req_id
+        };
+        self.cancel_pending_browse_intents(None, None);
         out.domain.catalog_changed = true;
         out.domain.catalog_pagination = append;
-        self.browse.cancel_browse(active_source);
         self.browse.pending_browse = Some(PendingBrowseRequest {
             req_id,
-            deadline: now + SOURCE_TIMEOUT,
             plugin_id: pid.clone(),
-            source_id: source_id.to_owned(),
+            source_id: meta.source_id.clone(),
             append,
         });
         out.effects.push(PluginSideEffect::ScheduleBrowseTimeout {
@@ -466,9 +463,7 @@ impl PluginController {
             request_id: req_id,
             timeout: SOURCE_TIMEOUT,
         });
-        if (append || same_location)
-            && let ActiveSource::Plugin(ps) = active_source
-        {
+        if same_location && let ActiveSource::Plugin(ps) = active_source {
             meta.apply_to(ps);
             ps.loading = true;
             ps.error = None;
@@ -476,10 +471,11 @@ impl PluginController {
                 ps.remote_search_query = query;
             }
         } else {
-            *active_source =
-                ActiveSource::Plugin(Box::new(meta.into_loading_view(folder_id, query)));
+            *active_source = ActiveSource::Plugin(Box::new(
+                meta.into_loading_view(folder_id.map(str::to_owned), query),
+            ));
         }
-        (true, out)
+        Ok(out)
     }
 
     pub fn resolve_entry<P: SessionPort>(
@@ -1328,12 +1324,31 @@ impl PluginController {
         out.playback_mutation = Some(PluginPlaybackMutation::Stopped);
         out.claimed_playback = false;
         out.effects.push(PluginSideEffect::PlaybackStopped);
-        let closed = self
-            .window
-            .broadcast(&iris_api::v2::HostEvent::MediaClosed {
-                generation: self.window.generation(),
-            });
+        let closed = self.window.broadcast(iris_api::v2::HostEvent::MediaClosed {
+            generation: self.window.generation(),
+        });
         out.merge(self.apply_poll_report(ctx, closed, now));
+        out
+    }
+
+    // Retiring a provider invalidates its directory and pending requests.
+    // Only an explicit stop (including a validated peer receipt) owns playback.
+    pub(super) fn retire_source(
+        &mut self,
+        active_source: &mut ActiveSource,
+        pid: Option<&str>,
+        sid: Option<&str>,
+    ) -> PluginBatchOutcome {
+        let mut out = self.cancel_requests_for(active_source, pid, sid);
+        self.browse.evict_last_seen(pid, sid);
+        if matches!(
+            &*active_source,
+            ActiveSource::Plugin(ps)
+                if pid.is_none_or(|p| p == ps.plugin_id) && sid.is_none_or(|s| s == ps.source_id)
+        ) {
+            *active_source = ActiveSource::Local;
+            out.domain.catalog_changed = true;
+        }
         out
     }
 
@@ -1344,16 +1359,7 @@ impl PluginController {
         sid: Option<&str>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let mut out = self.cancel_requests_for(ctx.active_source, pid, sid);
-        self.browse.evict_last_seen(pid, sid);
-        if matches!(
-            &*ctx.active_source,
-            ActiveSource::Plugin(ps)
-                if pid.is_none_or(|p| p == ps.plugin_id) && sid.is_none_or(|s| s == ps.source_id)
-        ) {
-            *ctx.active_source = ActiveSource::Local;
-            out.domain.catalog_changed = true;
-        }
+        let mut out = self.retire_source(ctx.active_source, pid, sid);
         let uri_matches = matches!(
             ctx.player.current_media_uri(),
             Some(MediaUri::Plugin {

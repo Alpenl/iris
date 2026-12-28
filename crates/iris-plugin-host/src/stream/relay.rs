@@ -416,9 +416,7 @@ fn serve(
         {
             return Err(ErrorCode::RangeInvalid);
         }
-        if access.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&access.cancel)?;
         *committed = true;
         write_response_headers(
             socket,
@@ -465,9 +463,7 @@ fn serve(
     } else {
         None
     };
-    if access.cancel.is_cancelled() {
-        return Err(ErrorCode::Cancelled);
-    }
+    crate::check_cancelled(&access.cancel)?;
     *committed = true;
     write_response_headers(
         socket,
@@ -563,14 +559,10 @@ fn write_stream_body(
     if !stream.eof && left != Some(0) {
         let mut buf = vec![0u8; 256 << 10];
         while left != Some(0) {
-            if access.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&access.cancel)?;
             let cap = left.map_or(buf.len(), |n| buf.len().min(n as usize));
             let n = stream.rest.read_chunk(&mut buf[..cap])?;
-            if access.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&access.cancel)?;
             if n == 0 {
                 break;
             }
@@ -633,9 +625,7 @@ fn write_body(
             .take()
             .map_or_else(|| access.reader.read_at(offset, len, &access.cancel), Ok)?;
         validate(&read, len, offset, range.total)?;
-        if access.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&access.cancel)?;
         let bytes = &read.blob.bytes;
         write_chunk(socket, bytes, chunked, watch, &access.cancel)?;
         offset = offset

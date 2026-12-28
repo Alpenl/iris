@@ -10,7 +10,7 @@ use iris_base::rt::CheckedIdCounter;
 use serde::{Deserialize, Serialize};
 
 use crate::bounded_json::{self, BoundedJsonError};
-use crate::media_uri::{MediaUri, has_malformed_percent_escape};
+use crate::media_uri::{MediaUri, has_malformed_percent_escape, starts_with_known_scheme};
 use crate::player::Chapter;
 
 pub(super) const BYTE_LIMIT: usize = 16 << 20;
@@ -310,7 +310,7 @@ pub(super) struct AnnotationStore {
     /// blocks annotation reads that could classify missing data as unrated and
     /// all new writes until a valid snapshot is observed.
     pub(super) write_guard: crate::write_guard::WriteGuard,
-    revision: u64,
+    pub(super) revision: u64,
     lease: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -366,7 +366,7 @@ impl AnnotationStore {
 
     fn read_snapshot(&mut self, directory: &Path, revision: u64) {
         let records = match read(&directory.join("annotations.json")) {
-            Ok(records) => records,
+            Ok((records, _)) => records,
             Err(_) => {
                 // Keep the last accepted snapshot when a refresh cannot read
                 // the new file. Replacing `self` before parsing would silently
@@ -410,9 +410,11 @@ pub(super) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
     validate(&value).map_err(|e| e.to_string())
 }
 
-pub(super) fn read(path: &Path) -> Result<Records, AnnotationError> {
-    let Some(bytes) =
-        crate::fs_util::read_regular_file_bounded(path, BYTE_LIMIT).map_err(|err| {
+pub(super) fn read(
+    path: &Path,
+) -> Result<(Records, Option<crate::fs_util::FileStamp>), AnnotationError> {
+    let Some((bytes, original)) = crate::fs_util::read_stamped_file_bounded(path, BYTE_LIMIT)
+        .map_err(|err| {
             if err.kind() == std::io::ErrorKind::InvalidData {
                 AnnotationError::QuotaExceeded
             } else {
@@ -420,13 +422,13 @@ pub(super) fn read(path: &Path) -> Result<Records, AnnotationError> {
             }
         })?
     else {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), None));
     };
     // All annotation structs derive `#[serde(deny_unknown_fields)]` and hold no floats,
     // so 2-pass `bounded_json::decode` enforces size, depth, duplicate keys, and exact schema.
     let value: Records = bounded_json::decode(&bytes, BYTE_LIMIT)?;
     validate(&value)?;
-    Ok(value)
+    Ok((value, Some(original)))
 }
 
 pub(super) fn validate(records: &Records) -> Result<(), AnnotationError> {
@@ -438,7 +440,7 @@ pub(super) fn validate(records: &Records) -> Result<(), AnnotationError> {
     for (key, value) in records {
         let parsed = MediaUri::parse(key);
         if key.len() > 8192
-            || has_malformed_percent_escape(key)
+            || (has_malformed_percent_escape(key) && starts_with_known_scheme(key))
             || parsed.is_archive()
             || !parsed.may_share_identity()
             || parsed.with_uri_str(|canonical| canonical != key)
@@ -673,6 +675,25 @@ mod tests {
     }
 
     #[test]
+    fn literal_percent_in_a_relative_photo_path_round_trips() {
+        let dir = TestDir::new("annotations-percent-path");
+        let uri = MediaUri::parse("100%.jpg");
+        AnnotationTarget::new(dir.path().to_path_buf())
+            .transact(
+                Some((
+                    std::slice::from_ref(&uri),
+                    &AnnotationEdit::Rating { rating: 4 },
+                )),
+                "test",
+                noop_reserve,
+                || Ok(()),
+            )
+            .unwrap();
+        let store = AnnotationStore::load(dir.path());
+        assert_eq!(store.get(&uri).map(|row| row.rating), Some(4));
+    }
+
+    #[test]
     fn refresh_corrupt_file_keeps_last_accepted_snapshot() {
         let dir = TestDir::new("annotations-refresh-corrupt");
         let source = dir.path().join("video.mp4");
@@ -692,6 +713,8 @@ mod tests {
         let mut store = AnnotationStore::load(dir.path());
         let revision = store.revision;
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+        let path = dir.path().join("annotations.json");
+        let original = std::fs::read(&path).unwrap();
 
         // A newer transaction can be queued for this window while its refresh
         // is in flight. It must not be accepted after a corrupt read fences the
@@ -704,7 +727,6 @@ mod tests {
                 || Ok(()),
             )
             .unwrap();
-        let path = dir.path().join("annotations.json");
         let valid = std::fs::read(&path).unwrap();
         std::fs::write(&path, b"broken").unwrap();
         store.refresh(dir.path());
@@ -716,8 +738,18 @@ mod tests {
         assert!(store.is_write_blocked());
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
 
-        // Once the canonical snapshot is readable again, the retained view may
-        // safely resume writes and annotation-dependent operations.
+        // Resuming operations is visible even when the repaired file contains
+        // the exact same records as the last snapshot shown in this window.
+        std::fs::write(&path, original).unwrap();
+        let reload = || {
+            target
+                .transact(None, "test", noop_reserve, || Ok(()))
+                .unwrap()
+        };
+        assert!(store.accept(reload()));
+        assert!(!store.is_write_blocked());
+        assert!(!store.accept(reload()));
+
         std::fs::write(&path, valid).unwrap();
         store.refresh(dir.path());
         assert!(!store.is_write_blocked());

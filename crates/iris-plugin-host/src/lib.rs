@@ -1,6 +1,9 @@
 //! Sandboxed protocol-2 runtime, installation, capabilities and presentation.
 #![deny(unreachable_pub, unnameable_types, private_interfaces, private_bounds)]
 
+use iris_api::v2::{ErrorCode, HostEvent, enhance::Chapter};
+use iris_core::logging::{self, EventLevel};
+
 mod actor;
 mod auth;
 mod crypto;
@@ -50,9 +53,9 @@ pub use github::{
     parse_github_plugin_spec, parse_registry_json,
 };
 pub use hub::{
-    Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus, ResolvedTimelineMeta,
-    ReviewSummary, RuntimeDependency, RuntimeReason, RuntimeState, STANDBY_TTL, SourceError,
-    SourceSnapshot,
+    Activation, Binding, Commands, Notice, OriginSummary, PluginInfo, PluginStatus,
+    ResolvedTimelineMeta, ReviewSummary, RuntimeDependency, RuntimeReason, RuntimeState,
+    STANDBY_TTL, SourceError, SourceSnapshot,
 };
 pub use installation::{
     ArchivedIdentity, FaultIsolationRecord, FaultVersionRecord, Installed, PreviousGoodRecord,
@@ -150,6 +153,14 @@ pub fn format_api_incompatibility(
     }
 }
 
+fn check_cancelled(cancel: &iris_base::rt::CancelToken) -> Result<(), iris_api::v2::ErrorCode> {
+    if cancel.is_cancelled() {
+        Err(iris_api::v2::ErrorCode::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 /// Maps a [`iris_core::bounded_json::BoundedJsonError`] to a protocol-2 [`iris_api::v2::ErrorCode`].
 pub(crate) const fn json_error(
     err: iris_core::bounded_json::BoundedJsonError,
@@ -184,6 +195,7 @@ pub(crate) fn json_len<T: serde::Serialize + ?Sized>(
         exceeded: bool,
     }
     impl std::io::Write for CountingWriter {
+        #[inline]
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             if bytes.len() > self.limit.saturating_sub(self.len) {
                 self.exceeded = true;
@@ -209,6 +221,77 @@ pub(crate) fn json_len<T: serde::Serialize + ?Sized>(
         });
     }
     Ok(writer.len)
+}
+
+/// Measure the envelope once and retain the longest complete chapter prefix.
+/// The [] in the empty payload already accounts for both array delimiters.
+fn fit_chapters<T: serde::Serialize>(
+    payload: &mut T,
+    limit: usize,
+    chapters: impl Fn(&mut T) -> Option<&mut Vec<Chapter>>,
+) -> Result<(), ErrorCode> {
+    let Some(rows) = chapters(payload).filter(|rows| !rows.is_empty()) else {
+        return json_fits(payload, limit);
+    };
+    let all = std::mem::take(rows);
+    let base = json_len(payload, limit);
+    let rows = chapters(payload).ok_or(ErrorCode::QuotaExceeded)?;
+    *rows = all;
+    let mut remaining = limit - base?;
+    for (i, row) in rows.iter().enumerate() {
+        let bytes = json_len(row, usize::MAX)? + usize::from(i != 0);
+        if bytes <= remaining {
+            remaining -= bytes;
+            continue;
+        }
+        rows.truncate(i);
+        rows.shrink_to_fit();
+        // A state update can reach many guests and be replayed on every change.
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| {
+            logging::event_kv(
+                EventLevel::Warn,
+                "plugin",
+                "chapter_prefix",
+                &[
+                    ("reason", "QuotaExceeded"),
+                    ("visible", &rows.len().to_string()),
+                ],
+            );
+        });
+        break;
+    }
+    Ok(())
+}
+
+fn event_chapters(event: &mut HostEvent<serde_json::Value>) -> Option<&mut Vec<Chapter>> {
+    let snapshot = match event {
+        HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } => {
+            snapshot
+        }
+        HostEvent::WindowOpened { snapshot }
+        | HostEvent::Command { snapshot, .. }
+        | HostEvent::Action { snapshot, .. }
+        | HostEvent::DockPanelAction { snapshot, .. } => snapshot.as_mut()?,
+        _ => return None,
+    };
+    Some(&mut snapshot.chapters)
+}
+
+/// Workbench chapter sync may have merged new rows into an existing snapshot.
+/// Size the replay after applying the recipient's grants.
+fn encode_window_event(mut event: HostEvent<serde_json::Value>) -> Result<Vec<u8>, ErrorCode> {
+    const LIMIT: usize = iris_api::v2::MESSAGE_LIMIT - 512;
+    let encode = |event: &HostEvent<serde_json::Value>| {
+        iris_core::bounded_json::encode(event, LIMIT).map_err(json_error)
+    };
+    match encode(&event) {
+        Err(ErrorCode::QuotaExceeded) => {
+            fit_chapters(&mut event, LIMIT, event_chapters)?;
+            encode(&event)
+        }
+        result => result,
+    }
 }
 
 pub(crate) use iris_base::text::hex_encode;

@@ -1,57 +1,36 @@
 //! Default-enabled pure-WAT white-box ABI v2 invariants exercising internal
 //! `Instance`, `Control`, and `StreamStore` state machines directly.
 
+use super::{ControlFixture, esc_wat_bytes, until};
 use crate::{
     actor::{Executor, Operation, Spawn, Status, TaskContext},
     engine::RuntimeEngine,
-    installation::{Approval, Installed, Installer},
+    installation::Installer,
     instance::{Blob, Instance, InstanceConfig},
     ledger::{Ledger, Resource},
-    package::{Package, Provenance},
     pool::IoPool,
     runtime::Control,
-    services::{Resources, Setup},
     stream::{guest::StreamStore, session::new_session_id},
 };
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, MESSAGE_LIMIT,
-    NetworkDeclaration, Role, stream::StreamContext, task::Task,
+    Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, MESSAGE_LIMIT, Role,
+    stream::StreamContext, task::Task,
 };
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::CancelToken;
 use iris_core::logging::{self, TelemetryEvent, TelemetrySink};
-use iris_core::vault::CredentialVault;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Cursor, Write},
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use zip::{ZipWriter, write::SimpleFileOptions};
-
-fn until(mut condition: impl FnMut() -> bool, timeout: Duration) {
-    let end = Instant::now() + timeout;
-    while !condition() {
-        assert!(Instant::now() < end, "condition timed out");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
 
 fn wat_reply_wasm(reply_json: &str, init_empty: bool) -> Vec<u8> {
     let empty = r#"{"ok":[]}"#;
-    let empty_escaped: String = empty
-        .as_bytes()
-        .iter()
-        .map(|b| format!("\\{b:02x}"))
-        .collect();
+    let empty_escaped = esc_wat_bytes(empty);
     let empty_packed = (1024_u64 << 32) | empty.len() as u64;
 
-    let escaped: String = reply_json
-        .as_bytes()
-        .iter()
-        .map(|b| format!("\\{b:02x}"))
-        .collect();
+    let escaped = esc_wat_bytes(reply_json);
     let packed = (2048_u64 << 32) | reply_json.len() as u64;
     let body = if init_empty {
         format!(
@@ -76,29 +55,14 @@ fn wat_reply_wasm(reply_json: &str, init_empty: bool) -> Vec<u8> {
     .unwrap()
 }
 
-struct WatFixture {
-    root: PathBuf,
-    installer: Installer,
-    installed: Installed,
-    setup: Setup,
-}
-
-impl WatFixture {
-    fn new(plugin_id: &str, reply_json: &str, grants: Vec<Capability>, init_empty: bool) -> Self {
+impl ControlFixture {
+    fn wat(plugin_id: &str, reply_json: &str, grants: Vec<Capability>, init_empty: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "iris-wat-abi-{}-{}-{}",
             plugin_id.replace('.', "_"),
             std::process::id(),
             Control::new_window_id().unwrap().0
         ));
-        let resources = Resources::new().unwrap();
-        let setup = Setup {
-            resources: resources.clone(),
-            state_directory: root.join("state"),
-            temporary_directory: root.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        };
         let manifest = serde_json::json!({
             "id": plugin_id,
             "name": "WAT Contract Fixture",
@@ -109,40 +73,13 @@ impl WatFixture {
             "entry": "plugin.wasm",
             "permissions": grants,
         });
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, bytes) in [
-            ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
-            ("plugin.wasm", wat_reply_wasm(reply_json, init_empty)),
-        ] {
-            zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(&bytes).unwrap();
-        }
-        let bytes = zip.finish().unwrap().into_inner();
-        let digest = Package::from_zip(&bytes, Provenance::User).unwrap().digest;
-        let mut installer = Installer::new(
-            root.join("installed"),
-            root.join("state"),
-            resources.ledger.clone(),
-        );
-        let installed = installer
-            .install(
-                &bytes,
-                Approval {
-                    digest,
-                    grants: grants.into_iter().collect(),
-                    network: NetworkDeclaration::default(),
-                    local_files: vec![],
-                    subtitle_transfer: None,
-                    previous: None,
-                },
-            )
-            .unwrap();
-        Self {
+        Self::install(
             root,
-            installer,
-            installed,
-            setup,
-        }
+            &manifest,
+            &wat_reply_wasm(reply_json, init_empty),
+            grants,
+            |root, ledger| Installer::new(root.join("installed"), root.join("state"), ledger),
+        )
     }
 
     fn open_window(&self, control: &mut Control, win: Id) {
@@ -155,22 +92,6 @@ impl WatFixture {
                 Arc::new(|_, _, _| Err(ErrorCode::Denied)),
             )
             .unwrap();
-    }
-
-    fn load(&self) -> Control {
-        Control::load(
-            &self.installer,
-            self.installed.clone(),
-            self.setup.clone(),
-            &CancelToken::new(),
-        )
-        .unwrap()
-    }
-}
-
-impl Drop for WatFixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -237,7 +158,7 @@ fn wat_abi_v2_handshake_and_return_pointer_bounds() {
 
 #[test]
 fn wat_capability_denial_and_unprivileged_host_log() {
-    let denied_fixture = WatFixture::new(
+    let denied_fixture = ControlFixture::wat(
         "wat.cap.denied",
         r#"{"ok":[{"command":"show_toast","message":"unauthorized"}]}"#,
         vec![],
@@ -254,7 +175,7 @@ fn wat_capability_denial_and_unprivileged_host_log() {
     denied_ctrl.stop();
     until(|| denied_ctrl.is_quiescent(), Duration::from_secs(4));
 
-    let log_fixture = WatFixture::new(
+    let log_fixture = ControlFixture::wat(
         "wat.cap.log",
         r#"{"ok":[{"command":"log","level":"warn","message":"init ok"}]}"#,
         vec![],
@@ -283,7 +204,7 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
         .unwrap()
     };
 
-    let valid_modal = encode_modal(PluginModal {
+    let modal = PluginModal {
         id: "qr_login".into(),
         title: "Login".into(),
         subtitle: None,
@@ -304,9 +225,9 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
         width: None,
         max_height: None,
         hide_footer: false,
-    });
-
-    let ok_fixture = WatFixture::new(
+    };
+    let valid_modal = encode_modal(modal.clone());
+    let ok_fixture = ControlFixture::wat(
         "wat.ui.valid",
         &valid_modal,
         vec![Capability::UiModal],
@@ -346,102 +267,39 @@ fn wat_pixel_grid_and_view_timer_validation_boundaries() {
     ok_ctrl.stop();
     until(|| ok_ctrl.is_quiescent(), Duration::from_secs(4));
 
+    let invalid = |id: &str, timer, widgets| {
+        encode_modal(PluginModal {
+            id: id.into(),
+            title: "Bad".into(),
+            timer,
+            widgets,
+            ..modal.clone()
+        })
+    };
+    let poll = |interval_ms| {
+        Some(ViewTimer {
+            action_id: "poll".into(),
+            interval_ms,
+        })
+    };
+    let grid = |rows| {
+        vec![Widget::PixelGrid {
+            label: String::new(),
+            rows,
+            caption: None,
+            copy_text: None,
+        }]
+    };
     let invalid_cases = [
-        encode_modal(PluginModal {
-            id: "bad_fast".into(),
-            title: "Bad".into(),
-            subtitle: None,
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: Some(ViewTimer {
-                action_id: "poll".into(),
-                interval_ms: 249,
-            }),
-            widgets: vec![],
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        }),
-        encode_modal(PluginModal {
-            id: "bad_slow".into(),
-            title: "Bad".into(),
-            subtitle: None,
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: Some(ViewTimer {
-                action_id: "poll".into(),
-                interval_ms: 300_001,
-            }),
-            widgets: vec![],
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        }),
-        encode_modal(PluginModal {
-            id: "bad_jagged".into(),
-            title: "Bad".into(),
-            subtitle: None,
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            widgets: vec![Widget::PixelGrid {
-                label: String::new(),
-                rows: vec!["101".into(), "10".into()],
-                caption: None,
-                copy_text: None,
-            }],
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        }),
-        encode_modal(PluginModal {
-            id: "bad_char".into(),
-            title: "Bad".into(),
-            subtitle: None,
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            widgets: vec![Widget::PixelGrid {
-                label: String::new(),
-                rows: vec!["1X".into()],
-                caption: None,
-                copy_text: None,
-            }],
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        }),
-        encode_modal(PluginModal {
-            id: "bad_wide".into(),
-            title: "Bad".into(),
-            subtitle: None,
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            widgets: vec![Widget::PixelGrid {
-                label: String::new(),
-                rows: vec!["1".repeat(178)],
-                caption: None,
-                copy_text: None,
-            }],
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        }),
+        invalid("bad_fast", poll(249), vec![]),
+        invalid("bad_slow", poll(300_001), vec![]),
+        invalid("bad_jagged", None, grid(vec!["101".into(), "10".into()])),
+        invalid("bad_char", None, grid(vec!["1X".into()])),
+        invalid("bad_wide", None, grid(vec!["1".repeat(178)])),
     ];
 
     for (idx, payload) in invalid_cases.iter().enumerate() {
-        let fixture = WatFixture::new(
+        let fixture = ControlFixture::wat(
             &format!("wat.ui.invalid{idx}"),
             payload,
             vec![Capability::UiModal],
@@ -521,7 +379,7 @@ fn wat_host_log_redacts_secrets_and_enforces_rate_limit() {
         }]
     })
     .to_string();
-    let fixture = WatFixture::new(&plugin_id, &secret_payload, vec![], false);
+    let fixture = ControlFixture::wat(&plugin_id, &secret_payload, vec![], false);
     let mut ctrl = fixture.load();
     until(
         || {

@@ -1,76 +1,70 @@
 //! URL resolver, consent expiry, timeline enhancement and thumbnail/view-timer primitive tests.
 
+use crate::test_support::{command_reply, command_spec};
 use std::time::{Duration, Instant};
 
 use futures::{FutureExt, executor::block_on};
 use iris_api::v2::{
-    Capability, Generation, HostCommand, Id, Reply,
+    Capability, Generation, HostCommand, Id,
     enhance::{Chapter as ApiChapter, HeatRange, SkipRange},
     source::ResolvedMedia,
     stream::{RemoteResource, StreamSource, StreamSpec},
 };
-use iris_api::{CommandSpec, SourceEntryKind, UiThemeSpec};
+use iris_api::{SourceEntryKind, UiThemeSpec};
 use iris_plugin_host::{REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES};
 
 use super::{AppRig, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until};
 use crate::plugins::{
-    MAX_REMOTE_THUMB_CONCURRENT, OpenUrlOutcome, PluginContext, PluginSideEffect,
-    QUOTA_RETRY_COOLDOWN, REVIEW_EXPIRY, SOURCE_TIMEOUT, ThumbnailCache, can_seek_skip_range,
-    run_view_timer,
+    MAX_REMOTE_THUMB_CONCURRENT, OpenUrlOutcome, PluginSideEffect, QUOTA_RETRY_COOLDOWN,
+    REVIEW_EXPIRY, SOURCE_TIMEOUT, ThumbnailCache, can_seek_skip_range, run_view_timer,
 };
 
 #[test]
 fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
     let server = LoopbackMediaServer::start(b"RESOLVERVIDEO".to_vec());
-    let req_origin = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::RequestOrigin {
-            request_id: Id(1),
-            origin: server.url.clone(),
-        }],
-    })
-    .unwrap();
-    let resolve_url_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ResolveStream {
-            request_id: Id(999_999_991),
-            media: Box::new(ResolvedMedia {
-                details: None,
-                playlist_index: None,
-                default_start: None,
-                stream: StreamSpec {
-                    source_id: None,
-                    entry_id: None,
-                    title: Some("Resolved Private".into()),
-                    kind: Some(SourceEntryKind::Video),
-                    is_live: false,
-                    source: StreamSource::DirectHttp {
-                        primary: RemoteResource {
-                            url: format!("{}/clip.mp4", server.url),
-                            headers: Vec::new(),
-                            origin_grant: Some(Id(999_999_992)),
-                        },
-                        fallback_urls: Vec::new(),
-                        identity: None,
+    let req_origin = command_reply(vec![HostCommand::RequestOrigin {
+        request_id: Id(1),
+        origin: server.url.clone(),
+    }]);
+    let resolve_url_reply = command_reply(vec![HostCommand::ResolveStream {
+        request_id: Id(999_999_991),
+        media: Box::new(ResolvedMedia {
+            details: None,
+            playlist_index: None,
+            default_start: None,
+            stream: StreamSpec {
+                source_id: None,
+                entry_id: None,
+                title: Some("Resolved Private".into()),
+                kind: Some(SourceEntryKind::Video),
+                is_live: false,
+                source: StreamSource::DirectHttp {
+                    primary: RemoteResource {
+                        url: format!("{}/clip.mp4", server.url),
+                        headers: Vec::new(),
+                        origin_grant: Some(Id(999_999_992)),
                     },
-                    variants: vec![iris_api::StreamVariant {
-                        id: "hd".into(),
-                        label: "HD".into(),
-                    }],
-                    active_variant: None,
-                    audio_tracks: Vec::new(),
-                    subtitles: Vec::new(),
+                    fallback_urls: Vec::new(),
+                    identity: None,
                 },
-                playlist: Vec::new(),
-                start_position_secs: None,
-                chapters: Vec::new(),
-                heat: Vec::new(),
-                skip: Vec::new(),
-            }),
-        }],
-    })
-    .unwrap()
+                variants: vec![iris_api::StreamVariant {
+                    id: "hd".into(),
+                    label: "HD".into(),
+                }],
+                active_variant: None,
+                audio_tracks: Vec::new(),
+                subtitles: Vec::new(),
+            },
+            playlist: Vec::new(),
+            start_position_secs: None,
+            chapters: Vec::new(),
+            heat: Vec::new(),
+            skip: Vec::new(),
+        }),
+    }])
     .replace("999999991", "{{REQ}}")
     .replace("999999992", "{{GRANT}}");
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let empty_reply = command_reply(Vec::new());
 
     let wat = build_routed_wat(
         &[
@@ -86,13 +80,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             Capability::NetHttp,
             Capability::UiModal,
         ],
-        &[CommandSpec {
-            id: "auth_org".into(),
-            title: "Auth".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("auth_org", "Auth")],
         &["https://video.example/*"],
         None,
         &wat,
@@ -112,13 +100,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
 
     // Ambiguous auto match (>1 plugins) fails cleanly.
     let (ambig, _) = rig.ctrl.open_user_url(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "https://video.example/watch/1",
         "auto",
         Instant::now(),
@@ -127,13 +109,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
 
     // Embedded credentials in URL are rejected before reaching the plugin.
     let (creds, _) = rig.ctrl.open_user_url(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "https://user:secret@video.example/watch/1",
         "demo.resa",
         Instant::now(),
@@ -142,13 +118,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
 
     // Explicit `"direct"` bypasses resolvers.
     let (direct, _) = rig.ctrl.open_user_url(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "https://cdn.example/raw.mp4",
         "direct",
         Instant::now(),
@@ -164,20 +134,13 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
     rig.authorize_loopback_origin("demo.resa", "auth_org");
 
     let (resolved, _) = rig.ctrl.open_user_url(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "https://video.example/watch/42",
         "demo.resa",
         Instant::now(),
     );
     assert_eq!(resolved, OpenUrlOutcome::ResolvedByPlugin);
-    wait_until("private url stream opened", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("private url stream opened", |rig| {
         rig.player.ops.contains(&RecordedOp::SetPrivate(true))
     });
     assert!(!rig.player.share_identity);
@@ -188,40 +151,31 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
 
 #[test]
 fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
-    let timeline_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetTimelineMeta {
-            activity: Vec::new(),
-            media: Id(0),
-            generation: Generation::default(),
-            chapters: vec![ApiChapter {
-                start_ms: 5_000.into(),
-                title: "OP".into(),
-            }],
-            heat: vec![HeatRange {
-                start_ms: 0.into(),
-                end_ms: 10_000.into(),
-                intensity: 80,
-            }],
-            skip: vec![SkipRange {
-                start_ms: 5_000.into(),
-                end_ms: 15_000.into(),
-                label: "片头".into(),
-            }],
+    let timeline_reply = command_reply(vec![HostCommand::SetTimelineMeta {
+        activity: Vec::new(),
+        media: Id(0),
+        generation: Generation::default(),
+        chapters: vec![ApiChapter {
+            start_ms: 5_000.into(),
+            title: "OP".into(),
         }],
-    })
-    .unwrap();
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+        heat: vec![HeatRange {
+            start_ms: 0.into(),
+            end_ms: 10_000.into(),
+            intensity: 80,
+        }],
+        skip: vec![SkipRange {
+            start_ms: 5_000.into(),
+            end_ms: 15_000.into(),
+            label: "片头".into(),
+        }],
+    }]);
+    let empty_reply = command_reply(Vec::new());
     let wat = build_routed_wat(&[(b"set_time", &timeline_reply)], &empty_reply);
     let zip = package_zip(
         "demo.enhance",
         &[Capability::MediaEnhance, Capability::UiTheme],
-        &[CommandSpec {
-            id: "set_time".into(),
-            title: "章节".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("set_time", "章节")],
         &[],
         Some(UiThemeSpec {
             name: Some("Custom".into()),
@@ -249,16 +203,9 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
         let _ = rig.poll(t0);
         rig.ctrl.review_summary().is_some()
     });
-    let expired_out = rig.ctrl.reconcile_lifetimes(
-        &mut PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        t0 + REVIEW_EXPIRY,
-    );
+    let expired_out = rig
+        .ctrl
+        .reconcile_lifetimes(&mut test_context!(rig), t0 + REVIEW_EXPIRY);
     assert!(expired_out.domain.consent_changed);
     assert!(!rig.ctrl.has_host_consent());
 
@@ -266,13 +213,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
     rig.install_zip("demo.enhance", &zip);
     rig.player.fail_timeline = true;
     let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "demo.enhance",
         "set_time",
         Instant::now(),
@@ -289,19 +230,12 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
 
     rig.player.fail_timeline = false;
     let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "demo.enhance",
         "set_time",
         Instant::now(),
     );
-    wait_until("timeline ranges committed", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("timeline ranges committed", |rig| {
         rig.ctrl.timeline_ranges().is_some()
     });
     let cur_gen = rig.ctrl.generation();
@@ -339,18 +273,9 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
     );
 
     // Official `iris.*` uninstall guard blocks deletion cleanly.
-    let (blocked, guard_out) = rig.ctrl.uninstall_plugin(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "iris.guides",
-        false,
-        Instant::now(),
-    );
+    let (blocked, guard_out) =
+        rig.ctrl
+            .uninstall_plugin(test_context!(rig), "iris.guides", false, Instant::now());
     assert!(blocked);
     assert!(guard_out.effects.iter().any(|e| matches!(
         e,
@@ -397,47 +322,35 @@ fn thumbnail_cache_and_view_timer_primitives_enforce_bounds_and_drop_safety() {
 fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_benign_guide() {
     use iris_api::{Color, OverlayNode};
 
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
-    let opaque_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetOverlay {
-            nodes: vec![OverlayNode::Box {
-                x: 0.0,
-                y: 0.0,
-                w: 0.95,
-                h: 0.95,
-                fill: Some(Color::Dark),
-                border: None,
-                border_width: 0.0,
-                radius: 0.0,
-                opacity: 0.95,
-            }],
+    let empty_reply = command_reply(Vec::new());
+    let opaque_reply = command_reply(vec![HostCommand::SetOverlay {
+        nodes: vec![OverlayNode::Box {
+            x: 0.0,
+            y: 0.0,
+            w: 0.95,
+            h: 0.95,
+            fill: Some(Color::Dark),
+            border: None,
+            border_width: 0.0,
+            radius: 0.0,
+            opacity: 0.95,
         }],
-    })
-    .unwrap();
-    let guide_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetOverlay {
-            nodes: vec![OverlayNode::Grid {
-                cols: 3,
-                rows: 3,
-                color: Color::White,
-                opacity: 0.8,
-            }],
+    }]);
+    let guide_reply = command_reply(vec![HostCommand::SetOverlay {
+        nodes: vec![OverlayNode::Grid {
+            cols: 3,
+            rows: 3,
+            color: Color::White,
+            opacity: 0.8,
         }],
-    })
-    .unwrap();
+    }]);
 
     let opaque_wat = build_routed_wat(&[(b"cover_on", &opaque_reply)], &empty_reply);
     let guide_wat = build_routed_wat(&[(b"guide_on", &guide_reply)], &empty_reply);
     let opaque_zip = package_zip(
         "demo.opaque",
         &[Capability::UiOverlay],
-        &[CommandSpec {
-            id: "cover_on".into(),
-            title: "Cover".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("cover_on", "Cover")],
         &[],
         None,
         &opaque_wat,
@@ -445,13 +358,7 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
     let guide_zip = package_zip(
         "demo.guide",
         &[Capability::UiOverlay],
-        &[CommandSpec {
-            id: "guide_on".into(),
-            title: "Guide".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("guide_on", "Guide")],
         &[],
         None,
         &guide_wat,
@@ -462,21 +369,11 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
     rig.install_zip("demo.guide", &guide_zip);
 
     for (pid, cmd) in [("demo.opaque", "cover_on"), ("demo.guide", "guide_on")] {
-        let _ = rig.ctrl.invoke_command(
-            PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
-            pid,
-            cmd,
-            Instant::now(),
-        );
+        let _ = rig
+            .ctrl
+            .invoke_command(test_context!(rig), pid, cmd, Instant::now());
     }
-    wait_until("both overlays published", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("both overlays published", |rig| {
         rig.ctrl.window().overlay_nodes().count() == 2
     });
 
@@ -503,20 +400,22 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
             .iter()
             .any(|d| d == "demo.guide")
     );
-    wait_until("opaque plugin disabled while guide remains enabled", || {
-        let _ = rig.poll(Instant::now());
-        rig.ctrl
-            .list()
-            .iter()
-            .find(|p| p.id == "demo.opaque")
-            .is_some_and(|p| !p.enabled)
-            && rig
-                .ctrl
+    rig.poll_until(
+        "opaque plugin disabled while guide remains enabled",
+        |rig| {
+            rig.ctrl
                 .list()
                 .iter()
-                .find(|p| p.id == "demo.guide")
-                .is_some_and(|p| p.enabled)
-    });
+                .find(|p| p.id == "demo.opaque")
+                .is_some_and(|p| !p.enabled)
+                && rig
+                    .ctrl
+                    .list()
+                    .iter()
+                    .find(|p| p.id == "demo.guide")
+                    .is_some_and(|p| p.enabled)
+        },
+    );
 }
 
 #[test]
@@ -659,10 +558,7 @@ fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
     let pkg_path = rig.dir.0.join("demo.review_b.irisplugin");
     std::fs::write(&pkg_path, &pkg_b).unwrap();
     let _ = rig.ctrl.review_package_path(pkg_path);
-    wait_until("review_b opens", || {
-        let _ = rig.poll(Instant::now());
-        rig.ctrl.review_summary().is_some()
-    });
+    rig.poll_until("review_b opens", |rig| rig.ctrl.review_summary().is_some());
     let review_b: std::sync::Arc<ReviewSummary> =
         std::sync::Arc::clone(rig.ctrl.review_summary().unwrap());
     let expected_digest = review_b.digest;

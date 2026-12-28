@@ -14,7 +14,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::RemoteMediaRequest;
 use iris_core::settings::Settings;
 
-use super::{CatalogController, ReturnSource};
+use super::{CatalogController, PlaySourceOrigin, ReturnSource};
 use crate::playback::QueueReplay;
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
@@ -95,29 +95,28 @@ pub enum StepAction {
 
 /// The first content path chooses the viewer. Never feed documents to the media
 /// decoder or silently let a trailing PDF replace an entire playback queue.
-pub fn plan_open_paths(paths: Vec<PathBuf>) -> OpenBatchPlan {
-    let (packages, mut media_paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| {
-        p.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("irisplugin"))
-    });
-    let package_to_review = packages.into_iter().next();
-    media_paths.retain(|path| !path.as_os_str().is_empty());
-    let mut subtitles: Vec<_> = media_paths
+pub fn plan_open_paths(mut paths: Vec<PathBuf>) -> OpenBatchPlan {
+    let mut package_to_review = None;
+    for package in paths.extract_if(.., |path| crate::is_plugin_package_path(path)) {
+        package_to_review.get_or_insert(package);
+    }
+    paths.retain(|path| !path.as_os_str().is_empty());
+    let mut subtitles: Vec<_> = paths
         .extract_if(.., |path| library::is_subtitle(path))
         .collect();
     let is_document = |path: &PathBuf| iris_core::document::is_document_path(path);
     let ignored_paths;
-    let media_action = if media_paths.first().is_some_and(is_document) {
-        let document = media_paths.swap_remove(0);
-        ignored_paths = media_paths.len() + subtitles.len();
+    let media_action = if paths.first().is_some_and(is_document) {
+        let document = paths.swap_remove(0);
+        ignored_paths = paths.len() + subtitles.len();
         subtitles.clear();
         OpenMediaBatchAction::Document(document)
     } else {
-        ignored_paths = media_paths.extract_if(.., |path| is_document(path)).count();
-        match media_paths.len() {
+        ignored_paths = paths.extract_if(.., |path| is_document(path)).count();
+        match paths.len() {
             0 => OpenMediaBatchAction::None,
-            1 => OpenMediaBatchAction::SinglePath(media_paths.remove(0)),
-            _ => OpenMediaBatchAction::MultiQueue(media_paths),
+            1 => OpenMediaBatchAction::SinglePath(paths.remove(0)),
+            _ => OpenMediaBatchAction::MultiQueue(paths),
         }
     };
     OpenBatchPlan {
@@ -131,28 +130,46 @@ pub fn plan_open_paths(paths: Vec<PathBuf>) -> OpenBatchPlan {
 /// Resolves local filesystem paths (including `.zip` / `.cbz` archives) into playable [`QueueItem`]s.
 pub fn resolve_queue_paths(paths: Vec<PathBuf>) -> Vec<QueueItem> {
     let mut items = Vec::new();
-    for raw in paths {
-        let resolved = library::safe_resolve_path(&raw);
-        if resolved.metadata().is_ok_and(|m| m.is_file())
-            && iris_core::archive::is_archive(&resolved)
-        {
-            if let Ok(dir) = iris_core::archive::index_archive(&resolved) {
-                let archive_path = dir.archive_path().to_path_buf();
-                for entry in dir.entries {
-                    items.push(QueueItem::new(
-                        MediaUri::archive(&archive_path, entry.entry_path),
-                        entry.name,
-                        entry.kind,
-                    ));
-                }
-            }
-            continue;
-        }
-        if let Some(entry) = library::entry_from_path(resolved) {
-            items.push(QueueItem::from_local_entry(&entry));
-        }
+    for path in paths {
+        append_queue_path(&mut items, &path, false);
     }
     items
+}
+
+/// The browser's folder action queues direct media files or the indexed archive contents.
+pub fn resolve_queue_folder(path: &Path) -> Vec<QueueItem> {
+    let mut items = Vec::new();
+    append_queue_path(&mut items, path, true);
+    items
+}
+
+fn append_queue_path(items: &mut Vec<QueueItem>, path: &Path, folder_only: bool) {
+    let path = library::safe_resolve_path(path);
+    if library::is_archive(&path) && path.is_file() {
+        if let Ok(dir) = iris_core::archive::index_archive(&path) {
+            items.extend(dir.entries.into_iter().map(|entry| {
+                QueueItem::new(
+                    MediaUri::archive(&dir.archive_path, entry.entry_path),
+                    entry.name,
+                    entry.kind,
+                )
+            }));
+        }
+    } else if folder_only {
+        let entries = library::scan_local_or_share(&path).entries;
+        items.extend(
+            entries
+                .into_iter()
+                .map(|entry| QueueItem::new(MediaUri::Local(entry.path), entry.name, entry.kind)),
+        );
+    } else if let Some(kind) = library::kind_of(&path)
+        && path.metadata().ok().is_none_or(|meta| meta.is_file())
+    {
+        // Keep offline media, but never queue a known directory as a file.
+        let uri = MediaUri::Local(path);
+        let title = uri.display_name();
+        items.push(QueueItem::new(uri, title, kind));
+    }
 }
 
 /// Parses and validates a user-supplied direct stream URL or local path fallback.
@@ -216,13 +233,15 @@ impl CatalogController {
         current_uri: Option<&MediaUri>,
         current_local: Option<&Path>,
     ) -> PluginBatchOutcome {
-        self.bump_dir_generation();
-        let out = plugins.close_browse(&mut self.active_source);
-        self.plugin_sort_override = None;
-        self.active_source = ActiveSource::Local;
+        let out = self.begin_local_browse(plugins);
+        self.rebuild_rows(plugins, current_uri, current_local);
+        out
+    }
+
+    fn begin_local_browse(&mut self, plugins: &mut PluginController) -> PluginBatchOutcome {
+        let out = self.close_plugin_browse(plugins);
         self.cache.built_rows_key = None;
         self.sidebar_mode = SidebarMode::Browse;
-        self.rebuild_rows(plugins, current_uri, current_local);
         out
     }
 
@@ -263,132 +282,20 @@ impl CatalogController {
     }
 
     /// Refreshes the currently browsed plugin source if it matches `(plugin_id, source_id)`.
-    pub fn refresh_plugin_source(
+    /// Only an explicit search submission sends the text field to a provider.
+    /// Refreshes (including those requested by a plugin) and filter changes
+    /// replay the committed query, never the user's unsubmitted edits.
+    fn browse_visible_plugin(
         &mut self,
         plugins: &mut PluginController,
-        plugin_id: &str,
-        source_id: &str,
-        search_open: bool,
+        query: Option<String>,
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
-        let ActiveSource::Plugin(view) = &self.active_source else {
-            return None;
-        };
-        if view.plugin_id != plugin_id || view.source_id != source_id {
-            return None;
-        }
+        let view = self.visible_plugin_source()?;
+        let query = query.filter(|_| view.supports_search);
+        let pid = view.plugin_id.clone();
+        let sid = view.source_id.clone();
         let folder_id = view.folder_id.clone();
-        let query = remote_search_query(view.supports_search && search_open, &self.search_query);
-        Some(self.browse_plugin_source(
-            plugins,
-            SourceBrowseParams {
-                plugin_id,
-                source_id,
-                folder_id,
-                page: None,
-                query,
-            },
-            now,
-        ))
-    }
-
-    /// Submits the current `search_query`: triggers remote plugin `browse` when the active plugin
-    /// source supports server-side search, otherwise filters local/cached rows in place (`None`).
-    pub fn submit_directory_search(
-        &mut self,
-        plugins: &mut PluginController,
-        current_uri: Option<&MediaUri>,
-        now: Instant,
-    ) -> Option<(bool, PluginBatchOutcome)> {
-        if let ActiveSource::Plugin(ps) = &self.active_source
-            && ps.supports_search
-        {
-            let (pid, sid, folder_id) = (
-                ps.plugin_id.clone(),
-                ps.source_id.clone(),
-                ps.folder_id.clone(),
-            );
-            let query = remote_search_query(true, &self.search_query);
-            Some(self.browse_plugin_source(
-                plugins,
-                SourceBrowseParams {
-                    plugin_id: &pid,
-                    source_id: &sid,
-                    folder_id,
-                    page: None,
-                    query,
-                },
-                now,
-            ))
-        } else {
-            if self
-                .cache
-                .built_rows_key
-                .as_ref()
-                .is_some_and(|k| k.filter == self.filter && k.search_query == self.search_query)
-            {
-                self.sync_current_selection(current_uri);
-            } else {
-                self.filter_rows(current_uri);
-            }
-            None
-        }
-    }
-
-    /// Clears `search_query` and, when the active remote plugin source was showing
-    /// server-side search results (`remote_search_query.is_some()`), re-browses the
-    /// same location with `query: None` to restore the normal feed.
-    pub fn clear_directory_search(
-        &mut self,
-        plugins: &mut PluginController,
-        current_uri: Option<&MediaUri>,
-        now: Instant,
-    ) -> Option<(bool, PluginBatchOutcome)> {
-        self.clear_search_query(current_uri);
-        if let ActiveSource::Plugin(ps) = &self.active_source
-            && ps.remote_search_query.is_some()
-        {
-            let (pid, sid, folder_id) = (
-                ps.plugin_id.clone(),
-                ps.source_id.clone(),
-                ps.folder_id.clone(),
-            );
-            Some(self.browse_plugin_source(
-                plugins,
-                SourceBrowseParams {
-                    plugin_id: &pid,
-                    source_id: &sid,
-                    folder_id,
-                    page: None,
-                    query: None,
-                },
-                now,
-            ))
-        } else {
-            None
-        }
-    }
-
-    /// Updates a plugin source filter value and immediately triggers a fresh `browse` if a plugin source is active.
-    pub fn select_plugin_source_filter(
-        &mut self,
-        plugins: &mut PluginController,
-        filter_id: &str,
-        value: Option<String>,
-        search_open: bool,
-        now: Instant,
-    ) -> Option<(bool, PluginBatchOutcome)> {
-        let ActiveSource::Plugin(view) = &self.active_source else {
-            return None;
-        };
-        let (pid, sid, folder_id, supports_search) = (
-            view.plugin_id.clone(),
-            view.source_id.clone(),
-            view.folder_id.clone(),
-            view.supports_search,
-        );
-        plugins.set_source_filter_value(filter_id, value);
-        let query = remote_search_query(supports_search && search_open, &self.search_query);
         Some(self.browse_plugin_source(
             plugins,
             SourceBrowseParams {
@@ -402,76 +309,106 @@ impl CatalogController {
         ))
     }
 
-    /// Returns the bookmark for the current local folder, archive, or plugin folder.
-    pub fn current_location_bookmark(&self) -> Option<&PinnedBookmark> {
-        match &self.active_source {
-            ActiveSource::Local => {
-                let folder = self.local_dir.folder()?;
-                self.locations.bookmarks.iter().find(|b| {
-                    b.folder_id.is_none()
-                        && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == folder)
-                })
-            }
-            ActiveSource::Archive => {
-                let archive = self.archive_dir.as_ref()?.archive_path();
-                self.locations.bookmarks.iter().find(|b| {
-                    b.folder_id.is_none()
-                        && matches!(&b.uri, MediaUri::Local(p) if p.as_path() == archive)
-                })
-            }
-            ActiveSource::Plugin(ps) => self.locations.bookmarks.iter().find(|b| match &b.uri {
-                MediaUri::Plugin {
-                    plugin_id,
-                    source_id,
-                    ..
-                } => {
-                    plugin_id == &ps.plugin_id
-                        && source_id == &ps.source_id
-                        && b.folder_id.as_deref() == ps.folder_id.as_deref()
-                }
-                _ => false,
-            }),
+    pub fn refresh_plugin_source(
+        &mut self,
+        plugins: &mut PluginController,
+        plugin_id: &str,
+        source_id: &str,
+        now: Instant,
+    ) -> Option<(bool, PluginBatchOutcome)> {
+        let view = self.visible_plugin_source()?;
+        if view.plugin_id != plugin_id || view.source_id != source_id {
+            return None;
         }
+        self.browse_visible_plugin(plugins, view.remote_search_query.clone(), now)
     }
 
-    /// Pins the currently browsed local folder, archive, or plugin source folder to `locations.json`.
+    pub fn submit_directory_search(
+        &mut self,
+        plugins: &mut PluginController,
+        current_uri: Option<&MediaUri>,
+        now: Instant,
+    ) -> Option<(bool, PluginBatchOutcome)> {
+        if self.supports_remote_search() {
+            return self.browse_visible_plugin(
+                plugins,
+                remote_search_query(true, &self.search_query),
+                now,
+            );
+        }
+        if self.cache.built_rows_key.is_some() {
+            self.sync_current_selection(current_uri);
+        } else {
+            self.filter_rows(current_uri);
+        }
+        None
+    }
+
+    pub fn clear_directory_search(
+        &mut self,
+        plugins: &mut PluginController,
+        current_uri: Option<&MediaUri>,
+        now: Instant,
+    ) -> Option<(bool, PluginBatchOutcome)> {
+        self.clear_search_query(current_uri);
+        self.visible_plugin_source()?.remote_search_query.as_ref()?;
+        self.browse_visible_plugin(plugins, None, now)
+    }
+
+    pub fn select_plugin_source_filter(
+        &mut self,
+        plugins: &mut PluginController,
+        filter_id: &str,
+        value: Option<String>,
+        now: Instant,
+    ) -> Option<(bool, PluginBatchOutcome)> {
+        let view = self.visible_plugin_source()?;
+        plugins.set_source_filter_value(filter_id, value);
+        self.browse_visible_plugin(plugins, view.remote_search_query.clone(), now)
+    }
+
+    /// Returns the bookmark for the current local folder, archive, or plugin folder.
+    pub fn current_location_bookmark(&self) -> Option<&PinnedBookmark> {
+        if let Some(path) = self.visible_directory_path() {
+            return self.locations.bookmarks.iter().find(|b| {
+                b.folder_id.is_none() && matches!(&b.uri, MediaUri::Local(p) if p == path)
+            });
+        }
+        let ps = self.visible_plugin_source()?;
+        self.locations.bookmarks.iter().find(|b| {
+            matches!(&b.uri, MediaUri::Plugin { plugin_id, source_id, .. }
+                if plugin_id == &ps.plugin_id && source_id == &ps.source_id)
+                && b.folder_id == ps.folder_id
+        })
+    }
+
+    /// Pins the currently browsed local folder, archive, or plugin source folder.
     pub fn pin_current_location(&mut self) -> Result<PinnedBookmark, &'static str> {
-        let (name, uri, folder_id) = match &self.active_source {
-            ActiveSource::Local => {
-                let Some(folder) = self.local_dir.folder().map(Path::to_path_buf) else {
-                    return Err(self
-                        .locale
-                        .pick("当前未打开本地文件夹", "No local folder is currently open"));
-                };
-                let name = folder
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| folder.display().to_string());
-                (name, MediaUri::Local(folder), None)
-            }
-            ActiveSource::Archive => {
-                let Some(dir) = self.archive_dir.as_ref() else {
-                    return Err(self
-                        .locale
-                        .pick("当前未打开压缩包", "No archive is currently open"));
-                };
-                (
-                    dir.display_name(),
-                    MediaUri::Local(dir.archive_path().to_path_buf()),
-                    None,
-                )
-            }
-            ActiveSource::Plugin(ps) => (
-                ps.title.clone(),
-                MediaUri::Plugin {
-                    plugin_id: ps.plugin_id.clone(),
-                    source_id: ps.source_id.clone(),
-                    entry_id: ps.folder_id.clone().unwrap_or_default(),
-                },
-                ps.folder_id.clone(),
-            ),
+        if let Some(path) = self.visible_directory_path() {
+            let uri = MediaUri::Local(path.to_owned());
+            return self.pin_bookmark(uri.display_name(), uri, None);
+        }
+        let Some(ps) = self.visible_plugin_source() else {
+            return Err(if self.filter == MediaFilter::FavoritesOnly {
+                self.locale
+                    .pick("收藏不是文件夹", "Favorites is not a folder")
+            } else if self.active_source.is_archive() {
+                self.locale
+                    .pick("当前未打开压缩包", "No archive is currently open")
+            } else {
+                self.locale
+                    .pick("当前未打开本地文件夹", "No local folder is currently open")
+            });
         };
-        self.pin_bookmark(name, uri, folder_id)
+        self.pin_bookmark(
+            ps.title.clone(),
+            MediaUri::Plugin {
+                plugin_id: ps.plugin_id.clone(),
+                source_id: ps.source_id.clone(),
+                entry_id: ps.folder_id.clone().unwrap_or_default(),
+            },
+            ps.folder_id.clone(),
+        )
     }
 
     /// Adds or updates a pinned bookmark with a deterministic `bm-{n}` identifier and saves `locations.json`.
@@ -516,48 +453,38 @@ impl CatalogController {
         plugins: &mut PluginController,
         bm: &PinnedBookmark,
     ) -> (BookmarkAction, PluginBatchOutcome) {
-        match &bm.uri {
-            MediaUri::Local(path) => {
-                let out = self.close_plugin_browse(plugins);
-                self.cache.built_rows_key = None;
-                self.sidebar_mode = SidebarMode::Browse;
-                (BookmarkAction::OpenLocal(path.clone()), out)
-            }
-            MediaUri::Archive { archive, entry } => {
-                let out = self.close_plugin_browse(plugins);
-                self.cache.built_rows_key = None;
-                self.sidebar_mode = SidebarMode::Browse;
-                (
-                    BookmarkAction::OpenArchiveEntry {
-                        archive: archive.clone(),
-                        entry: entry.clone(),
-                    },
-                    out,
-                )
-            }
+        let action = match &bm.uri {
+            MediaUri::Local(path) => BookmarkAction::OpenLocal(path.clone()),
+            MediaUri::Archive { archive, entry } => BookmarkAction::OpenArchiveEntry {
+                archive: archive.clone(),
+                entry: entry.clone(),
+            },
             MediaUri::Plugin {
                 plugin_id,
                 source_id,
                 ..
             } => {
                 self.sidebar_mode = SidebarMode::Browse;
-                (
+                return (
                     BookmarkAction::BrowsePlugin {
                         plugin_id: plugin_id.clone(),
                         source_id: source_id.clone(),
                         folder_id: bm.folder_id.clone(),
                     },
                     PluginBatchOutcome::default(),
-                )
+                );
             }
-            MediaUri::HttpUrl(url) => (
-                BookmarkAction::OpenDirectStream {
-                    url: url.clone(),
-                    title: Some(bm.name.clone()),
-                },
-                PluginBatchOutcome::default(),
-            ),
-        }
+            MediaUri::HttpUrl(url) => {
+                return (
+                    BookmarkAction::OpenDirectStream {
+                        url: url.clone(),
+                        title: Some(bm.name.clone()),
+                    },
+                    PluginBatchOutcome::default(),
+                );
+            }
+        };
+        (action, self.begin_local_browse(plugins))
     }
 
     pub fn push_queue_item(&mut self, item: QueueItem) -> bool {
@@ -587,36 +514,36 @@ impl CatalogController {
             },
             None => start,
         };
-        let first = if idle { items.first().cloned() } else { None };
-        (self.queue.insert_before(at, items), first)
+        let added = self.queue.insert_before(at, items);
+        let first = (idle && added != 0).then(|| self.queue.items()[at].clone());
+        (added, first)
     }
 
     pub fn extend_queue_from_catalog(&mut self, plugins: &PluginController) -> usize {
-        if self.active_source.is_local() || self.active_source.is_archive() {
-            return self.queue.extend_catalog(self.cache.items());
+        let rows = self.cache.visible().items.iter();
+        if self.visible_plugin_source().is_none() {
+            return self.queue.extend_catalog(rows);
         }
-        let start = self.queue.len();
-        for row in self.cache.items() {
-            if let Some(item) = QueueItem::from_catalog_item(row)
-                && !self.queue.contains(&item.uri)
-                && let Ok(entry) = crate::plugins::QueuedSourceEntry::from_native(
-                    plugins,
-                    row.row_uri(),
-                    &item.uri,
-                )
-                && self.queue.push(item)
-            {
-                self.queue_metadata.insert(row.uri.clone(), entry);
-            }
-        }
-        self.queue.len() - start
+        self.queue.extend_catalog_if(rows, |row| {
+            let Ok(entry) =
+                crate::plugins::QueuedSourceEntry::from_native(plugins, row.row_uri(), &row.uri)
+            else {
+                return false;
+            };
+            self.queue_metadata.insert(row.uri.clone(), entry);
+            true
+        })
+    }
+
+    pub(super) fn reset_queue_context(&mut self) {
+        self.queue_return = None;
+        self.queue_played.clear();
+        self.queue_metadata.clear();
     }
 
     pub fn replace_queue_from_entries(&mut self, entries: &[Entry]) {
         self.queue.replace_from_entries(entries);
-        self.queue_return = None;
-        self.queue_played.clear();
-        self.queue_metadata.clear();
+        self.reset_queue_context();
     }
 
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
@@ -636,9 +563,7 @@ impl CatalogController {
             return removed;
         }
         if self.queue.is_empty() {
-            self.queue_return = None;
-            self.queue_played.clear();
-            self.queue_metadata.clear();
+            self.reset_queue_context();
         } else {
             for item in &removed {
                 let metadata = self.queue_metadata.remove(&item.uri);
@@ -658,10 +583,31 @@ impl CatalogController {
     }
 
     pub fn clear_queue(&mut self) {
+        let current = self.queue.cursor().cloned();
         self.queue.clear();
-        self.queue_return = None;
-        self.queue_played.clear();
-        self.queue_metadata.clear();
+        // Like removing every row, clearing retires the selection but playback
+        // can outlive it. A later insertion of its URI is a fresh occurrence.
+        if let Some(uri) = current {
+            self.queue.select_detached(&uri);
+        }
+        self.reset_queue_context();
+    }
+
+    // A native file added during playback can be confirmed without a cursor.
+    // Pin its occurrence even if a bulk edit exceeds the bounded list of gaps.
+    pub(crate) fn prepare_queue_removal(&mut self, player: &impl SessionPort, all: bool) {
+        if self.queue.cursor().is_some() {
+            // An unadmitted cut-in ends with its queue. Preparation keeps its
+            // own gap until admission, so cancellation cannot strand a cursor.
+            if all && self.queue.cursor() != player.current_media_uri().as_ref() {
+                self.queue.select(None);
+            }
+        } else if player.is_loaded()
+            && let Some(uri) = player.current_media_uri()
+            && self.queue_playback(Some(&uri)).1.is_some()
+        {
+            self.queue.select(Some(uri));
+        }
     }
 
     pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
@@ -711,7 +657,26 @@ impl CatalogController {
         self.selected_source = Some(crate::plugins::SelectedSource { uri, row: None });
     }
 
+    /// A queue cut-in keeps the interrupted selection for returning to it, but
+    /// must not highlight that selection as the stream currently playing.
+    pub(crate) fn confirmed_source_row(&self) -> Option<(&MediaUri, &MediaUri)> {
+        let selected = self.selected_source.as_ref()?;
+        self.queue_return.is_none().then_some((
+            &selected.uri,
+            selected.row.as_deref().unwrap_or(&selected.uri),
+        ))
+    }
+
     pub(super) fn catalog_row_uri<'a>(&'a self, uri: &'a MediaUri) -> &'a MediaUri {
+        self.source_row_uri(uri, self.filter == MediaFilter::FavoritesOnly)
+    }
+
+    // Favorites store the durable playback URI, never a plugin's page-local row ID.
+    // A captured list and the visible directory may belong to different sources.
+    fn source_row_uri<'a>(&'a self, uri: &'a MediaUri, favorites: bool) -> &'a MediaUri {
+        if favorites {
+            return uri;
+        }
         self.selected_source
             .as_ref()
             .filter(|selected| &selected.uri == uri)
@@ -720,8 +685,8 @@ impl CatalogController {
     }
 
     pub(crate) fn prepare_native_queue_item(&mut self, uri: Option<&MediaUri>) {
-        self.queue
-            .prepare_selection(uri.filter(|_| self.queue_return.is_none()));
+        // A batch edit may retire the cut-in before preparation finishes.
+        self.queue.prepare_selection(uri);
     }
 
     pub(crate) fn reserve_native_queue_item(&mut self, uri: &MediaUri) -> bool {
@@ -902,18 +867,16 @@ impl CatalogController {
         if let Some((_, items, Some(_))) = self.play_source_view(current) {
             return items.len() > 1;
         }
-        if let Some(cur) = current
-            && self.filter != MediaFilter::FavoritesOnly
-            && self.uri_slots().get(self.catalog_row_uri(cur)).is_none()
-            && self
-                .cache
-                .sorted_source_items
-                .iter()
-                .any(|item| item.row_uri() == self.catalog_row_uri(cur))
-        {
-            return self.cache.playable_count > 0;
+        match self.playable_count() {
+            0 => false,
+            1 => current.is_some_and(|cur| {
+                self.current_slot(cur)
+                    .and_then(|s| s.playable_pos)
+                    .is_none()
+                    && self.source_gap(cur).is_some()
+            }),
+            _ => true,
         }
-        self.cache.playable_count > 1
     }
 
     /// When the active directory filter/search excludes the currently playing item from
@@ -926,32 +889,17 @@ impl CatalogController {
         wrap: bool,
     ) -> Option<StepAction> {
         let dir = delta.signum();
-        if dir == 0 || self.filter == MediaFilter::FavoritesOnly {
+        if dir == 0 {
             return None;
         }
-        let source = self.cache.sorted_source_items.as_slice();
-        let target = self.catalog_row_uri(current);
-        let anchor = source.iter().position(|item| item.row_uri() == target)?;
-        let slots = self.uri_slots();
-        let max_steps = if wrap {
-            source.len().saturating_sub(1)
-        } else if dir > 0 {
-            source.len().saturating_sub(1 + anchor)
-        } else {
-            anchor
-        };
-        for distance in 1..=max_steps {
-            let idx = (anchor as isize + dir * distance as isize).rem_euclid(source.len() as isize)
-                as usize;
-            if let Some(playable_pos) = slots
-                .get(source[idx].row_uri())
-                .and_then(|slot| slot.playable_pos)
-            {
-                let item = &self.items()[self.cache.playable_indices[playable_pos]];
-                return Some(StepAction::OpenCatalogItem(item.clone()));
-            }
-        }
-        Some(StepAction::EndOfList)
+        let gap = self.source_gap(current)?;
+        // The next playable already occupies the gap. Previous is one slot left.
+        let index =
+            iris_core::catalog::step_index(self.playable_count(), gap.playable, dir.min(0), wrap);
+        Some(match index {
+            Some(pos) => StepAction::OpenCatalogItem(self.cache.visible().playable_at(pos).clone()),
+            None => StepAction::EndOfList,
+        })
     }
 
     /// Unified `Prev` / `Next` navigation: steps `PlayQueue` first when active,
@@ -1008,16 +956,7 @@ impl CatalogController {
             wrap,
             shuffle,
         } = opts;
-        let cur_ix =
-            current.and_then(|u| self.uri_slots().get(self.catalog_row_uri(u))?.playable_pos);
-        // The playback list owns its round even if the browser still shows this URI.
-        let source_ix = current.and_then(|u| {
-            self.play_source
-                .as_ref()?
-                .positions
-                .get(self.catalog_row_uri(u))
-                .copied()
-        });
+        let source_ix = current.and_then(|u| self.play_source_position(u));
         let playlist_step = self.with_plugin_parts(|store, active_source| {
             let ctx = PluginContext {
                 player,
@@ -1036,15 +975,15 @@ impl CatalogController {
         }
 
         if let (Some(ix), Some(src)) = (source_ix, self.play_source.as_mut()) {
-            let len = src.slice().len();
+            let len = src.items.len();
             return match src.shuffle.step(len, Some(ix), delta, wrap, shuffle) {
                 IndexedStep::Replay => StepAction::ReplayCurrent,
-                IndexedStep::Open(next) => StepAction::OpenCatalogItem(src.slice()[next].clone()),
+                IndexedStep::Open(next) => StepAction::OpenCatalogItem(src.items[next].clone()),
                 IndexedStep::End => StepAction::EndOfList,
             };
         }
 
-        let len = self.cache.playable_indices.len();
+        let len = self.playable_count();
         if len == 0 {
             let can_eof_replay = wrap
                 && current.is_some()
@@ -1057,6 +996,7 @@ impl CatalogController {
                 StepAction::Noop
             };
         }
+        let cur_ix = current.and_then(|u| self.current_slot(u)?.playable_pos);
         if !shuffle
             && cur_ix.is_none()
             && let Some(cur) = current
@@ -1067,7 +1007,7 @@ impl CatalogController {
         match self.catalog_shuffle.step(len, cur_ix, delta, wrap, shuffle) {
             IndexedStep::Replay => StepAction::ReplayCurrent,
             IndexedStep::Open(ix) => {
-                StepAction::OpenCatalogItem(self.items()[self.cache.playable_indices[ix]].clone())
+                StepAction::OpenCatalogItem(self.cache.visible().playable_at(ix).clone())
             }
             IndexedStep::End => StepAction::EndOfList,
         }
@@ -1092,23 +1032,17 @@ impl CatalogController {
                 revision: plugins.playlist_revision(),
                 index,
             }
-        } else if self
-            .play_source
-            .as_ref()
-            .is_some_and(|src| src.positions.contains_key(self.catalog_row_uri(anchor)))
-        {
+        } else if self.play_source_position(anchor).is_some() {
             ReturnSource::Catalog {
                 revision: self.play_source_revision,
             }
         } else {
             ReturnSource::Standalone
         };
-        let anchor_title = self.store.recent_title(anchor).map(str::to_owned);
         Some(super::QueueReturn {
             removed: None,
             awaiting_load: true,
             anchor: anchor.clone(),
-            anchor_title,
             source,
             played_base: self.queue_played.len(),
         })
@@ -1124,10 +1058,7 @@ impl CatalogController {
             }
             ReturnSource::Catalog { revision } => {
                 self.play_source_revision == revision
-                    && self.play_source.as_ref().is_some_and(|src| {
-                        src.positions
-                            .contains_key(self.catalog_row_uri(&back.anchor))
-                    })
+                    && self.play_source_position(&back.anchor).is_some()
             }
             ReturnSource::Standalone => true,
         }
@@ -1178,18 +1109,14 @@ impl CatalogController {
                 StepAction::PluginPlaylist(out)
             }
             ReturnSource::Catalog { .. } => self
-                .play_source
-                .as_ref()
-                .and_then(|src| {
-                    src.slice()
-                        .get(*src.positions.get(self.catalog_row_uri(&back.anchor))?)
-                })
+                .play_source_view(Some(&back.anchor))
+                .and_then(|(_, items, pos)| items.get(pos?))
                 .cloned()
                 .map_or(StepAction::EndOfList, StepAction::OpenCatalogItem),
             ReturnSource::Standalone => StepAction::OpenMediaUri {
                 replay: None,
+                title: self.store.recent_title(&back.anchor).map(str::to_owned),
                 uri: back.anchor,
-                title: back.anchor_title,
             },
         }
     }
@@ -1450,14 +1377,32 @@ impl CatalogController {
         self.selected_source = None;
     }
 
+    fn play_source_position(&self, uri: &MediaUri) -> Option<usize> {
+        let src = self.play_source.as_ref()?;
+        let row = self.source_row_uri(uri, src.origin == Some(PlaySourceOrigin::Favorites));
+        let rows = self.cache.visible();
+        if let Some(order) = &src.items.positions
+            && std::sync::Arc::ptr_eq(order, &rows.playable_indices)
+            && let Some(pos) = self.cache.current.and_then(|slot| slot.playable_pos)
+            && src.items[pos].row_uri() == row
+        {
+            return (&src.items[pos].uri == uri).then_some(pos);
+        }
+        let pos = src.items.position(row)?;
+        (&src.items[pos].uri == uri).then_some(pos)
+    }
+
     /// Title and playable items of the list `Next` follows, plus `uri`'s index in it.
     pub fn play_source_view(
         &self,
         uri: Option<&MediaUri>,
-    ) -> Option<(&str, &[CatalogItem], Option<usize>)> {
+    ) -> Option<(&str, &super::CatalogItems, Option<usize>)> {
         let src = self.play_source.as_ref()?;
-        let pos = uri.and_then(|u| src.positions.get(self.catalog_row_uri(u)).copied());
-        Some((src.title.as_str(), src.slice(), pos))
+        let pos = uri.and_then(|u| self.play_source_position(u));
+        let title = src.title.as_deref().unwrap_or_else(|| {
+            self.default_source_title(src.origin == Some(PlaySourceOrigin::Favorites))
+        });
+        Some((title, &src.items, pos))
     }
 
     /// Queue items already played this session after cutting in (oldest first).

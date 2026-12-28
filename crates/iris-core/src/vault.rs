@@ -137,7 +137,7 @@ fn write_json_private<T: serde::Serialize>(path: &Path, value: &T) -> Result<()>
 }
 
 fn index_path(dir: &Path) -> PathBuf {
-    dir.join("credential_index.json")
+    dir.join(crate::profile_restore::CREDENTIAL_INDEX)
 }
 
 fn update_index(index: &mut CredentialIndex, scope: &str, key: &str, present: bool) -> bool {

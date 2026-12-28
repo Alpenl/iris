@@ -26,7 +26,7 @@ pub(in crate::ui) struct AreaOptions {
 pub(super) enum FieldLines {
     Single(Rc<ShapedLine>),
     Wrapped(Rc<Rows>),
-    Document(document::Paragraphs),
+    Document(Rc<document::Paragraphs>),
 }
 
 struct Row {
@@ -197,7 +197,7 @@ impl PaintedTextLayout {
             }
             _ => return,
         };
-        state.set_cursor_from_display(byte, extend);
+        state.set_cursor_from_display(byte, None, extend);
         if let Some(draft) = &mut state.draft {
             draft.upstream = upstream;
             draft.goal_x = goal;

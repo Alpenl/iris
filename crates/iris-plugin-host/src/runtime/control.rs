@@ -4,8 +4,7 @@ use crate::{
     diagnostics::DiagnosticSource,
     enhancement::AttachmentRegistry,
     instance::Blob,
-    json_error,
-    scope::{EventRequest, GenerationExt, event_scope},
+    scope::{EventRequest, GenerationExt, event_generation_stale, event_scope},
 };
 use iris_api::v2::{ErrorCode, Generation, HostCommand, HostEvent, Id, LogLevel};
 use iris_core::logging::{self, EventLevel};
@@ -128,8 +127,7 @@ impl Control {
                 .queue_revision
                 .load(std::sync::atomic::Ordering::Relaxed)
         });
-        let stale = event_generation_stale(&event, state.generation);
-        if stale {
+        if event_generation_stale(&event, state.generation) {
             return Err(ErrorCode::StaleHandle);
         }
         let Some(event) = events::filter(
@@ -151,8 +149,7 @@ impl Control {
                     | HostEvent::ModalSubmit { .. }
                     | HostEvent::SourceEntryAction { .. }
             );
-        let bytes = iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT - 512)
-            .map_err(json_error)?;
+        let bytes = crate::encode_window_event(event)?;
         actor.send_window_trusted_with_blob(window, state.generation, bytes, opts, attachment)
     }
     pub(crate) fn status(&self) -> Status {
@@ -330,32 +327,6 @@ impl Control {
     }
 }
 
-fn event_generation_stale(event: &HostEvent<serde_json::Value>, current: Generation) -> bool {
-    match event {
-        HostEvent::StateChanged { generation, .. }
-        | HostEvent::MediaClosed { generation, .. }
-        | HostEvent::MediaEnded { generation, .. }
-        | HostEvent::Seeked { generation, .. }
-        | HostEvent::Tick { generation, .. }
-        | HostEvent::StreamRefreshRequested { generation, .. } => *generation != current,
-        // Timed overlays carry an independent inner seek generation so seeking
-        // refreshes overlay windows without revoking unrelated ControlStore work.
-        HostEvent::OverlayWindowChanged { generation, .. } => {
-            generation.media != current.media
-                || generation.context != current.context
-                || generation.seek < current.seek
-        }
-        HostEvent::MediaOpened { generation, .. } => {
-            generation.seek > current.seek || !event_scope(event).matches(*generation, current)
-        }
-        HostEvent::WorkbenchRegionRequest { generation, .. }
-        | HostEvent::SubtitleTranslateRequest { generation, .. } => {
-            generation.media != current.media || generation.context != current.context
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,11 +334,7 @@ mod tests {
 
     #[test]
     fn opened_describes_the_media_even_if_the_backend_just_restored_position() {
-        let current = Generation {
-            media: Id(9),
-            seek: Id(3),
-            context: Id(4),
-        };
+        let current = crate::scope::test_generation(9, 3, 4);
         let opened = |generation| HostEvent::MediaOpened {
             generation,
             snapshot: Default::default(),
@@ -399,11 +366,7 @@ mod tests {
 
     #[test]
     fn overlay_window_accepts_inner_seek_advance_without_stale_handle() {
-        let current = Generation {
-            media: Id(2),
-            seek: Id(0),
-            context: Id(1),
-        };
+        let current = crate::scope::test_generation(2, 0, 1);
         let win = OverlayWindow {
             revision: Id(2),
             start_ms: WireU64(0),
@@ -421,11 +384,7 @@ mod tests {
 
         let wrong_media = HostEvent::OverlayWindowChanged {
             media: Id(1),
-            generation: Generation {
-                media: Id(1),
-                seek: Id(3),
-                context: Id(1),
-            },
+            generation: crate::scope::test_generation(1, 3, 1),
             window: win.clone(),
         };
         assert!(event_generation_stale(&wrong_media, current));

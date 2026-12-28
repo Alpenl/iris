@@ -4,6 +4,7 @@
 
 mod swipe;
 
+use crate::ui::strings::feedback;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -12,7 +13,7 @@ use gpui::{
     MouseButton, MouseDownEvent, NavigationDirection, ParentElement, Pixels, Point, ScrollEvent,
     Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
-use iris_core::geometry::ImageView;
+use iris_core::geometry::{ImageView, RectF64};
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
 use iris_core::player::SubtitleSlot;
@@ -31,6 +32,13 @@ use crate::video::VideoSurface;
 pub(super) struct VideoRect(pub(super) [f64; 4]);
 
 impl VideoRect {
+    pub(super) fn image_clip(self, comparing: bool) -> RectF64 {
+        let [_, _, width, h] = self.0;
+        let half = width * 0.5;
+        let (x, w) = if comparing { (half, half) } else { (0., width) };
+        RectF64 { x, y: 0., w, h }
+    }
+
     /// Same rect with the part hidden by a top-anchored overlay removed.
     pub(super) fn below_overlay_top(self, top: f32) -> Option<Self> {
         let hidden = (f64::from(top.max(0.0)) - self.0[1]).clamp(0.0, self.0[3]);
@@ -187,10 +195,7 @@ enum ViewportWheelOutcome {
     Ignored,
     Consumed,
     PanWidth(f64),
-    Zoom(f64),
-    VolumeBy(f64),
-    SeekStep(f64),
-    SpeedStep(i32),
+    Command(PointerCommand),
 }
 
 fn resolve_viewport_wheel(
@@ -232,12 +237,12 @@ fn resolve_viewport_wheel(
         Some(PointerCommand::Zoom(delta)) => {
             scrub.clear_wheel();
             let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
-            ViewportWheelOutcome::Zoom(delta * scale)
+            ViewportWheelOutcome::Command(PointerCommand::Zoom(delta * scale))
         }
         Some(PointerCommand::VolumeBy(_)) => {
             let delta = scrub.wheel_delta(ev, super::state::WheelTarget::Volume);
             if delta.abs() >= 0.5 {
-                ViewportWheelOutcome::VolumeBy(delta)
+                ViewportWheelOutcome::Command(PointerCommand::VolumeBy(delta))
             } else {
                 ViewportWheelOutcome::Consumed
             }
@@ -245,7 +250,7 @@ fn resolve_viewport_wheel(
         Some(PointerCommand::SeekStep(_)) => {
             let steps = scrub.wheel_delta(ev, super::state::WheelTarget::Seek);
             if steps != 0. {
-                ViewportWheelOutcome::SeekStep(steps)
+                ViewportWheelOutcome::Command(PointerCommand::SeekStep(steps))
             } else {
                 ViewportWheelOutcome::Consumed
             }
@@ -253,7 +258,7 @@ fn resolve_viewport_wheel(
         Some(PointerCommand::SpeedStep(_)) => {
             let steps = scrub.wheel_delta(ev, super::state::WheelTarget::Speed) as i32;
             if steps != 0 {
-                ViewportWheelOutcome::SpeedStep(steps)
+                ViewportWheelOutcome::Command(PointerCommand::SpeedStep(steps))
             } else {
                 ViewportWheelOutcome::Consumed
             }
@@ -355,16 +360,9 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_modes(
     zoomed: bool,
 ) -> KeyContext {
     let mut kc = KeyContext::default();
-    if has_blocking_overlay || text_input_focused {
+    let blocked = has_blocking_overlay || text_input_focused;
+    if blocked || dir_popup_open {
         kc.add("Overlay");
-    } else if dir_popup_open {
-        kc.add("Overlay");
-        if sidebar_nav_active {
-            kc.add("SidebarNav");
-            if sidebar_grid_nav_active {
-                kc.add("SidebarGridNav");
-            }
-        }
     } else {
         kc.add("Viewport");
         kc.set(
@@ -379,11 +377,11 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_modes(
         if zoomed {
             kc.add("zoomed");
         }
-        if sidebar_nav_active {
-            kc.add("SidebarNav");
-            if sidebar_grid_nav_active {
-                kc.add("SidebarGridNav");
-            }
+    }
+    if !blocked && sidebar_nav_active {
+        kc.add("SidebarNav");
+        if sidebar_grid_nav_active {
+            kc.add("SidebarGridNav");
         }
     }
     kc
@@ -396,6 +394,7 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_modes(
 /// [`WindowShell::shutdown`].
 pub(in crate::ui) struct Viewport {
     swipe: Option<swipe::Swipe>,
+    swipe_frame_pending: bool,
     pub(super) video: Rc<RefCell<Option<VideoSurface>>>,
     pub(super) probe: Rc<Cell<SurfaceProbeState>>,
     pub(super) workbench_hidden: Rc<Cell<bool>>,
@@ -409,6 +408,7 @@ impl Viewport {
     pub(super) fn new(video: Option<VideoSurface>) -> Self {
         Self {
             swipe: None,
+            swipe_frame_pending: false,
             video: Rc::new(RefCell::new(video)),
             probe: Rc::default(),
             workbench_hidden: Rc::new(Cell::new(false)),
@@ -502,20 +502,11 @@ impl WindowShell {
     }
 
     pub(super) fn image_geometry(&self) -> ([f64; 2], [f64; 2]) {
-        let rect = self
-            .active()
-            .probe
-            .get()
-            .rect
-            .map(|r| r.0)
-            .unwrap_or([0.; 4]);
+        let clip = self.active().probe.get().rect.map_or(RectF64::ZERO, |r| {
+            r.image_clip(self.photo_comparing_active())
+        });
         let (w, h) = self.playback_view().display_size();
-        let width = if self.photo_comparing_active() {
-            rect[2] * 0.5
-        } else {
-            rect[2]
-        };
-        ([width, rect[3]], [w as f64, h as f64])
+        ([clip.w, clip.h], [w as f64, h as f64])
     }
 
     pub(super) fn image_geometry_ready(&self) -> bool {
@@ -630,10 +621,7 @@ impl WindowShell {
         if let Err(e) = self.app.playback_mut().transform_view(zoom, pan) {
             log::warn!("image transform failed: {e:#}");
             let loc = self.ui_locale();
-            self.show_error_toast(
-                loc.pick("画面缩放或平移失败", "Failed to zoom or pan view"),
-                cx,
-            );
+            self.show_error_toast(feedback::zoom_or_pan_failed(loc), cx);
         }
         self.notify_ui(cx);
     }
@@ -641,8 +629,9 @@ impl WindowShell {
     fn photo_pointer(&self, point: Point<Pixels>) -> Option<[f64; 2]> {
         let rect = self.active().probe.get().rect?;
         let mut local = rect.local_position(point);
-        if self.photo_comparing_active() && local[0] >= rect.0[2] * 0.5 {
-            local[0] -= rect.0[2] * 0.5;
+        let split = rect.image_clip(self.photo_comparing_active()).x;
+        if local[0] >= split {
+            local[0] -= split;
         }
         Some(local)
     }
@@ -762,96 +751,53 @@ impl WindowShell {
     }
 
     fn on_viewport_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let context = self.input_context();
-        let fits_width = self.active().image.fits_width();
         if self.handle_swipe(ev, window, cx) {
             self.chrome.scrub.clear_wheel();
-            cx.stop_propagation();
-            return;
-        }
-        match resolve_viewport_wheel(ev, context, fits_width, &mut self.chrome.scrub) {
-            ViewportWheelOutcome::Ignored => {}
-            ViewportWheelOutcome::Consumed => cx.stop_propagation(),
-            ViewportWheelOutcome::PanWidth(raw) => {
-                let (viewport, media) = self.image_geometry();
-                let previous = self.active().image;
-                self.active_mut().image.pan_by([0., raw], viewport, media);
-                self.apply_image_change(previous, cx);
-                cx.stop_propagation();
-            }
-            ViewportWheelOutcome::Zoom(delta) => {
-                self.zoom_at(delta, Some(ev.position), cx);
-                cx.stop_propagation();
-            }
-            ViewportWheelOutcome::VolumeBy(delta) => {
-                self.adjust_volume_by(delta, cx);
-                cx.stop_propagation();
-            }
-            ViewportWheelOutcome::SeekStep(steps) => {
-                self.execute_pointer_command(
-                    PointerCommand::SeekStep(steps),
-                    ev.position,
-                    window,
-                    cx,
-                );
-                cx.stop_propagation();
-            }
-            ViewportWheelOutcome::SpeedStep(steps) => {
-                self.execute_pointer_command(
-                    PointerCommand::SpeedStep(steps),
-                    ev.position,
-                    window,
-                    cx,
-                );
-                cx.stop_propagation();
+        } else {
+            let context = self.input_context();
+            let fits_width = self.active().image.fits_width();
+            match resolve_viewport_wheel(ev, context, fits_width, &mut self.chrome.scrub) {
+                ViewportWheelOutcome::Ignored => return,
+                ViewportWheelOutcome::Consumed => {}
+                ViewportWheelOutcome::PanWidth(raw) => {
+                    let (viewport, media) = self.image_geometry();
+                    let previous = self.active().image;
+                    self.active_mut().image.pan_by([0., raw], viewport, media);
+                    self.apply_image_change(previous, cx);
+                }
+                ViewportWheelOutcome::Command(cmd) => {
+                    self.execute_pointer_command(cmd, ev.position, window, cx);
+                }
             }
         }
+        cx.stop_propagation();
     }
 
-    fn on_viewport_middle_down(
+    fn on_viewport_mouse_down(
         &mut self,
         ev: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.catalog_ui.sidebar_kb_active {
-            self.catalog_ui.sidebar_kb_active = false;
+        if matches!(ev.button, MouseButton::Left | MouseButton::Middle)
+            && std::mem::take(&mut self.catalog_ui.sidebar_kb_active)
+        {
             self.notify_ui(cx);
         }
-        if let Some(cmd) =
-            input::resolve_pointer_input(PointerInput::MiddleClick, self.input_context())
-        {
-            self.execute_pointer_command(cmd, ev.position, window, cx);
-            cx.stop_propagation();
-        }
-    }
-
-    fn on_viewport_side_down(
-        &mut self,
-        back: bool,
-        ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let inp = if back {
-            PointerInput::SideBack
-        } else {
-            PointerInput::SideForward
+        let input = match ev.button {
+            MouseButton::Left => return self.on_viewport_left_down(ev, window, cx),
+            MouseButton::Right => {
+                self.catalog_ui.sidebar_kb_active = false;
+                return self.open_context_menu_at(ev.position, ContextTarget::Viewport, window, cx);
+            }
+            MouseButton::Middle => PointerInput::MiddleClick,
+            MouseButton::Navigate(NavigationDirection::Back) => PointerInput::SideBack,
+            MouseButton::Navigate(NavigationDirection::Forward) => PointerInput::SideForward,
         };
-        if let Some(cmd) = input::resolve_pointer_input(inp, self.input_context()) {
+        if let Some(cmd) = input::resolve_pointer_input(input, self.input_context()) {
             self.execute_pointer_command(cmd, ev.position, window, cx);
             cx.stop_propagation();
         }
-    }
-
-    fn on_viewport_right_down(
-        &mut self,
-        ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.catalog_ui.sidebar_kb_active = false;
-        self.open_context_menu_at(ev.position, ContextTarget::Viewport, window, cx);
     }
 
     fn on_viewport_left_down(
@@ -860,28 +806,22 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.catalog_ui.sidebar_kb_active {
-            self.catalog_ui.sidebar_kb_active = false;
-            self.notify_ui(cx);
-        }
-        if !self.is_fullscreen()
+        let drag_window = !self.is_fullscreen()
             && !self.has_blocking_overlay()
-            && (ev.modifiers.alt || ev.modifiers.secondary(cx))
-        {
+            && (ev.modifiers.alt || ev.modifiers.secondary(cx));
+        if drag_window || ev.click_count >= 2 {
             self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
             if self.active_mut().clear_viewport_gestures() {
                 self.notify_ui(cx);
             }
+        }
+        if drag_window {
             platform::begin_window_drag(window);
             cx.stop_propagation();
             return;
         }
         let ctx = self.input_context();
         if ev.click_count >= 2 {
-            self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
-            if self.active_mut().clear_viewport_gestures() {
-                self.notify_ui(cx);
-            }
             if ev.click_count == 2
                 && !ev.modifiers.modified()
                 && let Some((owner, id)) =
@@ -897,15 +837,8 @@ impl WindowShell {
         if self.viewport_drag_window_active() && !ctx.zoomed && !ctx.overlay {
             self.active_mut().pending_win_drag_origin = Some(ev.position);
         }
-        if let Some(PointerCommand::CloseOverlay) =
-            input::resolve_pointer_input(PointerInput::BeginDrag, ctx)
-        {
-            self.close_overlays(cx);
-        } else if let Some(PointerCommand::BeginPan) =
-            input::resolve_pointer_input(PointerInput::BeginDrag, ctx)
-        {
-            self.active_mut().drag_origin = Some(ev.position);
-            self.notify_ui(cx);
+        if let Some(cmd) = input::resolve_pointer_input(PointerInput::BeginDrag, ctx) {
+            self.execute_pointer_command(cmd, ev.position, window, cx);
         } else if let Some(PointerCommand::TogglePlayback) =
             input::resolve_pointer_input(PointerInput::SingleClick, ctx)
         {
@@ -1218,7 +1151,7 @@ pub(in crate::ui) fn render_viewport(
         !media_failed && matches!(kind, Some(Kind::Photo | Kind::Video)) && m.image_can_pan();
     let panning = vp.drag_origin.is_some();
     let show_empty =
-        !has_media && m.playback().pending_path().is_none() && !m.playback().loading_visible();
+        !has_media && m.playback().pending_uri().is_none() && !m.playback().loading_visible();
     let failed_photo = m.photo_open_failed() && !m.media_load_pending();
     let gallery = m.gallery_open();
     let show_filmstrip = m.photo_filmstrip_visible();
@@ -1303,30 +1236,7 @@ pub(in crate::ui) fn render_viewport(
         })
         .track_focus(&focus)
         .on_scroll(model_listener(model, WindowShell::on_viewport_wheel))
-        .on_mouse_down(
-            MouseButton::Right,
-            model_listener(model, WindowShell::on_viewport_right_down),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, WindowShell::on_viewport_left_down),
-        )
-        .on_mouse_down(
-            MouseButton::Middle,
-            model_listener(model, WindowShell::on_viewport_middle_down),
-        )
-        .on_mouse_down(
-            MouseButton::Navigate(NavigationDirection::Back),
-            model_listener(model, |this, ev, w, cx| {
-                this.on_viewport_side_down(true, ev, w, cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Navigate(NavigationDirection::Forward),
-            model_listener(model, |this, ev, w, cx| {
-                this.on_viewport_side_down(false, ev, w, cx);
-            }),
-        )
+        .on_any_mouse_down(model_listener(model, WindowShell::on_viewport_mouse_down))
         // Layer 0: media surface fallbacks (audio card / error card / empty state)
         .children(audio_card)
         .when(media_failed, |d| {
@@ -1561,6 +1471,7 @@ mod tests {
 
         let rect = VideoRect([0., 0., 1600., 900.]);
 
+        let target = |surface: DropSurface, x, y| surface.target_at(point(px(x), px(y)));
         let surface = DropSurface::new(rect, 36.).unwrap();
         assert_eq!(surface.content_local(), [0., 36., 1600., 864.]);
         assert_eq!(
@@ -1572,27 +1483,15 @@ mod tests {
             [0., 468., 1600., 432.]
         );
 
-        assert_eq!(surface.target_at(point(px(800.), px(35.))), None);
-        assert_eq!(
-            surface.target_at(point(px(800.), px(36.))),
-            Some(SubtitleSlot::Secondary)
-        );
-        assert_eq!(
-            surface.target_at(point(px(800.), px(467.))),
-            Some(SubtitleSlot::Secondary)
-        );
-        assert_eq!(
-            surface.target_at(point(px(800.), px(468.))),
-            Some(SubtitleSlot::Primary)
-        );
-        assert_eq!(
-            surface.target_at(point(px(800.), px(899.))),
-            Some(SubtitleSlot::Primary)
-        );
-        assert_eq!(surface.target_at(point(px(800.), px(900.))), None);
-        assert_eq!(surface.target_at(point(px(-1.), px(200.))), None);
-        assert_eq!(surface.target_at(point(px(1600.), px(200.))), None);
-        assert_eq!(surface.target_at(point(px(800.), px(1936.))), None);
+        assert_eq!(target(surface, 800., 35.), None);
+        assert_eq!(target(surface, 800., 36.), Some(SubtitleSlot::Secondary));
+        assert_eq!(target(surface, 800., 467.), Some(SubtitleSlot::Secondary));
+        assert_eq!(target(surface, 800., 468.), Some(SubtitleSlot::Primary));
+        assert_eq!(target(surface, 800., 899.), Some(SubtitleSlot::Primary));
+        assert_eq!(target(surface, 800., 900.), None);
+        assert_eq!(target(surface, -1., 200.), None);
+        assert_eq!(target(surface, 1600., 200.), None);
+        assert_eq!(target(surface, 800., 1936.), None);
 
         // Without an overlaid titlebar the content starts at the video top and
         // the split moves to its midpoint.
@@ -1606,14 +1505,8 @@ mod tests {
             full.target_local(SubtitleSlot::Primary),
             [0., 450., 1600., 450.]
         );
-        assert_eq!(
-            full.target_at(point(px(800.), px(449.))),
-            Some(SubtitleSlot::Secondary)
-        );
-        assert_eq!(
-            full.target_at(point(px(800.), px(450.))),
-            Some(SubtitleSlot::Primary)
-        );
+        assert_eq!(target(full, 800., 449.), Some(SubtitleSlot::Secondary));
+        assert_eq!(target(full, 800., 450.), Some(SubtitleSlot::Primary));
     }
 
     #[test]
@@ -1628,11 +1521,9 @@ mod tests {
         assert_eq!(video.below_overlay_top(900.), None);
         assert_eq!(video.below_overlay_top(1200.), None);
         assert_eq!(video.below_overlay_top(0.).unwrap().0, video.0);
+        let below_titlebar = VideoRect([0., 100., 1600., 800.]);
         assert_eq!(
-            VideoRect([0., 100., 1600., 800.])
-                .below_overlay_top(36.)
-                .unwrap()
-                .0,
+            below_titlebar.below_overlay_top(36.).unwrap().0,
             [0., 100., 1600., 800.]
         );
         assert_eq!(
@@ -1650,42 +1541,27 @@ mod tests {
             0
         );
         assert_eq!(
-            secondary_subtitle_titlebar_clearance(
-                VideoRect([0., 100., 1600., 800.]),
-                36.,
-                0,
-                1.0,
-                false,
-                150
-            ),
+            secondary_subtitle_titlebar_clearance(below_titlebar, 36., 0, 1.0, false, 150),
             0
         );
         // Active 36px overlay titlebar on 900px video at 1.0× reserves bar (36px) +
         // 4px gap + 1 bottom-anchored line (76.5px) = 116.5px -> 13% anchor.
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, false, 150),
-            13
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 8, 1.0, false, 150),
-            5
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 20, 1.0, false, 150),
-            0
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 0, 2.0, false, 150),
-            22
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, false, 3),
-            3
-        );
-        assert_eq!(
-            secondary_subtitle_titlebar_clearance(video, 36., 0, 1.0, true, 150),
-            0
-        );
+        let clearance = |position, scale, follows_primary, limit| {
+            secondary_subtitle_titlebar_clearance(
+                video,
+                36.,
+                position,
+                scale,
+                follows_primary,
+                limit,
+            )
+        };
+        assert_eq!(clearance(0, 1.0, false, 150), 13);
+        assert_eq!(clearance(8, 1.0, false, 150), 5);
+        assert_eq!(clearance(20, 1.0, false, 150), 0);
+        assert_eq!(clearance(0, 2.0, false, 150), 22);
+        assert_eq!(clearance(0, 1.0, false, 3), 3);
+        assert_eq!(clearance(0, 1.0, true, 150), 0);
     }
 
     #[test]
@@ -1750,84 +1626,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn flow_docked_viewport_and_dock_meet_seamlessly_across_fractional_dpis() {
-        // Mirrors GPUI 0.3.0 Taffy flex-column layout for `player`:
-        //   child 0: `#video` (`flex_1().min_h(0)`) -> height `row_dp - dock_h_dp`
-        //   child 1: `docked_dock_bar` (`flex_none().h(dock_h)`) -> height `dock_h_dp`
-        let round_half_toward_zero = |v: f32| (v.abs() - 0.5_f32).ceil().copysign(v);
-        let round_to_dp = |logical: f32, scale: f32| round_half_toward_zero(logical * scale);
-        let round_stroke_to_dp = |logical: f32, scale: f32| {
-            if logical == 0.0 {
-                0.0
-            } else {
-                round_to_dp(logical.max(0.0), scale).max(1.0)
-            }
-        };
+    // GPUI 0.3.0 pre-snaps lengths and then snaps both corners after Taffy layout.
+    fn round_half_toward_zero(value: f32) -> f32 {
+        (value.abs() - 0.5).ceil().copysign(value)
+    }
 
-        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0];
-        let dock_heights = [36.0_f32, 40.0, 44.0, 56.0, 58.0, 65.0, 72.0];
-        // Include 0.0 (fullscreen / frameless) and docked Windows/macOS titlebars across UI sizes.
-        let titlebars = [0.0_f32, 30.0, 32.0, 36.0, 40.0];
-        let mut client_heights: Vec<u32> = (300..=1450).step_by(7).collect();
-        client_heights.extend([720, 721, 900, 1080, 1440, 1575, 2160]);
+    fn round_to_dp(logical: f32, scale: f32) -> f32 {
+        round_half_toward_zero(logical * scale)
+    }
 
-        for scale in scales {
-            for &client_h in &client_heights {
-                let win_h = client_h as f32 / scale;
-                let avail_h = win_h * scale;
-                for titlebar_h in titlebars {
-                    let titlebar_dp = if titlebar_h > 0.0 {
-                        round_to_dp(titlebar_h, scale)
-                    } else {
-                        0.0
-                    };
-                    let player_dp = avail_h - titlebar_dp;
-                    for dock_h in dock_heights {
-                        let dock_h_dp = round_to_dp(dock_h, scale);
-                        let video_h_dp = player_dp - dock_h_dp;
-                        let border_top_dp = round_stroke_to_dp(1.0, scale);
-
-                        let video_top = round_half_toward_zero(titlebar_dp);
-                        let video_bottom = round_half_toward_zero(titlebar_dp + video_h_dp);
-                        let dock_top = round_half_toward_zero(titlebar_dp + video_h_dp);
-                        let dock_bottom =
-                            round_half_toward_zero(titlebar_dp + video_h_dp + dock_h_dp);
-
-                        // 1. Zero 1px seam or overlap between `#video` and `docked_dock_bar`.
-                        assert_eq!(
-                            video_bottom, dock_top,
-                            "video/dock seam at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
-                        );
-                        // 2. Zero 1px bottom gap or overflow against client bottom edge (#301/#303).
-                        assert_eq!(
-                            dock_bottom as u32, client_h,
-                            "flow-docked bar bottom drifted at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
-                        );
-                        // 3. Paint-stage `Window::snap_bounds` preserves both edges.
-                        let logical_video_top = video_top / scale;
-                        let logical_video_h = (video_bottom - video_top) / scale;
-                        assert_eq!(
-                            round_to_dp(logical_video_top + logical_video_h, scale),
-                            dock_top,
-                            "painted video bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
-                        );
-                        let logical_dock_top = dock_top / scale;
-                        let logical_dock_h = (dock_bottom - dock_top) / scale;
-                        assert_eq!(
-                            round_to_dp(logical_dock_top + logical_dock_h, scale) as u32,
-                            client_h,
-                            "painted dock bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
-                        );
-                        // 4. Inner `dock_bounds` stays within window height.
-                        let canvas_top = round_half_toward_zero(dock_top + border_top_dp) / scale;
-                        let canvas_h = (round_half_toward_zero(dock_bottom)
-                            - round_half_toward_zero(dock_top + border_top_dp))
-                            / scale;
-                        assert!(
-                            canvas_top + canvas_h <= win_h + 0.01,
-                            "flow-docked dock_bounds exceeded window height at scale={scale} client_h={client_h} dock_h={dock_h}"
-                        );
+    fn for_each_dock_case(extra_heights: &[f32], mut check: impl FnMut(f32, u32, f32, f32)) {
+        let heights = [36., 40., 44., 56., 58., 65., 72.];
+        // Include fullscreen, docked title bars, fractional scales and the client heights
+        // from #301 and #303 (including 1440px at 125% and 1575px at 175%).
+        let clients = (300..=1450)
+            .step_by(7)
+            .chain([720, 721, 900, 1080, 1440, 1575, 2160]);
+        for scale in [1., 1.25, 1.5, 1.75, 2., 2.25, 2.5, 3.] {
+            for client_h in clients.clone() {
+                for titlebar_h in [0., 30., 32., 36., 40.] {
+                    for &dock_h in heights.iter().chain(extra_heights) {
+                        check(scale, client_h, titlebar_h, dock_h);
                     }
                 }
             }
@@ -1835,88 +1654,106 @@ mod tests {
     }
 
     #[test]
+    fn flow_docked_viewport_and_dock_meet_seamlessly_across_fractional_dpis() {
+        // The flex column reserves dock height after the title bar.
+        for_each_dock_case(&[], |scale, client_h, titlebar_h, dock_h| {
+            let win_h = client_h as f32 / scale;
+            let titlebar_dp = round_to_dp(titlebar_h, scale);
+            let player_dp = win_h * scale - titlebar_dp;
+            let dock_h_dp = round_to_dp(dock_h, scale);
+            let video_h_dp = player_dp - dock_h_dp;
+            let border_top_dp = round_to_dp(1., scale).max(1.);
+
+            let video_top = round_half_toward_zero(titlebar_dp);
+            let video_bottom = round_half_toward_zero(titlebar_dp + video_h_dp);
+            let dock_top = round_half_toward_zero(titlebar_dp + video_h_dp);
+            let dock_bottom = round_half_toward_zero(titlebar_dp + video_h_dp + dock_h_dp);
+
+            // 1. Zero 1px seam or overlap between `#video` and `docked_dock_bar`.
+            assert_eq!(
+                video_bottom, dock_top,
+                "video/dock seam at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
+            );
+            // 2. Zero 1px bottom gap or overflow against client bottom edge (#301/#303).
+            assert_eq!(
+                dock_bottom as u32, client_h,
+                "flow-docked bar bottom drifted at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
+            );
+            // 3. Paint-stage `Window::snap_bounds` preserves both edges.
+            let logical_video_top = video_top / scale;
+            let logical_video_h = (video_bottom - video_top) / scale;
+            assert_eq!(
+                round_to_dp(logical_video_top + logical_video_h, scale),
+                dock_top,
+                "painted video bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
+            );
+            let logical_dock_top = dock_top / scale;
+            let logical_dock_h = (dock_bottom - dock_top) / scale;
+            assert_eq!(
+                round_to_dp(logical_dock_top + logical_dock_h, scale) as u32,
+                client_h,
+                "painted dock bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
+            );
+            // 4. Inner `dock_bounds` stays within window height.
+            let canvas_top = round_half_toward_zero(dock_top + border_top_dp) / scale;
+            let canvas_h = (round_half_toward_zero(dock_bottom)
+                - round_half_toward_zero(dock_top + border_top_dp))
+                / scale;
+            assert!(
+                canvas_top + canvas_h <= win_h + 0.01,
+                "flow-docked dock_bounds exceeded window height at scale={scale} client_h={client_h} dock_h={dock_h}"
+            );
+        });
+    }
+
+    #[test]
     fn bottom_anchored_dock_closes_bottom_edge_without_gap_or_overflow_across_fractional_dpis() {
-        // Mirrors GPUI 0.3.0's `TaffyLayoutEngine` & `Window::snap_bounds` rounding:
-        // half-toward-zero pre-snapping of authored lengths, unrounded Taffy bottom-inset
-        // positioning (`area_height - bottom_dp - dock_h_dp`), and `Bounds::from_corners`
-        // far-edge snapping.
-        let round_half_toward_zero = |v: f32| (v.abs() - 0.5_f32).ceil().copysign(v);
-        let round_to_dp = |logical: f32, scale: f32| round_half_toward_zero(logical * scale);
-        let round_stroke_to_dp = |logical: f32, scale: f32| {
-            if logical == 0.0 {
-                0.0
-            } else {
-                round_to_dp(logical.max(0.0), scale).max(1.0)
-            }
-        };
+        // Exercise odd custom heights as well as the shared dock sizes.
+        for_each_dock_case(&[35., 57., 59.], |scale, client_h, titlebar_h, dock_h| {
+            let win_h = client_h as f32 / scale;
+            let titlebar_dp = round_to_dp(titlebar_h, scale);
+            let video_size_dp = win_h * scale - titlebar_dp;
+            let dock_h_dp = round_to_dp(dock_h, scale);
+            let border_top_dp = round_to_dp(1., scale).max(1.);
 
-        // Regression coverage for #301 & #303 (2K 2560x1440 @ 125% Standard 58pt dock = 72.5dp,
-        // 1080p @ 125%, 1575px @ 175%, Large 65pt @ 125%/150%, plus windowed & custom heights).
-        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0];
-        let dock_heights = [
-            36.0_f32, 40.0, 44.0, 56.0, 58.0, 65.0, 72.0, 35.0, 57.0, 59.0,
-        ];
-        let titlebars = [0.0_f32, 30.0, 32.0, 36.0, 40.0];
-        let mut client_heights: Vec<u32> = (300..=1450).step_by(7).collect();
-        client_heights.extend([720, 721, 900, 1080, 1440, 1575, 2160]);
+            // Edge-flush Standard dock (`margin_bottom = 0`): Taffy places the dock
+            // at `area_height - dock_h_dp`, so its snapped bottom edge lands on exact
+            // `client_h` with zero 1px gap and zero 1px overflow.
+            let abs_top = titlebar_dp + (video_size_dp - dock_h_dp);
+            let abs_far = abs_top + dock_h_dp;
+            let snapped_top = round_half_toward_zero(abs_top);
+            let snapped_bottom = round_half_toward_zero(abs_far);
+            assert_eq!(
+                snapped_bottom as u32, client_h,
+                "edge-flush dock bottom drifted at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
+            );
 
-        for scale in scales {
-            for &client_h in &client_heights {
-                let win_h = client_h as f32 / scale;
-                let avail_h = win_h * scale;
-                for titlebar_h in titlebars {
-                    let titlebar_dp = if titlebar_h > 0.0 {
-                        round_to_dp(titlebar_h, scale)
-                    } else {
-                        0.0
-                    };
-                    let video_size_dp = avail_h - titlebar_dp;
-                    for dock_h in dock_heights {
-                        let dock_h_dp = round_to_dp(dock_h, scale);
-                        let border_top_dp = round_stroke_to_dp(1.0, scale);
+            // Paint-stage `Window::snap_bounds` preserves the exact bottom edge.
+            let logical_top = snapped_top / scale;
+            let logical_h = (snapped_bottom - snapped_top) / scale;
+            let paint_bottom = round_to_dp(logical_top + logical_h, scale);
+            assert_eq!(
+                paint_bottom as u32, client_h,
+                "painted dock quad bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
+            );
 
-                        // Edge-flush Standard dock (`margin_bottom = 0`): Taffy places the dock
-                        // at `area_height - dock_h_dp`, so its snapped bottom edge lands on exact
-                        // `client_h` with zero 1px gap and zero 1px overflow.
-                        let abs_top = titlebar_dp + (video_size_dp - dock_h_dp);
-                        let abs_far = abs_top + dock_h_dp;
-                        let snapped_top = round_half_toward_zero(abs_top);
-                        let snapped_bottom = round_half_toward_zero(abs_far);
-                        assert_eq!(
-                            snapped_bottom as u32, client_h,
-                            "edge-flush dock bottom drifted at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
-                        );
+            // Inner `dock_bounds` canvas (inside `border_t_1`) stays strictly within
+            // `window.viewport_size().height` (0.5pt harness tolerance).
+            let canvas_top = round_half_toward_zero(abs_top + border_top_dp) / scale;
+            let canvas_h = (round_half_toward_zero(abs_far)
+                - round_half_toward_zero(abs_top + border_top_dp))
+                / scale;
+            assert!(
+                canvas_top + canvas_h <= win_h + 0.01,
+                "dock_bounds exceeded window height at scale={scale} client_h={client_h} dock_h={dock_h}: {} > {win_h}",
+                canvas_top + canvas_h
+            );
 
-                        // Paint-stage `Window::snap_bounds` preserves the exact bottom edge.
-                        let logical_top = snapped_top / scale;
-                        let logical_h = (snapped_bottom - snapped_top) / scale;
-                        let paint_bottom = round_to_dp(logical_top + logical_h, scale);
-                        assert_eq!(
-                            paint_bottom as u32, client_h,
-                            "painted dock quad bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
-                        );
-
-                        // Inner `dock_bounds` canvas (inside `border_t_1`) stays strictly within
-                        // `window.viewport_size().height` (0.5pt harness tolerance).
-                        let canvas_top = round_half_toward_zero(abs_top + border_top_dp) / scale;
-                        let canvas_h = (round_half_toward_zero(abs_far)
-                            - round_half_toward_zero(abs_top + border_top_dp))
-                            / scale;
-                        assert!(
-                            canvas_top + canvas_h <= win_h + 0.01,
-                            "dock_bounds exceeded window height at scale={scale} client_h={client_h} dock_h={dock_h}: {} > {win_h}",
-                            canvas_top + canvas_h
-                        );
-
-                        // `side_dir_drawer` uses `.bottom(px(dock_h))`, meeting the dock's top
-                        // edge on the exact same physical pixel row.
-                        let drawer_bottom =
-                            round_half_toward_zero(titlebar_dp + (video_size_dp - dock_h_dp));
-                        assert_eq!(drawer_bottom, snapped_top);
-                    }
-                }
-            }
-        }
+            // `side_dir_drawer` uses `.bottom(px(dock_h))`, meeting the dock's top
+            // edge on the exact same physical pixel row.
+            let drawer_bottom = round_half_toward_zero(titlebar_dp + (video_size_dp - dock_h_dp));
+            assert_eq!(drawer_bottom, snapped_top);
+        });
     }
 
     #[test]
@@ -2026,39 +1863,26 @@ mod tests {
 
     #[test]
     fn viewport_key_context_activates_sidebar_grid_nav_only_when_unblocked() {
-        let kc_grid = super::build_viewport_key_context_with_sidebar_modes(
-            false,
-            false,
-            true,
-            true,
-            false,
-            Some(iris_core::library::Kind::Video),
-            false,
-        );
+        let context = |blocked, grid| {
+            super::build_viewport_key_context_with_sidebar_modes(
+                blocked,
+                false,
+                true,
+                grid,
+                false,
+                Some(iris_core::library::Kind::Video),
+                false,
+            )
+        };
+        let kc_grid = context(false, true);
         assert!(kc_grid.contains("SidebarNav"));
         assert!(kc_grid.contains("SidebarGridNav"));
 
-        let kc_list = super::build_viewport_key_context_with_sidebar_modes(
-            false,
-            false,
-            true,
-            false,
-            false,
-            Some(iris_core::library::Kind::Video),
-            false,
-        );
+        let kc_list = context(false, false);
         assert!(kc_list.contains("SidebarNav"));
         assert!(!kc_list.contains("SidebarGridNav"));
 
-        let kc_blocked = super::build_viewport_key_context_with_sidebar_modes(
-            true,
-            false,
-            true,
-            true,
-            false,
-            Some(iris_core::library::Kind::Video),
-            false,
-        );
+        let kc_blocked = context(true, true);
         assert!(!kc_blocked.contains("SidebarGridNav"));
     }
 
@@ -2137,281 +1961,143 @@ mod tests {
         assert!(vp.pending_click_origin.is_none());
     }
 
-    #[test]
-    fn viewport_wheel_handles_shift_remapped_horizontal_delta_for_all_actions() {
-        use super::{ViewportWheelOutcome, resolve_viewport_wheel};
-        use crate::ui::state::ScrubState;
-        use gpui::{Modifiers, ScrollDelta, ScrollEvent, point};
-        use iris_core::input::InputContext;
-        use iris_core::library::Kind;
-        use iris_core::settings::{MouseAction, SideButtonsMode, VideoWheel, WheelAction};
+    fn wheel_context(
+        media: iris_core::library::Kind,
+        ctrl_wheel: iris_core::settings::WheelAction,
+        shift_wheel: iris_core::settings::WheelAction,
+    ) -> super::InputContext {
+        use iris_core::settings::{MouseAction, SideButtonsMode, VideoWheel};
 
-        let make_ctx = |media, shift_wheel| InputContext {
-            media,
+        super::InputContext {
+            media: Some(media),
             zoomed: false,
             overlay: false,
             video_wheel: VideoWheel::Volume,
-            ctrl_wheel: WheelAction::Speed,
+            ctrl_wheel,
             shift_wheel,
             middle_click: MouseAction::ToggleFullscreen,
             video_double_click: MouseAction::ToggleFullscreen,
             side_buttons: SideButtonsMode::MediaPrevNext,
             single_click_pause: true,
             photo_double_click_actual: true,
-        };
-        let shift_lines = |x| ScrollEvent {
-            delta: ScrollDelta::Lines(point(x, 0.)),
-            modifiers: Modifiers {
-                shift: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn viewport_wheel_handles_shift_remapped_horizontal_delta_for_all_actions() {
+        use super::ViewportWheelOutcome::{Command, Ignored, PanWidth};
+        use super::resolve_viewport_wheel;
+        use crate::ui::state::ScrubState;
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, point};
+        use iris_core::input::PointerCommand::{SeekStep, SpeedStep, VolumeBy, Zoom};
+        use iris_core::library::Kind::{Audio, Photo, Video};
+        use iris_core::settings::WheelAction::{self, Seek, Speed, Volume};
 
         let mut scrub = ScrubState::default();
+        // Windows and macOS can move Shift+wheel to the horizontal axis.
+        for (media, action, dx, fits_width, expected) in [
+            (Video, Seek, 3., false, Command(SeekStep(1.))),
+            (Video, Seek, -3., false, Command(SeekStep(-1.))),
+            (Video, Volume, 3., false, Command(VolumeBy(6.))),
+            (Video, Volume, -3., false, Command(VolumeBy(-6.))),
+            (Video, Speed, 3., false, Command(SpeedStep(1))),
+            (Video, Speed, -3., false, Command(SpeedStep(-1))),
+            (Video, WheelAction::Zoom, 3., false, Command(Zoom(0.25))),
+            (Video, WheelAction::Zoom, -3., false, Command(Zoom(-0.25))),
+            (Video, WheelAction::None, 3., false, Ignored),
+            (Audio, Volume, 3., false, Command(VolumeBy(6.))),
+            (Audio, WheelAction::Zoom, 3., false, Ignored),
+            (Photo, WheelAction::Zoom, 3., true, Command(Zoom(0.25))),
+        ] {
+            let event = ScrollEvent {
+                delta: ScrollDelta::Lines(point(dx, 0.)),
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let ctx = wheel_context(media, WheelAction::Speed, action);
+            assert_eq!(
+                resolve_viewport_wheel(&event, ctx, fits_width, &mut scrub),
+                expected,
+                "{media:?} {action:?} dx={dx}"
+            );
+        }
 
-        // Video: all Shift + Wheel actions respond to horizontal delta emitted by Windows/macOS.
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(3.),
-                make_ctx(Some(Kind::Video), WheelAction::Seek),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::SeekStep(1.)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(-3.),
-                make_ctx(Some(Kind::Video), WheelAction::Seek),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::SeekStep(-1.)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(3.),
-                make_ctx(Some(Kind::Video), WheelAction::Volume),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::VolumeBy(6.)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(-3.),
-                make_ctx(Some(Kind::Video), WheelAction::Volume),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::VolumeBy(-6.)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(3.),
-                make_ctx(Some(Kind::Video), WheelAction::Speed),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::SpeedStep(1)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(-3.),
-                make_ctx(Some(Kind::Video), WheelAction::Speed),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::SpeedStep(-1)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(3.),
-                make_ctx(Some(Kind::Video), WheelAction::Zoom),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::Zoom(0.25)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(-3.),
-                make_ctx(Some(Kind::Video), WheelAction::Zoom),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::Zoom(-0.25)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(3.),
-                make_ctx(Some(Kind::Video), WheelAction::None),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::Ignored
-        );
-
-        // Audio supports Seek/Volume/Speed, ignores Zoom.
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(3.),
-                make_ctx(Some(Kind::Audio), WheelAction::Volume),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::VolumeBy(6.)
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(3.),
-                make_ctx(Some(Kind::Audio), WheelAction::Zoom),
-                false,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::Ignored
-        );
-
-        // Photo: Shift+Wheel=Zoom zooms even in width-fit mode; plain wheel pans vertically.
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_lines(3.),
-                make_ctx(Some(Kind::Photo), WheelAction::Zoom),
-                true,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::Zoom(0.25)
-        );
+        // Unmodified vertical input pans a photo that fits the viewport width.
         let plain_vertical = ScrollEvent {
             delta: ScrollDelta::Lines(point(0., 3.)),
             ..Default::default()
         };
+        let ctx = wheel_context(Photo, WheelAction::Speed, WheelAction::Zoom);
         assert_eq!(
-            resolve_viewport_wheel(
-                &plain_vertical,
-                make_ctx(Some(Kind::Photo), WheelAction::Zoom),
-                true,
-                &mut scrub,
-            ),
-            ViewportWheelOutcome::PanWidth(60.)
+            resolve_viewport_wheel(&plain_vertical, ctx, true, &mut scrub),
+            PanWidth(60.)
         );
     }
 
     #[test]
     fn viewport_wheel_handles_ctrl_shift_trackpad_and_unshifted_horizontal_guard() {
-        use super::{ViewportWheelOutcome, resolve_viewport_wheel};
+        use super::ViewportWheelOutcome::{Command, Consumed, Ignored};
+        use super::resolve_viewport_wheel;
         use crate::ui::state::ScrubState;
-        use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, point, px};
-        use iris_core::input::InputContext;
-        use iris_core::library::Kind;
-        use iris_core::settings::{MouseAction, SideButtonsMode, VideoWheel, WheelAction};
-
-        let ctx = InputContext {
-            media: Some(Kind::Video),
-            zoomed: false,
-            overlay: false,
-            video_wheel: VideoWheel::Volume,
-            ctrl_wheel: WheelAction::Zoom,
-            shift_wheel: WheelAction::Seek,
-            middle_click: MouseAction::ToggleFullscreen,
-            video_double_click: MouseAction::ToggleFullscreen,
-            side_buttons: SideButtonsMode::MediaPrevNext,
-            single_click_pause: true,
-            photo_double_click_actual: true,
+        use gpui::{
+            Modifiers, ScrollDelta, ScrollEvent,
+            TouchPhase::{Ended, Moved},
+            point, px,
         };
-        let mut scrub = ScrubState::default();
+        use iris_core::input::PointerCommand::{SeekStep, Zoom};
+        use iris_core::library::Kind;
+        use iris_core::settings::WheelAction;
 
-        // Ctrl + Shift + Wheel on Windows also arrives in delta.x; Ctrl takes precedence.
-        let ctrl_shift_lines = ScrollEvent {
+        let ctx = wheel_context(Kind::Video, WheelAction::Zoom, WheelAction::Seek);
+        let mut scrub = ScrubState::default();
+        let unshifted = ScrollEvent {
             delta: ScrollDelta::Lines(point(3., 0.)),
+            ..Default::default()
+        };
+        let ctrl_shift = ScrollEvent {
             modifiers: Modifiers {
                 control: true,
                 shift: true,
                 ..Default::default()
             },
-            ..Default::default()
+            ..unshifted.clone()
         };
+        // Ctrl takes precedence, while an ordinary horizontal swipe must not adjust volume.
         assert_eq!(
-            resolve_viewport_wheel(&ctrl_shift_lines, ctx, false, &mut scrub),
-            ViewportWheelOutcome::Zoom(0.25)
+            resolve_viewport_wheel(&ctrl_shift, ctx, false, &mut scrub),
+            Command(Zoom(0.25))
+        );
+        assert_eq!(
+            resolve_viewport_wheel(&unshifted, ctx, false, &mut scrub),
+            Ignored
         );
 
-        // Unshifted horizontal wheel / trackpad swipe does not trigger vertical video_wheel.
-        let unshifted_horiz = ScrollEvent {
-            delta: ScrollDelta::Lines(point(3., 0.)),
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_viewport_wheel(&unshifted_horiz, ctx, false, &mut scrub),
-            ViewportWheelOutcome::Ignored
-        );
-
-        // Trackpad vertical scroll with Shift held keeps vertical axis and accumulates cleanly.
-        let shift_vertical_px = |y| ScrollEvent {
-            delta: ScrollDelta::Pixels(point(px(2.), px(y))),
-            modifiers: Modifiers {
-                shift: true,
+        // Keep one accumulator across both axes. An end event clears its remainder.
+        for (x, y, touch_phase, expected) in [
+            (2., 20., Moved, Consumed),
+            (2., 16., Moved, Command(SeekStep(1.))),
+            (20., 0., Moved, Consumed),
+            (0., 0., Ended, Ignored),
+            (20., 0., Moved, Consumed),
+            (16., 0., Moved, Command(SeekStep(1.))),
+        ] {
+            let event = ScrollEvent {
+                delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                touch_phase,
                 ..Default::default()
-            },
-            touch_phase: TouchPhase::Moved,
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_viewport_wheel(&shift_vertical_px(20.), ctx, false, &mut scrub),
-            ViewportWheelOutcome::Consumed
-        );
-        assert_eq!(
-            resolve_viewport_wheel(&shift_vertical_px(16.), ctx, false, &mut scrub),
-            ViewportWheelOutcome::SeekStep(1.)
-        );
-
-        // Precise horizontal scroll with Shift held (e.g. smooth-scroll driver) also accumulates.
-        let shift_horiz_px = |x, phase| ScrollEvent {
-            delta: ScrollDelta::Pixels(point(px(x), px(0.))),
-            modifiers: Modifiers {
-                shift: true,
-                ..Default::default()
-            },
-            touch_phase: phase,
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_horiz_px(20., TouchPhase::Moved),
-                ctx,
-                false,
-                &mut scrub
-            ),
-            ViewportWheelOutcome::Consumed
-        );
-        // Gesture end with zero delta clears remainder instead of carrying over.
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_horiz_px(0., TouchPhase::Ended),
-                ctx,
-                false,
-                &mut scrub
-            ),
-            ViewportWheelOutcome::Ignored
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_horiz_px(20., TouchPhase::Moved),
-                ctx,
-                false,
-                &mut scrub
-            ),
-            ViewportWheelOutcome::Consumed
-        );
-        assert_eq!(
-            resolve_viewport_wheel(
-                &shift_horiz_px(16., TouchPhase::Moved),
-                ctx,
-                false,
-                &mut scrub
-            ),
-            ViewportWheelOutcome::SeekStep(1.)
-        );
+            };
+            assert_eq!(
+                resolve_viewport_wheel(&event, ctx, false, &mut scrub),
+                expected,
+                "shifted wheel {touch_phase:?} ({x}, {y})"
+            );
+        }
     }
 }

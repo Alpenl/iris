@@ -1,19 +1,23 @@
 //! Native entry points for an owner's inline actions and editor submissions.
 use super::{WidgetRenderCtx, WidgetSurface, WindowShell};
-use crate::theme::ThemeTokens;
+use crate::ui::strings::feedback;
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement, PathPromptOptions, PromptButton,
-    PromptLevel, SharedString, Styled, Task, Window, div,
+    AnyElement, Context, IntoElement, ParentElement, PathPromptOptions, PromptButton, PromptLevel,
+    Styled, Task, Window, div,
 };
 use iris_api::{
-    Widget,
     content::{ContentInput, ContentOutcome, ContentTarget, TextAction},
     v2::{Id, WireU64},
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, rc::Rc, time::Duration};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ui::{
-    kit::{form::chip_button, text_buffer::text_area_key},
+    kit::{
+        form::chip_button,
+        stable_element_id,
+        text_buffer::{TextInputBuffers, text_area_key},
+    },
     views::model_listener,
 };
 
@@ -32,7 +36,7 @@ pub(in crate::ui) struct State {
 }
 
 impl State {
-    pub(super) fn remove_file(&mut self, owner: &str, target: &ContentTarget) {
+    fn remove_file(&mut self, owner: &str, target: &ContentTarget) {
         self.files.retain(|f| {
             if f.owner() == owner && f.target() == target {
                 f.cancel();
@@ -83,12 +87,14 @@ pub(super) struct Origin {
     target: ContentTarget,
     /// The dock panel showing a list row.
     panel: Option<Id>,
+    /// Painted actions and native file pickers end with the form that opened
+    /// them. Explicit editor receipts instead follow the draft revision.
+    modal_session: Option<u64>,
     media: Id,
 }
 
 impl Origin {
     pub(super) fn capture(ctx: &WidgetRenderCtx<'_>, id: Option<String>) -> Self {
-        let shell = ctx.model.read(ctx.cx);
         let target = match ctx.surface {
             WidgetSurface::Row {
                 mount_id,
@@ -110,6 +116,11 @@ impl Origin {
                 id: id.unwrap_or_default(),
             },
         };
+        Self::binding(ctx, target)
+    }
+
+    fn binding(ctx: &WidgetRenderCtx<'_>, target: ContentTarget) -> Self {
+        let shell = ctx.model.read(ctx.cx);
         Self {
             pid: ctx.pid.to_owned(),
             owner: shell
@@ -122,12 +133,16 @@ impl Origin {
                 WidgetSurface::Row { panel, .. } => panel.map(|(id, _)| id),
                 _ => None,
             },
+            modal_session: ctx.surface.modal_session(),
             media: shell.plugins().generation().media,
         }
     }
 
     fn visible(&self, shell: &WindowShell) -> bool {
         if shell.has_trusted_modal()
+            || self
+                .modal_session
+                .is_some_and(|s| !shell.has_plugin_modal_session(s))
             || shell.plugins().window().content_owner(&self.pid).as_deref() != Some(&self.owner)
         {
             return false;
@@ -229,6 +244,19 @@ impl Origin {
             .map(|d| d.revision)
     }
 
+    fn clear_editor(&self, fields: &mut TextInputBuffers, revision: u64) -> bool {
+        let ContentTarget::Editor {
+            id,
+            draft_key,
+            modal_id,
+        } = &self.target
+        else {
+            return false;
+        };
+        fields.owns_text_area(&self.pid, &self.owner)
+            && fields.confirm_text_area(&self.pid, id, draft_key, revision, modal_id.as_deref())
+    }
+
     fn can_attach(
         &self,
         shell: &WindowShell,
@@ -261,13 +289,7 @@ impl Origin {
         }) && !shell
             .confirm_destructive(format!("content-repeat:{}", receipt.invocation_id.0), cx)
         {
-            shell.show_toast(
-                loc.pick(
-                    "上次操作结果未知，再次点击可能重复提交",
-                    "Unknown result. Click again only if safe to repeat.",
-                ),
-                cx,
-            );
+            shell.show_toast(feedback::submission_uncertain(loc), cx);
             return;
         }
         let file = shell
@@ -287,20 +309,11 @@ impl Origin {
         let id = match result {
             Ok(id) => id,
             Err(iris_api::v2::ErrorCode::QuotaExceeded) => {
-                shell.show_toast(
-                    loc.pick("内容超出消息限制，未发送", "Message too large. Not sent."),
-                    cx,
-                );
+                shell.show_toast(feedback::message_too_large(loc), cx);
                 return;
             }
             Err(_) => {
-                shell.show_toast(
-                    loc.pick(
-                        "目标已变化或队列已满，未发送",
-                        "Target changed or queue full. Not sent.",
-                    ),
-                    cx,
-                );
+                shell.show_toast(feedback::submission_unavailable(loc), cx);
                 return;
             }
         };
@@ -329,273 +342,285 @@ impl Origin {
     }
 }
 
-pub(super) fn target(id: &str, draft_key: &str, modal_id: Option<&str>) -> ContentTarget {
+fn target(id: String, draft_key: String, modal_id: Option<&str>) -> ContentTarget {
     ContentTarget::Editor {
-        id: id.to_owned(),
-        draft_key: draft_key.to_owned(),
+        id,
+        draft_key,
         modal_id: modal_id.map(str::to_owned),
     }
 }
 
-pub(super) fn submitting(
-    shell: &WindowShell,
-    pid: &str,
-    id: &str,
-    draft_key: &str,
-    modal_id: Option<&str>,
-) -> bool {
-    let Some(owner) = shell.plugins().window().content_owner(pid) else {
-        return false;
-    };
-    let key = target(id, draft_key, modal_id);
-    shell
-        .plugin_ui
-        .content
-        .pending
-        .values()
-        .any(|s| s.owner == owner && s.target == key)
+/// One immutable editor binding shared by keyboard, buttons and the file picker.
+/// Draft text and its revision always come from the live field at dispatch time.
+pub(super) struct Editor {
+    source: Origin,
+    pub(super) field: String,
+    action: String,
 }
 
-pub(super) fn editor_footer(
-    model: &Entity<WindowShell>,
-    pid: &str,
-    area: &Widget,
-    cx: &App,
-    modal_id: Option<&str>,
-) -> AnyElement {
-    let Widget::TextArea {
-        id,
-        draft_key,
-        attachments,
-        submit_action,
-        ..
-    } = area
-    else {
-        return div().into_any_element();
-    };
-    let shell = model.read(cx);
-    let t = ThemeTokens::of(cx);
-    let key = target(id, draft_key, modal_id);
-    let owner = shell
-        .plugins()
-        .window()
-        .content_owner(pid)
-        .unwrap_or_default();
-    let revision = shell
-        .text_inputs
-        .form_fields
-        .get(&text_area_key(pid, modal_id, id, draft_key))
-        .and_then(|s| s.draft.as_ref())
-        .map(|d| d.revision);
-    let message = shell
-        .plugin_ui
-        .content
-        .results
-        .iter()
-        .rev()
-        .find(|r| {
-            r.owner == owner
-                && r.target == key
-                && r.action_id == *submit_action
-                && r.revision == revision
-        })
-        .map(|r| {
-            r.message.clone().unwrap_or_else(|| {
-                let loc = shell.ui_locale();
-                if r.outcome == ContentOutcome::Rejected {
-                    loc.pick("提交被拒绝，草稿已保留", "Rejected. Draft retained.")
-                } else {
-                    loc.pick(
-                        "结果未知，请先核对再提交",
-                        "Unknown result. Check before resubmitting.",
-                    )
-                }
-                .to_owned()
-            })
-        });
-    let footer = div()
-        .flex()
-        .flex_col()
-        .text_size(t.text_xs)
-        .text_color(t.text_dim)
-        .children(message);
-    let file = shell
-        .plugin_ui
-        .content
-        .files
-        .iter()
-        .find(|f| f.owner() == owner && f.target() == &key);
-    let loc = shell.ui_locale();
-    let pid = pid.to_owned();
-    let button_id = SharedString::from(format!(
-        "file-{owner}-{}-{id}-{draft_key}",
-        modal_id.unwrap_or_default()
-    ));
-    if let Some(file) = file {
-        let label = format!(
-            "{} · {} B · {} → {}",
-            file.name(),
-            file.bytes(),
-            pid,
-            file.destination()
-        );
-        let remove = chip_button(button_id, loc.pick("移除文件", "Remove file"), false, t)
-            .on_click(model_listener(model, move |shell, _, _, cx| {
-                shell.plugin_ui.content.remove_file(&owner, &key);
-                shell.notify_ui(cx);
-            }));
-        return footer.child(label).child(remove).into_any_element();
-    }
-    if attachments.is_none() {
-        return footer.into_any_element();
-    }
-    let source = Origin {
-        pid,
-        owner,
-        target: key,
-        panel: None,
-        media: shell.plugins().generation().media,
-    };
-    let add = chip_button(button_id, loc.pick("选择文件", "Select file"), false, t)
-        .disabled(submitting(shell, &source.pid, id, draft_key, modal_id))
-        .on_click(model_listener(model, move |shell, _, window, cx| {
-            if !source.visible(shell) || source.busy(shell, "") {
-                return;
-            }
-            let source = source.clone();
-            let revision = source.editor_revision(shell);
-            let Ok(picker) = shell.plugins().window().selection_picker(
-                &source.pid,
-                &source.owner,
-                &source.target,
-            ) else {
-                return;
-            };
-            let request = cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some(loc.pick("选择文件", "Select file").into()),
-            });
-            let pid = source.pid.clone();
-            cx.spawn_in(window, async move |weak, cx| {
-                let Ok(Ok(Some(paths))) = request.await else {
-                    return;
-                };
-                let Some(path) = paths.into_iter().next() else {
-                    return;
-                };
-                let snapshot = cx
-                    .background_executor()
-                    .spawn(async move { picker.snapshot(&path) })
-                    .await;
-                let Ok(file) = snapshot else {
-                    let _ = weak.update(cx, |shell, cx| {
-                        shell.show_toast(
-                            loc.pick(
-                                "请选择不超过 8 MiB 的非空普通文件",
-                                "Choose a regular file up to 8 MiB, larger than zero bytes",
-                            ),
-                            cx,
-                        )
-                    });
-                    return;
-                };
-                let Ok(Some(prompt)) = weak.update_in(cx, |shell, window, cx| {
-                    if !source.can_attach(shell, &file, revision) {
-                        return None;
-                    }
-                    let detail = format!(
-                        "{} · {} B\n{} → {}",
-                        file.name(),
-                        file.bytes(),
-                        pid,
-                        file.destination()
-                    );
-                    Some(window.prompt(
-                        PromptLevel::Warning,
-                        loc.pick(
-                            "允许提交时上传此文件？",
-                            "Allow uploading this file when submitted?",
-                        ),
-                        Some(&detail),
-                        &[
-                            PromptButton::cancel(loc.pick("取消", "Cancel")),
-                            PromptButton::new(loc.pick("允许", "Allow")),
-                        ],
-                        cx,
-                    ))
-                }) else {
-                    return;
-                };
-                if prompt.await.ok() != Some(1) {
-                    return;
-                }
-                let _ = weak.update(cx, |shell, cx| {
-                    if !source.can_attach(shell, &file, revision) {
-                        return;
-                    }
-                    let files = &mut shell.plugin_ui.content.files;
-                    if files.len() >= 4
-                        || files
-                            .iter()
-                            .any(|f| f.owner() == file.owner() && f.target() == file.target())
-                    {
-                        shell.show_toast(
-                            loc.pick("请先移除已选文件", "Remove a selected file first"),
-                            cx,
-                        );
-                        return;
-                    }
-                    files.push(file);
-                    shell.notify_ui(cx);
-                });
-            })
-            .detach();
-        }));
-    footer.child(add).into_any_element()
-}
-
-impl WindowShell {
-    pub(in crate::ui) fn submit_text_area(
-        &mut self,
-        pid: &str,
-        area: &Widget,
-        text: String,
-        revision: u64,
-        (owner, modal): (&str, Option<&str>),
-        cx: &mut Context<Self>,
-    ) {
-        let Widget::TextArea {
-            id,
-            draft_key,
-            submit_action,
-            ..
-        } = area
-        else {
-            return;
-        };
-        let source = Origin {
-            pid: pid.to_owned(),
-            owner: owner.to_owned(),
-            target: target(id, draft_key, modal),
-            panel: None,
-            media: self.plugins().generation().media,
-        };
-        if source.visible(self) {
-            source.send(
-                self,
-                submit_action.clone(),
-                Some(ContentInput {
-                    text,
-                    revision: WireU64(revision),
-                    attachments: Vec::new(),
-                }),
-                cx,
-            );
+impl Editor {
+    pub(super) fn new(
+        ctx: &WidgetRenderCtx<'_>,
+        id: String,
+        draft_key: String,
+        action: String,
+    ) -> Self {
+        let modal_id = ctx.surface.modal_id();
+        Self {
+            field: text_area_key(ctx.pid, modal_id, &id, &draft_key),
+            source: Origin::binding(ctx, target(id, draft_key, modal_id)),
+            action,
         }
     }
 
+    pub(super) fn owner(&self) -> &str {
+        &self.source.owner
+    }
+
+    pub(super) fn busy(&self, shell: &WindowShell) -> bool {
+        self.source.busy(shell, &self.action)
+    }
+
+    pub(super) fn owns_visible_field(&self, shell: &WindowShell) -> bool {
+        self.source.visible(shell)
+            && shell.is_form_key_visible(&self.field)
+            && shell
+                .text_inputs
+                .owns_text_area(&self.source.pid, self.owner())
+    }
+
+    pub(super) fn submit(
+        &self,
+        shell: &mut WindowShell,
+        initial: &str,
+        limit: usize,
+        cx: &mut Context<WindowShell>,
+    ) {
+        if self.owner().is_empty()
+            || !self.source.visible(shell)
+            || !shell.is_form_key_visible(&self.field)
+            || self.busy(shell)
+        {
+            return;
+        }
+        shell
+            .text_inputs
+            .bind_text_area_owner(&self.source.pid, self.owner());
+        if !shell.text_inputs.ensure_text_area(&self.field, initial) {
+            shell.show_toast(feedback::resolve_draft(shell.ui_locale()), cx);
+            return;
+        }
+        let Some(current) = shell.text_inputs.form_fields.get(&self.field) else {
+            return;
+        };
+        let Some(draft) = &current.draft else { return };
+        if current.marked_range.is_some()
+            || draft.oversized
+            || current.text().graphemes(true).count() > limit
+        {
+            return;
+        }
+        self.source.send(
+            shell,
+            self.action.clone(),
+            Some(ContentInput {
+                text: current.text().to_owned(),
+                revision: WireU64(draft.revision),
+                attachments: Vec::new(),
+            }),
+            cx,
+        );
+    }
+
+    pub(super) fn discard(
+        &self,
+        shell: &mut WindowShell,
+        revision: u64,
+        confirm: &str,
+        window: &mut Window,
+        cx: &mut Context<WindowShell>,
+    ) {
+        if self.owns_visible_field(shell)
+            && !self.busy(shell)
+            && shell.confirm_destructive(confirm.to_owned(), cx)
+            && self.source.clear_editor(&mut shell.text_inputs, revision)
+        {
+            shell
+                .plugin_ui
+                .content
+                .remove_file(self.owner(), &self.source.target);
+            window.notify_text_input_changed(&shell.text_inputs.form_focus);
+            shell.notify_ui(cx);
+        }
+    }
+
+    pub(super) fn footer(
+        self: Rc<Self>,
+        ctx: &WidgetRenderCtx<'_>,
+        attachments: bool,
+        busy: bool,
+        revision: Option<u64>,
+    ) -> AnyElement {
+        let model = ctx.model;
+        let shell = model.read(ctx.cx);
+        let t = ctx.t;
+        let source = &self.source;
+        let message = shell
+            .plugin_ui
+            .content
+            .results
+            .iter()
+            .rev()
+            .find(|r| {
+                r.owner == source.owner
+                    && r.target == source.target
+                    && r.action_id == self.action
+                    && r.revision == revision
+            })
+            .map(|r| {
+                r.message.clone().unwrap_or_else(|| {
+                    let loc = shell.ui_locale();
+                    if r.outcome == ContentOutcome::Rejected {
+                        loc.pick("提交被拒绝，草稿已保留", "Rejected. Draft retained.")
+                    } else {
+                        loc.pick(
+                            "结果未知，请先核对再提交",
+                            "Unknown result. Check before resubmitting.",
+                        )
+                    }
+                    .to_owned()
+                })
+            });
+        let footer = div()
+            .flex()
+            .flex_col()
+            .text_size(t.text_xs)
+            .text_color(t.text_dim)
+            .children(message);
+        let file = shell
+            .plugin_ui
+            .content
+            .files
+            .iter()
+            .find(|f| f.owner() == source.owner && f.target() == &source.target);
+        let loc = shell.ui_locale();
+        let button_id = stable_element_id("area-file", (&self.field, self.owner(), file.is_some()));
+        if let Some(file) = file {
+            let label = format!(
+                "{} · {} B · {} → {}",
+                file.name(),
+                file.bytes(),
+                source.pid,
+                file.destination()
+            );
+            let remove = chip_button(button_id, loc.pick("移除文件", "Remove file"), false, t)
+                .on_click(model_listener(model, move |shell, _, _, cx| {
+                    if !self.source.visible(shell) {
+                        return;
+                    }
+                    shell
+                        .plugin_ui
+                        .content
+                        .remove_file(self.owner(), &self.source.target);
+                    shell.notify_ui(cx);
+                }));
+            return footer.child(label).child(remove).into_any_element();
+        }
+        if !attachments {
+            return footer.into_any_element();
+        }
+        let add = chip_button(button_id, loc.pick("选择文件", "Select file"), false, t)
+            .disabled(busy)
+            .on_click(model_listener(model, move |shell, _, window, cx| {
+                if !self.source.visible(shell) || self.busy(shell) {
+                    return;
+                }
+                let source = self.source.clone();
+                let revision = source.editor_revision(shell);
+                let Ok(picker) = shell.plugins().window().selection_picker(
+                    &source.pid,
+                    &source.owner,
+                    &source.target,
+                ) else {
+                    return;
+                };
+                let request = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(loc.pick("选择文件", "Select file").into()),
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let Ok(Ok(Some(paths))) = request.await else {
+                        return;
+                    };
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    let snapshot = cx
+                        .background_executor()
+                        .spawn(async move { picker.snapshot(&path) })
+                        .await;
+                    let Ok(file) = snapshot else {
+                        let _ = weak.update(cx, |shell, cx| {
+                            shell.show_toast(feedback::attachment_size(loc), cx)
+                        });
+                        return;
+                    };
+                    let Ok(Some(prompt)) = weak.update_in(cx, |shell, window, cx| {
+                        if !source.can_attach(shell, &file, revision) {
+                            return None;
+                        }
+                        let detail = format!(
+                            "{} · {} B\n{} → {}",
+                            file.name(),
+                            file.bytes(),
+                            source.pid,
+                            file.destination()
+                        );
+                        Some(window.prompt(
+                            PromptLevel::Warning,
+                            loc.pick(
+                                "允许提交时上传此文件？",
+                                "Allow uploading this file when submitted?",
+                            ),
+                            Some(&detail),
+                            &[
+                                PromptButton::cancel(loc.pick("取消", "Cancel")),
+                                PromptButton::new(loc.pick("允许", "Allow")),
+                            ],
+                            cx,
+                        ))
+                    }) else {
+                        return;
+                    };
+                    if prompt.await.ok() != Some(1) {
+                        return;
+                    }
+                    let _ = weak.update(cx, |shell, cx| {
+                        if !source.can_attach(shell, &file, revision) {
+                            return;
+                        }
+                        let files = &mut shell.plugin_ui.content.files;
+                        if files.len() >= 4
+                            || files
+                                .iter()
+                                .any(|f| f.owner() == file.owner() && f.target() == file.target())
+                        {
+                            shell.show_toast(feedback::remove_attachment_first(loc), cx);
+                            return;
+                        }
+                        files.push(file);
+                        shell.notify_ui(cx);
+                    });
+                })
+                .detach();
+            }));
+        footer.child(add).into_any_element()
+    }
+}
+
+impl WindowShell {
     pub(in crate::ui) fn receive_content_results(&mut self, cx: &mut Context<Self>) {
         let host = self.app.plugins().window();
         self.plugin_ui.content.files.retain(|file| {
@@ -630,26 +655,16 @@ impl WindowShell {
                 owner: receipt.owner.clone(),
                 target: receipt.target.clone(),
                 panel: None,
+                modal_session: None,
                 media: self.plugins().generation().media,
             };
             if receipt.revision != visible.editor_revision(self) {
                 continue;
             }
             if receipt.outcome == ContentOutcome::Confirmed
-                && let ContentTarget::Editor {
-                    id,
-                    draft_key,
-                    modal_id,
-                } = &receipt.target
                 && let Some(revision) = receipt.revision
             {
-                self.text_inputs.confirm_text_area(
-                    &receipt.plugin,
-                    id,
-                    draft_key,
-                    revision,
-                    modal_id.as_deref(),
-                );
+                visible.clear_editor(&mut self.text_inputs, revision);
             }
             if visible.visible(self)
                 && self.plugins().window().content_action_allowed(
@@ -727,12 +742,39 @@ mod tests {
             invocation_id: Id(id),
             plugin: "test".to_owned(),
             owner: "1".to_owned(),
-            target: target("body", "first", None),
+            target: target("body".into(), "first".into(), None),
             action_id: "send".to_owned(),
             revision: Some(3),
             outcome: ContentOutcome::Unknown,
             message: None,
         }
+    }
+
+    #[test]
+    fn discard_and_receipt_only_clear_the_exact_idle_draft() {
+        let mut fields = TextInputBuffers::default();
+        let mut origin = Origin {
+            pid: "test".into(),
+            owner: "first".into(),
+            target: unknown(1).target,
+            panel: None,
+            modal_session: None,
+            media: Id(0),
+        };
+        let key = text_area_key("test", None, "body", "first");
+        fields.bind_text_area_owner("test", "live");
+        assert!(fields.ensure_text_area(&key, "draft"));
+        let revision = fields.form_fields[&key].draft.as_ref().unwrap().revision;
+        assert!(!origin.clear_editor(&mut fields, revision));
+        origin.owner = "live".into();
+        fields.form_fields.get_mut(&key).unwrap().marked_range = Some(0..1);
+        assert!(!origin.clear_editor(&mut fields, revision));
+        fields.form_fields.get_mut(&key).unwrap().marked_range = None;
+        fields.form_fields.get_mut(&key).unwrap().insert_paste("!");
+        assert!(!origin.clear_editor(&mut fields, revision));
+        let latest = fields.form_fields[&key].draft.as_ref().unwrap().revision;
+        assert!(origin.clear_editor(&mut fields, latest));
+        assert!(fields.form_fields[&key].text().is_empty());
     }
 
     #[test]
@@ -754,7 +796,7 @@ mod tests {
         state.results.push(unknown(1));
         for id in 2..70 {
             let mut receipt = unknown(id);
-            receipt.target = target("body", &format!("other-{id}"), None);
+            receipt.target = target("body".into(), format!("other-{id}"), None);
             state.results.push(receipt.clone());
             receipt.outcome = ContentOutcome::Rejected;
             assert!(state.record(&receipt));

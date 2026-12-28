@@ -161,6 +161,36 @@ pub(crate) fn is_slot_command(command: &HostCommand) -> bool {
     )
 }
 
+/// Check the generation embedded in a notification before caching or forwarding it.
+pub(crate) fn event_generation_stale(
+    event: &HostEvent<serde_json::Value>,
+    current: Generation,
+) -> bool {
+    match event {
+        HostEvent::StateChanged { generation, .. }
+        | HostEvent::MediaClosed { generation, .. }
+        | HostEvent::MediaEnded { generation, .. }
+        | HostEvent::Seeked { generation, .. }
+        | HostEvent::Tick { generation, .. }
+        | HostEvent::StreamRefreshRequested { generation, .. } => *generation != current,
+        // Timed overlays carry an independent inner seek generation so seeking
+        // refreshes overlay windows without revoking unrelated ControlStore work.
+        HostEvent::OverlayWindowChanged { generation, .. } => {
+            generation.media != current.media
+                || generation.context != current.context
+                || generation.seek < current.seek
+        }
+        HostEvent::MediaOpened { generation, .. } => {
+            generation.seek > current.seek || !event_scope(event).matches(*generation, current)
+        }
+        HostEvent::WorkbenchRegionRequest { generation, .. }
+        | HostEvent::SubtitleTranslateRequest { generation, .. } => {
+            generation.media != current.media || generation.context != current.context
+        }
+        _ => false,
+    }
+}
+
 /// Single authoritative scope classification for all [`HostEvent`] variants.
 pub(crate) fn event_scope<T>(event: &HostEvent<T>) -> EventScope {
     match event {
@@ -581,16 +611,21 @@ impl<T> WindowScopeTracker<T> {
 }
 
 #[cfg(test)]
+pub(crate) const fn test_generation(media: u64, seek: u64, context: u64) -> Generation {
+    Generation {
+        media: Id(media),
+        seek: Id(seek),
+        context: Id(context),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn generation_can_advance_to_enforces_monotonic_media_and_context_with_seek_reset_on_media() {
-        let base = Generation {
-            media: Id(2),
-            seek: Id(5),
-            context: Id(3),
-        };
+        let base = test_generation(2, 5, 3);
         assert!(!base.can_advance_to(base));
         assert!(base.can_stay_or_advance_to(base));
         // Seek advance within same media/context.
@@ -604,28 +639,16 @@ mod tests {
             ..base
         }));
         // Media advance resets seek to 0 while keeping context monotonic.
-        assert!(base.can_advance_to(Generation {
-            media: Id(3),
-            seek: Id(0),
-            context: Id(3),
-        }));
+        assert!(base.can_advance_to(test_generation(3, 0, 3)));
         // Context decrease is rejected even on media advance!
-        assert!(!base.can_advance_to(Generation {
-            media: Id(3),
-            seek: Id(0),
-            context: Id(2),
-        }));
+        assert!(!base.can_advance_to(test_generation(3, 0, 2)));
         // Seek decrease within same media is rejected.
         assert!(!base.can_advance_to(Generation {
             seek: Id(4),
             ..base
         }));
         // Media decrease is rejected.
-        assert!(!base.can_advance_to(Generation {
-            media: Id(1),
-            seek: Id(10),
-            context: Id(10),
-        }));
+        assert!(!base.can_advance_to(test_generation(1, 10, 10)));
     }
 
     #[test]

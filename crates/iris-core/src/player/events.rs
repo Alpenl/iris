@@ -10,7 +10,9 @@ use crate::settings::{
 };
 
 use super::machine::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp};
-use super::model::{PlayerActionError, ScreenshotCompletion, SeekStatus, SessionEvent};
+use super::model::{
+    PlayerActionError, ScreenshotCompletion, SeekStatus, SessionEvent, SubtitleSlot,
+};
 use super::{Session, backend, scoped};
 
 // Property-change notifications can still describe the previous file at FILE_LOADED.
@@ -46,7 +48,10 @@ impl Session {
             log::warn!("advancing scoped playback after a step failed: {err:#}");
         }
         let advancing_frame = self.machine.state.seek_status.advancing_frame();
-        self.machine.state.observe_transport(event);
+        // The reducer translates mpv's native chapter before matching receipts.
+        if !matches!(event, SessionEvent::Chapter(_)) {
+            self.machine.state.observe_transport(event);
+        }
         let prev_hwdec =
             matches!(event, SessionEvent::Hardware(_)).then(|| self.machine.state.hwdec.clone());
         let was_loaded = self.is_loaded();
@@ -184,6 +189,32 @@ impl Session {
         }
     }
 
+    fn set_numeric_property(&mut self, name: &str, value: f64) -> anyhow::Result<()> {
+        let slot = match name {
+            "speed" => &mut self.adjustments.speed,
+            "sub-delay" => &mut self.adjustments.sub_delay,
+            "audio-delay" => &mut self.adjustments.audio_delay,
+            _ => return Ok(self.mpv.set_property_f64_async(name, value)?),
+        };
+        let receipt = self.receipts.next()?;
+        self.mpv.set_property_f64_with_reply(receipt, name, value)?;
+        *slot = Some(receipt);
+        Ok(())
+    }
+
+    fn set_subtitle_track(&mut self, slot: SubtitleSlot, id: Option<i64>) -> anyhow::Result<()> {
+        let (name, pending) = match slot {
+            SubtitleSlot::Primary => ("sid", &mut self.adjustments.primary_track),
+            SubtitleSlot::Secondary => ("secondary-sid", &mut self.adjustments.secondary_track),
+        };
+        let value = id.map(|v| v.to_string());
+        let receipt = self.receipts.next()?;
+        self.mpv
+            .command_with_reply(receipt, &["set", name, value.as_deref().unwrap_or("no")])?;
+        *pending = Some(receipt);
+        Ok(())
+    }
+
     pub(in crate::player) fn run_ops(&mut self, ops: Vec<MpvOp>) -> anyhow::Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
         for op in ops {
@@ -238,15 +269,13 @@ impl Session {
                     .mpv
                     .set_property_string(&name, &value)
                     .map_err(Into::into),
+                MpvOp::SetSubtitleTrack(slot, id) => self.set_subtitle_track(slot, id),
                 MpvOp::SetSpeed(speed) => self
-                    .mpv
-                    .set_property_f64_async("speed", speed)
-                    .map(|()| self.machine.state.speed = speed)
-                    .map_err(Into::into),
-                MpvOp::SetPropertyF64Async { name, value } => self
-                    .mpv
-                    .set_property_f64_async(&name, value)
-                    .map_err(Into::into),
+                    .set_numeric_property("speed", speed)
+                    .map(|()| self.machine.state.speed = speed),
+                MpvOp::SetPropertyF64Async { name, value } => {
+                    self.set_numeric_property(&name, value)
+                }
                 MpvOp::RestoreAttachmentPolicy => {
                     let r = scoped::restore_attachment_policy(&self.mpv);
                     if r.is_err() {
@@ -520,7 +549,8 @@ impl Session {
             .tracks
             .reconcile_after_overflow(&self.mpv, Some(expected_id));
         self.machine.state.audio = self.mpv.get_property_string("aid").unwrap_or_default();
-        self.machine.state.audio_parameters = super::audio::read_parameters(&self.mpv);
+        self.machine.state.audio_parameters =
+            super::audio::read_parameters(&self.mpv).unwrap_or_default();
         if let MediaSourceState::Loaded {
             transport: LoadedTransport::PluginScoped { in_flight_adds, .. },
             ..
@@ -685,24 +715,8 @@ fn loaded_dimensions_never_mix_partial_or_invalid_properties() {
 fn loaded_event_restores_global_video_eq_after_media_promotion() {
     use std::time::{Duration, Instant};
 
-    use crate::library::Kind;
-    use crate::player::machine::{MediaIdentity, OpeningTransport};
-
     let mut session = Session::new_headless(true).unwrap();
-    session.machine.begin_load(
-        1,
-        MediaIdentity {
-            local_path: None,
-            uri: "file:///eq-regression.mp4".into(),
-            title: None,
-            private_identity: false,
-            kind: Kind::Video,
-            photo: None,
-        },
-        false,
-        OpeningTransport::Local,
-        true,
-    );
+    session.begin_test_video(1, "file:///eq-regression.mp4", true);
     session.machine.state.eq_brightness = 12;
     session.machine.state.eq_contrast = -8;
     session.machine.state.eq_saturation = 25;
@@ -738,25 +752,10 @@ fn loaded_event_restores_global_video_eq_after_media_promotion() {
 fn loaded_event_restores_persistent_audio_eq_after_media_promotion() {
     use std::time::{Duration, Instant};
 
-    use crate::library::Kind;
-    use crate::player::machine::{MediaIdentity, OpeningTransport};
     use crate::settings::AudioEqPreset;
 
     let mut session = Session::new_headless(true).unwrap();
-    session.machine.begin_load(
-        1,
-        MediaIdentity {
-            local_path: None,
-            uri: "file:///audio-eq-regression.mp4".into(),
-            title: None,
-            private_identity: false,
-            kind: Kind::Video,
-            photo: None,
-        },
-        false,
-        OpeningTransport::Local,
-        true,
-    );
+    session.begin_test_video(1, "file:///audio-eq-regression.mp4", true);
     session.machine.state.audio_eq_preset = AudioEqPreset::Voice;
 
     session.apply(&SessionEvent::Loaded);
@@ -782,24 +781,8 @@ fn loaded_event_restores_persistent_audio_eq_after_media_promotion() {
 fn loaded_event_restores_subtitle_scale_and_position_after_media_promotion() {
     use std::time::{Duration, Instant};
 
-    use crate::library::Kind;
-    use crate::player::machine::{MediaIdentity, OpeningTransport};
-
     let mut session = Session::new_headless(true).unwrap();
-    session.machine.begin_load(
-        1,
-        MediaIdentity {
-            local_path: None,
-            uri: "file:///subtitle-regression.mkv".into(),
-            title: None,
-            private_identity: false,
-            kind: Kind::Video,
-            photo: None,
-        },
-        false,
-        OpeningTransport::Local,
-        true,
-    );
+    session.begin_test_video(1, "file:///subtitle-regression.mkv", true);
     session.set_sub_scale(1.4);
     session.machine.state.sub_pos = 135;
     session.machine.state.secondary_sub_pos = 35;
@@ -837,14 +820,7 @@ fn overflow_preserves_only_the_automatic_frame_pause_until_explicit_play() {
 
     let dir = crate::test_util::TestDir::new("frame-overflow");
     let path = dir.join("steps.y4m");
-    std::fs::write(
-        &path,
-        format!(
-            "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-            "FRAME\nxxxxxx".repeat(300)
-        ),
-    )
-    .unwrap();
+    std::fs::write(&path, crate::player::fixtures::tiny_y4m(300)).unwrap();
     let mut session = Session::new_headless(false).unwrap();
     let mut events = session.events().unwrap();
     session
@@ -915,9 +891,7 @@ fn request_screenshot_waits_for_mpv_command_reply_before_reporting_completion() 
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !session.is_loaded() {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         session.flush_deferred();
         assert!(Instant::now() < deadline, "clip load timed out");
         std::thread::sleep(Duration::from_millis(10));
@@ -929,9 +903,7 @@ fn request_screenshot_waits_for_mpv_command_reply_before_reporting_completion() 
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let completion = loop {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         session.flush_deferred();
         if let Some(done) = session.take_completed_screenshots().into_iter().next() {
             break done;
@@ -957,9 +929,7 @@ fn request_screenshot_waits_for_mpv_command_reply_before_reporting_completion() 
     let bad_receipt = session.request_screenshot(bad_path.clone(), false).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let bad_completion = loop {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         session.flush_deferred();
         if let Some(done) = session.take_completed_screenshots().into_iter().next() {
             break done;
@@ -985,14 +955,7 @@ fn overflow_resyncs_dual_subtitle_slots_delays_positions_loop_and_respects_withh
 
     let dir = crate::test_util::TestDir::new("dual-sub-overflow");
     let path = dir.join("clip.y4m");
-    std::fs::write(
-        &path,
-        format!(
-            "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-            "FRAME\nxxxxxx".repeat(100)
-        ),
-    )
-    .unwrap();
+    std::fs::write(&path, crate::player::fixtures::tiny_y4m(100)).unwrap();
     let sub1 = dir.join("en.srt");
     let sub2 = dir.join("zh.srt");
     std::fs::write(&sub1, "1\n00:00:00,000 --> 00:00:05,000\nHello\n").unwrap();
@@ -1058,6 +1021,38 @@ fn overflow_resyncs_dual_subtitle_slots_delays_positions_loop_and_respects_withh
     assert!(session.state().loop_file);
     assert!(!session.state().subs_visible);
     assert!(!session.state().secondary_subs_visible);
+
+    // mpv rejects assigning an occupied track even when the command queues
+    // successfully. Verify both native slots, including the reverse swap.
+    session.flush_deferred();
+    session
+        .execute(super::Command::SelectSubtitle(Some(999)))
+        .unwrap();
+    session
+        .execute(super::Command::SelectSecondarySubtitle(Some(999)))
+        .unwrap();
+    assert_eq!(session.selected_track(super::TrackKind::Sub).unwrap().id, 1);
+    assert_eq!(session.state().secondary_sub, "2");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for (command, primary, secondary) in [
+        (super::Command::SelectSubtitle(Some(2)), "2", "1"),
+        (super::Command::SelectSecondarySubtitle(Some(2)), "1", "2"),
+    ] {
+        session.execute(command).unwrap();
+        while session.adjustments.primary_track.is_some()
+            || session.adjustments.secondary_track.is_some()
+        {
+            session.drain_test_events(&mut events);
+            assert!(Instant::now() < deadline, "subtitle selection timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(session.mpv.get_property_string("sid").unwrap(), primary);
+        assert_eq!(
+            session.mpv.get_property_string("secondary-sid").unwrap(),
+            secondary
+        );
+    }
 
     // When `subs_withheld` is active, overflow resync must NOT overwrite user visibility choices.
     session.machine.state.subs_visible = true;

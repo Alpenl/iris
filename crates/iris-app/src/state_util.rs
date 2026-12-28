@@ -4,6 +4,10 @@
 //! - [`ShufflePlan`] / [`IndexedStep`]: round-based shuffle/sequential stepping.
 //! - [`NavigationHistory`]: bounded back/forward navigation history stack.
 
+use std::sync::{Arc, LazyLock};
+
+use iris_core::catalog::ShuffleOrder;
+
 /// Shared upper bound for Back/Forward navigation history stacks in custom workbenches.
 pub(crate) const MAX_NAVIGATION_HISTORY_DEPTH: usize = 64;
 
@@ -152,7 +156,9 @@ pub(crate) enum IndexedStep {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShufflePlan {
     seed: u64,
-    plan: iris_core::catalog::ShuffleOrder,
+    // Button previews and pending loads share the immutable permutation and
+    // its lazy reverse index. Only a new round replaces the order.
+    plan: Option<Arc<ShuffleOrder>>,
     /// Contiguous played slots ending at the next requested occurrence. Direct
     /// selections and round changes never imply that earlier slots were played.
     walked: Option<(bool, std::ops::Range<usize>)>,
@@ -161,25 +167,26 @@ pub(crate) struct ShufflePlan {
 
 impl ShufflePlan {
     pub(crate) fn is_empty(&self) -> bool {
-        self.plan.is_empty() && self.walked.is_none()
+        self.plan.is_none() && self.walked.is_none()
     }
 
     pub(crate) fn clear(&mut self) {
-        self.plan = Default::default();
+        self.plan = None;
         self.walked = None;
         self.round = self.round.wrapping_add(1);
     }
 
     /// Only navigation and source installation may create an initial permutation.
     pub(crate) fn prepare(&mut self, len: usize) {
-        if self.plan.len() != len {
-            self.plan = iris_core::catalog::ShuffleOrder::new(len, self.seed);
+        if self.order().len() != len {
+            self.plan = (len != 0).then(|| Arc::new(ShuffleOrder::new(len, self.seed)));
             self.round = self.round.wrapping_add(1);
         }
     }
 
-    pub(crate) fn order(&self) -> &iris_core::catalog::ShuffleOrder {
-        &self.plan
+    pub(crate) fn order(&self) -> &ShuffleOrder {
+        static EMPTY: LazyLock<ShuffleOrder> = LazyLock::new(ShuffleOrder::default);
+        self.plan.as_deref().unwrap_or(&EMPTY)
     }
 
     pub(crate) fn round(&self) -> u64 {
@@ -243,7 +250,7 @@ impl ShufflePlan {
         }
         let slot = if shuffle {
             self.prepare(len);
-            cur_ix.and_then(|ix| self.plan.slot(ix))
+            cur_ix.and_then(|ix| self.order().slot(ix))
         } else {
             cur_ix
         };
@@ -256,14 +263,13 @@ impl ShufflePlan {
                 None if wrap => {
                     self.seed = self.seed.wrapping_add(1);
                     self.round = self.round.wrapping_add(1);
-                    self.plan =
-                        iris_core::catalog::ShuffleOrder::next(len, self.seed, cur_ix, delta);
+                    self.plan = Some(Arc::new(ShuffleOrder::next(len, self.seed, cur_ix, delta)));
                     edge
                 }
                 None => return IndexedStep::End,
             },
         };
-        let ix = if shuffle { self.plan[next] } else { next };
+        let ix = if shuffle { self.order()[next] } else { next };
         if wrap && cur_ix == Some(ix) {
             IndexedStep::Replay
         } else {
@@ -574,10 +580,14 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(sorted, vec![0, 1, 2, 3]);
 
+        let preview = plan.clone();
+        assert!(std::ptr::eq(preview.order(), plan.order()));
         let IndexedStep::Open(wrapped_first) = plan.step(4, cur, 1, true, true) else {
             panic!("expected wrapped open");
         };
         assert_ne!(Some(wrapped_first), cur);
+        assert_ne!(preview.round(), plan.round());
+        assert_eq!(&preview.order()[..], visited);
     }
 
     #[test]

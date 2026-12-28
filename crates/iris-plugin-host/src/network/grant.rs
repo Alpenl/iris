@@ -601,10 +601,7 @@ impl RequestGrant {
         {
             return Err(ErrorCode::Denied);
         }
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
-        Ok(())
+        crate::check_cancelled(&self.cancel)
     }
     pub(crate) fn check_url(&self, url: &Url) -> Result<(), ErrorCode> {
         self.check_live()?;

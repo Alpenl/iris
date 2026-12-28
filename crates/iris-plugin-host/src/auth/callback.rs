@@ -49,9 +49,7 @@ pub(super) fn listen(
     let mut events = Events::with_capacity(4);
     let mut invalid = 0;
     loop {
-        if transaction.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&transaction.cancel)?;
         let left = transaction
             .expires
             .remaining()
@@ -70,15 +68,11 @@ pub(super) fn listen(
                 continue;
             }
             let Ok(_registration) = transaction.cancel.register(&stream) else {
-                if transaction.cancel.is_cancelled() {
-                    return Err(ErrorCode::Cancelled);
-                }
+                crate::check_cancelled(&transaction.cancel)?;
                 continue;
             };
             let outcome = receive(&mut stream, transaction);
-            if transaction.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&transaction.cancel)?;
             let accepted = outcome.is_ok();
             let body = if accepted {
                 "Authentication received. You may close this window."

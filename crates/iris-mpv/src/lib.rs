@@ -433,7 +433,12 @@ impl Mpv {
     }
 
     /// Sets a double property asynchronously (no round trip to the core).
-    pub fn set_property_f64_async(&self, name: &str, mut value: f64) -> Result<()> {
+    pub fn set_property_f64_async(&self, name: &str, value: f64) -> Result<()> {
+        self.set_property_f64_with_reply(0, name, value)
+    }
+
+    /// A nonzero id is acknowledged by [`Event::CommandReply`].
+    pub fn set_property_f64_with_reply(&self, id: u64, name: &str, mut value: f64) -> Result<()> {
         with_cstr(name, |n| {
             // SAFETY: `self.handle` is valid, `n` is a NUL-terminated C string, and `value`
             // points to a live `f64` matching `MPV_FORMAT_DOUBLE`.
@@ -441,7 +446,7 @@ impl Mpv {
                 unsafe {
                     sys::mpv_set_property_async(
                         self.handle,
-                        0,
+                        id,
                         n,
                         sys::MPV_FORMAT_DOUBLE,
                         &mut value as *mut f64 as *mut c_void,

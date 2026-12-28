@@ -1,32 +1,27 @@
 //! Window-local mount and document capabilities. Buffers live in native controls.
 use super::*;
 use crate::{
-    hub::EventOrigin,
+    hub::{Activation, EventOrigin},
     instance::{Blob, next_id},
 };
 use iris_api::{
     DockPanelSpec, EditorTarget, TextAreaContent, TextEdit, TextSubmitCause, TextSubmitOutcome,
     TextSurface, TextWriteResult, Widget, v2::WireU64,
 };
-use std::sync::Weak;
 
 #[derive(Clone)]
 struct Owner {
     plugin: String,
     installation: String,
     digest: [u8; 32],
-    binding: Option<Weak<Binding>>,
+    activation: Activation,
 }
 impl Owner {
     fn matches(&self, b: &Arc<Binding>) -> bool {
-        b.is_live()
+        self.activation.matches(&b.activation)
             && self.plugin == b.installed.plugin_id
             && self.installation == b.installed.installation_id
             && self.digest == b.installed.digest
-            && self
-                .binding
-                .as_ref()
-                .is_none_or(|w| w.ptr_eq(&Arc::downgrade(b)))
     }
     fn send(
         &self,
@@ -34,13 +29,15 @@ impl Owner {
         event: Event,
         blob: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
+        let user_initiated = matches!(event, HostEvent::DockPanelAction { .. });
         client.send_panel(
             &self.plugin,
             event,
-            EventOrigin::Panel {
+            EventOrigin::Installed {
                 installation: self.installation.clone(),
                 digest: self.digest,
-                binding: self.binding.clone(),
+                activation: self.activation.clone(),
+                user_initiated,
             },
             blob,
         )
@@ -59,12 +56,10 @@ pub struct PanelMount {
 impl PanelMount {
     pub(super) fn declare(
         &mut self,
-        b: &Arc<Binding>,
         revision: WireU64,
         widgets: &[Widget],
         generation: iris_api::v2::Generation,
     ) {
-        self.owner.binding = Some(Arc::downgrade(b));
         self.revision = revision;
         self.generation = generation;
         self.widgets = widgets.into();
@@ -138,11 +133,11 @@ impl Panels {
         owner: Owner,
         spec: DockPanelSpec,
     ) -> Result<Id, ErrorCode> {
-        let mount_id = if let Some(m) = self.mounts.values().find(|m| {
-            m.owner.installation == owner.installation
-                && m.owner.digest == owner.digest
-                && m.spec.id == spec.id
-        }) {
+        let mount_id = if let Some(m) = self
+            .mounts
+            .values()
+            .find(|m| m.owner.activation.matches(&owner.activation) && m.spec.id == spec.id)
+        {
             if m.revision.0 == 0 {
                 owner.send(
                     client,
@@ -217,7 +212,7 @@ impl Panels {
                 if needs_service && m.spec.speech.is_none() {
                     return false;
                 }
-                m.declare(b, *revision, widgets, update.generation);
+                m.declare(*revision, widgets, update.generation);
                 return true;
             }
             HostCommand::CloseDockPanel { mount_id }
@@ -303,7 +298,7 @@ fn owner(b: &Arc<Binding>) -> Owner {
         plugin: b.installed.plugin_id.clone(),
         installation: b.installed.installation_id.clone(),
         digest: b.installed.digest,
-        binding: Some(Arc::downgrade(b)),
+        activation: b.activation.clone(),
     }
 }
 
@@ -339,7 +334,7 @@ impl WindowSession {
                 plugin: plugin.into(),
                 installation: i.installation_id.clone(),
                 digest: i.digest,
-                binding: p.binding.as_ref().map(Arc::downgrade),
+                activation: p.activation.clone(),
             },
             spec.clone(),
         )?;
@@ -504,18 +499,7 @@ impl WindowSession {
             let Some(info) = self.available_info(&m.owner.plugin) else {
                 return false;
             };
-            if let Some(b) = &info.binding {
-                if !m.owner.matches(b) {
-                    return false;
-                }
-                m.owner.binding = Some(Arc::downgrade(b));
-                true
-            } else {
-                m.owner.binding.is_none()
-                    && info.installed.as_ref().is_some_and(|i| {
-                        i.installation_id == m.owner.installation && i.digest == m.owner.digest
-                    })
-            }
+            m.owner.activation.matches(&info.activation)
         });
         dirty.panels |= before != p.mounts.len() || !p.pending.is_empty();
         let mut fields = Vec::new();

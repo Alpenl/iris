@@ -31,14 +31,9 @@ pub struct AudioParameters {
     pub bitrate: Option<u64>,
 }
 
-pub(super) fn read_parameters(mpv: &Mpv) -> AudioParameters {
-    let Some(mut params) = mpv
-        .get_property_string("audio-params")
-        .ok()
-        .and_then(|s| serde_json::from_str::<AudioParameters>(&s).ok())
-    else {
-        return AudioParameters::default();
-    };
+pub(super) fn read_parameters(mpv: &Mpv) -> Option<AudioParameters> {
+    let raw = mpv.get_property_string("audio-params").ok()?;
+    let mut params: AudioParameters = serde_json::from_str(&raw).ok()?;
     params.codec = mpv
         .get_property_string("audio-codec-name")
         .ok()
@@ -49,7 +44,7 @@ pub(super) fn read_parameters(mpv: &Mpv) -> AudioParameters {
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0);
-    params
+    Some(params)
 }
 
 fn pcm_bit_depth(codec: Option<&str>) -> Option<u8> {
@@ -374,6 +369,12 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_decoder_is_not_an_empty_format_observation() {
+        let session = Session::new_headless(true).unwrap();
+        assert!(read_parameters(&session.mpv).is_none());
+    }
 
     fn decoder() -> AudioParameters {
         AudioParameters {

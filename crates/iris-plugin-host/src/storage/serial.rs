@@ -35,9 +35,7 @@ impl Serial {
 }
 impl Ticket {
     pub(crate) fn wait(&self, cancel: &HttpCancel) -> Result<(), ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let wake_serial = self.serial.clone();
         let _reg = cancel
             .register_callback(Arc::new(move || {

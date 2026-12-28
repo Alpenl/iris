@@ -65,9 +65,7 @@ pub(crate) fn hash_media(
         }
     }
     file.unchanged()?;
-    if cancel.is_cancelled() {
-        return Err(ErrorCode::Cancelled);
-    }
+    crate::check_cancelled(cancel)?;
     progress(total, total);
     let (algorithm, hash) = match algorithm {
         FileHash::FullMd5 => ("full_md5", md5.finalize().to_vec()),

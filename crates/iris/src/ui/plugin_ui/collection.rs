@@ -4,7 +4,7 @@
 use super::{WidgetRenderCtx, WidgetSurface, WindowShell, render_plugin_widget};
 use crate::{
     theme::{SPACE_SM, SPACE_XS, ThemeTokens},
-    ui::kit::form::chip_button,
+    ui::kit::{form::chip_button, hstack},
 };
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
@@ -488,14 +488,11 @@ impl RenderOnce for Collection {
                 )
                 .children(check_edge),
         );
-        let status = div()
+        let status = hstack(SPACE_SM)
             .w_full()
             .flex_none()
             .py(px(SPACE_XS))
-            .flex()
-            .items_center()
             .justify_center()
-            .gap(px(SPACE_SM))
             .text_size(t.text_sm)
             .text_color(t.text_dim);
         if let Some((reason, retryable)) = failed {

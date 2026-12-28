@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use iris_api::v2::Capability;
-use iris_api::{CommandSpec, UiThemeSpec};
+use iris_api::v2::source::{SourceEntry, SourcePage};
+use iris_api::v2::{Capability, HostCommand, Reply};
+use iris_api::{CommandSpec, SourceEntryKind, UiThemeSpec};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     Chapter, Command as PlayerCommand, ExternalTrack, MonitorLutFilter, PlaybackState,
@@ -18,6 +19,44 @@ use iris_core::player::{
 use iris_core::settings::Settings;
 
 use crate::playback::{PlayerProgress, SessionPort};
+
+pub(super) fn source_entry(id: &str, name: &str, kind: SourceEntryKind) -> SourceEntry {
+    SourceEntry {
+        id: id.into(),
+        name: name.into(),
+        kind,
+        playback_id: None,
+        details: None,
+        size: None,
+        modified_secs: None,
+        duration: None,
+        subtitle: None,
+        variants: Vec::new(),
+        thumbnail: None,
+        badge: None,
+        description: None,
+        watched_ratio: None,
+        actions: Vec::new(),
+        playable_folder: false,
+    }
+}
+
+pub(super) fn source_page(source_id: &str, title: &str) -> SourcePage {
+    SourcePage {
+        source_id: source_id.into(),
+        title: title.into(),
+        authenticated: true,
+        siblings: Vec::new(),
+        revision: None,
+        folder_id: None,
+        parent_id: None,
+        entries: Vec::new(),
+        next_page: None,
+        auth_hint: None,
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    }
+}
 
 pub(super) struct TempDir(pub PathBuf);
 
@@ -45,6 +84,16 @@ pub(super) fn wait_until(label: &str, mut check: impl FnMut() -> bool) {
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {label}");
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl<S: SessionPort> crate::model::AppModel<S> {
+    #[track_caller]
+    pub(super) fn poll_plugins_until(&mut self, label: &str, mut ready: impl FnMut(&Self) -> bool) {
+        wait_until(label, || {
+            let _ = self.poll_plugins(Instant::now());
+            ready(self)
+        });
     }
 }
 
@@ -237,7 +286,7 @@ impl SessionPort for FakePlayer {
         self.state.is_live = scoped.is_live;
         // Mirrors real `Session::open_scoped` -> `PlayerMachine::begin_load`.
         self.loaded = false;
-        self.state.chapters.clear();
+        self.state.chapters = Arc::default();
         self.state.current_chapter = -1;
         self.title = Some(scoped.title.clone());
         self.scoped = Some(scoped);
@@ -255,7 +304,7 @@ impl SessionPort for FakePlayer {
             s.stream.stop();
         }
         self.loaded = false;
-        self.state.chapters.clear();
+        self.state.chapters = Arc::default();
         self.state.current_chapter = -1;
         self.ops.push(RecordedOp::Stop);
         Ok(())
@@ -281,7 +330,7 @@ impl SessionPort for FakePlayer {
         {
             return Err(anyhow::anyhow!("invalid timeline"));
         }
-        self.state.chapters = chapters.to_vec();
+        self.state.chapters = chapters.into();
         Ok(())
     }
 
@@ -311,6 +360,22 @@ impl SessionPort for FakePlayer {
     }
 }
 
+#[track_caller]
+pub(super) fn command_reply(ok: Vec<HostCommand>) -> String {
+    serde_json::to_string(&Reply::Ok { ok }).unwrap()
+}
+
+pub(super) fn wat_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        out.push('\\');
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 15)] as char);
+    }
+    out
+}
+
 /// Builds a Wasm module matching ordered substring rules `(needle_8_bytes, reply_template)` on `iris_on_event`.
 ///
 /// Repeated needles yield successive replies, then keep yielding the last reply.
@@ -335,13 +400,12 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
     // Keep large multi-page response templates away from the guest request,
     // response and saved-ID scratch space in the first two Wasm pages.
     let mut offset = 2 * 65536_u32;
-    let encode_bytes = |s: &str| s.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
 
     let mut add_lit = |s: &str| -> (u32, u32) {
         if s.is_empty() {
             return (offset, 0);
         }
-        let encoded = encode_bytes(s);
+        let encoded = wat_bytes(s.as_bytes());
         let cur = offset;
         data_defs.push_str(&format!("(data (i32.const {cur}) \"{encoded}\")\n"));
         offset += (s.len() as u32 + 16) & !7;
@@ -389,6 +453,7 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
     let (fb_off, fb_len) = add_lit(fallback_json);
     let fb_ptr_len = (u64::from(fb_off) << 32) | u64::from(fb_len);
     let mut imports = "";
+    let mut needs_grant = false;
     for (i, (needle, tpl)) in rules.iter().enumerate() {
         let task = tpl.strip_prefix("{{SUBMIT}}");
         let segs = parse_template(task.unwrap_or(tpl), &mut add_lit);
@@ -424,6 +489,7 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
                     );
                 }
                 Seg::Grant => {
+                    needs_grant = true;
                     build_body.push_str(
                         "local.get $cur i32.const 60000 global.get $grant_len memory.copy\n\
                          local.get $cur global.get $grant_len i32.add local.set $cur\n",
@@ -456,11 +522,28 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
         ));
     }
 
-    let (ack_off, ack_len) = add_lit(
-        r#"{"ok":[{"command":"open_modal","modal":{"id":"origin_ack","title":"ack","widgets":[]}}]}"#,
-    );
-    let ack_ptr_len = (u64::from(ack_off) << 32) | u64::from(ack_len);
-    let pat_grant = u64::from_le_bytes(*b"grant\":\"");
+    // Only fixtures which consume an origin grant should acknowledge one.
+    let capture_grant = if needs_grant {
+        let (ack_off, ack_len) = add_lit(
+            r#"{"ok":[{"command":"open_modal","modal":{"id":"origin_ack","title":"ack","widgets":[]}}]}"#,
+        );
+        let ack_ptr_len = (u64::from(ack_off) << 32) | u64::from(ack_len);
+        let pat_grant = u64::from_le_bytes(*b"grant\":\"");
+        format!(
+            r#"
+                local.get $ptr local.get $len i64.const {pat_grant} call $has8 local.set $gpos
+                local.get $gpos i32.const 0 i32.ge_s
+                if
+                    local.get $ptr local.get $gpos i32.add i32.const 60000 call $copy_q
+                    global.set $grant_len
+                    i64.const {ack_ptr_len}
+                    return
+                end
+        "#
+        )
+    } else {
+        String::new()
+    };
     let pat_req = u64::from_le_bytes(*b"st_id\":\"");
 
     format!(
@@ -492,19 +575,22 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
                 local.get $n)
             (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
                 (local $gpos i32) (local $req_pos i32) (local $cur i32)
-                local.get $ptr local.get $len i64.const {pat_grant} call $has8 local.set $gpos
-                local.get $gpos i32.const 0 i32.ge_s
-                if
-                    local.get $ptr local.get $gpos i32.add i32.const 60000 call $copy_q
-                    global.set $grant_len
-                    i64.const {ack_ptr_len}
-                    return
-                end
+                {capture_grant}
                 local.get $ptr local.get $len i64.const {pat_req} call $has8 local.set $req_pos
                 {match_arms}
                 i64.const {fb_ptr_len})
         )"#
     )
+}
+
+pub(super) fn command_spec(id: &str, title: &str) -> CommandSpec {
+    CommandSpec {
+        id: id.into(),
+        title: title.into(),
+        subtitle: None,
+        shortcut_hint: None,
+        context_menu: false,
+    }
 }
 
 pub(super) fn package_zip(

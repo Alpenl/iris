@@ -21,7 +21,7 @@ use crate::ui::kit::IconSize;
 use crate::ui::kit::form::{segmented, toggle};
 use crate::ui::kit::list_row::{select_row, with_kb_focus_ring};
 use crate::ui::kit::modal::menu_divider;
-use crate::ui::kit::{ellipsis_text, icon, tip};
+use crate::ui::kit::{ellipsis_text, hstack, icon, tip};
 use crate::ui::plugin_ui::overlay::resolve_overlay_color;
 use crate::ui::plugin_ui::plugin_icon_svg;
 use crate::ui::strings::settings::media::{
@@ -54,19 +54,22 @@ pub(super) struct VariantRow {
     active: bool,
 }
 
-pub(super) enum PluginOverflowStatic {
+type OverflowStatus<'a> = PluginStatusRow<&'a str, &'a iris_api::StatusBadge>;
+type PluginOverflow<'a> = PopoverModel<PluginOverflowStatic<'a>, PluginOverflowAction<'a>>;
+
+pub(super) enum PluginOverflowStatic<'a> {
     Header(&'static str),
     Divider,
-    ReadOnlyStatus(PluginStatusRow),
+    ReadOnlyStatus(OverflowStatus<'a>),
     Empty,
 }
 
-pub(super) enum PluginOverflowAction {
+pub(super) enum PluginOverflowAction<'a> {
     Toolbar {
-        plugin_id: String,
-        button: iris_api::ToolbarButton,
+        plugin_id: &'a str,
+        button: &'a iris_api::ToolbarButton,
     },
-    Status(PluginStatusRow),
+    Status(OverflowStatus<'a>),
 }
 
 fn build_speed_model_for_speed(current: f64) -> PopoverModel<NeverStatic, ValueRow> {
@@ -79,7 +82,7 @@ fn build_speed_model_for_speed(current: f64) -> PopoverModel<NeverStatic, ValueR
             action: PopoverAction::SetSpeed(speed),
             row: ValueRow {
                 index,
-                active: (current - speed).abs() < 0.02,
+                active: current == speed,
             },
         })
         .collect();
@@ -203,14 +206,11 @@ pub(super) fn build_variants_model(m: &WindowShell) -> PopoverModel<VariantStati
     PopoverModel::scroll_only(nodes)
 }
 
-fn build_plugin_overflow_model_from_items(
-    toolbar_items: Vec<(String, iris_api::ToolbarButton)>,
-    status_items: Vec<(String, iris_api::StatusBadge)>,
+fn build_plugin_overflow_model_from_items<'a>(
+    toolbar_items: Vec<(&'a str, &'a iris_api::ToolbarButton)>,
+    status_items: Vec<(&'a str, &'a iris_api::StatusBadge)>,
     loc: UiLocale,
-) -> (
-    &'static str,
-    PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
-) {
+) -> (&'static str, PluginOverflow<'a>) {
     let has_tb = !toolbar_items.is_empty();
     let has_st = !status_items.is_empty();
     let has_both = has_tb && has_st;
@@ -221,39 +221,31 @@ fn build_plugin_overflow_model_from_items(
         _ => loc.pick("更多插件操作", "More Plugin Actions"),
     };
 
-    let mut nodes: Vec<ScrollNode<PluginOverflowStatic, PluginOverflowAction>> = Vec::new();
-    if has_tb {
-        if has_both {
-            nodes.push(ScrollNode::Static(PluginOverflowStatic::Header(
-                loc.pick("工具栏操作", "Toolbar Actions"),
-            )));
-        }
-        for (plugin_id, button) in toolbar_items {
-            nodes.push(ScrollNode::Action {
-                label: button.label.clone().into(),
-                action: PopoverAction::PluginToolbar {
-                    plugin_id: plugin_id.clone(),
-                    action_id: button.action_id.clone(),
-                },
-                row: PluginOverflowAction::Toolbar { plugin_id, button },
-            });
-        }
+    let headers = if has_both { 3 } else { 0 };
+    let mut nodes = Vec::with_capacity(toolbar_items.len() + status_items.len() + headers);
+    if has_both {
+        nodes.push(ScrollNode::Static(PluginOverflowStatic::Header(
+            loc.pick("工具栏操作", "Toolbar Actions"),
+        )));
+    }
+    for (plugin_id, button) in toolbar_items {
+        nodes.push(ScrollNode::Action {
+            label: SharedString::from(&button.label),
+            action: PopoverAction::plugin_toolbar(plugin_id, button),
+            row: PluginOverflowAction::Toolbar { plugin_id, button },
+        });
     }
     if has_both {
         nodes.push(ScrollNode::Static(PluginOverflowStatic::Divider));
+        nodes.push(ScrollNode::Static(PluginOverflowStatic::Header(
+            loc.pick("插件状态", "Plugin Status"),
+        )));
     }
-    if has_st {
-        if has_both {
-            nodes.push(ScrollNode::Static(PluginOverflowStatic::Header(
-                loc.pick("插件状态", "Plugin Status"),
-            )));
-        }
-        for (plugin_id, badge) in status_items {
-            nodes.push(PluginStatusRow { plugin_id, badge }.into_node(
-                PluginOverflowStatic::ReadOnlyStatus,
-                PluginOverflowAction::Status,
-            ));
-        }
+    for (plugin_id, badge) in status_items {
+        nodes.push(PluginStatusRow { plugin_id, badge }.into_node(
+            PluginOverflowStatic::ReadOnlyStatus,
+            PluginOverflowAction::Status,
+        ));
     }
     if nodes.is_empty() {
         nodes.push(ScrollNode::Static(PluginOverflowStatic::Empty));
@@ -262,27 +254,15 @@ fn build_plugin_overflow_model_from_items(
 }
 
 // Hidden groups already live in More and must not leak into another slot's +N.
-fn inline_plugin_overflow<T: Clone>(
-    items: Vec<(&str, &T)>,
-    inline: Option<usize>,
-) -> Vec<(String, T)> {
-    let Some(visible) = inline else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .skip(visible)
-        .map(|(pid, item)| (pid.to_owned(), item.clone()))
-        .collect()
+fn inline_plugin_overflow<T>(items: Vec<T>, inline: Option<usize>) -> Vec<T> {
+    let visible = inline.unwrap_or(items.len());
+    items.into_iter().skip(visible).collect()
 }
 
-pub(super) fn build_plugin_overflow_model(
-    m: &WindowShell,
+pub(super) fn build_plugin_overflow_model<'a>(
+    m: &'a WindowShell,
     window: &Window,
-) -> (
-    &'static str,
-    PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
-) {
+) -> (&'static str, PluginOverflow<'a>) {
     let layout = m.current_dock_visibility(window);
     let toolbar_items = inline_plugin_overflow(
         m.visible_toolbar_buttons(),
@@ -304,7 +284,8 @@ fn render_value_list(
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
-    let scroll_nodes = values.into_render_parts(m.overlays.popover_index).scroll;
+    let focused = values.focused_index(m);
+    let scroll_nodes = values.into_render_parts(focused).scroll;
     let rows = scroll_nodes.into_iter().map(|node| match node {
         RenderScrollNode::Action(item) => {
             let action = item.action;
@@ -441,8 +422,8 @@ pub(super) fn render_speed_popover(
                             hold_right_enabled,
                             t,
                             None,
-                            model_listener(model, |this, _, _, cx| {
-                                let wb = this.app.workbench_mut().toggle_hold_right_speed_boost();
+                            model_listener(model, |this, &next, _, cx| {
+                                let wb = this.app.workbench_mut().set_hold_right_speed_boost(next);
                                 this.apply_workbench_changes(wb, None, cx);
                             }),
                         )),
@@ -472,7 +453,7 @@ pub(super) fn render_playback_mode_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let focused_ix = m.overlays.popover_index;
+    let focused_ix = mode_model.focused_index(m);
     let mode_hint = m
         .key_hint("cycle_playback_mode")
         .map(|key| format!("{} {key}", loc.pick("轮换", "Cycle")).into());
@@ -502,12 +483,9 @@ pub(super) fn render_playback_mode_popover(
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        div()
+                        hstack(SPACE_SM)
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
                             .child(icon(
                                 glyph,
                                 IconSize::Sm,
@@ -564,7 +542,7 @@ pub(super) fn render_variants_popover(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let focused_ix = m.overlays.popover_index;
+    let focused_ix = variants_model.focused_index(m);
     let scroll_nodes = variants_model.into_render_parts(focused_ix).scroll;
     let rows: Vec<AnyElement> = scroll_nodes
         .into_iter()
@@ -643,7 +621,7 @@ fn render_plugin_overflow_toolbar_row(
     model: &Entity<WindowShell>,
     #[cfg(any(debug_assertions, feature = "devtools"))] m: &WindowShell,
     #[cfg(not(any(debug_assertions, feature = "devtools")))] _m: &WindowShell,
-    item: super::RenderAction<(String, iris_api::ToolbarButton)>,
+    item: super::RenderAction<(&str, &iris_api::ToolbarButton)>,
     t: ThemeTokens,
 ) -> AnyElement {
     let action = item.action;
@@ -665,7 +643,7 @@ fn render_plugin_overflow_toolbar_row(
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let row = row.relative().child(crate::ui::chrome::plugin_button_probe(
         &m.chrome.probes.toolbar_overflow_buttons,
-        &plugin_id,
+        plugin_id,
         &button.id,
         &button.action_id,
     ));
@@ -683,9 +661,10 @@ fn render_plugin_overflow_toolbar_row(
             .hover(|s| s.bg(t.hover))
             .active(|s| s.bg(t.selected))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when_some(button.tooltip.filter(|s| !s.is_empty()), |d, tip_str| {
-                d.tooltip(tip(tip_str, None))
-            })
+            .when_some(
+                button.tooltip.as_deref().filter(|s| !s.is_empty()),
+                |d, tip_str| d.tooltip(tip(tip_str, None)),
+            )
             .child(plugin_icon_svg(icon_path, t.icon_sm, icon_col))
             .child(ellipsis_text(item.label).flex_1()),
         item.kb_focused,
@@ -700,13 +679,13 @@ fn render_plugin_overflow_toolbar_row(
 pub(super) fn render_plugin_overflow_popover(
     model: &Entity<WindowShell>,
     header_title: &'static str,
-    overflow_model: PopoverModel<PluginOverflowStatic, PluginOverflowAction>,
+    overflow_model: PluginOverflow<'_>,
     t: ThemeTokens,
     cx: &App,
-) -> impl IntoElement {
+) -> gpui::Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let focused_ix = m.overlays.popover_index;
+    let focused_ix = overflow_model.focused_index(m);
     let scroll_nodes = overflow_model.into_render_parts(focused_ix).scroll;
 
     let children: Vec<AnyElement> = scroll_nodes
@@ -788,7 +767,8 @@ mod tests {
     use crate::theme::ThemeTokens;
     use crate::ui::kit::form::{segmented, toggle};
     use crate::ui::popover::{
-        FixedAction, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, kb_bar_from_model,
+        FixedAction, PopoverAction, PopoverModel, PopoverSelection, RenderScrollNode, ScrollNode,
+        kb_bar_from_model,
     };
     use crate::ui::state::{ScrubState, WheelTarget};
     use crate::ui::strings::settings::media::hold_speed_boost_rate_options;
@@ -820,11 +800,13 @@ mod tests {
                 .collect();
             assert_eq!(active, vec![target]);
         }
-        let custom_parts = build_speed_model_for_speed(1.10).into_render_parts(None);
-        assert!(custom_parts.scroll.into_iter().all(|node| match node {
-            RenderScrollNode::Action(item) => !item.row.active,
-            RenderScrollNode::Static(never) => match never {},
-        }));
+        for speed in [0.99, 1.01, 1.10] {
+            let custom_parts = build_speed_model_for_speed(speed).into_render_parts(None);
+            assert!(custom_parts.scroll.into_iter().all(|node| match node {
+                RenderScrollNode::Action(item) => !item.row.active,
+                RenderScrollNode::Static(never) => match never {},
+            }));
+        }
     }
 
     #[test]
@@ -859,7 +841,8 @@ mod tests {
             wb.settings().hold_speed_boost_rate,
             HoldSpeedBoostRate::Three
         );
-        assert!(wb.toggle_hold_right_speed_boost().changed);
+        assert!(wb.set_hold_right_speed_boost(true).changed);
+        assert!(!wb.set_hold_right_speed_boost(true).changed);
         assert!(wb.settings().hold_right_speed_boost);
         assert!(
             wb.set_hold_speed_boost_rate(HoldSpeedBoostRate::Two)
@@ -909,75 +892,106 @@ mod tests {
         });
     }
 
-    fn dummy_button(id: &str) -> (String, ToolbarButton) {
-        (
-            "demo.plugin".into(),
-            ToolbarButton {
-                id: id.into(),
-                label: id.into(),
-                icon: None,
-                tooltip: None,
-                action_id: format!("act:{id}"),
-                active: false,
-                accent: false,
-                color: None,
-            },
-        )
+    fn dummy_button(id: &str) -> ToolbarButton {
+        ToolbarButton {
+            id: id.into(),
+            label: id.into(),
+            icon: None,
+            tooltip: None,
+            action_id: format!("act:{id}"),
+            active: false,
+            accent: false,
+            color: None,
+        }
     }
 
-    fn dummy_badge(id: &str, actionable: bool) -> (String, StatusBadge) {
-        (
-            "demo.plugin".into(),
-            StatusBadge {
-                id: id.into(),
-                text: id.into(),
-                tooltip: None,
-                accent: false,
-                color: None,
-                action_id: actionable.then(|| format!("st:{id}")),
-            },
-        )
+    fn dummy_badge(id: &str, actionable: bool) -> StatusBadge {
+        StatusBadge {
+            id: id.into(),
+            text: id.into(),
+            tooltip: None,
+            accent: false,
+            color: None,
+            action_id: actionable.then(|| format!("st:{id}")),
+        }
+    }
+
+    #[test]
+    fn same_named_plugin_controls_keep_their_own_focus_across_menu_changes() {
+        let a = dummy_button("a");
+        let b = ToolbarButton {
+            id: "b".into(),
+            ..a.clone()
+        };
+        let badge = StatusBadge {
+            text: a.label.clone(),
+            action_id: Some(a.action_id.clone()),
+            ..dummy_badge("a", true)
+        };
+        let overflow = |buttons| {
+            build_plugin_overflow_model_from_items(buttons, vec![("p", &badge)], UiLocale::En).1
+        };
+        let original = overflow(vec![("p", &a), ("p", &b), ("q", &a)]);
+        let selections = original
+            .entries()
+            .into_iter()
+            .map(|e| PopoverSelection {
+                generation: 1,
+                label: e.label,
+                action: e.action,
+            })
+            .collect::<Vec<_>>();
+        let reordered = overflow(vec![("q", &a), ("p", &b), ("p", &a)]);
+        let removed = overflow(vec![("p", &b), ("q", &a)]);
+        for (i, selected) in selections.iter().enumerate() {
+            assert_eq!(original.selected_index(selected), Some(i));
+            assert_eq!(reordered.selected_index(selected), Some([2, 1, 0, 3][i]));
+        }
+        assert_eq!(removed.selected_index(&selections[0]), None);
+        assert_eq!(removed.selected_index(&selections[3]), Some(2));
     }
 
     #[test]
     fn plugin_overflow_model_aligns_scroll_indices_with_direct_dom_children() {
+        let scroll_indices = |toolbar: &[ToolbarButton], status: &[StatusBadge]| {
+            let (_, m) = build_plugin_overflow_model_from_items(
+                toolbar.iter().map(|b| ("demo.plugin", b)).collect(),
+                status.iter().map(|b| ("demo.plugin", b)).collect(),
+                UiLocale::En,
+            );
+            m.entries()
+                .into_iter()
+                .map(|e| e.scroll_child)
+                .collect::<Vec<_>>()
+        };
         // Toolbar only: direct children 0..3.
-        let (_, m) = build_plugin_overflow_model_from_items(
-            vec![dummy_button("a"), dummy_button("b"), dummy_button("c")],
-            Vec::new(),
-            UiLocale::En,
+        let scroll_ix = scroll_indices(
+            &[dummy_button("a"), dummy_button("b"), dummy_button("c")],
+            &[],
         );
-        let scroll_ix: Vec<Option<usize>> =
-            m.entries().into_iter().map(|e| e.scroll_child).collect();
         assert_eq!(scroll_ix, vec![Some(0), Some(1), Some(2)]);
 
         // Statuses only (mixed clickable & read-only): children 0, 1, 2 -> actionable at 0 and 2.
-        let (_, m) = build_plugin_overflow_model_from_items(
-            Vec::new(),
-            vec![
+        let scroll_ix = scroll_indices(
+            &[],
+            &[
                 dummy_badge("s0", true),
                 dummy_badge("s1", false),
                 dummy_badge("s2", true),
             ],
-            UiLocale::En,
         );
-        let scroll_ix: Vec<Option<usize>> =
-            m.entries().into_iter().map(|e| e.scroll_child).collect();
         assert_eq!(scroll_ix, vec![Some(0), Some(2)]);
 
         // Both toolbar (2) and statuses (3):
         // 0: Toolbar header, 1..=2: toolbar rows, 3: divider, 4: Status header, 5..=7: status rows.
-        let (_, m) = build_plugin_overflow_model_from_items(
-            vec![dummy_button("t0"), dummy_button("t1")],
-            vec![
+        let scroll_ix = scroll_indices(
+            &[dummy_button("t0"), dummy_button("t1")],
+            &[
                 dummy_badge("s0", false),
                 dummy_badge("s1", true),
                 dummy_badge("s2", true),
             ],
-            UiLocale::En,
         );
-        let scroll_ix: Vec<Option<usize>> =
-            m.entries().into_iter().map(|e| e.scroll_child).collect();
         assert_eq!(scroll_ix, vec![Some(1), Some(2), Some(6), Some(7)]);
 
         // Empty: static placeholder produces zero keyboard entries.

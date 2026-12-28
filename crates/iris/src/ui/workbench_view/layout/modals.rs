@@ -9,22 +9,23 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+    AnyElement, App, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Window,
+    div, px,
 };
 use iris_api::v2::SubtitleTransferMode;
 use iris_app::{PresetSwitchPrompt, PresetSwitchRequest};
 use iris_core::locale::UiLocale;
 use iris_core::ownership::{AutomationOwner, ControlledStateKey};
 
-use super::super::super::WindowShell;
 use super::super::super::kit::form::chip_button;
 use super::super::super::kit::{
     hstack,
     modal::{ModalCallback, ModalShellSpec, trusted_modal_shell},
-    section_label, surface_card, vstack,
+    section_label, stable_ui_hash, surface_card, text_label, vstack,
 };
 use super::super::super::plugin_runtime::{format_digest_chunks, meta_field as meta_line};
 use super::super::super::views::model_listener;
+use super::super::super::{WindowShell, WorkbenchInput, state::ActiveOverlayLayer};
 use super::super::{EntryMenu, SubtitleTransferPromptState};
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -111,7 +112,10 @@ impl TrustedModal {
 /// target of `Esc` and `Enter` handling.
 #[derive(Clone, Debug, Default)]
 pub(in crate::ui) struct TrustedModalStack {
-    entries: Vec<TrustedModal>,
+    // Replacing a request always creates a new input owner. Covering it
+    // with another prompt leaves its identity and priority intact.
+    entries: Vec<(u64, TrustedModal)>,
+    last_session: u64,
 }
 
 impl TrustedModalStack {
@@ -120,7 +124,7 @@ impl TrustedModalStack {
     }
 
     pub(in crate::ui) fn top(&self) -> Option<&TrustedModal> {
-        self.entries.last()
+        self.entries.last().map(|(_, modal)| modal)
     }
 
     pub(in crate::ui) fn top_kind(&self) -> Option<TrustedModalKind> {
@@ -129,7 +133,7 @@ impl TrustedModalStack {
 
     #[cfg(any(debug_assertions, feature = "devtools", test))]
     pub(in crate::ui) fn has(&self, kind: TrustedModalKind) -> bool {
-        self.entries.iter().any(|entry| entry.kind() == kind)
+        self.entries.iter().any(|(_, entry)| entry.kind() == kind)
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -140,27 +144,28 @@ impl TrustedModalStack {
     /// Inserts or replaces the entry for `modal.kind()`, preserving strict priority order.
     pub(in crate::ui) fn push(&mut self, modal: TrustedModal) {
         let kind = modal.kind();
-        self.entries.retain(|entry| match (entry, &modal) {
+        self.entries.retain(|(_, entry)| match (entry, &modal) {
             (
                 TrustedModal::AutomationConflict { key: a, .. },
                 TrustedModal::AutomationConflict { key: b, .. },
             ) => a != b,
             _ => entry.kind() != kind,
         });
-        self.entries.push(modal);
-        self.entries.sort_by_key(TrustedModal::kind);
+        self.last_session = self.last_session.wrapping_add(1);
+        self.entries.push((self.last_session, modal));
+        self.entries.sort_by_key(|(_, modal)| modal.kind());
     }
 
     pub(in crate::ui) fn remove_kind(&mut self, kind: TrustedModalKind) -> Option<TrustedModal> {
         let pos = self
             .entries
             .iter()
-            .rposition(|entry| entry.kind() == kind)?;
-        Some(self.entries.remove(pos))
+            .rposition(|(_, entry)| entry.kind() == kind)?;
+        Some(self.entries.remove(pos).1)
     }
 
     pub(in crate::ui) fn subtitle_transfer(&self) -> Option<&SubtitleTransferPromptState> {
-        self.entries.iter().find_map(|entry| match entry {
+        self.entries.iter().find_map(|(_, entry)| match entry {
             TrustedModal::SubtitleTransfer(state) => Some(state),
             _ => None,
         })
@@ -169,7 +174,7 @@ impl TrustedModalStack {
     pub(in crate::ui) fn subtitle_transfer_mut(
         &mut self,
     ) -> Option<&mut SubtitleTransferPromptState> {
-        self.entries.iter_mut().find_map(|entry| match entry {
+        self.entries.iter_mut().find_map(|(_, entry)| match entry {
             TrustedModal::SubtitleTransfer(state) => Some(state),
             _ => None,
         })
@@ -199,8 +204,17 @@ impl TrustedModalStack {
         })
     }
 
-    pub(in crate::ui) fn shows_preset_guard(&self, prompt: &Arc<PresetSwitchPrompt>) -> bool {
-        matches!(self.top(), Some(TrustedModal::PresetStreamGuard(shown)) if Arc::ptr_eq(shown, prompt))
+    fn displayed(&self) -> Option<WorkbenchInput> {
+        let (session, prompt) = self.entries.last()?;
+        let (route, language) = match prompt {
+            TrustedModal::SubtitleTransfer(sub) => (sub.selected, sub.target_lang),
+            _ => (None, None),
+        };
+        Some(WorkbenchInput::Prompt {
+            session: *session,
+            route,
+            language,
+        })
     }
 
     pub(in crate::ui) fn take_preset_stream_guard(&mut self) -> Option<Arc<PresetSwitchPrompt>> {
@@ -232,7 +246,7 @@ impl TrustedModalStack {
         pending: impl Fn(ControlledStateKey) -> Option<u64>,
     ) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|modal| match modal {
+        self.entries.retain(|(_, modal)| match modal {
             TrustedModal::AutomationConflict { key, request, .. } => {
                 pending(*key) == Some(*request)
             }
@@ -249,13 +263,14 @@ impl TrustedModalStack {
     /// `true` if any modal was dismissed.
     pub(in crate::ui) fn clear_media_scoped(&mut self) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|entry| !entry.is_media_scoped());
+        self.entries.retain(|(_, entry)| !entry.is_media_scoped());
         self.entries.len() != before
     }
 
     /// Removes workbench-scoped modals (`WorkbenchConsent`, `SubtitleTransfer`).
     pub(in crate::ui) fn clear_workbench_scoped(&mut self) {
-        self.entries.retain(|entry| !entry.is_workbench_scoped());
+        self.entries
+            .retain(|(_, entry)| !entry.is_workbench_scoped());
     }
 
     /// Drops any modal referencing a plugin for which `keep_plugin(pid)` returns `false`.
@@ -264,7 +279,7 @@ impl TrustedModalStack {
         mut keep_plugin: impl FnMut(&str) -> bool,
     ) -> Option<Arc<PresetSwitchPrompt>> {
         let mut dismissed = None;
-        self.entries.retain(|entry| {
+        self.entries.retain(|(_, entry)| {
             let keep = entry.should_keep_for_plugin(&mut keep_plugin);
             if !keep && let TrustedModal::PresetStreamGuard(prompt) = entry {
                 dismissed = Some(Arc::clone(prompt));
@@ -280,7 +295,7 @@ impl TrustedModalStack {
         mut has_workbench_digest: impl FnMut(&str, [u8; 32]) -> bool,
         mut has_plugin_identity: impl FnMut(&str, &str, [u8; 32]) -> bool,
     ) {
-        self.entries.retain(|entry| match entry {
+        self.entries.retain(|(_, entry)| match entry {
             TrustedModal::WorkbenchConsent(prompt) => {
                 has_workbench_digest(&prompt.plugin_id, prompt.content_digest)
             }
@@ -303,6 +318,7 @@ impl TrustedModalStack {
 }
 
 struct ModalChrome {
+    owner: WorkbenchInput,
     loc: UiLocale,
     tokens: ThemeTokens,
     mono_font: SharedString,
@@ -311,19 +327,92 @@ struct ModalChrome {
     max_height: f32,
 }
 
+impl WindowShell {
+    pub(in crate::ui) fn workbench_input(&self) -> Option<WorkbenchInput> {
+        match self.top_overlay_layer()? {
+            ActiveOverlayLayer::TrustedWorkbenchModal => self.trusted_modals.displayed(),
+            ActiveOverlayLayer::WorkbenchEntryMenu => {
+                let menu = self.workbench_ui.entry_menu.as_ref()?;
+                let target = &menu.target;
+                Some(WorkbenchInput::Entry {
+                    session: stable_ui_hash((
+                        menu.workbench_id,
+                        target.visit_id,
+                        target.page_generation,
+                        &target.key,
+                        menu.digest,
+                    )),
+                    selected: menu.selected,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl WorkbenchInput {
+    fn bind(
+        self,
+        action: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
+    ) -> ModalCallback<WindowShell> {
+        Rc::new(move |this, window, cx| {
+            if this.workbench_input() == Some(self) {
+                action(this, window, cx);
+            }
+        })
+    }
+}
+
+impl ModalChrome {
+    fn dialog(
+        &self,
+        id: &'static str,
+        title: impl Into<SharedString>,
+        labels: (impl Into<SharedString>, impl Into<SharedString>),
+        body: impl IntoElement,
+        cancel: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
+        submit: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
+    ) -> ModalShellSpec<WindowShell> {
+        let session = match self.owner {
+            WorkbenchInput::Prompt { session, .. } | WorkbenchInput::Entry { session, .. } => {
+                session
+            }
+        };
+        let mut spec = ModalShellSpec::dialog(
+            id,
+            title,
+            self.scrim_top,
+            self.width,
+            self.max_height,
+            labels.0,
+            labels.1,
+            body.into_any_element(),
+            self.owner.bind(cancel),
+            self.owner.bind(submit),
+        )
+        .with_session_key(session);
+        // A new choice cancels an old submit press, not the body's scroll position.
+        if let Some(footer) = &mut spec.footer {
+            footer.submit_key = Some(stable_ui_hash(self.owner));
+        }
+        spec
+    }
+}
+
 /// Renders ONLY the visually topmost host-trusted modal (`trusted_modals.top()`, falling back
 /// to `workbench_ui.entry_menu` when the stack is empty) using built-in `"graphite"` tokens.
 pub(in crate::ui) fn render_trusted_workbench_modals(
     model: &Entity<WindowShell>,
     window: &Window,
     cx: &App,
-) -> Vec<AnyElement> {
+) -> Option<AnyElement> {
     let m = model.read(cx);
     let vp = window.viewport_size();
     let scrim_top_px = m.modal_scrim_top(ThemeTokens::of(cx));
     let scrim_top = f32::from(scrim_top_px);
     let builtin_fonts = ThemeFonts::builtin();
     let chrome = ModalChrome {
+        owner: m.workbench_input()?,
         loc: m.ui_locale(),
         // Security invariant: trusted host consent modals ALWAYS use built-in "graphite"
         // tokens and built-in fonts (never plugin themes or plugin bundled fonts).
@@ -334,49 +423,32 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         max_height: (f32::from(vp.height) - scrim_top - 24.).clamp(0., 580.),
     };
 
-    if let Some(top) = m.trusted_modals.top() {
-        let modal = match top {
-            TrustedModal::AutomationConflict {
-                key,
-                request,
-                active_owner,
-                challenger,
-            } => render_automation_conflict_modal(
-                model,
-                *key,
-                *request,
-                active_owner.clone(),
-                challenger.clone(),
-                &chrome,
-                cx,
-            ),
-            TrustedModal::SubtitleTransfer(sub) => {
-                render_subtitle_transfer_modal(model, sub, &chrome, cx)
-            }
-            TrustedModal::WorkbenchConsent(prompt) => {
-                render_workbench_consent_modal(model, prompt, &chrome, cx)
-            }
-            TrustedModal::PresetStreamGuard(prompt) => {
-                render_preset_stream_guard_modal(model, m, prompt, &chrome, cx)
-            }
-        };
-        return vec![modal];
-    }
-
-    if let Some(menu) = m.workbench_ui.entry_menu.as_ref() {
-        return vec![render_entry_menu_modal(model, menu, &chrome, cx)];
-    }
-
-    Vec::new()
+    let spec = match m.trusted_modals.top() {
+        Some(TrustedModal::AutomationConflict {
+            key,
+            request,
+            active_owner,
+            challenger,
+        }) => render_automation_conflict_modal(*key, *request, active_owner, challenger, &chrome),
+        Some(TrustedModal::SubtitleTransfer(sub)) => {
+            render_subtitle_transfer_modal(model, sub, &chrome, cx)
+        }
+        Some(TrustedModal::WorkbenchConsent(prompt)) => {
+            render_workbench_consent_modal(prompt, &chrome)
+        }
+        Some(TrustedModal::PresetStreamGuard(prompt)) => {
+            render_preset_stream_guard_modal(m, prompt, &chrome)
+        }
+        None => render_entry_menu_modal(model, m.workbench_ui.entry_menu.as_ref()?, &chrome),
+    };
+    Some(trusted_modal_shell(model, spec, chrome.tokens, cx))
 }
 
 fn render_preset_stream_guard_modal(
-    model: &Entity<WindowShell>,
     m: &WindowShell,
-    prompt: &Arc<PresetSwitchPrompt>,
+    prompt: &PresetSwitchPrompt,
     chrome: &ModalChrome,
-    cx: &App,
-) -> AnyElement {
+) -> ModalShellSpec<WindowShell> {
     use super::super::super::strings::presets as p_str;
     let loc = chrome.loc;
     let t = chrome.tokens;
@@ -399,20 +471,16 @@ fn render_preset_stream_guard_modal(
         .w_full()
         .min_w(px(0.))
         .children(prompt.changed.then(|| {
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.danger)
-                .child(loc.pick(
+            text_label(
+                loc.pick(
                     "播放来源已变化，请核对更新后的列表。",
                     "Playback sources changed. Review the updated list.",
-                ))
+                ),
+                t.text_sm,
+                t.danger,
+            )
         }))
-        .child(
-            div()
-                .text_size(t.text_md)
-                .text_color(t.text)
-                .child(description),
-        )
+        .child(text_label(description, t.text_md, t.text))
         .child(section_label(p_str::stream_guard_plugins_heading(loc), t));
     let mut list_card = surface_card(6., t).min_w(px(0.)).border_color(t.danger);
     for (window_id, pid) in prompt.affected() {
@@ -427,64 +495,36 @@ fn render_preset_stream_guard_modal(
         } else {
             format!("{name} ({pid})")
         };
-        list_card = list_card.child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text)
-                .child(format!("{label} · {item}")),
-        );
+        list_card = list_card.child(text_label(format!("{label} · {item}"), t.text_sm, t.text));
     }
-    body = body
-        .child(list_card)
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(loc.pick(
-                    "取消将保持当前窗口与其他窗口的流媒体播放不受影响。",
-                    "Cancelling keeps all active streams untouched across every window.",
-                )),
-        );
-    // An old rendered button can arrive after a different prompt has
-    // replaced it, even with the same preset ID and button label.
-    let bind = |handler: fn(&mut WindowShell, &mut Window, &mut gpui::Context<WindowShell>)| -> ModalCallback<WindowShell> {
-        let expected = Arc::clone(prompt);
-        Rc::new(move |this, window, cx| {
-            if this.top_overlay_layer() == Some(crate::ui::state::ActiveOverlayLayer::TrustedWorkbenchModal)
-                && this.trusted_modals.shows_preset_guard(&expected)
-            {
-                handler(this, window, cx);
-            }
-        })
-    };
-    let cancel = bind(WindowShell::cancel_preset_stream_guard);
-    let confirm = bind(WindowShell::confirm_preset_stream_guard);
-    trusted_modal_shell(
-        model,
-        ModalShellSpec::dialog(
+    body = body.child(list_card).child(text_label(
+        loc.pick(
+            "取消将保持当前窗口与其他窗口的流媒体播放不受影响。",
+            "Cancelling keeps all active streams untouched across every window.",
+        ),
+        t.text_sm,
+        t.text_dim,
+    ));
+    chrome
+        .dialog(
             "host-preset-stream-guard",
             p_str::stream_guard_title(loc),
-            chrome.scrim_top,
-            chrome.width,
-            chrome.max_height,
-            p_str::stream_guard_cancel_btn(loc),
-            p_str::stream_guard_confirm_btn(loc),
-            body.into_any_element(),
-            cancel,
-            confirm,
+            (
+                p_str::stream_guard_cancel_btn(loc),
+                p_str::stream_guard_confirm_btn(loc),
+            ),
+            body,
+            WindowShell::cancel_preset_stream_guard,
+            WindowShell::confirm_preset_stream_guard,
         )
-        .with_submit_danger(true),
-        t,
-        cx,
-    )
+        .with_submit_danger(true)
 }
 
 fn render_workbench_consent_modal(
-    model: &Entity<WindowShell>,
     prompt: &iris_app::WorkbenchConsentPrompt,
     chrome: &ModalChrome,
-    cx: &App,
-) -> AnyElement {
+) -> ModalShellSpec<WindowShell> {
+    use super::super::super::strings::settings::workspace;
     let loc = chrome.loc;
     let t = chrome.tokens;
     let mono_font = &chrome.mono_font;
@@ -533,12 +573,7 @@ fn render_workbench_consent_modal(
         t,
     ));
     for line in &prompt.capabilities_lines {
-        scope_box = scope_box.child(
-            div()
-                .text_size(t.text_md)
-                .text_color(t.text)
-                .child(format!("• {line}")),
-        );
+        scope_box = scope_box.child(text_label(format!("• {line}"), t.text_md, t.text));
     }
 
     let mut bounds_box = vstack(4.)
@@ -552,47 +587,27 @@ fn render_workbench_consent_modal(
             t,
         ));
     for line in &prompt.boundary_guarantees {
-        bounds_box = bounds_box.child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(format!("✓ {line}")),
-        );
+        bounds_box = bounds_box.child(text_label(format!("✓ {line}"), t.text_sm, t.text_dim));
     }
 
     let body = vstack(10.)
         .w_full()
         .min_w(px(0.))
         .child(identity_card)
-        .child(
-            div()
-                .text_size(t.text_md)
-                .text_color(t.text)
-                .child(prompt.summary.clone()),
-        )
+        .child(text_label(prompt.summary.clone(), t.text_md, t.text))
         .child(scope_box)
         .child(bounds_box);
 
-    let cancel: ModalCallback<WindowShell> =
-        Rc::new(|this, window, cx| this.cancel_custom_workbench_consent(window, cx));
-    let confirm: ModalCallback<WindowShell> =
-        Rc::new(|this, window, cx| this.confirm_custom_workbench_consent(window, cx));
-    trusted_modal_shell(
-        model,
-        ModalShellSpec::dialog(
-            "host-workbench-consent",
-            prompt.title.clone(),
-            chrome.scrim_top,
-            chrome.width,
-            chrome.max_height,
-            super::super::super::strings::settings::workspace::workbench_consent_cancel_btn(loc),
-            super::super::super::strings::settings::workspace::workbench_consent_confirm_btn(loc),
-            body.into_any_element(),
-            cancel,
-            confirm,
+    chrome.dialog(
+        "host-workbench-consent",
+        prompt.title.clone(),
+        (
+            workspace::workbench_consent_cancel_btn(loc),
+            workspace::workbench_consent_confirm_btn(loc),
         ),
-        t,
-        cx,
+        body,
+        WindowShell::cancel_custom_workbench_consent,
+        WindowShell::confirm_custom_workbench_consent,
     )
 }
 
@@ -600,10 +615,10 @@ fn render_entry_menu_modal(
     model: &Entity<WindowShell>,
     menu: &EntryMenu,
     chrome: &ModalChrome,
-    cx: &App,
-) -> AnyElement {
+) -> ModalShellSpec<WindowShell> {
     let loc = chrome.loc;
     let t = chrome.tokens;
+    let owner = chrome.owner;
     let mut body = vstack(8.).w_full().child(
         div()
             .text_color(t.text_dim)
@@ -619,7 +634,8 @@ fn render_entry_menu_modal(
                 t,
             )
             .on_click(model_listener(model, move |this, _, _, cx| {
-                if let Some(menu) = this.workbench_ui.entry_menu.as_mut()
+                if this.workbench_input() == Some(owner)
+                    && let Some(menu) = this.workbench_ui.entry_menu.as_mut()
                     && menu.choices.get(i) == Some(&choice)
                 {
                     menu.selected = Some(i);
@@ -628,24 +644,19 @@ fn render_entry_menu_modal(
             })),
         );
     }
-    trusted_modal_shell(
-        model,
-        ModalShellSpec::dialog(
+    chrome
+        .dialog(
             "host-entry-menu",
             loc.pick("选择条目操作", "Choose an entry action"),
-            chrome.scrim_top,
-            chrome.width,
-            chrome.max_height,
-            loc.pick("取消", "Cancel"),
-            loc.pick("执行所选操作", "Run selected action"),
-            body.into_any_element(),
-            Rc::new(|this: &mut WindowShell, window, cx| this.close_entry_menu(window, cx)),
-            Rc::new(|this, window, cx| this.confirm_entry_menu(window, cx)),
+            (
+                loc.pick("取消", "Cancel"),
+                loc.pick("执行所选操作", "Run selected action"),
+            ),
+            body,
+            WindowShell::close_entry_menu,
+            WindowShell::confirm_entry_menu,
         )
-        .with_submit_busy(menu.selected.is_none()),
-        t,
-        cx,
-    )
+        .with_submit_busy(menu.selected.is_none())
 }
 
 const TARGET_LANGUAGES: [(&str, &str); 15] = [
@@ -697,13 +708,15 @@ fn render_subtitle_transfer_modal(
     model: &Entity<WindowShell>,
     sub: &SubtitleTransferPromptState,
     chrome: &ModalChrome,
-    cx: &App,
-) -> AnyElement {
+    _cx: &App,
+) -> ModalShellSpec<WindowShell> {
+    use super::super::super::strings::settings::workspace;
+    let owner = chrome.owner;
     let loc = chrome.loc;
     let t = chrome.tokens;
     let mono_font = &chrome.mono_font;
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    let probes = model.read(cx).workbench_ui.probes.clone();
+    let probes = model.read(_cx).workbench_ui.probes.clone();
     let mut body = vstack(10.)
         .w_full()
         .min_w(px(0.))
@@ -756,7 +769,8 @@ fn render_subtitle_transfer_modal(
                 .min_w(px(0.))
                 .child(
                     route_chip.on_click(model_listener(model, move |this, _, _, cx| {
-                        if let Some(prompt) = this.trusted_modals.subtitle_transfer_mut()
+                        if this.workbench_input() == Some(owner)
+                            && let Some(prompt) = this.trusted_modals.subtitle_transfer_mut()
                             && prompt.routes.get(i) == Some(&expected)
                         {
                             prompt.selected = Some(i);
@@ -764,12 +778,7 @@ fn render_subtitle_transfer_modal(
                         }
                     })),
                 )
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text)
-                        .child(destination),
-                ),
+                .child(text_label(destination, t.text_sm, t.text)),
         );
     }
     let mut languages = hstack(5.).flex_wrap().w_full();
@@ -791,7 +800,9 @@ fn render_subtitle_transfer_modal(
         languages = languages.child(lang_chip.on_click(model_listener(
             model,
             move |this, _, _, cx| {
-                if let Some(prompt) = this.trusted_modals.subtitle_transfer_mut() {
+                if this.workbench_input() == Some(owner)
+                    && let Some(prompt) = this.trusted_modals.subtitle_transfer_mut()
+                {
                     prompt.target_lang = Some(code);
                     this.notify_ui(cx);
                 }
@@ -818,19 +829,9 @@ fn render_subtitle_transfer_modal(
         let mut summary = surface_card(7., t)
             .min_w(px(0.))
             .border_color(t.accent)
-            .child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text)
-                    .child(explanation),
-            );
+            .child(text_label(explanation, t.text_sm, t.text));
         if let Some(endpoint) = &route.destination {
-            summary = summary.child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text)
-                    .child(endpoint.clone()),
-            );
+            summary = summary.child(text_label(endpoint.clone(), t.text_sm, t.text));
         }
         summary = summary
             .child(meta_line(
@@ -863,52 +864,46 @@ fn render_subtitle_transfer_modal(
         body = body.child(summary);
     }
 
-    let cancel: ModalCallback<WindowShell> =
-        Rc::new(|this, window, cx| this.cancel_subtitle_transfer_prompt(window, cx));
-    let confirm: ModalCallback<WindowShell> =
-        Rc::new(|this, window, cx| this.confirm_subtitle_transfer_prompt(window, cx));
-    let spec = ModalShellSpec::dialog(
-        "host-subtitle-transfer-consent",
-        super::super::super::strings::settings::workspace::subtitle_transfer_consent_title(loc),
-        chrome.scrim_top,
-        chrome.width,
-        chrome.max_height,
-        super::super::super::strings::settings::workspace::subtitle_transfer_cancel_btn(loc),
-        super::super::super::strings::settings::workspace::subtitle_transfer_confirm_btn(loc),
-        body.into_any_element(),
-        cancel,
-        confirm,
-    )
-    .with_submit_busy(!sub.can_submit());
+    let spec = chrome
+        .dialog(
+            "host-subtitle-transfer-consent",
+            workspace::subtitle_transfer_consent_title(loc),
+            (
+                workspace::subtitle_transfer_cancel_btn(loc),
+                workspace::subtitle_transfer_confirm_btn(loc),
+            ),
+            body,
+            WindowShell::cancel_subtitle_transfer_prompt,
+            WindowShell::confirm_subtitle_transfer_prompt,
+        )
+        .with_submit_busy(!sub.can_submit());
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let spec = spec.with_footer_probes(probes.modal_cancel, probes.modal_submit);
-    trusted_modal_shell(model, spec, t, cx)
+    spec
 }
 
 fn render_automation_conflict_modal(
-    model: &Entity<WindowShell>,
     conflict_key: ControlledStateKey,
     request: u64,
-    active_owner: AutomationOwner,
-    challenger: AutomationOwner,
+    active_owner: &AutomationOwner,
+    challenger: &AutomationOwner,
     chrome: &ModalChrome,
-    cx: &App,
-) -> AnyElement {
+) -> ModalShellSpec<WindowShell> {
     let loc = chrome.loc;
     let t = chrome.tokens;
     let mono_font = &chrome.mono_font;
     let notice =
-        iris_app::i18n::automation_conflict_notice(loc, conflict_key, &active_owner, &challenger);
+        iris_app::i18n::automation_conflict_notice(loc, conflict_key, active_owner, challenger);
     let label = |owner: &AutomationOwner| match owner.rule_id.as_deref() {
         Some(id) => format!("{} / {id}", owner.plugin_id),
         None => owner.plugin_id.clone(),
     };
-    let active_label = label(&active_owner);
-    let challenger_label = label(&challenger);
+    let active_label = label(active_owner);
+    let challenger_label = label(challenger);
     let body = vstack(8.)
         .w_full()
         .min_w(px(0.))
-        .child(div().text_size(t.text_md).text_color(t.text).child(notice))
+        .child(text_label(notice, t.text_md, t.text))
         .child(
             surface_card(6., t)
                 .min_w(px(0.))
@@ -927,45 +922,31 @@ fn render_automation_conflict_modal(
                     mono_font,
                 )),
         );
-    let keep_owner = active_owner;
-    let switch_owner = challenger;
-    let cancel: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
-        this.resolve_pending_automation_conflict(
-            conflict_key,
-            request,
-            keep_owner.clone(),
-            window,
-            cx,
-        );
-    });
-    let confirm: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
-        this.resolve_pending_automation_conflict(
-            conflict_key,
-            request,
-            switch_owner.clone(),
-            window,
-            cx,
-        );
-    });
-    trusted_modal_shell(
-        model,
-        ModalShellSpec::dialog(
-            "host-automation-conflict",
-            loc.pick(
-                "Iris · 解决播放自动规则冲突",
-                "Iris · Resolve Automation Rule Conflict",
-            ),
-            chrome.scrim_top,
-            chrome.width,
-            chrome.max_height,
+    let resolve = |owner: &AutomationOwner| {
+        let owner = owner.clone();
+        move |this: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>| {
+            this.resolve_pending_automation_conflict(
+                conflict_key,
+                request,
+                owner.clone(),
+                window,
+                cx,
+            );
+        }
+    };
+    chrome.dialog(
+        "host-automation-conflict",
+        loc.pick(
+            "Iris · 解决播放自动规则冲突",
+            "Iris · Resolve Automation Rule Conflict",
+        ),
+        (
             loc.pick("保留当前规则", "Keep Current Owner"),
             loc.pick("切换为新规则", "Switch to Challenger"),
-            body.into_any_element(),
-            cancel,
-            confirm,
         ),
-        t,
-        cx,
+        body,
+        resolve(active_owner),
+        resolve(challenger),
     )
 }
 
@@ -1047,21 +1028,37 @@ mod tests {
     }
 
     #[test]
+    fn identical_replacement_prompts_never_inherit_a_pending_confirmation() {
+        for modal in [
+            sample_conflict("a", "b"),
+            TrustedModal::WorkbenchConsent(Box::new(sample_consent("a"))),
+            TrustedModal::SubtitleTransfer(SubtitleTransferPromptState::test_for_plugin("a")),
+        ] {
+            let mut stack = TrustedModalStack::default();
+            stack.push(modal.clone());
+            let pressed = stack.displayed().unwrap();
+            stack.push(modal);
+            assert_ne!(stack.displayed(), Some(pressed));
+        }
+    }
+
+    #[test]
     fn preset_guard_buttons_and_keyboard_only_settle_the_displayed_request_once() {
         let mut stack = TrustedModalStack::default();
         stack.push(TrustedModal::sample_preset_guard(&["a"]));
-        let Some(TrustedModal::PresetStreamGuard(old)) = stack.top().cloned() else {
-            panic!("missing initial guard");
-        };
-        assert!(stack.shows_preset_guard(&old));
+        let old = stack.displayed().expect("missing initial guard");
+        assert_eq!(stack.displayed(), Some(old));
         stack.push(TrustedModal::sample_preset_guard(&["a", "b"]));
-        assert!(!stack.shows_preset_guard(&old));
+        let replacement = stack.displayed().expect("replacement");
+        assert_ne!(old, replacement);
         stack.push(sample_conflict("a", "b"));
         assert!(stack.take_preset_stream_guard().is_none());
+        assert_ne!(stack.displayed(), Some(replacement));
         stack.take_automation_conflict().unwrap();
+        assert_eq!(stack.displayed(), Some(replacement));
         let current = stack.take_preset_stream_guard().expect("replacement");
         assert_eq!(current.affected().len(), 2);
-        assert!(!stack.shows_preset_guard(&current));
+        assert_eq!(stack.displayed(), None);
         assert!(stack.take_preset_stream_guard().is_none());
     }
 

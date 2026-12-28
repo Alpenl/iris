@@ -19,6 +19,7 @@ fn reference(batch: &[SessionUpdate]) -> Vec<SessionUpdate> {
         match next.event {
             Seek
             | CommandReply { .. }
+            | StepObserved { .. }
             | Paused(_)
             | Buffering(_)
             | Hardware(_)
@@ -133,7 +134,7 @@ fn exhaustive_short_batches_match_forward_model_and_are_idempotent() {
     }
 }
 
-fn properties(tag: u32) -> [SessionEvent; 28] {
+fn properties(tag: u32) -> [SessionEvent; 29] {
     let f = f64::from(tag);
     let n = i64::from(tag);
     let flag = tag % 2 == 1;
@@ -146,6 +147,7 @@ fn properties(tag: u32) -> [SessionEvent; 28] {
         Speed(f),
         Width(n),
         Height(n),
+        VideoCodec(format!("codec-{tag}")),
         Subtitles(flag),
         SecondarySubtitles(flag),
         SubDelay(f),
@@ -178,13 +180,17 @@ fn properties(tag: u32) -> [SessionEvent; 28] {
     ]
 }
 
-fn barriers(tag: u32) -> [SessionEvent; 14] {
+fn barriers(tag: u32) -> [SessionEvent; 15] {
     let flag = tag % 2 == 1;
     [
         Seek,
         CommandReply {
             id: u64::from(tag),
             error: -3,
+        },
+        StepObserved {
+            id: u64::from(tag),
+            waiting_for_pause: flag,
         },
         Paused(flag),
         Buffering(flag),

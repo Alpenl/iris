@@ -17,7 +17,7 @@ use iris_core::settings::{MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, Ui
 use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented, setting_row};
 use super::super::kit::text_field::FormEnterCallback;
-use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, icon, vstack};
+use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, icon, text_label, vstack};
 use super::super::state::{AppearanceView, settings_keys};
 use super::super::strings::chrome::reset_appearance_label;
 use super::super::strings::settings as s_str;
@@ -137,13 +137,8 @@ fn section_heading(title: &'static str, hint: &'static str, t: ThemeTokens) -> D
     vstack(2.)
         .flex_1()
         .min_w(px(SECTION_HEADING_MIN_W))
-        .child(div().text_size(t.text_md).text_color(t.text).child(title))
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .child(hint),
-        )
+        .child(text_label(title, t.text_md, t.text))
+        .child(text_label(hint, t.text_sm, t.text_faint))
 }
 
 fn bordered_section(t: ThemeTokens) -> Div {
@@ -248,12 +243,11 @@ fn theme_section(
                 vstack(SPACE_XS)
                     .w_full()
                     .pt(px(SPACE_XS))
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(s_str::enabled_plugin_themes_label(loc)),
-                    )
+                    .child(text_label(
+                        s_str::enabled_plugin_themes_label(loc),
+                        t.text_xs,
+                        t.text_faint,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -278,19 +272,17 @@ fn window_layout_section(
                 .child(
                     hstack(6.)
                         .child(icon(Icon::Layers, IconSize::Sm, t.accent, t))
-                        .child(
-                            div()
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(s_str::window_layout_section_title(loc)),
-                        ),
+                        .child(text_label(
+                            s_str::window_layout_section_title(loc),
+                            t.text_md,
+                            t.text,
+                        )),
                 )
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_faint)
-                        .child(s_str::window_layout_section_hint(loc)),
-                ),
+                .child(text_label(
+                    s_str::window_layout_section_hint(loc),
+                    t.text_sm,
+                    t.text_faint,
+                )),
         )
         .child(wb_segmented_row(
             model,
@@ -411,6 +403,15 @@ fn ui_size_row(
     .into_any_element()
 }
 
+// The viewport can cap a manual width without changing the user's preference.
+fn sidebar_width_for_edit(settings: &Settings, live: f32) -> f32 {
+    if settings.directory_width_auto {
+        live
+    } else {
+        settings.directory_width
+    }
+}
+
 fn render_layout_overlays_page(
     model: &Entity<WindowShell>,
     s: &Settings,
@@ -418,11 +419,11 @@ fn render_layout_overlays_page(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let eff_w = model.read(cx).effective_sidebar_width();
+    let width = sidebar_width_for_edit(s, model.read(cx).effective_sidebar_width());
     let width_display = if s.directory_width_auto {
-        format!("{} ({eff_w:.0} px)", s_str::sidebar_width_auto_label(loc))
+        format!("{} ({width:.0} px)", s_str::sidebar_width_auto_label(loc))
     } else {
-        format!("{:.0} px", s.directory_width)
+        format!("{width:.0} px")
     };
     let (side_t, side_h) = s_str::sidebar_side_copy(loc);
     vstack(14.)
@@ -485,13 +486,13 @@ fn render_layout_overlays_page(
             "set-dir-width",
             s_str::sidebar_width_copy(loc),
             width_display,
-            (eff_w, MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH),
+            (width, MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH),
             !s.directory_width_auto,
             loc,
             t,
             cx,
             |this, dir| {
-                let cur = this.effective_sidebar_width();
+                let cur = sidebar_width_for_edit(this.settings(), this.effective_sidebar_width());
                 this.app
                     .workbench_mut()
                     .step_directory_width_from(cur, dir as f32 * 20.)
@@ -570,12 +571,7 @@ fn custom_fonts_section(
         vstack(SPACE_XS)
             .flex_1()
             .min_w(px(SECTION_HEADING_MIN_W))
-            .child(
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(label),
-            )
+            .child(text_label(label, t.text_xs, t.text_dim))
             .child(font_text_field(
                 model,
                 id,
@@ -688,7 +684,28 @@ pub(super) fn settings_appearance(
 
 #[cfg(test)]
 mod tests {
-    use super::{BUILTIN_THEMES, is_active_theme, plugin_theme_chip_id};
+    use super::{
+        BUILTIN_THEMES, Settings, is_active_theme, plugin_theme_chip_id, sidebar_width_for_edit,
+    };
+
+    #[test]
+    fn sidebar_steps_edit_the_preference_even_when_the_window_caps_it() {
+        let mut wb = iris_app::WorkbenchController::new(Settings::default(), Default::default());
+        let cap = iris_app::max_sidebar_width(1000., false);
+        assert_eq!(cap, 330.);
+        wb.set_directory_width(500.);
+        let width = sidebar_width_for_edit(wb.settings(), cap);
+        assert_eq!(width, 500.);
+        wb.step_directory_width_from(width, 20.);
+        assert_eq!(sidebar_width_for_edit(wb.settings(), cap), 520.);
+
+        wb.reset_directory_width_auto();
+        let narrow = iris_app::max_sidebar_width(240., true);
+        assert_eq!(sidebar_width_for_edit(wb.settings(), narrow), 180.);
+        wb.step_directory_width_from(narrow, 20.);
+        assert!(!wb.settings().directory_width_auto);
+        assert_eq!(sidebar_width_for_edit(wb.settings(), narrow), 216.);
+    }
 
     #[test]
     fn exactly_the_rendered_theme_card_is_marked_active() {

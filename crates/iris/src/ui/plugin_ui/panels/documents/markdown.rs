@@ -47,9 +47,9 @@ impl Block {
     }
 
     fn trim_trailing_newline(&mut self) {
-        while self.text.ends_with('\n') {
-            self.text.pop();
-            let new_len = self.text.len();
+        let new_len = self.text.trim_end_matches('\n').len();
+        if new_len != self.text.len() {
+            self.text.truncate(new_len);
             self.styles.retain_mut(|(r, _)| {
                 r.end = r.end.min(new_len);
                 r.start < r.end
@@ -65,6 +65,57 @@ impl Block {
 use crate::ui::kit::text_buffer::markdown::{time_link, valid_digest};
 fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
     let mut blocks = Vec::new();
+    if !parse_into(text, timed, dir, Blocks::Preview(&mut blocks)) {
+        return vec![Block {
+            text: "预览内容过多，请切回原文或拆分笔记".into(),
+            ..Default::default()
+        }];
+    }
+    blocks
+}
+
+type Excerpt = (u64, Option<String>, String);
+
+enum Blocks<'a> {
+    Preview(&'a mut Vec<Block>),
+    Transcript {
+        rows: &'a mut Vec<Excerpt>,
+        pending: Option<(u64, Option<String>)>,
+    },
+}
+
+impl Blocks<'_> {
+    fn push(&mut self, block: Block) {
+        match self {
+            Self::Preview(blocks) => blocks.push(block),
+            Self::Transcript { rows, pending } => {
+                if let Some((ms, media)) = pending.take()
+                    && block.quote
+                    && !block.text.trim().is_empty()
+                {
+                    rows.push((ms, media, block.text.trim().to_owned()));
+                }
+                let mut links = block.links.into_iter().peekable();
+                while let Some((range, ms, media)) = links.next() {
+                    let end = links.peek().map_or(block.text.len(), |next| next.0.start);
+                    let words = block.text[range.end..end].trim();
+                    if !words.is_empty() {
+                        rows.push((ms, media, words.to_owned()));
+                    } else if links.peek().is_none() {
+                        *pending = Some((ms, media));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_into(
+    text: &str,
+    timed: bool,
+    dir: Option<&std::path::Path>,
+    mut blocks: Blocks<'_>,
+) -> bool {
     let mut current = Block::default();
     let mut style = Style::default();
     let mut stack = Vec::new();
@@ -76,7 +127,7 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
     let mut images = 0;
     let mut in_image = false;
     let flush =
-        |out: &mut Vec<Block>, b: &mut Block, link: &mut Option<(usize, u64, Option<String>)>| {
+        |out: &mut Blocks<'_>, b: &mut Block, link: &mut Option<(usize, u64, Option<String>)>| {
             *link = None;
             b.trim_trailing_newline();
             if !b.text.is_empty() || b.image.is_some() {
@@ -94,11 +145,15 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
     )
     .enumerate()
     {
-        if index > 16384 || blocks.len() >= 1024 || stack.len() > 48 {
-            return vec![Block {
-                text: "预览内容过多，请切回原文或拆分笔记".into(),
-                ..Default::default()
-            }];
+        // Only the preview builds GPUI elements for every block. The virtual
+        // transcript consumes one block at a time, with a separate event cap
+        // for Markdown expansion (e.g. rows padded to the width of a table).
+        let excessive = match &blocks {
+            Blocks::Preview(out) => index > 16384 || out.len() >= 1024,
+            Blocks::Transcript { .. } => index > 2 * iris_api::TEXT_DOCUMENT_BYTES,
+        };
+        if excessive || stack.len() > 48 {
+            return false;
         }
         match event {
             Event::Start(tag) => {
@@ -197,7 +252,10 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
                     TagEnd::TableCell => {
                         link = None;
                         current.trim_trailing_newline();
-                        if let Some(cells) = &mut table {
+                        if matches!(blocks, Blocks::Transcript { .. }) {
+                            // A quote outside a table cannot complete a link inside it.
+                            blocks.push(std::mem::take(&mut current));
+                        } else if let Some(cells) = &mut table {
                             cells.push(std::mem::take(&mut current));
                         }
                     }
@@ -246,7 +304,7 @@ fn parse(text: &str, timed: bool, dir: Option<&std::path::Path>) -> Vec<Block> {
         }
     }
     flush(&mut blocks, &mut current, &mut link);
-    blocks
+    true
 }
 
 pub(super) fn render(
@@ -413,23 +471,18 @@ pub(super) fn render(
 
 /// Use the same Markdown parser as the preview. A subtitle or transcript quote
 /// belongs to the preceding timestamp, never to a timestamp in a code block.
-pub(super) fn excerpts(text: &str) -> Vec<(u64, Option<String>, String)> {
-    let blocks = parse(text, true, None);
+pub(super) fn excerpts(text: &str) -> Vec<Excerpt> {
     let mut rows = Vec::new();
-    for (i, b) in blocks.iter().enumerate() {
-        for (j, (range, ms, key)) in b.links.iter().enumerate() {
-            let end = b.links.get(j + 1).map_or(b.text.len(), |next| next.0.start);
-            let mut words = b.text[range.end..end].trim();
-            if words.is_empty()
-                && j + 1 == b.links.len()
-                && let Some(next) = blocks.get(i + 1).filter(|b| b.quote)
-            {
-                words = next.text.trim();
-            }
-            if !words.is_empty() {
-                rows.push((*ms, key.clone(), words.to_owned()));
-            }
-        }
+    if !parse_into(
+        text,
+        true,
+        None,
+        Blocks::Transcript {
+            rows: &mut rows,
+            pending: None,
+        },
+    ) {
+        rows.clear();
     }
     rows
 }
@@ -444,6 +497,23 @@ mod tests {
             vec![(1000, None, "笔记".into()), (2000, None, "一句字幕".into())]
         );
     }
+    #[test]
+    fn transcript_outlives_the_preview_budget_and_respects_block_boundaries() {
+        let mut text = "[时间](#t=12) **原文**\n\n".repeat(3000);
+        text.push_str("[时间](#t=42)\n> 摘录\n\n[空](#t=88)\n\n普通段落\n\n> 无关引用\n");
+        let preview = parse(&text, true, None);
+        assert_eq!(preview.len(), 1);
+        assert!(preview[0].links.is_empty());
+        let rows = excerpts(&text);
+        assert_eq!(rows.len(), 3001);
+        assert_eq!(rows[2999], (12, None, "原文".into()));
+        assert_eq!(rows[3000], (42, None, "摘录".into()));
+        assert_eq!(
+            excerpts("| A | B |\n|---|---|\n| [a](#t=3) 三 | [b](#t=4) |\n\n> 另起一行"),
+            vec![(3, None, "三".into())]
+        );
+    }
+
     #[test]
     fn table_preserves_time_links_and_image_labels() {
         let blocks = parse(
