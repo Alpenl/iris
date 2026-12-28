@@ -1464,6 +1464,52 @@ fn saved_queue_row_opened_during_a_cut_in_stays_manual() {
 }
 
 #[test]
+fn cancelling_a_manual_open_keeps_the_cut_in_and_play_next_can_assign_the_saved_row() {
+    let (_dir, data, locations, mut app) = CatalogRig::new_app_model("queue-cancel-manual");
+    let now = Instant::now();
+    let [source, scheduled, saved] =
+        ["source.mp4", "a.mp3", "b.mp3"].map(|name| MediaUri::Local(data.join(name)));
+    let row = |uri: &MediaUri| QueueItem::new(uri.clone(), "Same", Kind::Audio);
+    assert!(app.push_queue_item(row(&saved)));
+    app.catalog = super::open_catalog(&locations, &data);
+    load_local(&mut app, &source);
+    assert!(app.push_queue_item(row(&scheduled)));
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == scheduled));
+    load_local(&mut app, &scheduled);
+    let before = std::fs::read(data.join("queue.json")).unwrap();
+    let pending = app.begin_local_uri_open(saved.clone(), crate::LocalOpenIntent::Select);
+    assert!(app.can_step_media(1));
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == scheduled));
+    assert!(app.cancel_in_flight_media_loads());
+    assert_eq!(app.playback.accept_prepared_local_load(pending), None);
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    assert_eq!(app.playlist_view().current_queue_index(), Some(1));
+    assert_eq!(std::fs::read(data.join("queue.json")).unwrap(), before);
+
+    // Only now does the saved occurrence belong to this activity.
+    app.insert_queue_next(row(&saved));
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == saved));
+    load_local(&mut app, &saved);
+    assert!(matches!(
+        app.step_media(1, true, now),
+        StepAction::EndOfList
+    ));
+    assert_eq!(
+        app.catalog
+            .queue_played()
+            .iter()
+            .map(|r| &r.item.uri)
+            .collect::<Vec<_>>(),
+        [&scheduled, &saved]
+    );
+    assert!(super::open_catalog(&locations, &data).queue().is_empty());
+    app.shutdown_plugins();
+}
+
+#[test]
 fn pending_directory_selection_steps_in_the_directory_before_loaded() {
     let (dir, data, locations, mut app) = CatalogRig::new_app_model("queue-pending-source");
     let now = Instant::now();
@@ -1512,6 +1558,15 @@ fn pending_directory_selection_steps_in_the_directory_before_loaded() {
                 StepAction::OpenCatalogItem(item) if item.uri == middle));
         }
     }
+    // A newer plain preparation for the same URI follows the saved list.
+    // Cancelling it leaves the earlier directory admission eligible for Loaded.
+    let superseding = app.begin_local_uri_open(middle.clone(), crate::LocalOpenIntent::Select);
+    assert!(matches!(app.step_media(-1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == manual));
+    assert!(app.cancel_in_flight_media_loads());
+    assert_eq!(app.playback.accept_prepared_local_load(superseding), None);
+    assert!(matches!(app.step_media(-1, true, now),
+        StepAction::OpenCatalogItem(item) if item.uri == first));
     app.playback.session_mut().simulate_loaded();
     app.process_session_updates(vec![iris_core::player::SessionEvent::Loaded], false, now);
     assert_eq!(app.catalog.confirmed_source_row(), Some((&middle, &middle)));

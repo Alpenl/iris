@@ -388,27 +388,24 @@ impl CatalogController {
         may_share_identity: bool,
         current_title: Option<&str>,
     ) {
-        if let Some(ret) = &mut self.queue_return {
-            ret.awaiting_load = false;
-            match current_uri.as_ref() {
-                // A row removed during opening remains the selected gap.
-                Some(uri) if self.queue.cursor() == Some(uri) => {}
-                Some(uri) if self.queue.contains(uri) => {
-                    self.queue.select(Some(uri.clone()));
-                    ret.removed = None;
-                }
-                _ => {
-                    self.queue_return = None;
-                    self.queue.select(None);
-                }
-            }
-        } else if self.queue.cursor() != current_uri.as_ref() {
-            self.queue.select(None);
-        }
-        if self.queue_return.is_none()
-            && self.selected_source.as_ref().map(|s| &s.uri) != current_uri.as_ref()
+        if let Some(uri) = current_uri.as_ref()
+            && self.is_queue_interruption(uri)
+            && let Some(ret) = &mut self.queue_return
         {
-            self.selected_source = None;
+            ret.awaiting_load = false;
+            // A row removed while opening keeps its gap, even if re-added.
+            if self.queue.cursor() != Some(uri) {
+                self.queue.select(Some(uri.clone()));
+                ret.removed = None;
+            }
+        } else {
+            self.queue_return = None;
+            if self.queue.cursor() != current_uri.as_ref() {
+                self.queue.select(None);
+            }
+            if self.selected_source.as_ref().map(|s| &s.uri) != current_uri.as_ref() {
+                self.selected_source = None;
+            }
         }
         if self.store.playback_progress_suppressed() {
             return;
