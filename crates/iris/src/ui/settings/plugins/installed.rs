@@ -20,7 +20,7 @@ use super::super::super::views::model_listener;
 use super::{
     ACCENT_DOT, EMPTY_PAD_Y, GAP_CHIP, MIN_BANNER_W, MIN_COL_LG, PAD_CARD, PAD_CARD_INSET,
     PAD_COMPACT, PAD_ROW_Y, PAD_TIGHT, PluginFacts, a11y_action_button, danger_pill, kind_tile,
-    plugin_enabled_listener, render_plugins_dir_row, render_source_summary_chips,
+    plugin_enabled_listener, render_plugins_dir_row,
 };
 use crate::theme::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
@@ -219,7 +219,6 @@ fn render_safe_mode_plugin_row(
         disabled_next,
     } = spec;
     let loc = m.ui_locale();
-    let mono_font = ThemeFonts::of(cx).mono;
     let display_name = rec.name.as_deref().unwrap_or(&rec.plugin_id).to_owned();
     let damaged = rec.record_error.is_some();
     let target = (&rec.plugin_id, &rec.installation_id);
@@ -230,34 +229,18 @@ fn render_safe_mode_plugin_row(
         badge_pill(s_ws::safe_mode_skipped_badge(loc), false, t, cx)
     };
 
-    let disable_el: AnyElement = if disabled_next {
-        div()
-            .px(px(SPACE_SM))
-            .h(t.control_h_sm)
-            .flex_none()
-            .flex()
-            .items_center()
-            .rounded(t.radius_sm)
-            .border_1()
-            .border_color(t.line)
-            .bg(t.window_bg)
-            .text_size(t.text_xs)
-            .text_color(t.text_faint)
-            .child(s_ws::safe_mode_already_disabled_btn(loc))
-            .into_any_element()
-    } else {
-        let pid_disable = rec.plugin_id.clone();
-        let name_disable = display_name.clone();
-        let btn_label = s_ws::safe_mode_disable_btn(loc);
-        let aria = format!("{btn_label} {display_name}");
-        a11y_action_button(
-            stable_element_id("safe-mode-disable", target),
-            btn_label,
-            aria,
-            ButtonVariant::Secondary,
-            t,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
+    // Recovery can durably disable a package, but never activate one in safe mode.
+    let pid_disable = rec.plugin_id.clone();
+    let name_disable = display_name.clone();
+    let disable_el = toggle(
+        stable_element_id("safe-mode-disable", target),
+        !disabled_next,
+        t,
+        disabled_next.then(|| s_ws::safe_mode_already_disabled_btn(loc).into()),
+        model_listener(model, move |this, &next, _, cx| {
+            if next {
+                return;
+            }
             match this
                 .app
                 .workbench_mut()
@@ -271,8 +254,8 @@ fn render_safe_mode_plugin_row(
                 Err(err) => this.show_error_toast(err, cx),
             }
             this.notify_ui(cx);
-        }))
-    };
+        }),
+    );
 
     let uninstall_el = rec
         .installation_id
@@ -329,31 +312,12 @@ fn render_safe_mode_plugin_row(
                 .flex_1()
                 .min_w(px(MIN_COL_LG))
                 .child(
-                    hstack(6.)
-                        .w_full()
-                        .child(
-                            ellipsis_text(display_name)
-                                .text_size(t.text_md)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if damaged { t.danger } else { t.text }),
-                        )
-                        .when_some(rec.version.as_deref(), |d, ver| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .font_family(mono_font.clone())
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
-                                    .child(format!("v{ver}")),
-                            )
-                        }),
-                )
-                .child(
-                    ellipsis_text(rec.plugin_id.clone())
-                        .w_full()
-                        .font_family(mono_font)
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint),
+                    hstack(6.).w_full().child(
+                        ellipsis_text(display_name)
+                            .text_size(t.text_md)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if damaged { t.danger } else { t.text }),
+                    ),
                 )
                 .child(
                     div()
@@ -408,8 +372,20 @@ fn render_safe_mode_plugin_row(
         .child(
             hstack(6.)
                 .flex_none()
+                .child(text_label(
+                    loc.pick("下次启动时启用", "Enable on next launch"),
+                    t.text_xs,
+                    t.text_dim,
+                ))
                 .child(disable_el)
-                .when_some(uninstall_el, |row, el| row.child(el)),
+                .when_some(uninstall_el, |row, el| {
+                    row.child(super::super::MoreActions {
+                        id: format!("safe-more-{}", rec.plugin_id).into(),
+                        loc,
+                        t,
+                        actions: el,
+                    })
+                }),
         )
         .into_any_element()
 }
@@ -429,6 +405,9 @@ pub(super) fn render_installed(
         .iter()
         .map(|info| PluginFacts::new(m, info))
         .collect();
+    if facts.is_empty() {
+        return render_installed_empty(model, loc, t);
+    }
     let enabled = facts.iter().filter(|f| f.info.enabled).count();
     let failed = facts.iter().filter(|f| f.needs_attention()).count();
     let has_github = facts.iter().any(|f| f.github().is_some());
@@ -465,32 +444,26 @@ pub(super) fn render_installed(
                     )
                 })
                 .child(
-                    chip_button("plugins-rescan", s_ws::rescan_plugins_btn(loc), false, t)
-                        .on_click(model_listener(model, |this, _, _, cx| {
-                            this.reload_plugins(cx)
-                        })),
+                    Button::text(
+                        "plugins-add",
+                        loc.pick("添加插件", "Add Plugins"),
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, |this, _, w, cx| {
+                        this.show_plugins_view(PluginsView::Discover, w, cx)
+                    })),
                 ),
         );
 
-    let body = if facts.is_empty() {
-        render_installed_empty(model, loc, t)
-    } else {
-        vstack(2.)
-            .w_full()
-            .p(px(PAD_CARD_INSET))
-            .rounded(t.radius_md)
-            .bg(t.card_bg)
-            .border_1()
-            .border_color(t.line)
-            .children(facts.iter().map(|f| render_plugin_row(model, m, f, t, cx)))
-            .into_any_element()
-    };
-
+    let body = vstack(2.)
+        .w_full()
+        .children(facts.iter().map(|f| render_plugin_row(model, m, f, t, cx)));
     vstack(10.)
         .w_full()
         .child(toolbar)
         .child(body)
-        .when_some(render_plugins_dir_row(loc, t, cx), |d, row| d.child(row))
         .into_any_element()
 }
 
@@ -517,7 +490,7 @@ fn render_installed_empty(
         .child(
             Button::text(
                 "plugins-empty-browse",
-                s_ws::browse_directory_btn(loc),
+                loc.pick("添加插件", "Add Plugins"),
                 ButtonVariant::Primary,
                 ButtonSize::Sm,
                 t,
@@ -566,16 +539,55 @@ fn render_plugin_row(
     cx: &App,
 ) -> AnyElement {
     let loc = m.ui_locale();
-    let mono_font = ThemeFonts::of(cx).mono;
+
     let enabled = f.info.enabled;
     let target = PluginInstallTarget::capture(f.info);
     let pid_open = f.info.id.clone();
     let attention = f.needs_attention();
     let row_aria = format!("{} · {}", f.name, f.runtime_detail);
     let badge = plugin_row_badge(m, f, loc, t, cx);
-    let summary_preview = (!f.source_summary_names.is_empty())
-        .then(|| render_source_summary_chips(&f.source_summary_names, 3, loc, t, cx));
-
+    let summary = if attention {
+        Some(f.runtime_detail.clone())
+    } else {
+        f.manifest
+            .map(|mf| mf.description.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let details = f.info.id.clone();
+    let remove = target.clone();
+    let name = f.name.clone();
+    let actions = hstack(6.)
+        .flex_wrap()
+        .child(
+            chip_button("plugin-row-details", loc.pick("详情", "Details"), false, t)
+                .on_click_in_row(model_listener(model, move |this, _, w, cx| {
+                    this.open_plugin_detail(&details, w, cx);
+                })),
+        )
+        .when(f.removable(), |d| {
+            d.child(
+                Button::text(
+                    "plugin-row-remove",
+                    s_ws::plugin_remove_btn(loc),
+                    ButtonVariant::Danger,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click_in_row(model_listener(model, move |this, _, w, cx| {
+                    if remove.current(this.plugins().list()).is_some() {
+                        this.open_builtin_dialog(
+                            crate::ui::state::BuiltinDialog::ConfirmUninstallPlugin {
+                                target: remove.clone(),
+                                plugin_name: name.clone(),
+                                keep_data: true,
+                            },
+                            w,
+                            cx,
+                        );
+                    }
+                })),
+            )
+        });
     div()
         .id(stable_element_id("plugin-row", &target))
         .role(Role::Button)
@@ -599,43 +611,21 @@ fn render_plugin_row(
                 .flex_1()
                 .min_w_0()
                 .child(
-                    hstack(6.)
-                        .w_full()
-                        .child(
-                            ellipsis_text(f.name.clone())
-                                .text_size(t.text_md)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if enabled { t.text } else { t.text_muted }),
-                        )
-                        .when(!f.version().is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .font_family(mono_font)
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
-                                    .child(format!("v{}", f.version())),
-                            )
-                        }),
+                    hstack(6.).w_full().child(
+                        ellipsis_text(f.name.clone())
+                            .text_size(t.text_md)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if enabled { t.text } else { t.text_muted }),
+                    ),
                 )
-                .child(
-                    hstack(0.)
-                        .w_full()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(div().flex_none().child(format!(
-                            "{} · {} · ",
-                            f.kind_label(loc),
-                            f.origin_label(loc)
-                        )))
-                        .child(
-                            ellipsis_text(f.runtime_detail.clone())
-                                .flex_1()
-                                .when(attention, |d| d.text_color(t.danger)),
-                        ),
-                )
-                .children(super::dependency_warnings(m, f.info, t))
-                .when_some(summary_preview, |d, chips| d.child(chips)),
+                .when_some(summary, |d, v| {
+                    d.child(
+                        ellipsis_text(v)
+                            .text_size(t.text_sm)
+                            .text_color(if attention { t.danger } else { t.text_dim }),
+                    )
+                })
+                .children(super::dependency_warnings(m, f.info, t)),
         )
         .when_some(badge, |d, el| d.child(el))
         .child(toggle(
@@ -645,6 +635,11 @@ fn render_plugin_row(
             None,
             plugin_enabled_listener(model, target),
         ))
-        .child(text_label("›", t.text_lg, t.text_faint).flex_none())
+        .child(super::super::MoreActions {
+            id: format!("plugin-more-{}", f.info.id).into(),
+            loc,
+            t,
+            actions: actions.into_any_element(),
+        })
         .into_any_element()
 }

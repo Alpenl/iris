@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use gpui::{Bounds, Pixels, Point, RenderImage, Task, Window};
 use iris_app::{FitWindowRect, ShortcutRecordMode};
-use iris_core::keymap::ActionCategory;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::photo::FileVersion;
@@ -579,58 +578,51 @@ pub(crate) enum SettingsTab {
     About,
 }
 
-/// Sub-page of Settings -> General.
+/// Settings routes. Advanced sections extend the overview in place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum GeneralView {
     Basic,
-    DataBackup,
     Account,
+    Files,
+    Backup,
+    BackupAdvanced,
+    History,
 }
 
-/// Sub-page of Settings -> Appearance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AppearanceView {
-    ThemeFonts,
-    LayoutOverlays,
+    Overview,
+    Advanced,
     Presets,
 }
 
-/// Sub-page of Settings -> Playback.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PlaybackView {
-    Video,
-    Gestures,
-    Photo,
+    Overview,
+    Advanced,
 }
 
-/// Sub-page of Settings -> Subtitles & Audio.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TracksView {
-    Subtitles,
-    Audio,
+    Overview,
+    Advanced,
 }
 
-/// Sub-page of Settings -> Plugins; `OverlayState::plugin_detail` drills into one
-/// installed plugin from `Installed`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PluginsView {
     Installed,
+    Advanced,
     Discover,
     Permissions,
 }
 
-/// Category / override filter chip active on Settings -> Shortcuts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum ShortcutFilter {
     #[default]
     All,
     Modified,
-    Category(ActionCategory),
-    Presets,
-    Plugins,
 }
 
-/// A search result identifies exactly one page, including tabs without sub-pages.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SettingsTarget {
     General(GeneralView),
@@ -654,8 +646,41 @@ impl SettingsTarget {
             Self::About => SettingsTab::About,
         }
     }
-}
 
+    pub(super) const fn root(tab: SettingsTab) -> Self {
+        match tab {
+            SettingsTab::General => Self::General(GeneralView::Basic),
+            SettingsTab::Appearance => Self::Appearance(AppearanceView::Overview),
+            SettingsTab::Playback => Self::Playback(PlaybackView::Overview),
+            SettingsTab::Tracks => Self::Tracks(TracksView::Overview),
+            SettingsTab::Shortcuts => Self::Shortcuts,
+            SettingsTab::Plugins => Self::Plugins(PluginsView::Installed),
+            SettingsTab::About => Self::About,
+        }
+    }
+
+    pub(super) fn toggle_disclosure(self, advanced: Self) -> Option<Self> {
+        let base = advanced.collapsed()?;
+        if self == advanced {
+            Some(base)
+        } else if self == base {
+            Some(advanced)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn collapsed(self) -> Option<Self> {
+        match self {
+            Self::General(GeneralView::BackupAdvanced) => Some(Self::General(GeneralView::Backup)),
+            Self::Appearance(AppearanceView::Advanced)
+            | Self::Playback(PlaybackView::Advanced)
+            | Self::Tracks(TracksView::Advanced)
+            | Self::Plugins(PluginsView::Advanced) => Some(Self::root(self.tab())),
+            _ => None,
+        }
+    }
+}
 /// Entry context for [`BuiltinDialog::PortableConfigImport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PortableImportPromptMode {

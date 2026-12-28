@@ -801,8 +801,13 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
         }
         ActiveSlot::Form => {
             shell.document_edited(cx);
-            if shell.text_inputs.active_form_key() == Some(settings_keys::GLOBAL_SEARCH) {
+            if let Some(key) = shell.text_inputs.active_form_key()
+                && settings_keys::is_transient(key)
+            {
                 shell.overlays.reset_settings_scroll();
+                if key == settings_keys::SHORTCUT_FILTER {
+                    shell.overlays.shortcut_conflict = None;
+                }
             }
             if slot_ref(shell, slot).is_some_and(|field| field.draft.is_none())
                 && shell.text_inputs.active_form_key().is_some_and(|key| {

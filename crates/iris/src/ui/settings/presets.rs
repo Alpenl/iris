@@ -1,182 +1,87 @@
-//! Settings -> Appearance -> Presets sub-page:
-//! active preset status card, built-in / plugin / custom preset management,
-//! save/update/duplicate/edit/delete (2-click confirm) actions.
-
-use crate::ui::kit::IconSize;
+//! One switchable row per preset. Additional actions stay with their owner.
+use super::{MoreActions, confirm_button};
+use crate::theme::ThemeTokens;
+use crate::ui::{
+    WindowShell,
+    kit::{
+        Button, ButtonSize, ButtonVariant, ellipsis_text, form::chip_button, hbetween, hstack,
+        text_label, vstack,
+    },
+    strings::presets as p_str,
+    views::model_listener,
+};
 use gpui::{
-    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use iris_core::preset::{PresetOrigin, WorkspacePreset};
+use iris_core::preset::WorkspacePreset;
 
-use super::super::WindowShell;
-use super::super::kit::form::chip_button;
-use super::super::kit::{
-    Button, ButtonSize, ButtonVariant, badge_pill, hbetween, hstack, section_label, surface_card,
-    text_label, vstack,
-};
-use super::super::popover::presets::render_preset_icon;
-use super::super::strings::presets as p_str;
-use super::super::views::model_listener;
-use super::confirm_button;
-use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
-
-const PRESET_CARD_PAD: f32 = 10.;
-const PRESET_TITLE_MIN_W: f32 = 180.;
-const PRESET_META_GAP: f32 = 6.;
-const PRESET_ICON_PT: f32 = 2.;
-
-#[inline]
 fn preset_action_element_id(kind: &str, preset_id: &str) -> SharedString {
     SharedString::from(format!("{kind}:{preset_id}"))
 }
 
-fn render_active_card(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    active_preset: Option<&WorkspacePreset>,
-    modified: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    let loc = m.ui_locale();
-    let active_name = active_preset
-        .map(|p| p_str::preset_display_name(loc, p))
-        .unwrap_or_else(|| p_str::default_preset_name(loc).to_owned());
-    let is_custom = active_preset.is_some_and(WorkspacePreset::is_custom);
-    let active_id = m.settings().active_preset.clone();
-    let origin_badge = active_preset.and_then(|p| match &p.origin {
-        PresetOrigin::Plugin { plugin_name, .. } if plugin_name.trim() == active_name.trim() => {
-            None
-        }
-        origin => Some(p_str::preset_origin_badge(loc, origin)),
-    });
-
-    let mut actions = hstack(6.).flex_shrink_0().max_w_full().flex_wrap();
-    if is_custom && modified {
-        let upd_id = active_id.clone();
-        actions = actions.child(
-            chip_button("preset-active-update", p_str::update_btn(loc), false, t).on_click(
-                model_listener(model, move |this, _, w, cx| {
-                    this.update_preset_from_current(&upd_id, Some(w), cx);
-                }),
-            ),
-        );
-    }
-    if modified {
-        actions = actions.child(
-            chip_button("preset-active-reapply", p_str::reapply_btn(loc), false, t).on_click(
-                model_listener(model, |this, _, w, cx| {
-                    this.reapply_active_preset(Some(w), cx);
-                }),
-            ),
-        );
-    }
-    actions = actions.child(
-        Button::text(
-            "preset-save-current",
-            p_str::save_current_btn(loc),
-            ButtonVariant::Primary,
-            ButtonSize::Sm,
-            t,
-        )
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.open_save_preset_dialog(w, cx);
-        })),
-    );
-
-    surface_card(SPACE_SM, t)
-        .p(px(SPACE_MD))
-        .border_color(if modified { t.accent } else { t.line_strong })
-        .child(
-            hbetween(PRESET_CARD_PAD)
-                .w_full()
-                .flex_wrap()
-                .gap_y(px(SPACE_SM))
-                .child(
-                    vstack(3.)
-                        .flex_1()
-                        .min_w(px(PRESET_TITLE_MIN_W))
-                        .child(text_label(
-                            p_str::active_card_label(loc),
-                            t.text_xs,
-                            t.text_faint,
-                        ))
-                        .child(
-                            hstack(6.)
-                                .w_full()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_size(t.text_lg)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text)
-                                        .child(active_name),
-                                )
-                                .when_some(origin_badge, |d, badge| {
-                                    d.child(badge_pill(badge, false, t, cx))
-                                })
-                                .when(modified, |d| {
-                                    d.child(badge_pill(p_str::modified_badge(loc), true, t, cx))
-                                }),
-                        ),
-                )
-                .child(actions),
-        )
-        .into_any_element()
-}
-
-fn render_preset_card(
+fn preset_row(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     preset: &WorkspacePreset,
     modified: bool,
     t: ThemeTokens,
-    cx: &App,
 ) -> AnyElement {
     let loc = m.ui_locale();
     let active = preset.id == m.settings().active_preset;
-    let name = p_str::preset_display_name(loc, preset);
-    let desc = p_str::preset_display_description(loc, preset);
-    let tags = p_str::preset_summary_tags(loc, preset);
-    let origin_badge = match &preset.origin {
-        PresetOrigin::Plugin { plugin_name, .. } if plugin_name.trim() != name.trim() => {
-            Some(plugin_name.clone())
-        }
-        _ => None,
-    };
-    let is_custom = preset.is_custom();
     let id = preset.id.clone();
-    let confirming_delete = is_custom && m.is_confirming_parts(&["delete-preset:", &id]);
-
-    let mut actions = hstack(6.).flex_shrink_0().max_w_full().flex_wrap();
-    if !active {
-        let switch_id = id.clone();
-        actions = actions.child(
-            chip_button(
-                preset_action_element_id("preset-switch", &switch_id),
-                p_str::switch_btn(loc),
-                false,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.activate_preset(&switch_id, Some(w), cx);
-            })),
-        );
+    let name = p_str::preset_display_name(loc, preset);
+    let mut desc = p_str::preset_display_description(loc, preset);
+    if desc.is_empty() {
+        desc = p_str::preset_summary_tags(loc, preset).join(loc.pick("、", ", "));
     }
-    if is_custom {
-        let upd_id = id.clone();
-        actions = actions.child(
+    if let iris_core::preset::PresetOrigin::Plugin { plugin_name, .. } = &preset.origin
+        && !plugin_name.trim().is_empty()
+        && plugin_name.trim() != name.trim()
+    {
+        let source = p_str::from_plugin(loc, plugin_name);
+        desc = if desc.is_empty() {
+            source
+        } else {
+            format!("{source} · {desc}")
+        };
+    }
+    let mut actions = hstack(6.).max_w_full().flex_wrap();
+    let mut primary = hstack(6.).flex_wrap();
+    if active && modified {
+        let reapply = id.clone();
+        primary = primary.child(
             chip_button(
-                preset_action_element_id("preset-update", &upd_id),
-                p_str::update_btn(loc),
+                preset_action_element_id("preset-reapply", &id),
+                p_str::reapply_btn(loc),
                 false,
                 t,
             )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.update_preset_from_current(&upd_id, Some(w), cx);
+            .on_click_in_row(model_listener(model, move |this, _, w, cx| {
+                if this.settings().active_preset == reapply {
+                    this.reapply_active_preset(Some(w), cx);
+                }
             })),
         );
+        if preset.is_custom() {
+            let update = id.clone();
+            primary = primary.child(
+                chip_button(
+                    preset_action_element_id("preset-update", &id),
+                    p_str::update_btn(loc),
+                    false,
+                    t,
+                )
+                .on_click_in_row(model_listener(model, move |this, _, w, cx| {
+                    if this.settings().active_preset == update {
+                        this.update_preset_from_current(&update, Some(w), cx);
+                    }
+                })),
+            );
+        }
+    }
+    if preset.is_custom() {
+        let confirming_delete = m.is_confirming_parts(&["delete-preset:", &id]);
         let edit_id = id.clone();
         actions = actions.child(
             chip_button(
@@ -185,7 +90,7 @@ fn render_preset_card(
                 false,
                 t,
             )
-            .on_click(model_listener(model, move |this, _, w, cx| {
+            .on_click_in_row(model_listener(model, move |this, _, w, cx| {
                 this.open_edit_preset_dialog(&edit_id, w, cx);
             })),
         );
@@ -200,14 +105,15 @@ fn render_preset_card(
                 loc,
                 t,
             )
-            .on_click(model_listener(model, move |this, _, w, cx| {
+            .on_click_in_row(model_listener(model, move |this, _, w, cx| {
                 if !this.confirm_destructive(del_key.clone(), cx) {
                     return;
                 }
                 this.delete_custom_preset(&del_id, Some(w), cx);
             })),
         );
-    } else {
+    }
+    {
         let dup_id = id.clone();
         actions = actions.child(
             chip_button(
@@ -216,86 +122,66 @@ fn render_preset_card(
                 false,
                 t,
             )
-            .on_click(model_listener(model, move |this, _, w, cx| {
+            .on_click_in_row(model_listener(model, move |this, _, w, cx| {
                 this.duplicate_preset_as_custom(&dup_id, Some(w), cx);
             })),
         );
     }
 
-    surface_card(PRESET_META_GAP, t)
-        .p(px(PRESET_CARD_PAD))
-        .when(active, |d| d.bg(t.selected).border_color(t.accent))
+    let switch_id = id.clone();
+    hbetween(8.)
+        .id(preset_action_element_id("preset-switch", &id))
+        .w_full()
+        .py(px(9.))
+        .px(px(6.))
+        .border_b_1()
+        .border_color(t.line)
+        .flex_wrap()
+        .role(Role::Button)
+        .aria_label(format!(
+            "{} · {}",
+            if active {
+                p_str::active_card_label(loc)
+            } else {
+                p_str::switch_btn(loc)
+            },
+            name
+        ))
+        .when(active, |d| d.bg(t.selected))
+        .when(!active, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(t.hover))
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    this.activate_preset(&switch_id, Some(w), cx);
+                }))
+        })
+        .child(text_label(if active { "✓" } else { "" }, t.text_md, t.accent).w(px(18.)))
         .child(
-            hbetween(PRESET_CARD_PAD)
-                .w_full()
-                .flex_wrap()
-                .gap_y(px(PRESET_META_GAP))
+            vstack(3.)
+                .min_w(px(110.))
+                .flex_1()
                 .child(
-                    hstack(SPACE_SM)
-                        .flex_1()
-                        .min_w(px(PRESET_TITLE_MIN_W))
-                        .items_start()
-                        .child(div().pt(px(PRESET_ICON_PT)).child(render_preset_icon(
-                            &preset.origin,
-                            IconSize::Sm,
-                            if active { t.accent } else { t.text_dim },
-                            t,
-                        )))
-                        .child(
-                            vstack(3.)
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    hstack(6.)
-                                        .w_full()
-                                        .flex_wrap()
-                                        .child(
-                                            div()
-                                                .text_size(t.text_md)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.text)
-                                                .child(name),
-                                        )
-                                        .when(active, |d| {
-                                            d.child(badge_pill(
-                                                p_str::active_badge(loc),
-                                                true,
-                                                t,
-                                                cx,
-                                            ))
-                                        })
-                                        .when(active && modified, |d| {
-                                            d.child(badge_pill(
-                                                p_str::modified_badge(loc),
-                                                true,
-                                                t,
-                                                cx,
-                                            ))
-                                        })
-                                        .when_some(origin_badge, |d, pname| {
-                                            d.child(badge_pill(pname, false, t, cx))
-                                        }),
-                                )
-                                .when(!desc.trim().is_empty(), |d| {
-                                    d.child(text_label(desc, t.text_xs, t.text_dim))
-                                })
-                                .when(!tags.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(SPACE_XS))
-                                            .pt(px(PRESET_ICON_PT))
-                                            .children(
-                                                tags.into_iter()
-                                                    .map(|tag| badge_pill(tag, false, t, cx)),
-                                            ),
-                                    )
-                                }),
-                        ),
+                    hstack(8.)
+                        .child(ellipsis_text(name).text_size(t.text_md).text_color(t.text))
+                        .when(active && modified, |d| {
+                            d.child(text_label(p_str::modified_badge(loc), t.text_sm, t.accent))
+                        }),
                 )
-                .child(actions),
+                .when(!desc.is_empty(), |d| {
+                    d.child(
+                        ellipsis_text(desc)
+                            .text_size(t.text_sm)
+                            .text_color(t.text_muted),
+                    )
+                }),
         )
+        .when(active && modified, |d| d.child(primary))
+        .child(MoreActions {
+            id: preset_action_element_id("preset-more", &id),
+            loc,
+            t,
+            actions: actions.into_any_element(),
+        })
         .into_any_element()
 }
 
@@ -308,73 +194,27 @@ pub(super) fn render_presets_page(
     let loc = m.ui_locale();
     let active_id = m.settings().active_preset.as_str();
     let modified = m.app.workbench().is_preset_modified();
-    let all = m.app.all_presets();
-    let active_preset = all.iter().find(|p| p.id == active_id);
-
-    let mut builtin = Vec::new();
-    let mut plugins = Vec::new();
-    let mut custom = Vec::new();
-    for p in &all {
-        match p.origin {
-            PresetOrigin::Builtin => builtin.push(p),
-            PresetOrigin::Plugin { .. } => plugins.push(p),
-            PresetOrigin::Custom => custom.push(p),
-        }
-    }
-
-    let build_cards = |list: Vec<&WorkspacePreset>| -> Vec<AnyElement> {
-        list.into_iter()
-            .map(|p| render_preset_card(model, m, p, modified, t, cx))
-            .collect()
-    };
-
-    let custom_cards = build_cards(custom);
-    let plugin_cards = build_cards(plugins);
-    let builtin_cards = build_cards(builtin);
-
-    vstack(14.)
+    let mut all = m.app.all_presets();
+    all.sort_by_key(|p| p.id != active_id);
+    vstack(4.)
         .w_full()
         .child(
-            vstack(2.)
-                .w_full()
-                .child(text_label(p_str::settings_heading(loc), t.text_md, t.text))
-                .child(text_label(
-                    p_str::settings_hint(loc),
-                    t.text_sm,
-                    t.text_faint,
-                )),
+            div().flex().justify_end().child(
+                Button::text(
+                    "preset-save-current",
+                    p_str::save_current_btn(loc),
+                    ButtonVariant::Primary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.open_save_preset_dialog(w, cx)
+                })),
+            ),
         )
-        .child(render_active_card(model, m, active_preset, modified, t, cx))
-        .child(
-            vstack(6.)
-                .w_full()
-                .child(section_label(p_str::section_custom(loc), t))
-                .when(custom_cards.is_empty(), |d| {
-                    d.child(surface_card(SPACE_XS, t).p(px(SPACE_MD)).child(text_label(
-                        p_str::custom_empty_hint(loc),
-                        t.text_sm,
-                        t.text_faint,
-                    )))
-                })
-                .children(custom_cards),
-        )
-        .when(!plugin_cards.is_empty(), |d| {
-            d.child(
-                vstack(6.)
-                    .w_full()
-                    .child(section_label(p_str::section_plugins(loc), t))
-                    .children(plugin_cards),
-            )
-        })
-        .child(
-            vstack(6.)
-                .w_full()
-                .child(section_label(p_str::section_builtin(loc), t))
-                .children(builtin_cards),
-        )
+        .children(all.iter().map(|p| preset_row(model, m, p, modified, t)))
         .into_any_element()
 }
-
 #[cfg(test)]
 mod tests {
     use super::preset_action_element_id;

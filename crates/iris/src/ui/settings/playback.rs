@@ -1,34 +1,22 @@
-//! Playback & Photo View settings tab split into three sub-pages:
-//! `Video` (EOF, seek step, decoding, resume, screenshots), `Gestures`
-//! (click/wheel/side-button actions), and `Photo` (view defaults & filmstrip).
+//! Common playback preferences and grouped advanced options.
+use gpui::{App, Div, Entity, ParentElement, SharedString, Styled, div, prelude::FluentBuilder};
 
-use gpui::{
-    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, SharedString, Styled,
-    Window, div, prelude::FluentBuilder, px,
-};
-use iris_app::EqChannel;
 use iris_core::locale::UiLocale;
-use iris_core::settings::{MAX_VIDEO_EQ, Settings};
+use iris_core::settings::Settings;
 use iris_core::store::FolderSkip;
 
 use super::super::WindowShell;
 use super::super::kit::form::{
     StepAvailability, chip_button, segmented, setting_row, stepper_box, toggle,
 };
-use super::super::kit::{hstack, section_label, text_label, vstack};
+use super::super::kit::hstack;
 use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;
-use super::{pb_segmented_row, pb_stepper_row, wb_segmented_row, wb_toggle_row};
+use super::{Rows, Setting, SettingsTarget, wb_segmented_row, wb_toggle_row};
 use crate::platform::IS_MACOS;
 use crate::theme::ThemeTokens;
-
-const VIEWS: [PlaybackView; 3] = [
-    PlaybackView::Video,
-    PlaybackView::Gestures,
-    PlaybackView::Photo,
-];
 
 const SEEK_STEPS: [(&str, f64); 5] = [
     ("3s", 3.),
@@ -39,7 +27,7 @@ const SEEK_STEPS: [(&str, f64); 5] = [
 ];
 
 fn seek_step_row_copy(loc: UiLocale, seconds: f64) -> (SharedString, &'static str) {
-    let (title, hint) = s_media::seek_step_copy(loc);
+    let (title, hint) = Setting::Seek.label(loc);
     // Presets and settings.conf also accept fractional and non-preset steps.
     let title = if SEEK_STEPS.iter().any(|&(_, step)| step == seconds) {
         title.into()
@@ -49,26 +37,15 @@ fn seek_step_row_copy(loc: UiLocale, seconds: f64) -> (SharedString, &'static st
     (title, hint)
 }
 
-impl WindowShell {
-    pub(super) fn show_playback_view(
-        &mut self,
-        view: PlaybackView,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.overlays.playback_view = view;
-        self.switch_settings_sub_view(window, cx);
-    }
-}
-
 fn folder_skip_controls(
+    intro: bool,
     model: &Entity<WindowShell>,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
 ) -> Div {
     let shell = model.read(cx);
-    let title = s_media::folder_skip_title(loc);
+    let (title, hint) = s_media::folder_skip_copy(loc, intro);
     let Some((folder, rule)) = shell.app.current_folder_skip() else {
         let hint = s_media::folder_skip_unavailable(loc, shell.settings().privacy_mode);
         return setting_row(title, hint, div(), t);
@@ -87,144 +64,104 @@ fn folder_skip_controls(
             this.notify_ui(cx);
         })
     };
-    let reset = hstack(6.).when(rule != FolderSkip::default(), |row| {
+    let (id, seconds) = if intro {
+        ("folder-intro", rule.intro_seconds)
+    } else {
+        ("folder-outro", rule.outro_seconds)
+    };
+    let steps = StepAvailability::between(seconds, 0, u16::MAX);
+    let step = |delta: i16| {
+        let value = seconds.saturating_add_signed(delta);
+        edit(if intro {
+            FolderSkip {
+                intro_seconds: value,
+                ..rule
+            }
+        } else {
+            FolderSkip {
+                outro_seconds: value,
+                ..rule
+            }
+        })
+    };
+    let display = s_media::folder_skip_value(loc, seconds);
+
+    let control = hstack(6.)
+        .child(
+            chip_button((id, 2usize), "−10s", false, t)
+                .disabled(!steps.decrease)
+                .on_click(step(-10)),
+        )
+        .child(stepper_box(
+            (id, 0usize),
+            (id, 1usize),
+            display,
+            steps,
+            t.window_bg,
+            t,
+            cx,
+            step(-1),
+            step(1),
+        ))
+        .child(
+            chip_button((id, 3usize), "+10s", false, t)
+                .disabled(!steps.increase)
+                .on_click(step(10)),
+        );
+    let control = control.when(seconds != 0, |row| {
         row.child(
-            chip_button("folder-skip-reset", s_str::reset_default(loc), false, t)
-                .on_click(edit(FolderSkip::default())),
+            chip_button((id, 4usize), s_str::reset_default(loc), false, t).on_click(edit(
+                if intro {
+                    FolderSkip {
+                        intro_seconds: 0,
+                        ..rule
+                    }
+                } else {
+                    FolderSkip {
+                        outro_seconds: 0,
+                        ..rule
+                    }
+                },
+            )),
         )
     });
-    vstack(12.)
-        .w_full()
-        .child(setting_row(
-            title,
-            folder.to_string_lossy().into_owned(),
-            reset,
-            t,
-        ))
-        .children([true, false].map(|intro| {
-            let (id, seconds) = if intro {
-                ("folder-intro", rule.intro_seconds)
-            } else {
-                ("folder-outro", rule.outro_seconds)
-            };
-            let steps = StepAvailability::between(seconds, 0, u16::MAX);
-            let step = |delta: i16| {
-                let value = seconds.saturating_add_signed(delta);
-                edit(if intro {
-                    FolderSkip {
-                        intro_seconds: value,
-                        ..rule
-                    }
-                } else {
-                    FolderSkip {
-                        outro_seconds: value,
-                        ..rule
-                    }
-                })
-            };
-            let display = s_media::folder_skip_value(loc, seconds);
-            let (label, hint) = s_media::folder_skip_copy(loc, intro);
-            let control = hstack(6.)
-                .child(
-                    chip_button((id, 2usize), "−10s", false, t)
-                        .disabled(!steps.decrease)
-                        .on_click(step(-10)),
-                )
-                .child(stepper_box(
-                    (id, 0usize),
-                    (id, 1usize),
-                    display,
-                    steps,
-                    t.window_bg,
-                    t,
-                    cx,
-                    step(-1),
-                    step(1),
-                ))
-                .child(
-                    chip_button((id, 3usize), "+10s", false, t)
-                        .disabled(!steps.increase)
-                        .on_click(step(10)),
-                );
-            setting_row(label, hint, control, t)
-        }))
+    setting_row(title, hint, control, t)
 }
 
-fn video_equalizer_section(
-    model: &Entity<WindowShell>,
-    s: &Settings,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> AnyElement {
-    let values = [
-        s.video_eq_brightness,
-        s.video_eq_contrast,
-        s.video_eq_saturation,
-        s.video_eq_gamma,
-    ];
-    let ids = [
-        "settings-eq-brightness",
-        "settings-eq-contrast",
-        "settings-eq-saturation",
-        "settings-eq-gamma",
-    ];
-    let rows =
-        EqChannel::ALL
-            .into_iter()
-            .zip(values)
-            .enumerate()
-            .map(|(index, (channel, value))| {
-                let hint = if value == 0 {
-                    s_media::video_equalizer_original_value(loc)
-                } else {
-                    s_media::video_equalizer_adjusted_value(loc)
-                };
-                let disp = if value == 0 {
-                    "0".into()
-                } else {
-                    format!("{value:+}")
-                };
-                pb_stepper_row(
-                    model,
-                    ids[index],
-                    (channel.label(loc), hint),
-                    disp,
-                    (value, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
-                    value != 0,
-                    loc,
-                    t,
-                    cx,
-                    move |this, dir| this.app.step_video_eq(channel, dir as i64 * 5),
-                    move |this| this.app.set_video_eq(channel, 0),
-                )
-            });
-
-    vstack(10.)
-        .w_full()
-        .pt(px(8.))
-        .border_t_1()
-        .border_color(t.line)
-        .child(section_label(s_media::video_equalizer_section(loc), t))
-        .child(text_label(
-            s_media::video_equalizer_hint(loc),
-            t.text_sm,
-            t.text_faint,
-        ))
-        .children(rows)
-        .into_any_element()
+fn advanced_changes(s: &Settings, folder: Option<FolderSkip>) -> [bool; 17] {
+    let d = Settings::default();
+    [
+        s.speed_step != d.speed_step,
+        s.simultaneous_playback != d.simultaneous_playback,
+        s.hwdec != d.hwdec,
+        s.screenshot_subs != d.screenshot_subs,
+        s.screenshot_copy_clipboard != d.screenshot_copy_clipboard,
+        s.video_wheel != d.video_wheel,
+        s.ctrl_wheel != d.ctrl_wheel,
+        s.shift_wheel != d.shift_wheel,
+        s.video_double_click != d.video_double_click,
+        s.middle_click != d.middle_click,
+        s.side_buttons != d.side_buttons,
+        s.plugin_gestures != d.plugin_gestures,
+        s.photo_default != d.photo_default,
+        s.photo_double_click_actual != d.photo_double_click_actual,
+        s.photo_filmstrip != d.photo_filmstrip,
+        folder.is_some_and(|f| f.intro_seconds != 0),
+        folder.is_some_and(|f| f.outro_seconds != 0),
+    ]
 }
-
-fn render_video_page(
+pub(super) fn settings_playback(
+    rows: &mut Rows,
     model: &Entity<WindowShell>,
-    s: &Settings,
-    loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
-) -> AnyElement {
+) {
+    let m = model.read(cx);
+    let s = m.settings();
+    let loc = m.ui_locale();
     let shot_dir_desc = s_media::screenshot_dir_desc(loc, &s.screenshot_dir, IS_MACOS);
     let has_custom_shot_dir = !s.screenshot_dir.is_empty();
-    let (eof_t, eof_h) = s_media::on_eof_copy(loc);
+    let (eof_t, eof_h) = Setting::End.label(loc);
     let (clip_t, clip_h) = s_media::screenshot_copy_clipboard_copy(loc);
     let clip_copy = (
         clip_t,
@@ -235,10 +172,9 @@ fn render_video_page(
         },
     );
 
-    vstack(14.)
-        .w_full()
-        .child(section_label(s_media::video_playback_section(loc), t))
-        .child(setting_row(
+    rows.push(
+        Setting::End,
+        setting_row(
             eof_t,
             eof_h,
             segmented(
@@ -257,8 +193,35 @@ fn render_video_page(
                 },
             ),
             t,
-        ))
-        .child(wb_segmented_row(
+        ),
+    );
+    rows.push(
+        Setting::Resume,
+        wb_toggle_row(
+            model,
+            "set-resume",
+            Setting::Resume.label(loc),
+            s.resume_playback,
+            None,
+            t,
+            |this, next| this.app.workbench_mut().set_resume_playback(next),
+        ),
+    );
+    rows.push(
+        Setting::Click,
+        wb_toggle_row(
+            model,
+            "set-click-pause",
+            Setting::Click.label(loc),
+            s.single_click_pause,
+            None,
+            t,
+            |this, next| this.app.workbench_mut().set_single_click_pause(next),
+        ),
+    );
+    rows.push(
+        Setting::Seek,
+        wb_segmented_row(
             model,
             "set-seek-step",
             seek_step_row_copy(loc, s.seek_step),
@@ -266,26 +229,38 @@ fn render_video_page(
             s.seek_step,
             t,
             |this, val| this.app.workbench_mut().set_seek_step(val),
-        ))
-        .child(wb_segmented_row(
+        ),
+    );
+    let rates = s_media::hold_speed_boost_rate_options();
+    let options = [
+        (loc.pick("关", "Off"), None),
+        (rates[0].0, Some(rates[0].1)),
+        (rates[1].0, Some(rates[1].1)),
+        (rates[2].0, Some(rates[2].1)),
+    ];
+    let (title, hint) = s_media::hold_right_speed_boost_copy(loc, &m.hold_seek_key_label());
+    rows.push(
+        Setting::Hold,
+        wb_segmented_row(
             model,
-            "set-speed-step",
-            s_media::speed_step_copy(loc),
-            &s_media::speed_step_options(),
-            s.speed_step,
+            "set-hold-speed",
+            (title, hint),
+            &options,
+            s.hold_right_speed_boost.then_some(s.hold_speed_boost_rate),
             t,
-            |this, val| this.app.workbench_mut().set_speed_step(val),
-        ))
-        .child(wb_toggle_row(
-            model,
-            "set-resume",
-            s_media::resume_playback_copy(loc),
-            s.resume_playback,
-            None,
-            t,
-            |this, next| this.app.workbench_mut().set_resume_playback(next),
-        ))
-        .child(wb_toggle_row(
+            |this, rate| {
+                let wb = this.app.workbench_mut();
+                let mut changes = wb.set_hold_right_speed_boost(rate.is_some());
+                if let Some(rate) = rate {
+                    changes.merge(wb.set_hold_speed_boost_rate(rate));
+                }
+                changes
+            },
+        ),
+    );
+    rows.push(
+        Setting::Single,
+        wb_toggle_row(
             model,
             "set-single-window",
             s_media::single_window_copy(loc),
@@ -293,84 +268,35 @@ fn render_video_page(
             None,
             t,
             |this, next| this.app.workbench_mut().set_single_window(next),
-        ))
-        .child(wb_toggle_row(
+        ),
+    );
+    rows.push(
+        Setting::Fit,
+        wb_segmented_row(
             model,
-            "set-simultaneous-playback",
-            s_media::simultaneous_playback_copy(loc),
-            s.simultaneous_playback,
-            None,
+            "set-fit-window-to-video",
+            s_str::fit_window_to_video_copy(loc),
+            &s_str::fit_window_to_video_options(loc),
+            s.fit_window_to_video,
             t,
-            |this, next| this.app.workbench_mut().set_simultaneous_playback(next),
-        ))
-        .child(wb_toggle_row(
+            |this, val| this.app.workbench_mut().set_fit_window_to_video(val),
+        ),
+    );
+    rows.push(
+        Setting::Open,
+        wb_segmented_row(
             model,
-            "set-hold-right-speed",
-            s_media::hold_right_speed_boost_copy(loc, &model.read(cx).hold_seek_key_label()),
-            s.hold_right_speed_boost,
-            None,
+            "set-open-window-size",
+            s_str::open_window_size_copy(loc),
+            &s_str::open_window_size_options(loc),
+            s.open_window_size,
             t,
-            |this, next| this.app.workbench_mut().set_hold_right_speed_boost(next),
-        ))
-        .child(wb_segmented_row(
-            model,
-            "set-hold-speed-rate",
-            s_media::hold_speed_boost_rate_copy(loc),
-            &s_media::hold_speed_boost_rate_options(),
-            s.hold_speed_boost_rate,
-            t,
-            |this, val| this.app.workbench_mut().set_hold_speed_boost_rate(val),
-        ))
-        .child(folder_skip_controls(model, loc, t, cx))
-        .child(section_label(s_media::video_decoding_section(loc), t))
-        .child(wb_segmented_row(
-            model,
-            "set-hwdec",
-            s_media::hwdec_copy(loc),
-            &s_media::hwdec_options(loc),
-            s.hwdec,
-            t,
-            |this, val| this.app.set_hwdec(val),
-        ))
-        .child(pb_segmented_row(
-            model,
-            "set-deinterlace",
-            s_media::deinterlace_copy(loc),
-            &s_media::deinterlace_options(loc),
-            s.deinterlace,
-            t,
-            |this, val| this.app.set_deinterlace(val),
-        ))
-        .child(video_equalizer_section(model, s, loc, t, cx))
-        .child(section_label(s_media::video_screenshots_section(loc), t))
-        .child(wb_toggle_row(
-            model,
-            "set-shot-subs",
-            s_media::screenshot_subs_copy(loc),
-            s.screenshot_subs,
-            None,
-            t,
-            |this, next| this.app.workbench_mut().set_screenshot_subs(next),
-        ))
-        .child(wb_toggle_row(
-            model,
-            "set-shot-copy-clipboard",
-            clip_copy,
-            s.screenshot_copy_clipboard,
-            None,
-            t,
-            |this, next| this.app.workbench_mut().set_screenshot_copy_clipboard(next),
-        ))
-        .child(wb_segmented_row(
-            model,
-            "set-shot-fmt",
-            s_media::screenshot_format_copy(loc),
-            &s_media::screenshot_format_options(),
-            s.screenshot_format,
-            t,
-            |this, val| this.app.workbench_mut().set_screenshot_format(val),
-        ))
-        .child(setting_row(
+            |this, val| this.app.workbench_mut().set_open_window_size(val),
+        ),
+    );
+    rows.push(
+        Setting::ShotDir,
+        setting_row(
             s_media::screenshot_dir_title(loc),
             shot_dir_desc,
             hstack(6.)
@@ -404,47 +330,117 @@ fn render_video_page(
                     )
                 }),
             t,
-        ))
-        .into_any_element()
-}
-
-fn render_gestures_page(
-    model: &Entity<WindowShell>,
-    s: &Settings,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> AnyElement {
+        ),
+    );
+    rows.push(
+        Setting::Format,
+        wb_segmented_row(
+            model,
+            "set-shot-fmt",
+            Setting::Format.label(loc),
+            &s_media::screenshot_format_options(),
+            s.screenshot_format,
+            t,
+            |this, val| this.app.workbench_mut().set_screenshot_format(val),
+        ),
+    );
+    let folder = m.app.current_folder_skip().and_then(|(_, rule)| rule);
+    if !rows.disclosure(
+        model,
+        SettingsTarget::Playback(PlaybackView::Advanced),
+        &advanced_changes(s, folder),
+        t,
+        cx,
+    ) {
+        return;
+    }
+    rows.section(s_media::video_playback_section(loc), t);
+    rows.push(
+        Setting::Speed,
+        wb_segmented_row(
+            model,
+            "set-speed-step",
+            Setting::Speed.label(loc),
+            &s_media::speed_step_options(),
+            s.speed_step,
+            t,
+            |this, val| this.app.workbench_mut().set_speed_step(val),
+        ),
+    );
+    rows.push(
+        Setting::Simultaneous,
+        wb_toggle_row(
+            model,
+            "set-simultaneous-playback",
+            s_media::simultaneous_playback_copy(loc),
+            s.simultaneous_playback,
+            None,
+            t,
+            |this, next| this.app.workbench_mut().set_simultaneous_playback(next),
+        ),
+    );
+    rows.push(
+        Setting::Intro,
+        folder_skip_controls(true, model, loc, t, cx),
+    );
+    rows.push(
+        Setting::Outro,
+        folder_skip_controls(false, model, loc, t, cx),
+    );
+    rows.push(
+        Setting::Decode,
+        wb_segmented_row(
+            model,
+            "set-hwdec",
+            Setting::Decode.label(loc),
+            &s_media::hwdec_options(loc),
+            s.hwdec,
+            t,
+            |this, val| this.app.set_hwdec(val),
+        ),
+    );
+    rows.section(s_media::video_screenshots_section(loc), t);
+    rows.push(
+        Setting::ShotSubs,
+        wb_toggle_row(
+            model,
+            "set-shot-subs",
+            Setting::ShotSubs.label(loc),
+            s.screenshot_subs,
+            None,
+            t,
+            |this, next| this.app.workbench_mut().set_screenshot_subs(next),
+        ),
+    );
+    rows.push(
+        Setting::CopyShot,
+        wb_toggle_row(
+            model,
+            "set-shot-copy-clipboard",
+            clip_copy,
+            s.screenshot_copy_clipboard,
+            None,
+            t,
+            |this, next| this.app.workbench_mut().set_screenshot_copy_clipboard(next),
+        ),
+    );
+    rows.section(loc.pick("鼠标与手势", "Mouse & Gestures"), t);
     let mouse_opts = s_media::mouse_action_options(loc);
-    vstack(14.)
-        .w_full()
-        .child(wb_toggle_row(
-            model,
-            "set-click-pause",
-            s_media::single_click_pause_copy(loc),
-            s.single_click_pause,
-            None,
-            t,
-            |this, next| this.app.workbench_mut().set_single_click_pause(next),
-        ))
-        .child(wb_toggle_row(
-            model,
-            "set-plugin-gestures",
-            s_media::plugin_gestures_copy(loc),
-            s.plugin_gestures,
-            None,
-            t,
-            |this, next| this.app.workbench_mut().set_plugin_gestures(next),
-        ))
-        .child(wb_segmented_row(
+    rows.push(
+        Setting::Wheel,
+        wb_segmented_row(
             model,
             "set-wheel",
-            s_media::video_wheel_copy(loc),
+            Setting::Wheel.label(loc),
             &s_media::video_wheel_options(loc),
             s.video_wheel,
             t,
             |this, val| this.app.workbench_mut().set_video_wheel(val),
-        ))
-        .child(wb_segmented_row(
+        ),
+    );
+    rows.push(
+        Setting::CtrlWheel,
+        wb_segmented_row(
             model,
             "set-ctrl-wheel",
             s_media::ctrl_wheel_copy(loc, IS_MACOS),
@@ -452,74 +448,97 @@ fn render_gestures_page(
             s.ctrl_wheel,
             t,
             |this, val| this.app.workbench_mut().set_ctrl_wheel(val),
-        ))
-        .child(wb_segmented_row(
+        ),
+    );
+    rows.push(
+        Setting::ShiftWheel,
+        wb_segmented_row(
             model,
             "set-shift-wheel",
-            s_media::shift_wheel_copy(loc),
+            Setting::ShiftWheel.label(loc),
             &s_media::shift_wheel_options(loc),
             s.shift_wheel,
             t,
             |this, val| this.app.workbench_mut().set_shift_wheel(val),
-        ))
-        .child(wb_segmented_row(
+        ),
+    );
+    rows.push(
+        Setting::Double,
+        wb_segmented_row(
             model,
             "set-vid-dbl",
-            s_media::video_dbl_copy(loc),
+            Setting::Double.label(loc),
             &mouse_opts,
             s.video_double_click,
             t,
             |this, val| this.app.workbench_mut().set_video_double_click(val),
-        ))
-        .child(wb_segmented_row(
+        ),
+    );
+    rows.push(
+        Setting::Middle,
+        wb_segmented_row(
             model,
             "set-mid-click",
-            s_media::middle_click_copy(loc),
+            Setting::Middle.label(loc),
             &mouse_opts,
             s.middle_click,
             t,
             |this, val| this.app.workbench_mut().set_middle_click(val),
-        ))
-        .child(wb_segmented_row(
+        ),
+    );
+    rows.push(
+        Setting::SideButtons,
+        wb_segmented_row(
             model,
             "set-side-btns",
-            s_media::side_buttons_copy(loc),
+            Setting::SideButtons.label(loc),
             &s_media::side_buttons_options(loc),
             s.side_buttons,
             t,
             |this, val| this.app.workbench_mut().set_side_buttons(val),
-        ))
-        .into_any_element()
-}
-
-fn render_photo_page(
-    model: &Entity<WindowShell>,
-    s: &Settings,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> AnyElement {
+        ),
+    );
+    rows.push(
+        Setting::Gestures,
+        wb_toggle_row(
+            model,
+            "set-plugin-gestures",
+            s_media::plugin_gestures_copy(loc),
+            s.plugin_gestures,
+            None,
+            t,
+            |this, next| this.app.workbench_mut().set_plugin_gestures(next),
+        ),
+    );
+    rows.section(loc.pick("照片", "Photos"), t);
     let (strip_t, strip_h) = s_media::photo_filmstrip_copy(loc);
-    vstack(14.)
-        .w_full()
-        .child(wb_segmented_row(
+    rows.push(
+        Setting::Photo,
+        wb_segmented_row(
             model,
             "set-photo-default",
-            s_media::photo_default_copy(loc),
+            Setting::Photo.label(loc),
             &s_media::photo_default_options(loc),
             s.photo_default,
             t,
             |this, val| this.app.workbench_mut().set_photo_default(val),
-        ))
-        .child(wb_segmented_row(
+        ),
+    );
+    rows.push(
+        Setting::PhotoDouble,
+        wb_segmented_row(
             model,
             "set-photo-dbl",
-            s_media::photo_dbl_copy(loc),
+            Setting::PhotoDouble.label(loc),
             &s_media::photo_dbl_options(loc),
             s.photo_double_click_actual,
             t,
             |this, val| this.app.workbench_mut().set_photo_double_click_actual(val),
-        ))
-        .child(setting_row(
+        ),
+    );
+    rows.push(
+        Setting::Strip,
+        setting_row(
             strip_t,
             strip_h,
             toggle(
@@ -532,47 +551,38 @@ fn render_photo_page(
                 }),
             ),
             t,
-        ))
-        .into_any_element()
+        ),
+    );
 }
-
-pub(super) fn settings_playback(
-    model: &Entity<WindowShell>,
-    t: ThemeTokens,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let s = m.settings();
-    let view = m.overlays.playback_view;
-    let page = match view {
-        PlaybackView::Video => render_video_page(model, s, loc, t, cx),
-        PlaybackView::Gestures => render_gestures_page(model, s, loc, t),
-        PlaybackView::Photo => render_photo_page(model, s, loc, t),
-    };
-
-    vstack(14.)
-        .w_full()
-        .child(super::render_sub_view_tabs(
-            model,
-            super::SubViewTabStrip {
-                id_prefix: "playback-view",
-                views: &VIEWS,
-                current: view,
-                view_ix: |v| v as usize,
-                on_select: WindowShell::show_playback_view,
-            },
-            |v| s_str::playback_view_label(loc, v),
-            |_| None,
-            t,
-            cx,
-        ))
-        .child(page)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn playback_counts_folder_rules_individually_and_excludes_moved_controls() {
+        let mut s = Settings::default();
+        assert_eq!(advanced_changes(&s, None), [false; 17]);
+        s.video_eq_gamma = 5;
+        s.single_window = !s.single_window;
+        s.screenshot_subs = !s.screenshot_subs;
+        let folder = FolderSkip {
+            intro_seconds: 5,
+            outro_seconds: 10,
+        };
+        assert_eq!(
+            advanced_changes(&s, Some(folder))
+                .into_iter()
+                .filter(|v| *v)
+                .count(),
+            3
+        );
+        assert_eq!(
+            advanced_changes(&s, None)
+                .into_iter()
+                .filter(|v| *v)
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn custom_seek_steps_stay_visible_and_distinct_from_nearby_presets() {
@@ -590,7 +600,7 @@ mod tests {
             }
             assert_eq!(
                 seek_step_row_copy(loc, three).0.as_ref(),
-                s_media::seek_step_copy(loc).0
+                Setting::Seek.label(loc).0
             );
         }
         assert!(wb.set_seek_step(three).changed);

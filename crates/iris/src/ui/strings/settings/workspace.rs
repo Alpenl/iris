@@ -35,10 +35,7 @@ l10n! {
         dependency_view => ("查看插件", "View plugin");
         plugins_empty_title => ("还没有安装插件", "No plugins installed yet");
         plugins_empty_hint => ("在「发现」中浏览社区主题与数据源插件，或从 GitHub 仓库安装。", "Browse community themes and source plugins in Discover, or install from a GitHub repository.");
-        browse_directory_btn => ("浏览社区目录 →", "Browse Directory →");
         plugins_dir_label => ("插件目录", "Plugins Folder");
-        manual_install_title => ("手动安装", "Manual Install");
-        manual_install_hint => ("从 GitHub 仓库或本地 .irisplugin 安装包安装，安装前都会弹出权限审核。", "Install from a GitHub repository or a local .irisplugin package; every install opens a permission review first.");
     }
 }
 
@@ -306,7 +303,6 @@ l10n! {
         safe_mode_corrupt_desc => ("部分或全部插件安装记录无法安全解析。Iris 已保留磁盘原件且不做任何自动覆写，请检查插件目录后再正常启动。", "Some or all plugin records could not be safely read. Iris preserved the files on disk without overwriting them; inspect the plugins folder before relaunching normally.");
         safe_mode_skipped_badge => ("本次安全模式跳过", "Skipped in Safe Mode");
         safe_mode_disabled_next_badge => ("下次启动已禁用", "Disabled Next Launch");
-        safe_mode_disable_btn => ("禁用", "Disable");
         safe_mode_already_disabled_btn => ("已禁用", "Disabled");
         safe_mode_uninstall_btn => ("卸载", "Uninstall");
         safe_mode_uninstall_confirm_btn => ("再次点击确认卸载", "Click Again to Uninstall");
@@ -338,8 +334,6 @@ l10n! {
         plugin_back_btn => ("← 已安装插件", "← Installed Plugins");
     }
 }
-
-l10n_fmt!(plugin_author_label(author: &str) => ("作者 {author}", "by {author}"));
 
 l10n! {
     pub(in crate::ui), {
@@ -399,11 +393,9 @@ l10n! {
         plugin_open_shortcuts_btn => ("前往快捷键 →", "Shortcuts →");
         plugin_perms_title => ("已授予权限", "Granted Permissions");
         plugin_no_perms => ("未授予任何权限", "No permissions granted");
-        plugin_updates_title => ("来源与更新", "Source & Updates");
+        plugin_updates_title => ("更新", "Updates");
         plugin_remove_title => ("删除插件", "Remove Plugin");
         plugin_remove_hint => ("从 Iris 中移除此插件；确认时可选择保留登录凭据与偏好设置。", "Removes the plugin from Iris; you can keep its credentials and preferences when confirming.");
-        component_start => ("在本窗口持续使用", "Keep running in this window");
-        component_stop => ("结束本窗口持续使用", "Stop continuous use");
         plugin_start_btn => ("在此窗口启动", "Start in this window");
         plugin_settings_btn => ("插件设置", "Settings");
         plugin_remove_btn => ("删除", "Remove");
@@ -442,8 +434,6 @@ pub(in crate::ui) const fn diagnostic_source_label(
     }
 }
 
-l10n_fmt!(diag_instance_badge(short: &str) => ("实例 {short}", "Instance {short}"));
-
 l10n! {
     pub(in crate::ui), {
         diag_title => ("运行诊断", "Runtime Diagnostics");
@@ -463,37 +453,6 @@ pub(in crate::ui) fn diag_last_error_title(
         (UiLocale::En, Some(c)) => format!("Last Error · {c} ({source_label})"),
         (UiLocale::ZhHans, None) => format!("最近异常 · {source_label}"),
         (UiLocale::En, None) => format!("Last Error · {source_label}"),
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
-        diag_quotas_heading => ("实时配额占用（Ledger）", "Live Quota Usage (Ledger)");
-        diag_lifecycle_heading => ("宿主生命周期统计", "Host Lifecycle Telemetry");
-    }
-}
-
-pub(in crate::ui) const fn diag_lifecycle_safe_mode_badge(
-    loc: UiLocale,
-    active: bool,
-) -> &'static str {
-    if active {
-        loc.pick("安全模式：开", "Safe Mode: On")
-    } else {
-        loc.pick("安全模式：关", "Safe Mode: Off")
-    }
-}
-
-l10n! {
-    pub(in crate::ui), {
-        diag_metric_discovered => ("已发现插件", "Discovered");
-        diag_metric_manifest_reads => ("清单读取", "Manifest Reads");
-        diag_metric_wasm_compiles => ("Wasm 编译", "Wasm Compiles");
-        diag_metric_cache_hits => ("模块缓存命中", "Cache Hits");
-        diag_metric_instantiations => ("Wasm 实例化", "Instantiations");
-        diag_metric_guest_calls => ("Guest 入口调用", "Guest Calls");
-        diag_metric_active_instances => ("活跃实例", "Active Instances");
-        diag_metric_standby_instances => ("待机实例", "Standby Instances");
     }
 }
 
@@ -629,7 +588,6 @@ l10n! {
         shortcut_fn_unsupported => ("不支持将 Fn 用作修饰键，请按其他组合键", "Fn is unavailable as a modifier. Press another key combination.");
         shortcuts_already_default => ("快捷键已是默认设置", "Shortcuts already use their defaults");
         reset_all_shortcuts_toast => ("已将全部快捷键恢复为当前方案默认值", "Reset all shortcuts to scheme defaults");
-        shortcuts_heading => ("快捷键方案与自定义录制", "Keymap Schemes & Custom Recording");
         keymap_exported_toast => ("已复制快捷键方案 JSON 到剪贴板", "Copied keymap JSON to clipboard");
         unbind_btn => ("解绑", "Unbind");
         reset_btn => ("重置", "Reset");
@@ -639,10 +597,9 @@ l10n! {
         override_conflict_btn => ("确认改键", "Confirm reassignment");
         shortcut_conflicts_changed => ("按键用途已变化，请重新确认", "The affected bindings have changed. Review them again.");
         shortcut_inactive_target => ("已保存，当前不可用", "Saved, currently unavailable");
-        fixed_shortcuts_heading => ("固定快捷键（修改下方按键后仍可用）", "Fixed shortcuts remain available after editing other bindings");
+        fixed_shortcuts_heading => ("固定快捷键", "Fixed Shortcuts");
         fixed_shortcut_exit => ("返回或退出全屏", "Go back or exit fullscreen");
         fixed_shortcut_appearance => ("恢复默认外观", "Reset appearance");
-        locate_conflict_btn => ("定位冲突项", "Locate Conflict");
         dismiss_btn => ("知道了", "Dismiss");
     }
 }
@@ -664,15 +621,13 @@ pub(in crate::ui) const fn shortcut_filter_placeholder(
     }
 }
 
-l10n!(pub(in crate::ui) shortcut_filter_all => ("全部", "All"););
-
 pub(in crate::ui) fn shortcut_filter_modified(loc: UiLocale, count: usize) -> String {
     if count == 0 {
-        loc.pick("已修改", "Modified").to_owned()
+        loc.pick("只看改过的", "Modified only").to_owned()
     } else {
         match loc {
-            UiLocale::ZhHans => format!("已修改 ({count})"),
-            UiLocale::En => format!("Modified ({count})"),
+            UiLocale::ZhHans => format!("只看改过的 ({count})"),
+            UiLocale::En => format!("Modified only ({count})"),
         }
     }
 }
@@ -681,7 +636,6 @@ l10n! {
     pub(in crate::ui), {
         shortcut_no_matches => ("没有匹配的快捷键项", "No matching shortcuts");
         plugin_shortcuts_section => ("启用插件命令快捷键", "Enabled Plugin Command Shortcuts");
-        plugin_badge => ("插件", "Plugin");
         press_combo_placeholder => ("按下组合键…", "Press keys…");
         unbound_label => ("未绑定", "Unbound");
 
@@ -705,22 +659,11 @@ pub(in crate::ui) const fn audit_group_label(
 
 l10n! {
     pub(in crate::ui), {
-        audit_none_label => ("无", "None");
-        audit_extended_heading => ("工作台与字幕扩展能力", "Workbench & Subtitle Capabilities");
         audit_read_chapters_label => ("读取章节列表", "Read Chapters");
         audit_subtitle_translate_label => ("受限字幕翻译", "Scoped Subtitle Translation");
         expand_btn => ("展开", "Expand");
         collapse_btn => ("收起", "Collapse");
         plugin_directory_title => ("社区目录", "Community Directory");
-        plugin_directory_hint => ("经审核收录的插件与主题，作者各自维护仓库；安装前同样校验 SHA-256 并弹出权限审核。想收录自己的插件，到 iris-plugins/.github 提 PR", "Reviewed plugins and themes, each maintained in its author's own repository; installs still verify SHA-256 and ask for permission review. To list yours, open a PR on iris-plugins/.github");
-    }
-}
-
-pub(in crate::ui) const fn plugin_dir_refresh_btn(loc: UiLocale, loading: bool) -> &'static str {
-    if loading {
-        loc.pick("刷新中…", "Refreshing…")
-    } else {
-        loc.pick("刷新目录", "Refresh")
     }
 }
 
@@ -788,7 +731,6 @@ l10n! {
 
 l10n_fmt! {
     plugin_dir_requires_version(min_ver: &str) => ("需要 v{min_ver}+", "Requires v{min_ver}+"),
-    plugin_dir_updated_label(date: &str) => ("更新于 {date}", "Updated {date}"),
 }
 
 pub(in crate::ui) fn audit_plugin_pill_label(loc: UiLocale, name: &str, enabled: bool) -> String {
@@ -802,7 +744,7 @@ pub(in crate::ui) fn audit_plugin_pill_label(loc: UiLocale, name: &str, enabled:
     }
 }
 
-l10n!(pub(in crate::ui) media_trigger_label => ("本窗口打开以下媒体时自动唤醒", "Wake on media open in this window"););
+l10n!(pub(in crate::ui) media_trigger_label => ("打开媒体时自动启动", "Start when opening media"););
 
 pub(in crate::ui) const fn media_trigger_choices(
     loc: UiLocale,

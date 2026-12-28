@@ -10,7 +10,7 @@ use iris_api::v2::Capability;
 use iris_app::{PluginThemeStatus, WorkbenchExitReason};
 use iris_core::catalog::SidebarMode;
 use iris_core::locale::UiLocale;
-use iris_plugin_host::{PluginInfo, PluginStatus, RuntimeState};
+use iris_plugin_host::{PluginInfo, PluginStatus};
 
 use super::super::super::WindowShell;
 use super::super::super::kit::form::{chip_button, toggle};
@@ -19,21 +19,20 @@ use super::super::super::kit::{
     surface_card, text_label, vstack,
 };
 use super::super::super::state::{
-    AppearanceView, BrowsePage, BuiltinDialog, PluginInstallTarget, PluginsView, SettingsTab,
-    settings_keys,
+    BrowsePage, BuiltinDialog, PluginInstallTarget, PluginsView, SettingsTab, settings_keys,
 };
 use super::super::super::strings::chrome::capability_label;
 use super::super::super::strings::presets as p_str;
-use super::super::super::strings::settings::{self as s_str, workspace as s_ws};
+use super::super::super::strings::settings::workspace as s_ws;
 use super::super::super::views::model_listener;
 use super::super::plugin_diagnostics::render_plugin_diagnostics_panel;
 use super::super::plugin_github::{PluginGithubRow, render_plugin_github_row};
 use super::{
-    ACCENT_DOT, MIN_COL_MD, PAD_CARD, PAD_CARD_INSET, PAD_COMPACT, PAD_PANEL_Y, PAD_TIGHT,
-    PluginFacts, a11y_action_button, danger_pill, detail_section, dev_reload_chip, kind_tile,
+    MIN_COL_MD, PAD_CARD, PAD_CARD_INSET, PAD_COMPACT, PAD_PANEL_Y, PluginFacts,
+    a11y_action_button, danger_pill, detail_section, dev_reload_chip, kind_tile,
     plugin_enabled_listener, render_source_summary_chips, rows_card,
 };
-use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
 
 /// Contributions that change the workspace must use its native window,
 /// including when a plugin opens a form or enters a custom workbench.
@@ -207,6 +206,33 @@ fn detail_header_actions(
     let attention = f.needs_attention();
     let mut buttons: Vec<AnyElement> = Vec::new();
 
+    if enabled
+        && matches!(
+            f.info.status,
+            PluginStatus::Ready | PluginStatus::Dormant | PluginStatus::Loading
+        )
+        && let Some(cmd_id) = f.manifest.and_then(|mf| mf.settings_command_id.clone())
+    {
+        let pid = f.info.id.clone();
+        let label = s_ws::plugin_settings_btn(loc);
+        buttons.push(
+            a11y_action_button(
+                "plugin-detail-settings",
+                label,
+                label,
+                ButtonVariant::Primary,
+                t,
+            )
+            .on_click(player_listener(model, move |this, _, w, cx| {
+                this.close_settings_panel();
+                this.invoke_plugin_command(&pid, &cmd_id, w, cx);
+                this.reconcile_input_focus(w, cx);
+                this.touch_dock_if_visible(cx);
+                this.notify_ui(cx);
+            })),
+        );
+    }
+
     if let Some(wb_btn) = workbench_toggle_button(
         model,
         m,
@@ -226,28 +252,28 @@ fn detail_header_actions(
     if enabled && !attention && component_provider {
         let pid = f.info.id.clone();
         let active = m.plugins().window().component_native(&pid);
-        let label = if active {
-            s_ws::component_stop(loc)
-        } else {
-            s_ws::component_start(loc)
-        };
         buttons.push(
-            a11y_action_button(
-                "plugin-component-native",
-                label,
-                format!("{label} · {}", f.name),
-                ButtonVariant::Secondary,
+            crate::ui::kit::form::setting_row(
+                loc.pick("在这个窗口一直运行", "Keep running in this window"),
+                "",
+                toggle(
+                    "plugin-component-native",
+                    active,
+                    t,
+                    None,
+                    model_listener(model, move |this, &next, _, cx| {
+                        if let Err(code) = this.app.plugins_mut().set_component_native(&pid, next) {
+                            this.show_error_toast(
+                                iris_app::error_code_label(this.ui_locale(), code).to_owned(),
+                                cx,
+                            );
+                        }
+                        this.notify_ui(cx);
+                    }),
+                ),
                 t,
             )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if let Err(code) = this.app.plugins_mut().set_component_native(&pid, !active) {
-                    this.show_error_toast(
-                        iris_app::error_code_label(this.ui_locale(), code).to_owned(),
-                        cx,
-                    );
-                }
-                this.notify_ui(cx);
-            })),
+            .into_any_element(),
         );
     }
 
@@ -277,33 +303,6 @@ fn detail_header_actions(
                         cx,
                     );
                 }
-                this.notify_ui(cx);
-            })),
-        );
-    }
-
-    if enabled
-        && matches!(
-            f.info.status,
-            PluginStatus::Ready | PluginStatus::Dormant | PluginStatus::Loading
-        )
-        && let Some(cmd_id) = f.manifest.and_then(|mf| mf.settings_command_id.clone())
-    {
-        let pid = f.info.id.clone();
-        let label = s_ws::plugin_settings_btn(loc);
-        buttons.push(
-            a11y_action_button(
-                "plugin-detail-settings",
-                label,
-                label,
-                ButtonVariant::Secondary,
-                t,
-            )
-            .on_click(player_listener(model, move |this, _, w, cx| {
-                this.close_settings_panel();
-                this.invoke_plugin_command(&pid, &cmd_id, w, cx);
-                this.reconcile_input_focus(w, cx);
-                this.touch_dock_if_visible(cx);
                 this.notify_ui(cx);
             })),
         );
@@ -368,43 +367,12 @@ fn render_detail_header(
     cx: &App,
 ) -> AnyElement {
     let loc = m.ui_locale();
-    let mono_font = ThemeFonts::of(cx).mono;
     let enabled = f.info.enabled;
     let attention = f.needs_attention();
-    let is_active_wb = f.is_active_workbench(m);
-    let id_line = match f
-        .manifest
-        .map(|mf| mf.author.trim())
-        .filter(|a| !a.is_empty())
-    {
-        Some(author) => format!("{} · {}", f.info.id, s_ws::plugin_author_label(loc, author)),
-        None => f.info.id.clone(),
-    };
     let description = f
         .manifest
         .map(|mf| mf.description.trim())
-        .filter(|d| !d.is_empty());
-    let runtime = s_ws::plugin_runtime_tag(
-        loc,
-        f.manifest.is_some_and(|mf| mf.entry.is_none()),
-        f.has_workbench,
-    );
-    let is_running_or_applied = matches!(
-        f.info.runtime_state,
-        RuntimeState::Running { .. } | RuntimeState::DeclarativeApplied
-    );
-    let (marker, status_color) = if attention {
-        (t.danger, t.danger)
-    } else if is_running_or_applied {
-        (t.accent, t.text_dim)
-    } else {
-        (t.text_faint, t.text_dim)
-    };
-    let runtime_state_pill: AnyElement = if attention {
-        danger_pill(f.runtime_badge, t, cx).into_any_element()
-    } else {
-        badge_pill(f.runtime_badge, is_running_or_applied, t, cx).into_any_element()
-    };
+        .filter(|desc| !desc.is_empty());
     let actions = detail_header_actions(model, m, f, loc, t);
     let trigger_controls = detail_media_trigger_row(model, m, f, loc, t);
 
@@ -429,74 +397,17 @@ fn render_detail_header(
                                         .text_color(t.text),
                                 )
                                 .when(!f.version().is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .font_family(mono_font.clone())
-                                            .text_size(t.text_xs)
-                                            .text_color(t.text_faint)
-                                            .child(format!("v{}", f.version())),
-                                    )
-                                })
-                                .when_some(f.api_version(), |d, api_ver| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .font_family(mono_font.clone())
-                                            .text_size(t.text_xs)
-                                            .text_color(t.text_faint)
-                                            .child(format!("API v{api_ver}")),
-                                    )
-                                }),
-                        )
-                        .child(
-                            hstack(0.).w_full().child(
-                                ellipsis_text(id_line)
-                                    .flex_1()
-                                    .font_family(mono_font)
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_faint),
-                            ),
-                        )
-                        .child(
-                            hstack(5.)
-                                .w_full()
-                                .pt(px(PAD_TIGHT))
-                                .child(div().size(px(ACCENT_DOT)).flex_none().bg(marker))
-                                .child(
-                                    ellipsis_text(f.runtime_detail.clone())
-                                        .flex_1()
-                                        .text_size(t.text_xs)
-                                        .text_color(status_color),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .pt(px(PAD_CARD_INSET))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(PAD_COMPACT))
-                                .child(runtime_state_pill)
-                                .child(badge_pill(f.kind_label(loc), false, t, cx))
-                                .child(badge_pill(f.origin_label(loc), false, t, cx))
-                                .child(badge_pill(runtime, false, t, cx))
-                                .when(is_active_wb, |d| {
-                                    d.child(badge_pill(
-                                        s_ws::plugin_workbench_active_badge(loc),
-                                        true,
-                                        t,
-                                        cx,
+                                    d.child(text_label(
+                                        format!("v{}", f.version()),
+                                        t.text_sm,
+                                        t.text_dim,
                                     ))
                                 })
-                                .when(!f.api_compat.is_compatible(), |d| {
-                                    d.child(danger_pill(
-                                        s_ws::plugin_api_incompat_badge(loc),
-                                        t,
-                                        cx,
-                                    ))
-                                }),
-                        ),
+                                .when(attention, |d| d.child(danger_pill(f.runtime_badge, t, cx))),
+                        )
+                        .when_some(description, |d, text| {
+                            d.child(text_label(text.to_owned(), t.text_sm, t.text_muted))
+                        }),
                 )
                 .child(toggle(
                     "plugin-detail-toggle",
@@ -506,13 +417,10 @@ fn render_detail_header(
                     plugin_enabled_listener(model, target),
                 )),
         )
-        .when_some(description, |d, desc| {
-            d.child(text_label(desc.to_owned(), t.text_sm, t.text_dim))
+        .when(!actions.is_empty(), |d| {
+            d.child(hstack(6.).w_full().flex_wrap().children(actions))
         })
         .when_some(trigger_controls, |d, row| d.child(row))
-        .when(!actions.is_empty(), |d| {
-            d.child(hstack(6.).flex_wrap().children(actions))
-        })
         .into_any_element()
 }
 
@@ -705,7 +613,6 @@ fn render_contributions(
                     t,
                 )
                 .on_click(model_listener(model, |this, _, w, cx| {
-                    this.overlays.appearance_view = AppearanceView::ThemeFonts;
                     this.switch_settings_tab(SettingsTab::Appearance, false, Some(w), cx);
                 })),
             ),
@@ -1051,7 +958,7 @@ fn optional_features(
         } else if target.is_some() {
             s_ws::dependency_view(loc)
         } else {
-            s_str::plugins_view_label(loc, PluginsView::Discover)
+            loc.pick("添加插件", "Add Plugins")
         };
         rows = rows.child(
             hbetween(6.)

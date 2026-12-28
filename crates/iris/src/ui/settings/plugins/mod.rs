@@ -23,20 +23,16 @@ use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hstack, icon, section_label,
     surface_card, text_label, vstack,
 };
-use super::super::state::{BuiltinDialog, PluginInstallTarget, PluginsView, SettingsTab};
-use super::super::strings::settings::{self as s_str, account, workspace as s_ws};
+use super::super::state::{
+    BuiltinDialog, GeneralView, PluginInstallTarget, PluginsView, SettingsTab, SettingsTarget,
+};
+use super::super::strings::settings::{Setting, account, workspace as s_ws};
 use super::super::views::model_listener;
-use super::{SubViewTabStrip, render_sub_view_tabs, wb_toggle_row};
+use super::{Rows, subpage_link, wb_toggle_row};
 use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
 use crate::theme::{SPACE_XS, ThemeFonts, ThemeTokens};
 use crate::ui::kit::IconSize;
-
-const VIEWS: [PluginsView; 3] = [
-    PluginsView::Installed,
-    PluginsView::Discover,
-    PluginsView::Permissions,
-];
 
 pub(super) const PAD_TIGHT: f32 = 2.;
 pub(super) const PAD_CARD_INSET: f32 = 3.;
@@ -71,24 +67,22 @@ impl WindowShell {
         }
     }
 
-    /// Switches the Plugins sub-page and leaves any open detail page. The first visit to
-    /// `Discover` fetches the community directory, as the old "Browse" button did.
     pub(super) fn show_plugins_view(
         &mut self,
         view: PluginsView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.app.is_safe_mode() {
-            self.overlays.plugins_view = PluginsView::Installed;
-            self.overlays.plugin_detail = None;
-            self.switch_settings_sub_view(window, cx);
-            return;
-        }
-        self.overlays.plugins_view = view;
-        self.overlays.plugin_detail = None;
+        let dest = if self.app.is_safe_mode() {
+            PluginsView::Installed
+        } else {
+            view
+        };
+        self.navigate_settings(SettingsTarget::Plugins(dest), false, Some(window), cx);
+    }
+    pub(super) fn refresh_directory_on_open(&mut self, cx: &mut Context<Self>) {
         let dir = self.plugins().plugin_directory();
-        if view == PluginsView::Discover && dir.registry.is_none() && !dir.loading {
+        if !self.app.is_safe_mode() && !dir.loading {
             let wid = self.window_id;
             super::super::window_manager::WindowManager::set_plugin_updater_target(wid, cx);
             let _ = self.app.refresh_plugin_directory();
@@ -96,7 +90,6 @@ impl WindowShell {
                 super::super::window_manager::WindowManager::broadcast_github_mirror(wid, cx);
             });
         }
-        self.switch_settings_sub_view(window, cx);
     }
 
     /// Opens the detail page of an installed plugin from any Plugins sub-page.
@@ -106,69 +99,122 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self
-            .plugins()
-            .list()
-            .iter()
-            .any(|info| info.id == plugin_id)
+        if self.app.is_safe_mode()
+            || !self
+                .plugins()
+                .list()
+                .iter()
+                .any(|info| info.id == plugin_id)
         {
             return false;
         }
-        self.overlays.plugins_view = PluginsView::Installed;
+        self.show_plugins_view(PluginsView::Installed, window, cx);
         self.overlays.plugin_detail = Some(plugin_id.to_owned());
-        self.switch_settings_sub_view(window, cx);
+        self.notify_ui(cx);
         true
     }
 }
 
 pub(super) fn settings_plugins(
+    rows: &mut Rows,
     model: &Entity<WindowShell>,
     window: &Window,
     t: ThemeTokens,
     cx: &App,
-) -> impl IntoElement {
+) {
     let m = model.read(cx);
     let loc = m.ui_locale();
     if m.app.is_safe_mode() {
-        return installed::render_safe_mode_plugins(model, m, loc, t, cx);
+        rows.push(
+            Setting::Installed,
+            installed::render_safe_mode_plugins(model, m, loc, t, cx),
+        );
+        return;
     }
-
     let view = m.overlays.plugins_view;
-    let list = m.plugins().list();
-    let detail = m
-        .overlays
-        .plugin_detail
-        .as_deref()
-        .and_then(|id| list.iter().find(|info| info.id == id));
-
-    let page = match (view, detail) {
-        (PluginsView::Installed, Some(info)) => detail::render_plugin_detail(model, m, info, t, cx),
-        (PluginsView::Installed, None) => installed::render_installed(model, m, t, cx),
-        (PluginsView::Discover, _) => render_discover(model, m, window, t, cx),
-        (PluginsView::Permissions, _) => {
-            permissions::render_permissions_audit(model, m, loc, t, cx)
+    match view {
+        PluginsView::Discover | PluginsView::Permissions => {
+            rows.back(model, SettingsTarget::Plugins(view), loc, t);
+            if view == PluginsView::Discover {
+                rows.push(Setting::Discover, render_discover(model, m, window, t, cx));
+            } else {
+                rows.push(
+                    Setting::Permissions,
+                    permissions::render_permissions_audit(model, m, loc, t, cx),
+                );
+            }
         }
-    };
+        PluginsView::Installed | PluginsView::Advanced => {
+            if let Some(info) = m
+                .overlays
+                .plugin_detail
+                .as_deref()
+                .and_then(|pid| m.plugins().list().iter().find(|f| f.id == pid))
+            {
+                rows.plain(detail::render_plugin_detail(model, m, info, t, cx));
+                return;
+            }
+            rows.push(
+                Setting::Installed,
+                installed::render_installed(model, m, t, cx),
+            );
+            let modified = m.settings().plugin_developer_mode
+                != iris_core::settings::Settings::default().plugin_developer_mode;
+            if !rows.disclosure(
+                model,
+                SettingsTarget::Plugins(PluginsView::Advanced),
+                &[false, false, false, modified],
+                t,
+                cx,
+            ) {
+                return;
+            }
+            rows.push(
+                Setting::Permissions,
+                subpage_link(
+                    model,
+                    SettingsTarget::Plugins(PluginsView::Permissions),
+                    loc,
+                    t,
+                ),
+            );
+            rows.push(
+                Setting::PluginDir,
+                render_plugins_dir_row(loc, t, cx).unwrap_or_else(|| {
+                    text_label(
+                        loc.pick("插件目录不可用", "Plugin folder unavailable"),
+                        t.text_sm,
+                        t.text_muted,
+                    )
+                    .into_any_element()
+                }),
+            );
+            rows.push(
+                Setting::Rescan,
+                div().flex().child(
+                    chip_button("plugins-rescan", s_ws::rescan_plugins_btn(loc), false, t)
+                        .on_click(model_listener(model, |this, _, _, cx| {
+                            this.reload_plugins(cx)
+                        })),
+                ),
+            );
+            let developer = surface_card(8., t)
+                .child(wb_toggle_row(
+                    model,
+                    "plugin-developer-mode",
+                    s_ws::developer_mode_copy(loc),
+                    m.settings().plugin_developer_mode,
+                    None,
+                    t,
+                    |this, next| this.app.workbench_mut().set_plugin_developer_mode(next),
+                ))
+                .when_some(dev_open_dir_button(model, m, loc, t), |d, btn| {
+                    d.child(div().flex().child(btn))
+                });
 
-    let installed = list.len();
-    vstack(14.)
-        .w_full()
-        .child(render_sub_view_tabs(
-            model,
-            SubViewTabStrip {
-                id_prefix: "plugins-view",
-                views: &VIEWS,
-                current: view,
-                view_ix: |v| v as usize,
-                on_select: WindowShell::show_plugins_view,
-            },
-            |v| s_str::plugins_view_label(loc, v),
-            |v| (v == PluginsView::Installed).then(|| SharedString::from(installed.to_string())),
-            t,
-            cx,
-        ))
-        .child(page)
-        .into_any_element()
+            rows.push(Setting::Developer, developer);
+        }
+    }
 }
 
 /// Facts about one installed plugin shared by its list row and its detail page.
@@ -372,87 +418,62 @@ fn render_discover(
 ) -> AnyElement {
     let loc = m.ui_locale();
     let installing = m.plugins().is_github_installing().is_some();
-    let manual = surface_card(8., t)
+    let manual = div()
+        .flex()
+        .w_full()
+        .justify_end()
+        .flex_wrap()
+        .items_center()
+        .gap(px(PAD_COMPACT))
         .child(
-            vstack(2.)
-                .child(text_label(
-                    s_ws::manual_install_title(loc),
-                    t.text_md,
-                    t.text,
-                ))
-                .child(text_label(
-                    s_ws::manual_install_hint(loc),
-                    t.text_xs,
-                    t.text_faint,
-                )),
+            Button::text(
+                "install-gh-plugin",
+                s_ws::install_github_btn(loc, installing),
+                ButtonVariant::Primary,
+                ButtonSize::Sm,
+                t,
+            )
+            .busy_with_tip(installing, s_ws::install_github_btn(loc, true))
+            .on_click(model_listener(model, |this, _, w, cx| {
+                if this.plugins().is_github_installing().is_none() {
+                    this.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, w, cx);
+                }
+            })),
         )
         .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(PAD_COMPACT))
-                .child(
-                    Button::text(
-                        "install-gh-plugin",
-                        s_ws::install_github_btn(loc, installing),
-                        ButtonVariant::Primary,
-                        ButtonSize::Sm,
-                        t,
-                    )
-                    .busy_with_tip(installing, s_ws::install_github_btn(loc, true))
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        if this.plugins().is_github_installing().is_none() {
-                            this.open_builtin_dialog(BuiltinDialog::InstallGithubPlugin, w, cx);
-                        }
-                    })),
-                )
-                .child(
-                    Button::text(
-                        "install-plugin",
-                        s_ws::install_local_pkg_btn(loc),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.choose_plugin_package(cx);
-                    })),
-                )
-                .child(
-                    chip_button(
-                        "my-private-plugins",
-                        account::private_plugins(loc),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        this.switch_settings_tab(SettingsTab::General, false, Some(w), cx);
-                        this.show_general_view(super::super::state::GeneralView::Account, w, cx);
-                    })),
-                ),
+            Button::text(
+                "install-plugin",
+                s_ws::install_local_pkg_btn(loc),
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, _, cx| {
+                this.choose_plugin_package(cx);
+            })),
         );
-    let developer = surface_card(8., t)
-        .child(wb_toggle_row(
-            model,
-            "plugin-developer-mode",
-            s_ws::developer_mode_copy(loc),
-            m.settings().plugin_developer_mode,
-            None,
-            t,
-            |this, next| this.app.workbench_mut().set_plugin_developer_mode(next),
-        ))
-        .when_some(dev_open_dir_button(model, m, loc, t), |d, btn| {
-            d.child(div().flex().child(btn))
-        });
-
     vstack(16.)
         .w_full()
+        .child(manual)
         .child(super::plugin_directory::render_plugin_directory(
             model, m, window, loc, t, cx,
         ))
-        .child(manual)
-        .child(developer)
+        .child(
+            chip_button(
+                "my-private-plugins",
+                account::private_plugins(loc),
+                false,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.navigate_settings(
+                    SettingsTarget::General(GeneralView::Account),
+                    false,
+                    Some(w),
+                    cx,
+                );
+            })),
+        )
         .into_any_element()
 }
 
