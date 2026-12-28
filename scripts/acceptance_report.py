@@ -186,8 +186,10 @@ def _verify(target: Path, meta: dict, raw) -> dict:
         if raw["status"] == "failed":
             fault = raw["failure"]
             observed.update(failure=fault, shortest=raw["shortest"])
-            summary = (f"Seed {raw['seed']}, step {observed['steps']} ({fault['action']}) displayed "
-                       f"card {fault['actual']} instead of {fault['expected']}.")
+            outcome = {"displayed-content": "displayed card", "committed-index": "committed index",
+                       "media-reloaded": "observed media generation"}[fault["check"]]
+            summary = (f"Seed {raw['seed']}, step {observed['steps']} ({fault['action']}) "
+                       f"{outcome} {fault['actual']} instead of {fault['expected']}.")
         else:
             control = raw["control"]
             observed.update(control=control, control_steps=len(raw["trials"][1]["frames"]))
