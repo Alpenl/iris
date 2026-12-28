@@ -169,12 +169,9 @@ jobs:
                       StringObject before = netCrypto.callStaticJniMethodObject(
                           emulator, "getProtocolKey()Ljava/lang/String;");
                       System.out.println("PROTO_BEFORE=" + (before == null ? "null" : before.getValue()));
-                      String body = "{\"filter\":\"all\",\"auto\":0,\"tab\":\"推荐\",\"direction\":\"down\",\"c_types\":[211,213,1,2,111,101,103,104,105,215,401,501,27],\"audio\":1,\"buss_name\":\"global_rec\",\"h_ua\":\"Mozilla/5.0 (Linux; Android 14; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/55.0.2883.91 Mobile Safari/537.36 \",\"manufacturer\":\"Google\",\"scenes_type\":1,\"output_volume\":0.5,\"h_av\":\"2.99.425\",\"h_pipi\":\"2.99.425\",\"h_dt\":0,\"h_os\":35,\"h_app\":\"zuiyou_lite\",\"h_model\":\"Pixel 6\",\"youth_mode\":0,\"h_did\":\"" + did + "\",\"h_nt\":1,\"h_m\":0,\"h_ch\":\"none\",\"h_ts\":" + System.currentTimeMillis() + ",\"token\":\"\",\"h_abi\":\"arm64-v8a\",\"android_id\":\"0123456789abcdef\",\"session_id\":\"" + UUID.randomUUID() + "\"}";
+                      String body = "{\"filter\":\"all\",\"auto\":0,\"tab\":\"推荐\",\"direction\":\"down\",\"c_types\":[211,213,1,2,111,101,103,104,105,215,401,501,220],\"audio\":1,\"buss_name\":\"global_rec\",\"h_ua\":\"Mozilla/5.0 (Linux; Android; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/55.0.2883.91 Mobile Safari/537.36 \",\"manufacturer\":\"Google\",\"scenes_type\":1,\"output_volume\":0.5,\"h_av\":\"2.99.425\",\"h_pipi\":\"2.99.425\",\"h_dt\":0,\"h_os\":35,\"h_app\":\"zuiyou_lite\",\"h_model\":\"Pixel 6\",\"youth_mode\":0,\"h_did\":\"" + did + "\",\"h_nt\":1,\"h_m\":0,\"h_ch\":\"none\",\"h_ts\":" + System.currentTimeMillis() + ",\"token\":\"\",\"h_abi\":\"arm64-v8a\",\"android_id\":\"0123456789abcdef\",\"session_id\":\"" + UUID.randomUUID() + "\"}";
                       byte[] plain = body.getBytes(StandardCharsets.UTF_8);
                       System.out.println("BODY=" + body);
-                      StringObject legacy = netCrypto.callStaticJniMethodObject(
-                          emulator, "generateSign([B)Ljava/lang/String;", new ByteArray(vm, plain));
-                      System.out.println("LEGACY_SIGN=" + (legacy == null ? "null" : legacy.getValue()));
                       ByteArray encrypted = netCrypto.callStaticJniMethodObject(
                           emulator, "encodeAES([B)[B", new ByteArray(vm, plain));
                       if (encrypted == null) throw new IllegalStateException("encodeAES returned null");
@@ -190,6 +187,52 @@ jobs:
                           new StringObject(vm, url), encrypted);
                       System.out.println("AES_SIGN=" + (signature == null ? "null" : signature.getValue()));
                       System.out.println("SIGNED_URL=" + url + "?sign=" + (signature == null ? "" : signature.getValue()));
+                      if (signature != null && protocol != null) {
+                          java.net.HttpURLConnection connection = (java.net.HttpURLConnection) new java.net.URL(url + "?sign=" + signature.getValue()).openConnection();
+                          connection.setRequestMethod("POST");
+                          connection.setConnectTimeout(30000);
+                          connection.setReadTimeout(30000);
+                          connection.setDoOutput(true);
+                          connection.setRequestProperty("Content-Type", "application/xcp");
+                          connection.setRequestProperty("X-Xc-Proto-Req", protocol.getValue());
+                          connection.setRequestProperty("Request-Type", "text/json");
+                          connection.setRequestProperty("User-Agent", "okhttp/3.12.2 Zuiyou_lite/2.99.425 (Android/35)");
+                          connection.setRequestProperty("X-Xc-Agent", "av=2.99.425,dt=0");
+                          connection.setRequestProperty("ZYP", "mid=0");
+                          connection.setRequestProperty("Accept", "application/json, text/plain, */*");
+                          connection.setRequestProperty("Accept-Encoding", "identity");
+                          try (java.io.OutputStream output = connection.getOutputStream()) {
+                              output.write(enc);
+                          }
+                          int status = connection.getResponseCode();
+                          String responseContentType = connection.getHeaderField("Content-Type");
+                          String responseProto = connection.getHeaderField("X-Xc-Proto-Res");
+                          java.io.InputStream responseStream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                          byte[] responseBytes;
+                          try (java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream()) {
+                              if (responseStream != null) {
+                                  byte[] chunk = new byte[8192];
+                                  int count;
+                                  while ((count = responseStream.read(chunk)) >= 0) buffer.write(chunk, 0, count);
+                              }
+                              responseBytes = buffer.toByteArray();
+                          }
+                          System.out.println("HTTP_STATUS=" + status);
+                          System.out.println("HTTP_CONTENT_TYPE=" + responseContentType);
+                          System.out.println("HTTP_PROTO_RES=" + responseProto);
+                          byte[] printableResponse = responseBytes;
+                          if (responseProto != null && !responseProto.isEmpty()) {
+                              NetCrypto.setProtocolKey(responseProto);
+                              boolean xcp = responseContentType != null && responseContentType.contains("application/xcp");
+                              ByteArray decrypted = netCrypto.callStaticJniMethodObject(
+                                  emulator, "decodeAES([BZ)[B", new ByteArray(vm, responseBytes), xcp);
+                              if (decrypted != null) printableResponse = decrypted.getValue();
+                          }
+                          String responseText = new String(printableResponse, StandardCharsets.UTF_8);
+                          System.out.println("HTTP_RESPONSE_BYTES=" + responseBytes.length);
+                          System.out.println("HTTP_RESPONSE=" + responseText.substring(0, Math.min(responseText.length(), 24000)));
+                          connection.disconnect();
+                      }
                   } finally {
                       emulator.close();
                   }
