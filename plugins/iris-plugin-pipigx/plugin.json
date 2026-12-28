@@ -1,7 +1,7 @@
 {
   "id": "community.pipigx",
   "name": "皮皮搞笑",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "author": "ecco2005",
   "description": "皮皮搞笑分享链接播放插件：在 Iris 中播放视频、查看单图和多图图集。",
   "protocol": 2,
