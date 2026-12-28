@@ -637,16 +637,31 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_search_text_gets_a_help_page_instead_of_a_datasource_error() {
+    fn prompt_page_shows_usage_hint_in_visible_breadcrumbs() {
+        let page = build_prompt_page();
+        assert!(page.entries.is_empty());
+        assert!(page.authenticated);
+        assert!(page.auth_hint.is_none());
+        assert!(
+            page.breadcrumbs
+                .iter()
+                .any(|crumb| crumb.label.contains("粘贴完整的皮皮搞笑分享链接"))
+        );
+    }
+
+    #[test]
+    fn unsupported_keyword_queries_are_rejected_by_link_parser() {
         for query in ["我", "搞笑视频"] {
-            let result = crate::parser::extract_post_identity(query);
-            assert!(result.is_err());
-            let page = build_prompt_page_with_hint(
-                "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
-            );
-            assert!(page.entries.is_empty());
-            assert!(page.auth_hint.as_deref().is_some_and(|hint| hint.contains("不支持关键词搜索")));
+            assert!(crate::parser::extract_post_identity(query).is_err());
         }
+        let page = build_prompt_page_with_hint(
+            "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
+        );
+        assert!(
+            page.breadcrumbs
+                .iter()
+                .any(|crumb| crumb.label.contains("不支持关键词搜索"))
+        );
     }
 
     #[test]
