@@ -849,8 +849,8 @@ pub fn encode<T: serde::Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, B
 
 /// Strict bounded JSON decoding that also rejects unknown keys ignored by
 /// serde's internally-tagged unit variants (where `#[serde(deny_unknown_fields)]`
-/// alone does not check extra map keys). Missing defaulted fields remain legal;
-/// types decoded here must not use `skip_serializing_if` on valid empty inputs.
+/// alone does not check extra map keys). Missing defaults and explicit empty
+/// values for fields reported via `SerializeStruct::skip_field` remain legal.
 pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
     limit: usize,
@@ -1318,6 +1318,23 @@ mod tests {
         Newtype(Box<ExternalEnum>),
         Struct { x: i32 },
         Tuple(i32, i32),
+    }
+
+    #[test]
+    fn only_unescaped_map_keys_can_borrow_input() {
+        let borrowed = |bytes| {
+            BTreeMap::<&str, u8>::deserialize(super::ValidatingDeserializer {
+                inner: &mut serde_json::Deserializer::from_slice(bytes),
+                depth: 0,
+            })
+        };
+        let plain = br#"{"abc":1}"#;
+        let map = borrowed(plain).unwrap();
+        assert_eq!(map.keys().next().unwrap().as_ptr(), plain[2..].as_ptr());
+        let escaped = br#"{"a\u0062c":1}"#;
+        assert!(borrowed(escaped).is_err());
+        let owned = decode::<BTreeMap<String, u8>>(escaped, escaped.len()).unwrap();
+        assert_eq!(owned["abc"], 1);
     }
 
     #[test]

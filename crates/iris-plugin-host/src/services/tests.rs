@@ -121,13 +121,9 @@ fn multi_window_isolates_generations_enforces_capacity_and_keeps_temp_root_lazy(
     };
     f.services.window_changed(Id(2), Some(gen1));
     let stale_ctx = TaskContext {
-        instance_id: Id(1),
         window: Some(Id(2)),
-        owner: OWNER.into(),
-        role: Role::Control,
         generation: gen0,
-        cancel: iris_base::net::http_client::HttpCancel::default(),
-        ledger: f.ledger.clone(),
+        ..TaskContext::test_control(1, OWNER, &f.ledger)
     };
     assert!(matches!(
         f.services.prepare(
@@ -140,13 +136,9 @@ fn multi_window_isolates_generations_enforces_capacity_and_keeps_temp_root_lazy(
         Err(ErrorCode::StaleHandle)
     ));
     let ok_ctx = TaskContext {
-        instance_id: Id(1),
         window: Some(Id(2)),
-        owner: OWNER.into(),
-        role: Role::Control,
         generation: gen1,
-        cancel: iris_base::net::http_client::HttpCancel::default(),
-        ledger: f.ledger.clone(),
+        ..TaskContext::test_control(1, OWNER, &f.ledger)
     };
     assert!(
         f.services
@@ -160,13 +152,9 @@ fn multi_window_isolates_generations_enforces_capacity_and_keeps_temp_root_lazy(
             .is_ok()
     );
     let w3_ctx = TaskContext {
-        instance_id: Id(1),
         window: Some(Id(3)),
-        owner: OWNER.into(),
-        role: Role::Control,
         generation: gen0,
-        cancel: iris_base::net::http_client::HttpCancel::default(),
-        ledger: f.ledger.clone(),
+        ..TaskContext::test_control(1, OWNER, &f.ledger)
     };
     assert!(
         f.services
@@ -203,15 +191,7 @@ fn local_files_open_only_what_the_manifest_lists() {
     std::os::unix::fs::symlink(f.root.join("other"), f.root.join("link")).unwrap();
     let idle = f.ledger.used(None, Resource::HostBytes);
     let read = |path: &str| {
-        let context = TaskContext {
-            instance_id: Id(1),
-            window: None,
-            owner: OWNER.into(),
-            role: Role::Control,
-            generation: Generation::default(),
-            cancel: iris_base::net::http_client::HttpCancel::default(),
-            ledger: f.ledger.clone(),
-        };
+        let context = TaskContext::test_control(1, OWNER, &f.ledger);
         let task = Task::ReadLocalFile { path: path.into() };
         match f.services.prepare(task, &BTreeMap::new(), context)? {
             Operation::Blocking(run) => run(),
@@ -238,15 +218,7 @@ fn local_files_open_only_what_the_manifest_lists() {
     assert_eq!(f.ledger.used(None, Resource::HostBytes), idle);
 
     let ungranted = LocalFiles::new(&BTreeSet::new(), vec!["~/auth.json".into()], None);
-    let context = TaskContext {
-        instance_id: Id(1),
-        window: None,
-        owner: OWNER.into(),
-        role: Role::Control,
-        generation: Generation::default(),
-        cancel: iris_base::net::http_client::HttpCancel::default(),
-        ledger: f.ledger.clone(),
-    };
+    let context = TaskContext::test_control(1, OWNER, &f.ledger);
     assert_eq!(
         ungranted.read("~/auth.json", context).err(),
         Some(ErrorCode::Denied)
@@ -260,13 +232,9 @@ fn create_live_artifact(
     generation: Generation,
 ) -> Arc<crate::files::Artifact> {
     let ctx = || TaskContext {
-        instance_id: Id(1),
         window: Some(window),
-        owner: OWNER.into(),
-        role: Role::Control,
         generation,
-        cancel: iris_base::net::http_client::HttpCancel::default(),
-        ledger: f.ledger.clone(),
+        ..TaskContext::test_control(1, OWNER, &f.ledger)
     };
     let Operation::Blocking(begin) = f
         .services

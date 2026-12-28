@@ -546,9 +546,7 @@ impl ArtifactWriter {
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8], cancel: &HttpCancel) -> Result<(), ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         self.lease
             .as_mut()
             .ok_or(ErrorCode::BadState)?
@@ -563,9 +561,7 @@ impl ArtifactWriter {
     }
 
     pub(crate) fn finish(mut self, cancel: &HttpCancel) -> Result<Arc<Artifact>, ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let file = self.file.take().ok_or(ErrorCode::BadState)?;
         file.sync_all().map_err(|_| ErrorCode::IoError)?;
         drop(file);

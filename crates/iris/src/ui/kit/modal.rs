@@ -39,6 +39,7 @@ pub(in crate::ui) type ModalSubmitProbe = Rc<Cell<Option<ModalSubmitState>>>;
 pub(in crate::ui) struct ModalFooterSpec<V> {
     pub(in crate::ui) cancel_label: SharedString,
     pub(in crate::ui) submit_label: SharedString,
+    pub(in crate::ui) submit_key: Option<u64>,
     pub(in crate::ui) submit_busy: bool,
     pub(in crate::ui) submit_danger: bool,
     pub(in crate::ui) secondary_buttons: Vec<AnyElement>,
@@ -61,7 +62,7 @@ pub(in crate::ui) struct ModalShellSpec<V> {
     pub(in crate::ui) max_height: f32,
     pub(in crate::ui) raw_body: bool,
     pub(in crate::ui) accent_border: bool,
-    pub(in crate::ui) body_scroll_key: Option<SharedString>,
+    session_id: ElementId,
     pub(in crate::ui) body_scroll_handle: Option<ScrollHandle>,
     pub(in crate::ui) body_children: Option<Vec<AnyElement>>,
     pub(in crate::ui) body_gap: f32,
@@ -96,7 +97,7 @@ impl<V> ModalShellSpec<V> {
             max_height,
             raw_body: false,
             accent_border: false,
-            body_scroll_key: None,
+            session_id: (id_prefix, 0usize).into(),
             body_scroll_handle: None,
             body_children: None,
             body_gap: 0.,
@@ -105,6 +106,7 @@ impl<V> ModalShellSpec<V> {
             footer: Some(ModalFooterSpec {
                 cancel_label: cancel_label.into(),
                 submit_label: submit_label.into(),
+                submit_key: None,
                 submit_busy: false,
                 submit_danger: false,
                 secondary_buttons: Vec::new(),
@@ -151,8 +153,9 @@ impl<V> ModalShellSpec<V> {
         self
     }
 
-    pub(in crate::ui) fn with_body_scroll_key(mut self, key: impl Into<SharedString>) -> Self {
-        self.body_scroll_key = Some(key.into());
+    /// Scope the scroll position and every pending press, including the footer.
+    pub(in crate::ui) fn with_session_key(mut self, key: impl std::hash::Hash) -> Self {
+        self.session_id = super::stable_element_id(self.id_prefix, key);
         self
     }
 
@@ -182,31 +185,15 @@ impl<V> ModalShellSpec<V> {
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
-fn footer_button_probe(slot: ModalBoundsProbe) -> impl IntoElement + use<> {
+fn footer_probe<T: 'static>(
+    slot: Rc<Cell<Option<T>>>,
+    value: impl FnOnce(Bounds<Pixels>) -> T + 'static,
+) -> impl IntoElement {
     gpui::canvas(
         move |rect, window, _| {
             let clipped = rect.intersect(&window.content_mask().bounds);
             if clipped.size.width > px(0.) && clipped.size.height > px(0.) {
-                slot.set(Some(clipped));
-            }
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0()
-    .size_full()
-}
-
-#[cfg(any(debug_assertions, feature = "devtools"))]
-fn footer_submit_probe(slot: ModalSubmitProbe, enabled: bool) -> impl IntoElement + use<> {
-    gpui::canvas(
-        move |rect, window, _| {
-            let clipped = rect.intersect(&window.content_mask().bounds);
-            if clipped.size.width > px(0.) && clipped.size.height > px(0.) {
-                slot.set(Some(ModalSubmitState {
-                    bounds: clipped,
-                    enabled,
-                }));
+                slot.set(Some(value(clipped)));
             }
         },
         |_, _, _, _| {},
@@ -249,22 +236,17 @@ fn modal_root(
     let scrim_top = spec.scrim_top;
     let weak = entity.downgrade();
     let weak_surface = weak.clone();
-    let (cancel_bd, cancel_x, cancel_btn) = (
-        spec.on_cancel.clone(),
-        spec.on_cancel.clone(),
-        spec.on_cancel,
-    );
-
-    let weak_x = weak.clone();
+    let cancel = spec.on_cancel;
+    let click = |action: ModalCallback<WindowShell>| {
+        model_listener(entity, move |this, _, window, cx| action(this, window, cx))
+    };
     let close_btn = Button::icon((spec.id_prefix, 2usize), Icon::Close, t)
         .tooltip(tip_in(
             t,
             ActiveLocale::of(cx).pick("关闭", "Close"),
             Some("Esc".into()),
         ))
-        .on_click(move |_, w, cx| {
-            let _ = weak_x.update(cx, |this, cx| cancel_x(this, w, cx));
-        });
+        .on_click(click(cancel.clone()));
     let header = panel_header(spec.title, spec.header_hint, Some(close_btn), t, cx);
 
     let error_banner = spec.error.filter(|msg| !msg.trim().is_empty()).map(|msg| {
@@ -311,16 +293,15 @@ fn modal_root(
     };
 
     let footer = spec.footer.map(|f| {
-        let submit_btn = f.on_submit;
-        let weak_sub = weak.clone();
-        let weak_can = weak.clone();
         let submit_variant = if f.submit_danger {
             ButtonVariant::Danger
         } else {
             ButtonVariant::Primary
         };
+        // An earlier press cannot confirm a different operation or a new dialog.
+        let submit_id = super::stable_element_id("modal-submit", (f.submit_key, f.submit_busy));
         let submit_btn_builder = Button::text(
-            (spec.id_prefix, 5usize),
+            submit_id,
             f.submit_label.clone(),
             submit_variant,
             ButtonSize::Md,
@@ -330,11 +311,12 @@ fn modal_root(
         #[cfg(any(debug_assertions, feature = "devtools"))]
         let submit_btn_builder = submit_btn_builder.when_some(f.submit_probe, |btn, probe| {
             btn.relative()
-                .child(footer_submit_probe(probe, !f.submit_busy))
+                .child(footer_probe(probe, move |bounds| ModalSubmitState {
+                    bounds,
+                    enabled: !f.submit_busy,
+                }))
         });
-        let submit_el = submit_btn_builder.on_click(move |_, w, cx| {
-            let _ = weak_sub.update(cx, |this, cx| submit_btn(this, w, cx));
-        });
+        let submit_el = submit_btn_builder.on_click(click(f.on_submit));
         let cancel_btn_builder = Button::text(
             (spec.id_prefix, 4usize),
             f.cancel_label,
@@ -344,11 +326,10 @@ fn modal_root(
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         let cancel_btn_builder = cancel_btn_builder.when_some(f.cancel_probe, |btn, probe| {
-            btn.relative().child(footer_button_probe(probe))
+            btn.relative()
+                .child(footer_probe(probe, std::convert::identity))
         });
-        let cancel_el = cancel_btn_builder.on_click(move |_, w, cx| {
-            let _ = weak_can.update(cx, |this, cx| cancel_btn(this, w, cx));
-        });
+        let cancel_el = cancel_btn_builder.on_click(click(cancel.clone()));
         div()
             .w_full()
             .min_h(px(44.))
@@ -368,63 +349,38 @@ fn modal_root(
             .child(submit_el)
     });
 
-    let body_id: ElementId = match spec.body_scroll_key {
-        Some(key) => SharedString::from(format!("{}-body:{key}", spec.id_prefix)).into(),
-        None => (spec.id_prefix, 3usize).into(),
-    };
+    let wrap = div()
+        .id((spec.id_prefix, 3usize))
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .flex();
     let body_wrap = if spec.raw_body {
-        div()
-            .id(body_id)
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .child(spec.body)
+        wrap.child(spec.body)
     } else {
-        let mut wrap = div()
-            .id(body_id)
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
+        let scroll = spec.body_scroll_handle.as_ref();
+        let wrap = wrap
             .overflow_y_scroll()
-            .flex()
-            .flex_col();
-        if let Some(handle) = spec.body_scroll_handle {
-            wrap = wrap.track_scroll(&handle);
-            if let Some(children) = spec.body_children {
-                wrap.px(px(14.))
-                    .pt(px(14.))
-                    .gap(px(spec.body_gap))
-                    .children(
-                        children
-                            .into_iter()
-                            .map(|c| div().w_full().flex_none().flex().flex_col().child(c)),
-                    )
-                    .child(div().w_full().h(px(14.)).flex_none())
-            } else {
-                wrap.child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .p(px(14.))
-                        .flex()
-                        .flex_col()
-                        .child(spec.body),
-                )
+            .flex_col()
+            .when_some(scroll, |d, handle| d.track_scroll(handle));
+        let item = || div().w_full().flex_none().flex().flex_col();
+        match spec.body_children {
+            // Tracked forms reveal individual fields by index.
+            Some(children) if scroll.is_some() => wrap
+                .px(px(14.))
+                .pt(px(14.))
+                .gap(px(spec.body_gap))
+                .children(children.into_iter().map(|child| item().child(child)))
+                .child(div().w_full().h(px(14.)).flex_none()),
+            Some(children) => {
+                wrap.child(item().p(px(14.)).gap(px(spec.body_gap)).children(children))
             }
-        } else {
-            let inner = div().w_full().flex_none().p(px(14.)).flex().flex_col();
-            let inner = if let Some(children) = spec.body_children {
-                inner.gap(px(spec.body_gap)).children(children)
-            } else {
-                inner.child(spec.body)
-            };
-            wrap.child(inner)
+            None => wrap.child(item().p(px(14.)).child(spec.body)),
         }
     };
 
     div()
-        .id((spec.id_prefix, 0usize))
+        .id(spec.session_id)
         .absolute()
         .top(scrim_top)
         .left_0()
@@ -438,7 +394,7 @@ fn modal_root(
         .p(px(12.))
         .occlude()
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-            let _ = weak.update(cx, |this, cx| cancel_bd(this, w, cx));
+            let _ = weak.update(cx, |this, cx| cancel(this, w, cx));
             cx.stop_propagation();
         })
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -485,28 +441,21 @@ fn modal_root(
 pub(in crate::ui) fn menu_backdrop(
     id: &'static str,
     model: &Entity<WindowShell>,
-    on_dismiss: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + Clone + 'static,
+    on_dismiss: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
 ) -> Stateful<Div> {
-    let left = on_dismiss.clone();
-    let right = on_dismiss;
+    let dismiss = model_listener(model, move |this, _, window, cx| {
+        on_dismiss(this, window, cx)
+    });
     div()
         .id(id)
         .absolute()
         .inset_0()
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, move |this, _, window, cx| {
-                left(this, window, cx);
+        .on_any_mouse_down(move |event, window, cx| {
+            if matches!(event.button, MouseButton::Left | MouseButton::Right) {
+                dismiss(event, window, cx);
                 cx.stop_propagation();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            model_listener(model, move |this, _, window, cx| {
-                right(this, window, cx);
-                cx.stop_propagation();
-            }),
-        )
+            }
+        })
         .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 

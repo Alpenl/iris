@@ -2,29 +2,36 @@
 //! keystroke recorder interceptor, scope conflict alerts, and rebindable rows.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Rgba, SharedString, StatefulInteractiveElement,
     Styled, Window, div, prelude::FluentBuilder, px,
 };
-use iris_app::{AppModel, ShortcutRecordMode, ShortcutRecordOutcome};
+use iris_app::{
+    AppModel, ShortcutRecordMode, ShortcutRecordOutcome, WorkbenchController,
+    WorkbenchDomainChanges,
+};
 use iris_core::keymap::{self, ConflictTarget, KeymapScheme, ShortcutConflict};
 use iris_core::locale::UiLocale;
+use iris_core::portable_import::PortableProfileFile;
 
-use super::super::WindowShell;
 use super::super::kit::form::{chip_button, segmented};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
     ButtonSize, IconSize, badge_pill, ellipsis_text, hstack, icon, icon_px, section_label,
-    stable_element_id, tip_in, vstack,
+    stable_element_id, text_label, tip_in, vstack,
 };
 use super::super::state::{
     RESET_ALL_SHORTCUTS, RecordingShortcut, SettingsTab, ShortcutFilter, settings_keys,
 };
+use super::super::strings::actions as action_strings;
 use super::super::strings::presets as p_str;
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::views::model_listener;
+use super::super::window_manager::WindowManager;
+use super::super::{SearchQuery, WindowShell};
 use super::confirm_button;
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
@@ -34,6 +41,34 @@ pub(in crate::ui) fn scope_short_label(entry: &keymap::ActionEntry, loc: UiLocal
     s_ws::shortcut_scope_label(loc, entry.scope_mask(), entry.context.contains("Viewport"))
 }
 
+impl RecordingShortcut {
+    fn record_key(
+        &self,
+        workbench: &mut WorkbenchController,
+        ev: &KeyDownEvent,
+        inactive: &BTreeSet<String>,
+    ) -> ShortcutRecordOutcome {
+        let mods = ev.keystroke.modifiers;
+        // GPUI distinguishes the Fn modifier from F-keys and navigation keys.
+        // The portable format cannot store Fn. Repeats after releasing it
+        // must not bind the remaining key either.
+        if mods.function || ev.is_held {
+            return ShortcutRecordOutcome::Ignored;
+        }
+        workbench.record_shortcut_keystroke(
+            &self.target_id,
+            &self.mode,
+            &ev.keystroke.key,
+            mods.platform,
+            mods.control,
+            mods.alt,
+            mods.shift,
+            IS_MACOS,
+            inactive,
+        )
+    }
+}
+
 impl WindowShell {
     fn inactive_shortcut_targets(&self) -> BTreeSet<String> {
         self.keymap()
@@ -41,6 +76,18 @@ impl WindowShell {
             .filter(|id| !self.shortcut_target_available(id))
             .map(str::to_owned)
             .collect()
+    }
+
+    // A rebind can also mean a plugin or preset became available. Only direct
+    // shortcut saves own the keymap section of an outstanding backup import.
+    fn apply_saved_shortcuts(
+        &mut self,
+        changes: WorkbenchDomainChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        WindowManager::profile_imports(cx).saved(&[PortableProfileFile::Keymap]);
+        self.apply_workbench_changes(changes, Some(window), cx);
     }
 
     fn shortcut_save_failed(&mut self, cx: &mut Context<Self>) {
@@ -74,7 +121,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.overlays.shortcut_filter = filter;
-        self.text_inputs.clear_form_key_here(window);
+        self.clear_form_key_here(window, cx);
         self.stop_recording_shortcut(window, cx);
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
@@ -82,7 +129,7 @@ impl WindowShell {
 
     fn toggle_shortcut_recording(
         &mut self,
-        target_id: String,
+        row: &ShortcutRow,
         mode: ShortcutRecordMode,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -91,11 +138,14 @@ impl WindowShell {
             || self.overlays.dialog_in_settings
             || self.has_trusted_modal()
             || self.overlays.settings_tab != SettingsTab::Shortcuts
-            || !self.shortcut_target_available(&target_id)
+            || !row.is_current(self)
         {
             return;
         }
-        let next = RecordingShortcut { target_id, mode };
+        let next = RecordingShortcut {
+            target_id: row.target_id.clone(),
+            mode,
+        };
         if self.overlays.recording_shortcut.as_ref() == Some(&next) {
             self.stop_recording_shortcut(w, cx);
         } else {
@@ -116,7 +166,7 @@ impl WindowShell {
         if !self.text_inputs.recorder_focus.is_focused(w) {
             return;
         }
-        let Some(rec) = self.overlays.recording_shortcut.clone() else {
+        let Some(rec) = self.overlays.recording_shortcut.as_ref() else {
             return;
         };
         if !self.shortcut_target_available(&rec.target_id) {
@@ -127,19 +177,11 @@ impl WindowShell {
             return;
         }
         let inactive = self.inactive_shortcut_targets();
-        let mods = ev.keystroke.modifiers;
-        match self.app.workbench_mut().record_shortcut_keystroke(
-            &rec.target_id,
-            &rec.mode,
-            ev.keystroke.key.as_str(),
-            mods.platform,
-            mods.control,
-            mods.alt,
-            mods.shift,
-            IS_MACOS,
-            &inactive,
-        ) {
+        match rec.record_key(self.app.workbench_mut(), ev, &inactive) {
             ShortcutRecordOutcome::Ignored => {
+                if ev.keystroke.modifiers.function && !ev.is_held {
+                    self.show_toast(s_ws::shortcut_fn_unsupported(self.ui_locale()), cx);
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -160,7 +202,7 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 self.stop_recording_shortcut(w, cx);
                 self.overlays.shortcut_conflict = None;
-                self.apply_workbench_changes(changes, Some(w), cx);
+                self.apply_saved_shortcuts(changes, w, cx);
                 self.show_toast(s_ws::shortcut_bound_toast(loc, &display), cx);
             }
         }
@@ -280,7 +322,7 @@ fn scheme_header(
             this.shortcut_save_failed(cx);
             return;
         };
-        this.apply_workbench_changes(wb, Some(w), cx);
+        this.apply_saved_shortcuts(wb, w, cx);
         let cur = this.ui_locale();
         this.show_toast(s_ws::reset_all_shortcuts_toast(cur), cx);
     }));
@@ -293,13 +335,7 @@ fn scheme_header(
         .justify_between()
         .gap(px(8.))
         .gap_y(px(4.))
-        .child(
-            div()
-                .flex_none()
-                .text_size(t.text_md)
-                .text_color(t.text)
-                .child(s_ws::shortcuts_heading(loc)),
-        )
+        .child(text_label(s_ws::shortcuts_heading(loc), t.text_md, t.text).flex_none())
         .child(
             hstack(6.)
                 .flex_shrink_0()
@@ -330,7 +366,7 @@ fn scheme_header(
                                 Ok((count, wb)) => {
                                     this.stop_recording_shortcut(w, cx);
                                     this.overlays.shortcut_conflict = None;
-                                    this.apply_workbench_changes(wb, Some(w), cx);
+                                    this.apply_saved_shortcuts(wb, w, cx);
                                     this.show_toast(s_ws::keymap_imported_toast(cur, count), cx);
                                 }
                                 Err(err) => this.show_error_toast(err, cx),
@@ -361,7 +397,7 @@ fn scheme_header(
                 this.shortcut_save_failed(cx);
                 return;
             };
-            this.apply_workbench_changes(wb, Some(w), cx);
+            this.apply_saved_shortcuts(wb, w, cx);
             let cur = this.ui_locale();
             let name = super::super::strings::actions::keymap_scheme_label(cur, scheme);
             this.show_toast(s_ws::keymap_scheme_switched_toast(cur, name), cx);
@@ -404,13 +440,13 @@ fn recording_banner(
     } else {
         s_ws::recording_banner_text(loc, &rec_label)
     };
-    let rec_id = rec.target_id;
-    let replace_key = match rec.mode {
-        ShortcutRecordMode::Replace(old_key) => Some(old_key),
-        ShortcutRecordMode::Add => None,
-    };
-
-    let cancel = chip_button("cancel-rec-banner", s_str::cancel_label(loc), false, t);
+    let binding = (&rec.target_id, &rec.mode);
+    let cancel = chip_button(
+        stable_element_id("cancel-rec-banner", binding),
+        s_str::cancel_label(loc),
+        false,
+        t,
+    );
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let cancel = cancel.relative().child(super::settings_probe(model, 2));
     banner(t.accent, t.selected, t)
@@ -427,35 +463,54 @@ fn recording_banner(
                 .flex_shrink_0()
                 .max_w_full()
                 .flex_wrap()
-                .when_some(replace_key, |d, old_key| {
+                .when(!is_add, |d| {
+                    let rec = rec.clone();
                     d.child(
-                        chip_button("unbind-rec-banner", s_ws::unbind_btn(loc), false, t).on_click(
-                            model_listener(model, move |this, _, w, cx| {
+                        chip_button(
+                            stable_element_id("unbind-rec-banner", binding),
+                            s_ws::unbind_btn(loc),
+                            false,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                if this.overlays.recording_shortcut.as_ref() != Some(&rec) {
+                                    return;
+                                }
                                 this.stop_recording_shortcut(w, cx);
                                 this.overlays.shortcut_conflict = None;
-                                let wb = match old_key.as_deref() {
-                                    Some(key) => this
+                                let wb = match &rec.mode {
+                                    ShortcutRecordMode::Replace(Some(key)) => this
                                         .app
                                         .workbench_mut()
-                                        .remove_shortcut_binding(&rec_id, key),
-                                    None => this.app.workbench_mut().unbind_shortcut(&rec_id),
+                                        .remove_shortcut_binding(&rec.target_id, key),
+                                    ShortcutRecordMode::Replace(None) => {
+                                        this.app.workbench_mut().unbind_shortcut(&rec.target_id)
+                                    }
+                                    ShortcutRecordMode::Add => return,
                                 };
                                 let Some(wb) = wb else {
                                     this.shortcut_save_failed(cx);
                                     return;
                                 };
-                                this.apply_workbench_changes(wb, Some(w), cx);
+                                this.apply_saved_shortcuts(wb, w, cx);
                                 let cur = this.ui_locale();
                                 this.show_toast(s_ws::unbound_shortcut_toast(cur), cx);
-                            }),
-                        ),
+                            },
+                        )),
                     )
                 })
-                .child(cancel.on_click(model_listener(model, |this, _, w, cx| {
-                    this.overlays.shortcut_conflict = None;
-                    this.stop_recording_shortcut(w, cx);
-                    this.notify_ui(cx);
-                }))),
+                .child(
+                    cancel.on_click(model_listener(model, move |this, _, w, cx| {
+                        if this.overlays.recording_shortcut.as_ref() != Some(&rec) {
+                            return;
+                        }
+                        this.overlays.shortcut_conflict = None;
+                        this.stop_recording_shortcut(w, cx);
+                        this.notify_ui(cx);
+                    })),
+                ),
         )
 }
 
@@ -499,12 +554,13 @@ fn conflict_banner(
                 .w_full()
                 .flex_none()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(t.text_sm)
-                        .text_color(t.text)
-                        .child(s_ws::shortcut_impact(loc, item, &name, IS_MACOS)),
+                    text_label(
+                        s_ws::shortcut_impact(loc, item, &name, IS_MACOS),
+                        t.text_sm,
+                        t.text,
+                    )
+                    .flex_1()
+                    .min_w_0(),
                 )
                 .when_some(id.filter(|_| can_locate), |d, needle| {
                     d.child(
@@ -533,7 +589,7 @@ fn conflict_banner(
         .child(
             vstack(4.)
                 .w_full()
-                .child(div().text_size(t.text_sm).text_color(t.danger).child(title))
+                .child(text_label(title, t.text_sm, t.danger))
                 .child(
                     vstack(4.)
                         .id("shortcut-conflict-list")
@@ -573,7 +629,7 @@ fn conflict_banner(
                                 ShortcutRecordOutcome::Bound { display, changes } => {
                                     this.stop_recording_shortcut(w, cx);
                                     this.overlays.shortcut_conflict = None;
-                                    this.apply_workbench_changes(changes, Some(w), cx);
+                                    this.apply_saved_shortcuts(changes, w, cx);
                                     this.show_toast(
                                         s_ws::overrode_shortcut_toast(cur, &display),
                                         cx,
@@ -604,72 +660,40 @@ fn conflict_banner(
         )
 }
 
-#[inline]
-fn keystroke_display_differs_from_raw(raw: &str) -> bool {
-    // Single lowercase/digit/punctuation ASCII keys ("f", "m", "[", "0") and literal-case
-    // key names ("space", "tab", "home", "end", "esc") format to the exact same ASCII text
-    // modulo case, which `effective_key` already matched case-insensitively.
-    // Single uppercase ASCII letters ("F") gain an implicit `shift-` prefix ("⇧F" / "Shift+F")
-    // under `canonical_binding`, so they DO differ from raw.
-    let single_unshifted_ascii = raw.len() == 1
-        && raw.as_bytes()[0].is_ascii_graphic()
-        && !raw.as_bytes()[0].is_ascii_uppercase();
-    !single_unshifted_ascii && !matches!(raw, "space" | "tab" | "home" | "end" | "esc")
+/// Store the exact label used by both filtering and the binding button.
+#[derive(Debug, Eq, Hash, PartialEq)]
+struct ShortcutKey {
+    raw: String,
+    label: SharedString,
 }
 
-#[inline]
-fn token_can_appear_in_keystroke_display(tok: &str, effective_key: &str) -> bool {
-    if tok.len() > effective_key.len().saturating_add(24) {
-        return false;
+impl ShortcutKey {
+    fn new(key: &str, is_macos: bool) -> Self {
+        let label = keymap::format_keystroke_display(key, is_macos);
+        Self {
+            raw: key.to_owned(),
+            label: if label.is_empty() {
+                key.to_owned().into()
+            } else {
+                label.into()
+            },
+        }
     }
-    if !effective_key.is_ascii() {
-        return true;
-    }
-    tok.chars().all(|c| {
-        c.is_ascii()
-            || matches!(
-                c,
-                '⌃' | '⌥' | '⇧' | '⌘' | '←' | '→' | '↑' | '↓' | '↩' | '⌫' | '⌦'
-            )
-    })
 }
 
 fn matches_shortcut_filter(
-    tokens: &[String],
+    query: &mut SearchQuery,
     target_id: &str,
     title: &str,
     keywords: &str,
-    effective_keys: &[String],
+    keys: &[ShortcutKey],
 ) -> bool {
-    if tokens.is_empty() {
-        return true;
-    }
-    let base = [title, target_id, keywords];
-    let mut displays: Vec<Option<String>> = vec![None; effective_keys.len()];
-    tokens.iter().all(|tok| {
-        if base
-            .iter()
-            .any(|field| super::super::contains_lowercased_needle(field, tok))
-        {
-            return true;
-        }
-        for (idx, key) in effective_keys.iter().enumerate() {
-            if super::super::contains_lowercased_needle(key, tok) {
-                return true;
-            }
-            if !key.is_empty()
-                && keystroke_display_differs_from_raw(key)
-                && token_can_appear_in_keystroke_display(tok, key)
-            {
-                let disp = displays[idx]
-                    .get_or_insert_with(|| keymap::format_keystroke_display(key, IS_MACOS));
-                if super::super::contains_lowercased_needle(disp, tok) {
-                    return true;
-                }
-            }
-        }
-        false
-    })
+    query.matches(
+        [title, target_id, keywords].into_iter().chain(
+            keys.iter()
+                .flat_map(|key| [key.raw.as_str(), key.label.as_ref()]),
+        ),
+    )
 }
 
 /// Renders active recording and conflict banners pinned above `#settings-scroll`.
@@ -707,30 +731,11 @@ const SC_LABEL_MIN_W: f32 = 140.;
 const SC_KEY_BTN_MIN_W: f32 = 68.;
 const SC_PILL_KEY_MIN_W: f32 = 34.;
 
+#[derive(Default)]
 struct ShortcutFilterCounts {
     modified: usize,
     has_presets: bool,
     has_plugins: bool,
-}
-
-fn filter_custom_shortcut_rows(
-    rows: Vec<(String, String)>,
-    live: &keymap::Keymap,
-    cur_filter: ShortcutFilter,
-    skip_filter: ShortcutFilter,
-    filter_tokens: &[String],
-    keywords: &str,
-) -> Vec<(String, String)> {
-    if matches!(cur_filter, ShortcutFilter::Category(_)) || cur_filter == skip_filter {
-        return Vec::new();
-    }
-    rows.into_iter()
-        .filter(|(id, title)| {
-            let keys = live.effective_keys(id);
-            (cur_filter != ShortcutFilter::Modified || live.is_overridden(id))
-                && matches_shortcut_filter(filter_tokens, id, title, keywords, &keys)
-        })
-        .collect()
 }
 
 fn render_shortcut_filter_chips(
@@ -828,81 +833,7 @@ fn render_shortcut_filter_bar(
         })
 }
 
-struct CategoryFilterCtx<'a> {
-    cur_filter: ShortcutFilter,
-    filter_tokens: &'a [String],
-    recording: Option<&'a RecordingShortcut>,
-    live: &'a keymap::Keymap,
-    loc: UiLocale,
-}
-
-fn build_category_sections(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    all_groups: &[(keymap::ActionCategory, Vec<&'static keymap::ActionEntry>)],
-    fctx: &CategoryFilterCtx<'_>,
-    t: ThemeTokens,
-    cx: &App,
-) -> Vec<gpui::Div> {
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let mut first_row = true;
-    all_groups
-        .iter()
-        .filter_map(|(cat, entries)| {
-            if matches!(
-                fctx.cur_filter,
-                ShortcutFilter::Plugins | ShortcutFilter::Presets
-            ) || matches!(fctx.cur_filter, ShortcutFilter::Category(c) if c != *cat)
-            {
-                return None;
-            }
-            let filtered: Vec<_> = entries
-                .iter()
-                .copied()
-                .filter(|entry| {
-                    if fctx.cur_filter == ShortcutFilter::Modified
-                        && !m.keymap().is_overridden(entry.id)
-                    {
-                        return false;
-                    }
-                    let title = super::super::strings::actions::action_title(fctx.loc, entry.id);
-                    let kw = super::super::strings::actions::action_search_keywords(entry.id);
-                    let eff = fctx.live.effective_keys(entry.id);
-                    matches_shortcut_filter(fctx.filter_tokens, entry.id, title, kw, &eff)
-                })
-                .collect();
-            if filtered.is_empty() {
-                return None;
-            }
-            Some(
-                rows_section(
-                    super::super::strings::actions::action_category_label(fctx.loc, *cat),
-                    t,
-                )
-                .children(filtered.into_iter().map(|entry| {
-                    render_shortcut_recorder_row(
-                        model,
-                        m,
-                        ShortcutRowSpec {
-                            target_id: entry.id.to_owned(),
-                            title: super::super::strings::actions::action_title(fctx.loc, entry.id)
-                                .to_owned(),
-                            scope_tag: Some(scope_short_label(entry, fctx.loc)),
-                            active_recording: fctx.recording,
-                            live: fctx.live,
-                            #[cfg(any(debug_assertions, feature = "devtools"))]
-                            probe_primary: std::mem::take(&mut first_row),
-                        },
-                        t,
-                        cx,
-                    )
-                })),
-            )
-        })
-        .collect()
-}
-
-fn fixed_shortcut_labels(loc: UiLocale, filter_tokens: &[String], is_macos: bool) -> Vec<String> {
+fn fixed_shortcut_labels(loc: UiLocale, query: &mut SearchQuery, is_macos: bool) -> Vec<String> {
     keymap::RESERVED_SHORTCUTS
         .iter()
         .map(|&(_, id)| id)
@@ -916,14 +847,9 @@ fn fixed_shortcut_labels(loc: UiLocale, filter_tokens: &[String], is_macos: bool
             };
             let keywords = super::super::strings::actions::action_search_keywords(id);
             let display = keymap::format_keystroke_display(key, is_macos);
-            matches_shortcut_filter(
-                filter_tokens,
-                id,
-                title,
-                keywords,
-                &[key.to_owned(), display.clone()],
-            )
-            .then(|| format!("{title}  {display}"))
+            query
+                .matches([id, title, keywords, key, &display])
+                .then(|| format!("{title}  {display}"))
         })
         .collect()
 }
@@ -936,137 +862,126 @@ pub(super) fn settings_shortcuts(
 ) -> impl IntoElement {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let live = m.live_keymap();
+    let saved = m.live_keymap();
+    let live = saved.bindings();
     let cur_scheme = m.keymap().scheme;
     let has_any_overrides = m.keymap().has_overrides();
     let confirm_reset_all = m.is_confirming(RESET_ALL_SHORTCUTS);
     let cur_filter = m.overlays.shortcut_filter;
-    let recording = m.overlays.recording_shortcut.clone();
-    let filter_raw = m
-        .form_value(settings_keys::SHORTCUT_FILTER)
-        .trim()
-        .to_string();
-    let filter_tokens: Vec<String> = filter_raw
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let recording = m.overlays.recording_shortcut.as_ref();
+    let filter_raw = m.form_value(settings_keys::SHORTCUT_FILTER);
+    let mut query = SearchQuery::new(filter_raw);
+    let mut counts = ShortcutFilterCounts::default();
+    let mut sections = Vec::new();
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let mut first_row = true;
 
+    let mut visible_row =
+        |group: ShortcutFilter, id: &str, title: &str, keywords: &str, badge: &'static str| {
+            if matches!(group, ShortcutFilter::Presets | ShortcutFilter::Plugins)
+                && !m.shortcut_target_available(id)
+            {
+                return None;
+            }
+            let modified = m.keymap().is_overridden(id);
+            counts.modified += usize::from(modified);
+            counts.has_presets |= group == ShortcutFilter::Presets;
+            counts.has_plugins |= group == ShortcutFilter::Plugins;
+            if cur_filter != ShortcutFilter::All
+                && cur_filter != group
+                && !(cur_filter == ShortcutFilter::Modified && modified)
+            {
+                return None;
+            }
+            let row = ShortcutRow::capture(id.to_owned(), m.keymap(), &live);
+            if !matches_shortcut_filter(&mut query, id, title, keywords, &row.keys) {
+                return None;
+            }
+            Some(render_shortcut_recorder_row(
+                model,
+                m,
+                ShortcutRowSpec {
+                    row,
+                    title: title.to_owned(),
+                    scope_tag: badge,
+                    active_recording: recording,
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    probe_primary: matches!(group, ShortcutFilter::Category(_))
+                        && std::mem::take(&mut first_row),
+                },
+                t,
+                cx,
+            ))
+        };
+    let mut section = |title: &'static str, rows: Vec<_>, extra_space: bool| {
+        if !rows.is_empty() {
+            sections.push(
+                rows_section(title, t)
+                    .when(extra_space, |d| d.pt(px(crate::theme::SPACE_XS)))
+                    .children(rows),
+            );
+        }
+    };
     let all_groups = grouped_actions();
-    let all_preset_rows: Vec<(String, String)> = m
+    for (cat, actions) in all_groups {
+        let rows = actions
+            .iter()
+            .filter_map(|entry| {
+                visible_row(
+                    ShortcutFilter::Category(*cat),
+                    entry.id,
+                    action_strings::action_title(loc, entry.id),
+                    action_strings::action_search_keywords(entry.id),
+                    scope_short_label(entry, loc),
+                )
+            })
+            .collect();
+        section(
+            action_strings::action_category_label(loc, *cat),
+            rows,
+            false,
+        );
+    }
+    let presets = m
         .app
         .all_presets()
         .into_iter()
-        .map(|p| {
-            let title = p_str::preset_display_name(loc, &p);
-            (format!("preset:{}", p.id), title)
+        .filter_map(|p| {
+            visible_row(
+                ShortcutFilter::Presets,
+                &format!("preset:{}", p.id),
+                &p_str::preset_display_name(loc, &p),
+                p_str::PRESET_SHORTCUT_KEYWORDS,
+                p_str::preset_shortcut_badge(loc),
+            )
         })
-        .filter(|(id, _)| m.shortcut_target_available(id))
         .collect();
-    let has_presets = !all_preset_rows.is_empty();
-    let all_plugin_rows: Vec<(String, String)> = m
+    section(p_str::preset_shortcuts_section(loc), presets, true);
+    let plugins = m
         .plugins()
         .window()
         .commands()
         .into_iter()
-        .map(|(pid, pname, spec)| {
-            (
-                format!("plugin:{pid}:{}", spec.id),
-                format!("{pname} · {}", spec.title),
+        .filter_map(|(pid, pname, spec)| {
+            visible_row(
+                ShortcutFilter::Plugins,
+                &format!("plugin:{pid}:{}", spec.id),
+                &format!("{pname} · {}", spec.title),
+                s_ws::PLUGIN_SHORTCUT_KEYWORDS,
+                s_ws::plugin_badge(loc),
             )
         })
-        .filter(|(id, _)| m.shortcut_target_available(id))
         .collect();
-    let has_plugins = !all_plugin_rows.is_empty();
-    let modified_count = all_groups
-        .iter()
-        .flat_map(|(_, entries)| entries.iter())
-        .filter(|entry| m.keymap().is_overridden(entry.id))
-        .count()
-        + all_preset_rows
-            .iter()
-            .filter(|(id, _)| m.keymap().is_overridden(id))
-            .count()
-        + all_plugin_rows
-            .iter()
-            .filter(|(id, _)| m.keymap().is_overridden(id))
-            .count();
+    section(s_ws::plugin_shortcuts_section(loc), plugins, true);
 
-    let preset_rows = filter_custom_shortcut_rows(
-        all_preset_rows,
-        &live,
-        cur_filter,
-        ShortcutFilter::Plugins,
-        &filter_tokens,
-        p_str::PRESET_SHORTCUT_KEYWORDS,
-    );
-    let plugin_rows = filter_custom_shortcut_rows(
-        all_plugin_rows,
-        &live,
-        cur_filter,
-        ShortcutFilter::Presets,
-        &filter_tokens,
-        s_ws::PLUGIN_SHORTCUT_KEYWORDS,
-    );
-
-    let rec_ref = recording.as_ref();
-    let live = live.as_ref();
-    let custom_row = |badge: &'static str| {
-        move |(target_id, title): (String, String)| {
-            render_shortcut_recorder_row(
-                model,
-                m,
-                ShortcutRowSpec {
-                    target_id,
-                    title,
-                    scope_tag: Some(badge),
-                    active_recording: rec_ref,
-                    live,
-                    #[cfg(any(debug_assertions, feature = "devtools"))]
-                    probe_primary: false,
-                },
-                t,
-                cx,
-            )
-        }
-    };
-
-    let filter_chips = render_shortcut_filter_chips(
-        model,
-        all_groups,
-        cur_filter,
-        ShortcutFilterCounts {
-            modified: modified_count,
-            has_presets,
-            has_plugins,
-        },
-        loc,
-        t,
-    );
-    let category_sections = build_category_sections(
-        model,
-        m,
-        all_groups,
-        &CategoryFilterCtx {
-            cur_filter,
-            filter_tokens: &filter_tokens,
-            recording: rec_ref,
-            live,
-            loc,
-        },
-        t,
-        cx,
-    );
+    let filter_chips = render_shortcut_filter_chips(model, all_groups, cur_filter, counts, loc, t);
     let fixed = if cur_filter == ShortcutFilter::All {
-        fixed_shortcut_labels(loc, &filter_tokens, IS_MACOS)
+        fixed_shortcut_labels(loc, &mut query, IS_MACOS)
     } else {
         Vec::new()
     };
-    let no_matches = fixed.is_empty()
-        && category_sections.is_empty()
-        && preset_rows.is_empty()
-        && plugin_rows.is_empty();
-    let filter_bar = render_shortcut_filter_bar(model, &filter_raw, loc, window, t, cx);
+    let no_matches = fixed.is_empty() && sections.is_empty();
+    let filter_bar = render_shortcut_filter_bar(model, filter_raw.trim(), loc, window, t, cx);
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let probe_scheme = recording.is_none() && m.overlays.shortcut_conflict.is_none();
 
@@ -1103,59 +1018,76 @@ pub(super) fn settings_shortcuts(
         .when(!fixed.is_empty(), |d| {
             d.child(
                 rows_section(s_ws::fixed_shortcuts_heading(loc), t).child(
-                    hstack(10.)
-                        .w_full()
-                        .flex_wrap()
-                        .gap_y(px(4.))
-                        .children(fixed.into_iter().map(|label| {
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_muted)
-                                .child(label)
-                        })),
+                    hstack(10.).w_full().flex_wrap().gap_y(px(4.)).children(
+                        fixed
+                            .into_iter()
+                            .map(|label| text_label(label, t.text_sm, t.text_muted)),
+                    ),
                 ),
             )
         })
-        .children(category_sections)
-        .when(!preset_rows.is_empty(), |d| {
-            d.child(
-                rows_section(p_str::preset_shortcuts_section(loc), t)
-                    .pt(px(crate::theme::SPACE_XS))
-                    .children(
-                        preset_rows
-                            .into_iter()
-                            .map(custom_row(p_str::preset_shortcut_badge(loc))),
-                    ),
-            )
-        })
-        .when(!plugin_rows.is_empty(), |d| {
-            d.child(
-                rows_section(s_ws::plugin_shortcuts_section(loc), t)
-                    .pt(px(crate::theme::SPACE_XS))
-                    .children(
-                        plugin_rows
-                            .into_iter()
-                            .map(custom_row(s_ws::plugin_badge(loc))),
-                    ),
-            )
-        })
+        .children(sections)
 }
 
 struct ShortcutRowSpec<'a> {
-    target_id: String,
+    row: ShortcutRow,
     title: String,
-    scope_tag: Option<&'static str>,
+    scope_tag: &'static str,
     active_recording: Option<&'a RecordingShortcut>,
-    live: &'a keymap::Keymap,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     probe_primary: bool,
+}
+
+/// GPUI carries a press across paints under the same element ID. The row's
+/// stored overrides (including hidden slots) and live keys identify the edit.
+#[derive(Debug, Eq, Hash, PartialEq)]
+struct ShortcutRow {
+    target_id: String,
+    scheme: KeymapScheme,
+    primary: Option<String>,
+    extra: Option<Vec<String>>,
+    keys: Vec<ShortcutKey>,
+}
+
+impl ShortcutRow {
+    fn element_id(&self) -> gpui::ElementId {
+        stable_element_id("shortcut-row", self)
+    }
+
+    fn capture(
+        target_id: String,
+        saved: &keymap::Keymap,
+        live: &keymap::ResolvedBindings<'_>,
+    ) -> Self {
+        Self {
+            scheme: saved.scheme,
+            primary: saved.overrides.get(&target_id).cloned(),
+            extra: saved.extra_bindings.get(&target_id).cloned(),
+            keys: live
+                .effective_keys(&target_id)
+                .into_iter()
+                .map(|raw| ShortcutKey::new(raw, IS_MACOS))
+                .collect(),
+            target_id,
+        }
+    }
+
+    fn is_current(&self, m: &WindowShell) -> bool {
+        m.shortcut_target_available(&self.target_id)
+            && *self
+                == Self::capture(
+                    self.target_id.clone(),
+                    m.keymap(),
+                    &m.live_keymap().bindings(),
+                )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_record_add_pill(
     model: &Entity<WindowShell>,
-    btn_id: SharedString,
-    target_id: String,
+    btn_id: &'static str,
+    row: Rc<ShortcutRow>,
     recording: bool,
     overridden: bool,
     loc: UiLocale,
@@ -1197,17 +1129,16 @@ fn render_record_add_pill(
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(model_listener(model, move |this, _, w, cx| {
-            this.toggle_shortcut_recording(target_id.clone(), ShortcutRecordMode::Add, w, cx);
+            this.toggle_shortcut_recording(&row, ShortcutRecordMode::Add, w, cx);
         }))
         .child(label)
 }
 
-struct KeyPillSpec<'a> {
-    target_id: &'a str,
+struct KeyPillSpec {
+    row: Rc<ShortcutRow>,
     slot_idx: usize,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     probe: bool,
-    raw_key: String,
     is_recording_slot: bool,
     is_overridden: bool,
     loc: UiLocale,
@@ -1215,41 +1146,30 @@ struct KeyPillSpec<'a> {
 
 fn render_shortcut_key_pill(
     model: &Entity<WindowShell>,
-    spec: KeyPillSpec<'_>,
+    spec: KeyPillSpec,
     fonts: &ThemeFonts,
     t: ThemeTokens,
 ) -> Div {
     let KeyPillSpec {
-        target_id,
+        row,
         slot_idx,
         #[cfg(any(debug_assertions, feature = "devtools"))]
         probe,
-        raw_key,
         is_recording_slot,
         is_overridden,
         loc,
     } = spec;
     let key_text = if is_recording_slot {
-        s_ws::press_combo_placeholder(loc).to_string()
+        SharedString::from(s_ws::press_combo_placeholder(loc))
     } else {
-        let formatted = keymap::format_keystroke_display(&raw_key, IS_MACOS);
-        if formatted.is_empty() {
-            raw_key.clone()
-        } else {
-            formatted
-        }
+        row.keys[slot_idx].label.clone()
     };
 
-    let key_btn_id = SharedString::from(format!("sc-key:{target_id}:{slot_idx}"));
-    let rm_btn_id = SharedString::from(format!("sc-rm:{target_id}:{slot_idx}"));
-    let id_rebind = target_id.to_owned();
-    let key_rebind = raw_key.clone();
-    let id_rm = target_id.to_owned();
-    let key_rm = raw_key;
+    let edit_row = Rc::clone(&row);
     let close_size = (t.icon_sm - px(2.)).max(px(10.));
     let rm_w = px((f32::from(t.control_h_sm) - 2.).max(20.));
 
-    let bind_key = div().id(key_btn_id);
+    let bind_key = div().id(("sc-key", slot_idx));
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let bind_key = bind_key.when(probe, |d| {
         d.relative().child(super::settings_probe(model, 0))
@@ -1294,8 +1214,8 @@ fn render_shortcut_key_pill(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, move |this, _, w, cx| {
                     this.toggle_shortcut_recording(
-                        id_rebind.clone(),
-                        ShortcutRecordMode::Replace(Some(key_rebind.clone())),
+                        &edit_row,
+                        ShortcutRecordMode::Replace(Some(edit_row.keys[slot_idx].raw.clone())),
                         w,
                         cx,
                     );
@@ -1304,7 +1224,7 @@ fn render_shortcut_key_pill(
         )
         .child(
             div()
-                .id(rm_btn_id)
+                .id(("sc-rm", slot_idx))
                 .group("sc-rm-btn")
                 .h_full()
                 .w(rm_w)
@@ -1319,11 +1239,14 @@ fn render_shortcut_key_pill(
                 .tooltip(tip_in(t, s_ws::remove_shortcut_binding_tip(loc), None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, move |this, _, w, cx| {
+                    if !row.is_current(this) {
+                        return;
+                    }
                     if this
                         .overlays
                         .recording_shortcut
                         .as_ref()
-                        .is_some_and(|rec| rec.target_id == id_rm)
+                        .is_some_and(|rec| rec.target_id == row.target_id)
                     {
                         this.stop_recording_shortcut(w, cx);
                     }
@@ -1331,19 +1254,19 @@ fn render_shortcut_key_pill(
                         .overlays
                         .shortcut_conflict
                         .as_ref()
-                        .is_some_and(|c| c.target_id() == id_rm)
+                        .is_some_and(|c| c.target_id() == row.target_id)
                     {
                         this.overlays.shortcut_conflict = None;
                     }
                     let Some(wb) = this
                         .app
                         .workbench_mut()
-                        .remove_shortcut_binding(&id_rm, &key_rm)
+                        .remove_shortcut_binding(&row.target_id, &row.keys[slot_idx].raw)
                     else {
                         this.shortcut_save_failed(cx);
                         return;
                     };
-                    this.apply_workbench_changes(wb, Some(w), cx);
+                    this.apply_saved_shortcuts(wb, w, cx);
                 }))
                 .child(
                     icon_px(Icon::Close, close_size, t.text_faint)
@@ -1360,47 +1283,38 @@ fn render_shortcut_recorder_row(
     cx: &App,
 ) -> impl IntoElement {
     let ShortcutRowSpec {
-        target_id,
+        row,
         title,
         scope_tag,
         active_recording,
-        live,
         #[cfg(any(debug_assertions, feature = "devtools"))]
         probe_primary,
     } = spec;
     let loc = m.ui_locale();
     let fonts = ThemeFonts::of(cx);
-    let is_recording_row = active_recording.is_some_and(|rec| rec.target_id == target_id);
-    let is_recording_add = active_recording
-        .is_some_and(|rec| rec.target_id == target_id && rec.mode == ShortcutRecordMode::Add);
-    let is_overridden = m.keymap().is_overridden(&target_id);
-    let effective_keys = live.effective_keys(&target_id);
-    let can_add_more =
-        !effective_keys.is_empty() && effective_keys.len() < keymap::MAX_BINDINGS_PER_ACTION;
+    let row = Rc::new(row);
+    let is_recording_row = active_recording.is_some_and(|rec| rec.target_id == row.target_id);
+    let is_recording_add =
+        is_recording_row && active_recording.is_some_and(|rec| rec.mode == ShortcutRecordMode::Add);
+    let is_overridden = row.primary.is_some() || row.extra.is_some();
+    let can_add_more = !row.keys.is_empty() && row.keys.len() < keymap::MAX_BINDINGS_PER_ACTION;
 
-    let id_reset = target_id.clone();
-    let reset_btn_id = SharedString::from(format!("sc-rst:{target_id}"));
-    let id_add = target_id.clone();
-    let add_btn_id = SharedString::from(format!("sc-add:{target_id}"));
-    let id_unbound = target_id.clone();
-    let unbound_btn_id = SharedString::from(format!("sc-rec:{target_id}"));
-
-    let key_pills: Vec<Div> = effective_keys
+    let key_pills: Vec<Div> = row
+        .keys
         .iter()
         .enumerate()
         .map(|(slot_idx, raw_key)| {
             let is_recording_slot = active_recording.is_some_and(|rec| {
-                rec.target_id == target_id
-                    && rec.mode == ShortcutRecordMode::Replace(Some(raw_key.clone()))
+                rec.target_id == row.target_id
+                    && matches!(&rec.mode, ShortcutRecordMode::Replace(Some(key)) if key == &raw_key.raw)
             });
             render_shortcut_key_pill(
                 model,
                 KeyPillSpec {
-                    target_id: &target_id,
+                    row: Rc::clone(&row),
                     slot_idx,
                     #[cfg(any(debug_assertions, feature = "devtools"))]
                     probe: probe_primary && slot_idx == 0,
-                    raw_key: raw_key.clone(),
                     is_recording_slot,
                     is_overridden,
                     loc,
@@ -1412,6 +1326,7 @@ fn render_shortcut_recorder_row(
         .collect();
 
     div()
+        .id(row.element_id())
         .w_full()
         .min_h(t.row_h)
         .py(px(SC_PAD_TIGHT))
@@ -1437,7 +1352,7 @@ fn render_shortcut_recorder_row(
                             t.text_muted
                         }),
                 )
-                .when_some(scope_tag, |d, tag| d.child(badge_pill(tag, false, t, cx))),
+                .child(badge_pill(scope_tag, false, t, cx)),
         )
         .child(
             div()
@@ -1449,34 +1364,40 @@ fn render_shortcut_recorder_row(
                 .justify_end()
                 .gap(px(SC_GAP_COMPACT))
                 .when(is_overridden, |d| {
+                    let row = Rc::clone(&row);
                     d.child(
-                        chip_button(reset_btn_id, s_ws::reset_btn(loc), false, t).on_click(
+                        chip_button("sc-rst", s_ws::reset_btn(loc), false, t).on_click(
                             model_listener(model, move |this, _, w, cx| {
+                                if !row.is_current(this) {
+                                    return;
+                                }
                                 if this
                                     .overlays
                                     .recording_shortcut
                                     .as_ref()
-                                    .is_some_and(|rec| rec.target_id == id_reset)
+                                    .is_some_and(|rec| rec.target_id == row.target_id)
                                 {
                                     this.stop_recording_shortcut(w, cx);
                                 }
-                                let Some(wb) =
-                                    this.app.workbench_mut().reset_shortcut_binding(&id_reset)
+                                let Some(wb) = this
+                                    .app
+                                    .workbench_mut()
+                                    .reset_shortcut_binding(&row.target_id)
                                 else {
                                     this.shortcut_save_failed(cx);
                                     return;
                                 };
-                                this.apply_workbench_changes(wb, Some(w), cx);
+                                this.apply_saved_shortcuts(wb, w, cx);
                             }),
                         ),
                     )
                 })
                 .children(key_pills)
-                .when(effective_keys.is_empty(), |d| {
+                .when(row.keys.is_empty(), |d| {
                     d.child(render_record_add_pill(
                         model,
-                        unbound_btn_id,
-                        id_unbound,
+                        "sc-rec",
+                        Rc::clone(&row),
                         is_recording_row,
                         is_overridden,
                         loc,
@@ -1488,8 +1409,8 @@ fn render_shortcut_recorder_row(
                     if is_recording_add {
                         d.child(render_record_add_pill(
                             model,
-                            add_btn_id,
-                            id_add,
+                            "sc-add",
+                            row,
                             true,
                             true,
                             loc,
@@ -1499,7 +1420,7 @@ fn render_shortcut_recorder_row(
                     } else {
                         d.child(
                             div()
-                                .id(add_btn_id)
+                                .id("sc-add")
                                 .group("sc-add-btn")
                                 .h(t.control_h_sm)
                                 .w(t.control_h_sm)
@@ -1518,7 +1439,7 @@ fn render_shortcut_recorder_row(
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(model_listener(model, move |this, _, w, cx| {
                                     this.toggle_shortcut_recording(
-                                        id_add.clone(),
+                                        &row,
                                         ShortcutRecordMode::Add,
                                         w,
                                         cx,
@@ -1536,19 +1457,80 @@ fn render_shortcut_recorder_row(
 
 #[cfg(test)]
 mod tests {
-    use super::matches_shortcut_filter;
+    use super::{SearchQuery, ShortcutKey, matches_shortcut_filter};
+
+    #[test]
+    fn shortcut_row_press_tracks_visible_keys_and_hidden_overrides() {
+        use super::{ShortcutRow, keymap::Keymap};
+        let target = "seek_forward";
+        let capture = |km: &Keymap| ShortcutRow::capture(target.into(), km, &km.bindings());
+        let mut km = Keymap::default();
+        km.overrides.insert(target.into(), "alt-7".into());
+        let down = capture(&km);
+        km.overrides.insert("toggle_mute".into(), "alt-4".into());
+        assert_eq!(down, capture(&km));
+        assert_eq!(down.element_id(), capture(&km).element_id());
+        km.overrides.insert(target.into(), "alt-8".into());
+        let changed = capture(&km);
+        assert_ne!(down, changed);
+        assert_ne!(down.element_id(), changed.element_id());
+        // A hidden primary must not be cleared by an old Reset either.
+        km.overrides.insert("toggle_mute".into(), "alt-8".into());
+        let hidden = capture(&km);
+        km.overrides.insert(target.into(), String::new());
+        let empty = capture(&km);
+        assert_eq!(hidden.keys, empty.keys);
+        assert_ne!(hidden, empty);
+        assert_ne!(hidden.element_id(), empty.element_id());
+    }
+
+    #[test]
+    fn recorder_never_strips_fn_or_binds_a_repeat_after_release() {
+        use super::{
+            RecordingShortcut, ShortcutRecordMode, ShortcutRecordOutcome, WorkbenchController,
+        };
+        let mut wb = WorkbenchController::new(Default::default(), Default::default());
+        let rec = RecordingShortcut {
+            target_id: "take_screenshot".into(),
+            mode: ShortcutRecordMode::Replace(None),
+        };
+        let event = |spec, is_held| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(spec).unwrap(),
+            is_held,
+            prefer_character_input: false,
+        };
+        let before = wb.keymap().clone();
+        for key in ["fn-ü", "fn-alt-9", "fn", "ctrl", "cmd", "alt", "shift"] {
+            assert_eq!(
+                rec.record_key(&mut wb, &event(key, false), &Default::default()),
+                ShortcutRecordOutcome::Ignored,
+            );
+        }
+        assert_eq!(
+            rec.record_key(&mut wb, &event("ü", true), &Default::default()),
+            ShortcutRecordOutcome::Ignored,
+        );
+        assert_eq!(wb.keymap(), &before);
+        for key in ["ü", "f15", "alt-shift-left"] {
+            assert!(matches!(
+                rec.record_key(&mut wb, &event(key, false), &Default::default()),
+                ShortcutRecordOutcome::Bound { .. }
+            ));
+            assert_eq!(wb.keymap().effective_key(&rec.target_id), key);
+        }
+    }
 
     #[test]
     fn fixed_entries_are_searchable_and_remain_separate_from_editable_keys() {
         use super::UiLocale::{En, ZhHans};
-        let fixed = super::fixed_shortcut_labels(ZhHans, &[], true);
+        let fixed = super::fixed_shortcut_labels(ZhHans, &mut SearchQuery::new(""), true);
         assert_eq!(fixed.len(), 5);
         for key in ["⌘I", "⇧⌘P", "⌘Q", "⌥⇧⌘R", "Esc"] {
             assert!(fixed.iter().any(|label| label.ends_with(key)), "{key}");
         }
-        let reset = super::fixed_shortcut_labels(En, &["appearance".into()], false);
+        let reset = super::fixed_shortcut_labels(En, &mut SearchQuery::new("appearance"), false);
         assert_eq!(reset, ["Reset appearance  Ctrl+Alt+Shift+R"]);
-        assert!(super::fixed_shortcut_labels(En, &["quit".into()], false).is_empty());
+        assert!(super::fixed_shortcut_labels(En, &mut SearchQuery::new("quit"), false).is_empty());
     }
 
     #[test]
@@ -1578,98 +1560,78 @@ mod tests {
 
     #[test]
     fn matches_shortcut_filter_matches_titles_keywords_raw_keys_and_display_glyphs() {
-        let toks =
-            |q: &str| -> Vec<String> { q.split_whitespace().map(str::to_lowercase).collect() };
-        let keys = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| (*s).to_owned()).collect() };
-        assert!(matches_shortcut_filter(
-            &toks("command palette"),
-            "open_palette",
-            "Command Palette",
-            "mlmb minglin",
-            &keys(&["cmd-p"]),
-        ));
-        assert!(matches_shortcut_filter(
-            &toks("cmd-p"),
+        let check = |query: &str, id, title, keywords, binding: &[&str], mac| {
+            let keys: Vec<_> = binding
+                .iter()
+                .map(|raw| ShortcutKey::new(raw, mac))
+                .collect();
+            matches_shortcut_filter(&mut SearchQuery::new(query), id, title, keywords, &keys)
+        };
+        for mac in [true, false] {
+            for filter in ["command palette", "cmd-p", "mlmb"] {
+                assert!(check(
+                    filter,
+                    "open_palette",
+                    "Command Palette",
+                    "mlmb minglin",
+                    &["cmd-p"],
+                    mac
+                ));
+            }
+            assert!(check(
+                "截图",
+                "screenshot",
+                "截取画面",
+                "jietu screenshot 截图",
+                &["s"],
+                mac
+            ));
+            assert!(!check(
+                "截图",
+                "fullscreen",
+                "全屏",
+                "quanping",
+                &["f"],
+                mac
+            ));
+            assert!(check("←", "seek_back", "后退", "seek", &["left"], mac));
+            for filter in ["d", "→", "→ d"] {
+                assert!(check(
+                    filter,
+                    "seek_forward",
+                    "前进",
+                    "seek",
+                    &["right", "d"],
+                    mac
+                ));
+            }
+            let shift = if mac { "⇧f" } else { "shift+f" };
+            assert!(check(shift, "custom_act", "Custom", "", &["F"], mac));
+            let umlaut = if mac { "⌘ö" } else { "ö" };
+            assert!(check(
+                umlaut,
+                "custom_umlaut",
+                "Custom",
+                "",
+                &["cmd-ö"],
+                mac
+            ));
+        }
+        assert!(check(
+            "⌘p",
             "open_palette",
             "命令面板",
             "mlmb",
-            &keys(&["cmd-p"]),
+            &["cmd-p"],
+            true
         ));
-        if crate::platform::IS_MACOS {
-            assert!(matches_shortcut_filter(
-                &toks("⌘p"),
-                "open_palette",
-                "命令面板",
-                "mlmb",
-                &keys(&["cmd-p"]),
-            ));
-            assert!(matches_shortcut_filter(
-                &toks("←"),
-                "seek_back",
-                "后退",
-                "seek",
-                &keys(&["left"]),
-            ));
-        }
-        assert!(matches_shortcut_filter(
-            &toks("截图"),
-            "screenshot",
-            "截取画面",
-            "jietu screenshot 截图",
-            &keys(&["s"]),
-        ));
-        assert!(!matches_shortcut_filter(
-            &toks("截图"),
-            "fullscreen",
-            "全屏",
-            "quanping",
-            &keys(&["f"]),
-        ));
-        // Secondary multi-bindings also participate in filter matching (raw & formatted).
-        assert!(matches_shortcut_filter(
-            &toks("d"),
-            "seek_forward",
-            "前进",
-            "seek",
-            &keys(&["right", "d"]),
-        ));
-        assert!(matches_shortcut_filter(
-            &toks("→"),
-            "seek_forward",
-            "前进",
-            "seek",
-            &keys(&["right", "d"]),
-        ));
-        // Uppercase single ASCII key ("F") has implicit shift ("⇧F" / "Shift+F").
-        assert!(super::keystroke_display_differs_from_raw("F"));
-        let shifted_query = if crate::platform::IS_MACOS {
-            "⇧f"
-        } else {
-            "shift+f"
-        };
-        assert!(matches_shortcut_filter(
-            &toks(shifted_query),
+        assert!(check(
+            "ctrl+alt+shift+win+backspace",
             "custom_act",
             "Custom",
             "",
-            &keys(&["F"]),
-        ));
-        // Long 4-modifier Windows chords (>24 bytes) and non-ASCII keys ("cmd-ö") stay allowed.
-        assert!(super::token_can_appear_in_keystroke_display(
-            "ctrl+alt+shift+win+backspace",
-            "ctrl-alt-shift-cmd-backspace",
-        ));
-        let non_ascii_query = if crate::platform::IS_MACOS {
-            "⌘ö"
-        } else {
-            "ö"
-        };
-        assert!(matches_shortcut_filter(
-            &toks(non_ascii_query),
-            "custom_umlaut",
-            "Custom",
-            "",
-            &keys(&["cmd-ö"]),
+            &["ctrl-alt-shift-cmd-backspace"],
+            false
         ));
     }
 }

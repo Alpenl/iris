@@ -174,9 +174,7 @@ pub(crate) fn prepare_attachment(
         .relay
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if ctx.cancel.is_cancelled() {
-        return Err(ErrorCode::Cancelled);
-    }
+    crate::check_cancelled(ctx.cancel)?;
     let relay = if let Some(relay) = registry.as_ref() {
         relay.clone()
     } else {

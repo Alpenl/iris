@@ -26,106 +26,91 @@ pub fn parse_jump_timestamp(input: &str, current_pos: f64, duration: f64) -> Opt
         return None;
     }
 
-    if let Some(pct_raw) = s.strip_suffix('%') {
-        let pct = parse_unsigned_decimal(pct_raw.trim_end())?;
-        if pct > 100.0 {
+    if let Some(percent) = s.strip_suffix('%') {
+        let (value, scale) = parse_amount(percent.trim_end(), true)?;
+        let full = scale * 100.;
+        if value == full {
+            return Some(duration);
+        }
+        let product = duration * value;
+        return Some(if product.is_finite() {
+            product / full
+        } else {
+            duration * (value / full)
+        });
+    }
+
+    let raw = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (value, scale) = parse_amount(raw, false)?;
+    let span = value / scale;
+    match s.as_bytes()[0] {
+        b'+' => Some((current_pos + span).min(duration)),
+        b'-' => Some((current_pos - span).clamp(0., duration)),
+        _ => (span <= duration).then_some(span),
+    }
+}
+
+fn digits(raw: &str) -> Option<u64> {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// Convert only the integral clock fields so 1:01.096 and 61.096 round identically.
+fn whole_seconds(raw: &str) -> Option<u64> {
+    let Some((prefix, seconds)) = raw.rsplit_once(':') else {
+        return digits(raw);
+    };
+    let seconds = digits(seconds)?;
+    if seconds >= 60 {
+        return None;
+    }
+    let minutes = if let Some((hours, minutes)) = prefix.split_once(':') {
+        let minutes = digits(minutes)?;
+        if minutes >= 60 {
             return None;
         }
-        let target = (duration * (pct / 100.0)).min(duration);
-        return (target.is_finite() && target >= 0.0).then_some(target);
-    }
-
-    let (sign, rest) = if let Some(r) = s.strip_prefix('+') {
-        (Some(1.0_f64), r)
-    } else if let Some(r) = s.strip_prefix('-') {
-        (Some(-1.0_f64), r)
+        digits(hours)?.checked_mul(60)?.checked_add(minutes)?
     } else {
-        (None, s)
+        digits(prefix)?
     };
+    minutes.checked_mul(60)?.checked_add(seconds)
+}
 
-    let span = parse_unsigned_clock(rest)?;
-    if let Some(dir) = sign {
-        let target = current_pos + dir * span;
-        if !target.is_finite() {
-            return None;
-        }
-        Some(target.clamp(0.0, duration))
-    } else if span <= duration {
-        Some(span)
+/// Keep the decimal numerator and scale until after multiplication by duration.
+/// This avoids rounding 29% of 100 seconds down to 28.999... on the clock.
+fn parse_amount(raw: &str, percent: bool) -> Option<(f64, f64)> {
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    let (whole, limit) = if percent {
+        (digits(whole)?, 100)
     } else {
-        None
-    }
-}
-
-/// Parses an unsigned decimal (`digits` or `digits.digits`), rejecting signs, whitespace,
-/// scientific notation, NaN/Inf, empty parts, and values exceeding [`MAX_JUMP_SECONDS`].
-fn parse_unsigned_decimal(raw: &str) -> Option<f64> {
-    if raw.is_empty() {
-        return None;
-    }
-    let mut dot_seen = false;
-    let mut digits_before = 0usize;
-    let mut digits_after = 0usize;
-    for b in raw.bytes() {
-        match b {
-            b'0'..=b'9' => {
-                if dot_seen {
-                    digits_after += 1;
-                } else {
-                    digits_before += 1;
-                }
-            }
-            b'.' if !dot_seen => {
-                dot_seen = true;
-            }
-            _ => return None,
-        }
-    }
-    if digits_before == 0 || (dot_seen && digits_after == 0) {
-        return None;
-    }
-    let val = raw.parse::<f64>().ok()?;
-    (val.is_finite() && (0.0..=MAX_JUMP_SECONDS).contains(&val)).then_some(val)
-}
-
-/// Parses an unsigned integer (`digits` only) into `u64` with overflow check.
-fn parse_unsigned_u64(raw: &str) -> Option<u64> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<u64>().ok()
-}
-
-/// Parses `SS[.fff]`, `MM:SS[.fff]`, or `H:MM:SS[.fff]`.
-fn parse_unsigned_clock(raw: &str) -> Option<f64> {
-    if raw.is_empty() || !raw.as_bytes()[0].is_ascii_digit() {
-        return None;
-    }
-    let parts: Vec<&str> = raw.split(':').collect();
-    let total = match parts.as_slice() {
-        [sec_str] => parse_unsigned_decimal(sec_str)?,
-        [min_str, sec_str] => {
-            let mins = parse_unsigned_u64(min_str)?;
-            let secs = parse_unsigned_decimal(sec_str)?;
-            if secs >= 60.0 {
-                return None;
-            }
-            let min_secs = mins.checked_mul(60)?;
-            (min_secs as f64) + secs
-        }
-        [hour_str, min_str, sec_str] => {
-            let hours = parse_unsigned_u64(hour_str)?;
-            let mins = parse_unsigned_u64(min_str)?;
-            let secs = parse_unsigned_decimal(sec_str)?;
-            if mins >= 60 || secs >= 60.0 {
-                return None;
-            }
-            let total_whole = hours.checked_mul(3600)?.checked_add(mins * 60)?;
-            (total_whole as f64) + secs
-        }
-        _ => return None,
+        (whole_seconds(whole)?, MAX_JUMP_SECONDS as u64)
     };
-    (total.is_finite() && (0.0..=MAX_JUMP_SECONDS).contains(&total)).then_some(total)
+    if whole > limit || raw.ends_with('.') {
+        return None;
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        return Some((whole as f64, 1.));
+    }
+    if whole == limit {
+        return None;
+    }
+    // Any decimal with at most 15 significant digits has an exact integer numerator.
+    if whole.max(1).ilog10() + (fraction.len() as u32) < f64::DIGITS {
+        let scale = 10_u64.pow(fraction.len() as u32);
+        return Some(((whole * scale + digits(fraction)?) as f64, scale as f64));
+    }
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value = if raw.contains(':') {
+        format!("{whole}.{fraction}").parse().ok()?
+    } else {
+        raw.parse().ok()?
+    };
+    Some((value, 1.))
 }
 
 #[cfg(test)]
@@ -143,10 +128,17 @@ mod tests {
         assert_eq!(parse_jump_timestamp("1:02:03", 0.0, dur), Some(3723.0));
         assert_eq!(parse_jump_timestamp("01:02:03.25", 0.0, dur), Some(3723.25));
         assert_eq!(parse_jump_timestamp("2:00:00", 0.0, dur), Some(7200.0));
+        assert_eq!(parse_jump_timestamp("1:01.096", 0., 61.096), Some(61.096));
     }
 
     #[test]
     fn parses_percentages_and_relative_offsets_with_clamping() {
+        assert_eq!(parse_jump_timestamp("29%", 0., 100.), Some(29.));
+        assert_eq!(parse_jump_timestamp("1.15%", 0., 10000.), Some(115.));
+        assert_eq!(
+            parse_jump_timestamp("50%", 0., f64::MAX),
+            Some(f64::MAX / 2.)
+        );
         assert_eq!(parse_jump_timestamp("0%", 50.0, 200.0), Some(0.0));
         assert_eq!(parse_jump_timestamp("45%", 50.0, 200.0), Some(90.0));
         assert_eq!(parse_jump_timestamp("100%", 50.0, 200.0), Some(200.0));
@@ -190,6 +182,9 @@ mod tests {
             "-10%",
             "+10%",
             "100.1%",
+            "100.000000000000000001%",
+            "0:30%",
+            "+1000000000.000000001",
             "150%",
             "%",
             ".5",

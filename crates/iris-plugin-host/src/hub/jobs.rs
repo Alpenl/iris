@@ -47,7 +47,7 @@ pub(super) enum Work {
     Scanned(Result<super::super::official::BootstrapScan, ErrorCode>),
     Loaded {
         plugin: String,
-        ticket: Id,
+        cancel: CancelToken,
         result: Result<Box<Control>, ErrorCode>,
     },
     Reviewed {
@@ -155,13 +155,13 @@ impl Worker {
         self.submit_reserved(compile, owner, lease, job)
     }
     pub(crate) fn start_load(&mut self, id: &str) {
-        let Some(Ok(installed)) = self.plugins.get(id).map(|p| p.record.clone()) else {
+        let Some(state) = self.plugins.get(id) else {
             return;
         };
-        let Ok(ticket) = super::super::instance::next_id().map(Id) else {
+        let Ok(installed) = state.record.clone() else {
             return;
         };
-        let cancel = CancelToken::new();
+        let cancel = state.activation.0.clone();
         let job_cancel = cancel.clone();
         let installer = self.config.installer.clone();
         let setup = self.config.runtime.clone();
@@ -169,32 +169,35 @@ impl Worker {
         if self
             .submit(true, id, move || Work::Loaded {
                 plugin,
-                ticket,
                 result: guarded(|| Control::load(&installer, installed, setup, &job_cancel))
                     .map(Box::new),
+                cancel: job_cancel,
             })
             .is_ok()
             && let Some(plugin) = self.plugins.get_mut(id)
         {
-            plugin.runtime = RuntimeSlot::Loading { ticket, cancel };
+            plugin.runtime = RuntimeSlot::Loading { cancel };
             plugin.restart = false;
             self.dirty = true;
         }
     }
-    pub(crate) fn attach_window(&mut self, plugin: &str, window: Id) {
+    /// Only transient control errors need a timer. A full inbox wakes the
+    /// coordinator when the client makes room, even with a partial poll.
+    pub(super) fn attach_window(&mut self, plugin: &str, window: Id) -> bool {
         let Some(state) = self.plugins.get(plugin) else {
-            return;
+            return false;
         };
         if state.windows.attached.contains(&window) {
-            return;
+            return false;
         }
         let Some(binding) = state.binding().filter(|b| b.is_live()).cloned() else {
-            return;
+            return false;
         };
         let Some(win_state) = self.active_window(window) else {
-            return;
+            return false;
         };
         let inbox = win_state.inbox.clone();
+        let replay_len = state.windows.global_updates.len();
         let generation = win_state.generation;
         let snapshot = win_state.snapshot.clone();
         let browser_inbox = inbox.clone();
@@ -210,48 +213,74 @@ impl Worker {
             })
         });
         let Some(state) = self.plugins.get_mut(plugin) else {
-            return;
+            return false;
         };
         let Some(control) = state.control_mut() else {
-            return;
+            return false;
         };
-        match control.attach_window(
-            window,
-            generation,
-            snapshot,
-            inbox.queue_revision.clone(),
-            browser,
-        ) {
-            Ok(()) => {
-                let access = control.window_access(window).ok();
-                let installation_id = control.installed().installation_id.clone();
+        {
+            let mut queue = inbox.lock();
+            if queue.closed
+                || replay_len > super::INBOX_NORMAL_LIMIT.saturating_sub(queue.occupied())
+            {
+                return false;
+            }
+            queue.reserved_replay = replay_len;
+        }
+        let result = control
+            .attach_window(
+                window,
+                generation,
+                snapshot,
+                inbox.queue_revision.clone(),
+                browser,
+            )
+            .map(|()| {
+                (
+                    control.window_access(window).ok(),
+                    control.installed().installation_id.clone(),
+                )
+            });
+        let mut queue = inbox.lock();
+        queue.reserved_replay = 0;
+        match result {
+            Ok((access, installation_id)) => {
                 state.windows.attached.insert(window);
-                let replay = state.windows.global_updates.clone();
-                // Enqueue replayed global UI updates (`SetTheme`, `SetPreset`, etc.) BEFORE
-                // publishing `ready`, so any `WindowSession::poll()` observing `ready` is
-                // guaranteed to drain all replayed commands in the same poll cycle.
-                for commands in replay {
-                    let _ = inbox.push(Notice::Commands(commands));
+                if queue.closed {
+                    // The next close sweep still has to detach the actor.
+                    return false;
                 }
-                {
-                    let mut inbox_state = inbox.lock();
-                    if let Some(access) = access {
-                        inbox_state.access.insert(access.owner.clone(), access);
-                    }
-                    inbox_state.ready.insert(installation_id);
+                // Publish the entire replay and readiness atomically.
+                queue.notices.extend(
+                    state
+                        .windows
+                        .global_updates
+                        .iter()
+                        .cloned()
+                        .map(Notice::Commands),
+                );
+                if let Some(access) = access {
+                    queue.access.insert(access.owner.clone(), access);
                 }
+                queue.ready.insert(installation_id);
+                drop(queue);
                 inbox.notify();
                 if !state.windows.pending_sends.is_empty() {
                     self.shared.signal();
                 }
+                false
             }
             Err(
                 ErrorCode::StaleHandle
                 | ErrorCode::Cancelled
                 | ErrorCode::Backpressure
                 | ErrorCode::QuotaExceeded,
-            ) => {}
-            Err(error) => self.fail_plugin(plugin, error),
+            ) => true,
+            Err(error) => {
+                drop(queue);
+                self.fail_plugin(plugin, error);
+                false
+            }
         }
     }
     pub(super) fn pump_uninstalls(&mut self) {
@@ -300,9 +329,9 @@ impl Worker {
             Work::Scanned(result) => self.scanned(result),
             Work::Loaded {
                 plugin,
-                ticket,
+                cancel,
                 result,
-            } => self.loaded(&plugin, ticket, result.map(|control| *control)),
+            } => self.loaded(&plugin, cancel, result.map(|control| *control)),
             Work::Reviewed { id, result } => {
                 let pending_window = self.reviews.get(&id).map(|slot| slot.window);
                 let active_inbox = pending_window
@@ -657,42 +686,24 @@ impl Worker {
             }
         }
     }
-    fn loaded(&mut self, id: &str, ticket: Id, result: Result<Control, ErrorCode>) {
+    fn loaded(&mut self, id: &str, cancel: CancelToken, result: Result<Control, ErrorCode>) {
         let has_window = !self.windows.is_empty();
-        let cancel = {
-            let Some(state) = self.plugins.get_mut(id) else {
-                if let Ok(control) = result {
-                    retire_control(&mut self.retiring, control);
-                }
-                return;
-            };
-            match &state.runtime {
-                RuntimeSlot::Loading {
-                    ticket: current, ..
-                } if *current == ticket => {}
-                _ => {
-                    if let Ok(control) = result {
-                        retire_control(&mut self.retiring, control);
-                    }
-                    return;
-                }
+        let Some(state) = self.plugins.get_mut(id).filter(|state| {
+            matches!(&state.runtime, RuntimeSlot::Loading { cancel: current } if current.same_token(&cancel))
+        }) else {
+            if let Ok(control) = result {
+                retire_control(&mut self.retiring, control);
             }
-            let RuntimeSlot::Loading { cancel, .. } =
-                std::mem::replace(&mut state.runtime, RuntimeSlot::Idle)
-            else {
-                return;
-            };
-            cancel
+            return;
         };
+        state.runtime = RuntimeSlot::Idle;
         match result {
             Ok(control) => {
-                let valid = self.plugins.get(id).is_some_and(|state| {
-                    !cancel.is_cancelled()
-                        && state.enabled
-                        && !state.is_uninstalling()
-                        && has_window
-                        && state.record.as_ref().ok() == Some(control.installed())
-                });
+                let valid = !cancel.is_cancelled()
+                    && state.enabled
+                    && !state.is_uninstalling()
+                    && has_window
+                    && state.record.as_ref().ok() == Some(control.installed());
                 if !valid {
                     retire_control(&mut self.retiring, control);
                     self.dirty = true;
@@ -706,10 +717,6 @@ impl Worker {
                 let digest = control.installed().digest;
                 let assets = control.assets();
                 self.shared.assets.insert(&inst_id, digest, assets);
-                let Some(state) = self.plugins.get_mut(id) else {
-                    retire_control(&mut self.retiring, control);
-                    return;
-                };
                 match lease {
                     Ok(lease) => {
                         let workbench = control.shared_workbench();
@@ -721,7 +728,7 @@ impl Worker {
                             installed: control.installed().clone(),
                             manifest,
                             workbench,
-                            revoked: CancelToken::default(),
+                            activation: state.activation.clone(),
                             _lease: lease,
                         });
                         let is_declarative = !control.has_wasm();

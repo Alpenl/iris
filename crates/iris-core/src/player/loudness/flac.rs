@@ -11,8 +11,8 @@ use std::io::{Read, Seek, SeekFrom};
 
 use iris_base::rt::CancelToken;
 
-use super::pcm::read_up_to;
 use super::{CURVE_POINTS, record_bucket, sparse_probe_count};
+use crate::audio_container::read_up_to;
 
 const MAX_METADATA_BLOCKS: usize = 128;
 const MAX_SEEKPOINTS: usize = 8_192;

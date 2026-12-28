@@ -1,19 +1,18 @@
 //! Multi-window lifecycle: launch preparation, window creation, auxiliary windows,
 //! open-request routing, close cleanup, and idempotent application shutdown.
 
+use crate::ui::strings::feedback;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, BackgroundExecutor, Bounds, DisplayId, Pixels, Task,
-    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, point,
-    px, size,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    point, px, size,
 };
 use iris_api::v2::Id as WorkbenchId;
-use iris_api::workbench_view::{
-    WORKBENCH_MAX_AUXILIARY_WINDOWS, WORKBENCH_MIN_HEIGHT, WORKBENCH_MIN_WIDTH,
-};
+use iris_api::workbench_view::WORKBENCH_MAX_AUXILIARY_WINDOWS;
 use iris_app::{
     OpenBatchPlan, OpenBatchTarget, OpenMediaBatchAction, OpenOrigin, OpenRouteDecision,
     StartupWorkbench, WindowOccupancy, classify_open_paths, plan_open_paths, route_open_request,
@@ -26,7 +25,8 @@ use iris_core::player::{self, Session};
 use iris_core::safe_mode::current_unix_ms;
 
 use super::placement::{
-    cascade_window_bounds, clamp_auxiliary_window_bounds, resolve_window_placement,
+    WORKBENCH_MIN_SIZE, cascade_window_bounds, clamp_auxiliary_window_bounds,
+    resolve_window_placement, usable_display,
 };
 use super::{ManagedWindow, WindowManager};
 use crate::platform;
@@ -36,41 +36,40 @@ use crate::ui::presenter_control::{
     PRESENTER_DEFAULT_H, PRESENTER_DEFAULT_W, PRESENTER_MIN_H, PRESENTER_MIN_W,
     PresenterControlWindow, clamp_presenter_window_bounds,
 };
+use crate::ui::state::is_normal_window;
 use crate::ui::{IrisWindow, WindowInitSpec, WindowShell};
 
 const MAX_TOTAL_AUXILIARY_WINDOWS: usize = WORKBENCH_MAX_AUXILIARY_WINDOWS;
 
 pub(super) type AuxWindowKey = (u64, WorkbenchId, String);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FencedSlot<M, H> {
-    Pending { attempt_id: u64, meta: M },
-    Open { attempt_id: u64, meta: M, handle: H },
-}
-
-impl<M, H> FencedSlot<M, H> {
-    fn attempt_id(&self) -> u64 {
-        match self {
-            Self::Pending { attempt_id, .. } | Self::Open { attempt_id, .. } => *attempt_id,
-        }
-    }
+/// A reservation is pending until its own builder attaches the live window.
+/// Both states count against the auxiliary window limit.
+struct WindowSlot<M, H> {
+    attempt_id: u64,
+    meta: M,
+    handle: Option<H>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FencedReserve<H> {
+enum OpenReservation<H> {
     AlreadyOpen(H),
     AlreadyPending,
-    AtCapacity,
-    Reserved {
-        attempt_id: u64,
-        replaced: Option<H>,
-    },
+    /// New attempt and the previous window to close when changing displays.
+    Reserved(u64, Option<H>),
 }
 
-struct FencedWindowRegistry<K, M, H = AnyWindowHandle> {
+/// Fences delayed builders and completions against close/reopen of the same key.
+pub(super) struct FencedWindowRegistry<K, M, H> {
     next_attempt_id: u64,
-    slots: BTreeMap<K, FencedSlot<M, H>>,
+    slots: BTreeMap<K, WindowSlot<M, H>>,
 }
+
+pub(super) type AuxiliaryWindowRegistry<H = AnyWindowHandle> =
+    FencedWindowRegistry<AuxWindowKey, (), H>;
+/// One console per parent, reused while the operator display stays the same.
+pub(super) type PresenterWindowRegistry<H = AnyWindowHandle> =
+    FencedWindowRegistry<u64, DisplayId, H>;
 
 impl<K, M, H> Default for FencedWindowRegistry<K, M, H> {
     fn default() -> Self {
@@ -81,66 +80,45 @@ impl<K, M, H> Default for FencedWindowRegistry<K, M, H> {
     }
 }
 
-impl<K: Ord + Clone, M: Copy + PartialEq, H: Copy + PartialEq> FencedWindowRegistry<K, M, H> {
-    fn begin_open(&mut self, key: K, meta: M, max_total: Option<usize>) -> FencedReserve<H> {
-        let mut replaced = None;
-        if let Some(existing) = self.slots.get(&key) {
-            match *existing {
-                FencedSlot::Open {
-                    meta: cur, handle, ..
-                } if cur == meta => return FencedReserve::AlreadyOpen(handle),
-                FencedSlot::Pending { meta: cur, .. } if cur == meta => {
-                    return FencedReserve::AlreadyPending;
-                }
-                FencedSlot::Open { handle, .. } => replaced = Some(handle),
-                FencedSlot::Pending { .. } => {}
-            }
-        } else if max_total.is_some_and(|cap| self.slots.len() >= cap) {
-            return FencedReserve::AtCapacity;
+impl<K: Ord, M: PartialEq, H: Copy + PartialEq> FencedWindowRegistry<K, M, H> {
+    fn begin_open(&mut self, key: K, meta: M) -> OpenReservation<H> {
+        if let Some(slot) = self.slots.get(&key)
+            && slot.meta == meta
+        {
+            return slot.handle.map_or(
+                OpenReservation::AlreadyPending,
+                OpenReservation::AlreadyOpen,
+            );
         }
         let attempt_id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
-        self.slots
-            .insert(key, FencedSlot::Pending { attempt_id, meta });
-        FencedReserve::Reserved {
+        let slot = WindowSlot {
             attempt_id,
-            replaced,
-        }
+            meta,
+            handle: None,
+        };
+        let replaced = self.slots.insert(key, slot).and_then(|prev| prev.handle);
+        OpenReservation::Reserved(attempt_id, replaced)
     }
 
     fn attach_in_builder(&mut self, key: &K, attempt_id: u64, handle: H) -> bool {
         let Some(slot) = self.slots.get_mut(key) else {
             return false;
         };
-        if let FencedSlot::Pending {
-            attempt_id: cur,
-            meta,
-        } = *slot
-            && cur == attempt_id
-        {
-            *slot = FencedSlot::Open {
-                attempt_id,
-                meta,
-                handle,
-            };
-            true
-        } else {
-            false
+        if slot.attempt_id != attempt_id || slot.handle.is_some() {
+            return false;
         }
+        slot.handle = Some(handle);
+        true
     }
 
     fn finish_open_ok(&mut self, key: &K, attempt_id: u64, handle: H, still_valid: bool) -> bool {
-        let registered = matches!(
-            self.slots.get(key),
-            Some(FencedSlot::Open {
-                attempt_id: cur,
-                handle: cur_handle,
-                ..
-            }) if *cur == attempt_id && *cur_handle == handle
-        );
+        let registered = self
+            .slots
+            .get(key)
+            .is_some_and(|slot| slot.attempt_id == attempt_id && slot.handle == Some(handle));
         if registered && !still_valid {
             self.slots.remove(key);
-            return false;
         }
         registered && still_valid
     }
@@ -149,225 +127,64 @@ impl<K: Ord + Clone, M: Copy + PartialEq, H: Copy + PartialEq> FencedWindowRegis
         if self
             .slots
             .get(key)
-            .is_some_and(|slot| slot.attempt_id() == attempt_id)
+            .is_none_or(|slot| slot.attempt_id != attempt_id)
         {
-            self.slots.remove(key);
-            true
-        } else {
-            false
+            return false;
         }
+        self.slots.remove(key);
+        true
     }
 
     fn remove_key(&mut self, key: &K) -> Option<H> {
-        match self.slots.remove(key) {
-            Some(FencedSlot::Open { handle, .. }) => Some(handle),
-            Some(FencedSlot::Pending { .. }) | None => None,
-        }
+        self.slots.remove(key)?.handle
     }
 
     fn open_handle(&self, key: &K) -> Option<H> {
-        match self.slots.get(key)? {
-            FencedSlot::Open { handle, .. } => Some(*handle),
-            FencedSlot::Pending { .. } => None,
-        }
+        self.slots.get(key)?.handle
     }
 
     fn remove_by_handle(&mut self, mut matches: impl FnMut(&H) -> bool) -> Option<K> {
-        let key = self.slots.iter().find_map(|(k, slot)| match slot {
-            FencedSlot::Open { handle, .. } if matches(handle) => Some(k.clone()),
-            _ => None,
-        })?;
-        self.slots.remove(&key);
-        Some(key)
+        self.slots
+            .extract_if(.., |_, slot| slot.handle.as_ref().is_some_and(&mut matches))
+            .next()
+            .map(|(key, _)| key)
     }
 
     fn contains_key(&self, key: &K) -> bool {
         self.slots.contains_key(key)
     }
 
-    fn open_matching(&self, pred: impl Fn(&K) -> bool) -> Vec<H> {
-        self.slots
-            .iter()
-            .filter_map(|(k, slot)| match slot {
-                FencedSlot::Open { handle, .. } if pred(k) => Some(*handle),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn take_matching(&mut self, pred: impl Fn(&K) -> bool) -> Vec<H> {
-        let keys: Vec<_> = self.slots.keys().filter(|k| pred(k)).cloned().collect();
-        let mut handles = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(FencedSlot::Open { handle, .. }) = self.slots.remove(&key) {
-                handles.push(handle);
-            }
-        }
-        handles
-    }
-
     fn take_all(&mut self) -> Vec<H> {
         std::mem::take(&mut self.slots)
             .into_values()
-            .filter_map(|slot| match slot {
-                FencedSlot::Open { handle, .. } => Some(handle),
-                FencedSlot::Pending { .. } => None,
-            })
+            .filter_map(|slot| slot.handle)
             .collect()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AuxiliaryOpenReserve<H> {
-    AlreadyOpen(H),
-    AlreadyPending,
-    AtCapacity,
-    Reserved(u64),
-}
-
-/// Generation-fenced registry for pending and live auxiliary workbench windows.
-pub(super) struct AuxiliaryWindowRegistry<H = AnyWindowHandle>(
-    FencedWindowRegistry<AuxWindowKey, (), H>,
-);
-
-impl<H> Default for AuxiliaryWindowRegistry<H> {
-    fn default() -> Self {
-        Self(FencedWindowRegistry::default())
     }
 }
 
 impl<H: Copy + PartialEq> AuxiliaryWindowRegistry<H> {
-    fn begin_open(&mut self, key: AuxWindowKey, max_total: usize) -> AuxiliaryOpenReserve<H> {
-        match self.0.begin_open(key, (), Some(max_total)) {
-            FencedReserve::AlreadyOpen(h) => AuxiliaryOpenReserve::AlreadyOpen(h),
-            FencedReserve::AlreadyPending => AuxiliaryOpenReserve::AlreadyPending,
-            FencedReserve::AtCapacity => AuxiliaryOpenReserve::AtCapacity,
-            FencedReserve::Reserved { attempt_id, .. } => {
-                AuxiliaryOpenReserve::Reserved(attempt_id)
-            }
-        }
-    }
-
-    fn attach_in_builder(&mut self, key: &AuxWindowKey, attempt_id: u64, handle: H) -> bool {
-        self.0.attach_in_builder(key, attempt_id, handle)
-    }
-
-    fn finish_open_ok(
+    /// At capacity an existing reservation can still be focused or awaited.
+    fn reserve_auxiliary(
         &mut self,
-        key: &AuxWindowKey,
-        attempt_id: u64,
-        handle: H,
-        still_matching: bool,
-    ) -> bool {
-        self.0
-            .finish_open_ok(key, attempt_id, handle, still_matching)
-    }
-
-    fn finish_open_err(&mut self, key: &AuxWindowKey, attempt_id: u64) -> bool {
-        self.0.finish_open_err(key, attempt_id)
-    }
-
-    fn remove_key(&mut self, key: &AuxWindowKey) -> Option<H> {
-        self.0.remove_key(key)
-    }
-
-    fn remove_by_handle(&mut self, matches: impl FnMut(&H) -> bool) -> Option<AuxWindowKey> {
-        self.0.remove_by_handle(matches)
-    }
-
-    fn contains_key(&self, key: &AuxWindowKey) -> bool {
-        self.0.contains_key(key)
+        key: AuxWindowKey,
+        max_total: usize,
+    ) -> Option<OpenReservation<H>> {
+        (self.slots.len() < max_total || self.contains_key(&key)).then(|| self.begin_open(key, ()))
     }
 
     fn for_parent(&self, parent_window_id: u64) -> Vec<H> {
-        self.0.open_matching(|(pid, _, _)| *pid == parent_window_id)
+        self.slots
+            .iter()
+            .filter(|(key, _)| key.0 == parent_window_id)
+            .filter_map(|(_, slot)| slot.handle)
+            .collect()
     }
 
     fn take_for_parent(&mut self, parent_window_id: u64) -> Vec<H> {
-        self.0.take_matching(|(pid, _, _)| *pid == parent_window_id)
-    }
-
-    fn take_all(&mut self) -> Vec<H> {
-        self.0.take_all()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PresenterOpenReserve<H> {
-    AlreadyOpenSameDisplay(H),
-    AlreadyPendingSameDisplay,
-    Reserved {
-        attempt_id: u64,
-        replaced_handle: Option<H>,
-    },
-}
-
-/// Generation-fenced registry for companion dual-screen Presenter Control Windows (#324),
-/// keyed by parent player `window_id` (at most one console per presenting parent window).
-pub(super) struct PresenterWindowRegistry<H = AnyWindowHandle>(
-    FencedWindowRegistry<u64, DisplayId, H>,
-);
-
-impl<H> Default for PresenterWindowRegistry<H> {
-    fn default() -> Self {
-        Self(FencedWindowRegistry::default())
-    }
-}
-
-impl<H: Copy + PartialEq> PresenterWindowRegistry<H> {
-    fn begin_open(
-        &mut self,
-        parent_window_id: u64,
-        display_id: DisplayId,
-    ) -> PresenterOpenReserve<H> {
-        match self.0.begin_open(parent_window_id, display_id, None) {
-            FencedReserve::AlreadyOpen(h) => PresenterOpenReserve::AlreadyOpenSameDisplay(h),
-            FencedReserve::AlreadyPending => PresenterOpenReserve::AlreadyPendingSameDisplay,
-            FencedReserve::AtCapacity => unreachable!("unbounded presenter registry"),
-            FencedReserve::Reserved {
-                attempt_id,
-                replaced,
-            } => PresenterOpenReserve::Reserved {
-                attempt_id,
-                replaced_handle: replaced,
-            },
-        }
-    }
-
-    fn attach_in_builder(&mut self, parent_window_id: u64, attempt_id: u64, handle: H) -> bool {
-        self.0
-            .attach_in_builder(&parent_window_id, attempt_id, handle)
-    }
-
-    fn finish_open_ok(
-        &mut self,
-        parent_window_id: u64,
-        attempt_id: u64,
-        handle: H,
-        still_presenting: bool,
-    ) -> bool {
-        self.0
-            .finish_open_ok(&parent_window_id, attempt_id, handle, still_presenting)
-    }
-
-    fn finish_open_err(&mut self, parent_window_id: u64, attempt_id: u64) -> bool {
-        self.0.finish_open_err(&parent_window_id, attempt_id)
-    }
-
-    fn remove_for_parent(&mut self, parent_window_id: u64) -> Option<H> {
-        self.0.remove_key(&parent_window_id)
-    }
-
-    fn open_for_parent(&self, parent_window_id: u64) -> Option<H> {
-        self.0.open_handle(&parent_window_id)
-    }
-
-    fn remove_by_handle(&mut self, matches: impl FnMut(&H) -> bool) -> Option<u64> {
-        self.0.remove_by_handle(matches)
-    }
-
-    fn take_all(&mut self) -> Vec<H> {
-        self.0.take_all()
+        self.slots
+            .extract_if(.., |key, _| key.0 == parent_window_id)
+            .filter_map(|(_, slot)| slot.handle)
+            .collect()
     }
 }
 
@@ -471,7 +288,7 @@ impl LaunchPaths {
     }
 }
 
-/// Initial action dispatched to a newly opened window once its shell initializes.
+/// Open intent for an existing shell or a new window once its session is ready.
 pub(crate) enum WindowLaunchAction {
     /// Local files/folders/subtitles/packages (or empty for `Cmd/Ctrl+N`).
     Paths(Box<LaunchPaths>),
@@ -492,6 +309,19 @@ pub(crate) enum WindowLaunchAction {
 impl WindowLaunchAction {
     pub(crate) fn paths(paths: Vec<PathBuf>) -> Self {
         Self::Paths(Box::new(LaunchPaths::new(paths)))
+    }
+
+    fn dispatch_existing(
+        self,
+        shell: &mut WindowShell,
+        window: Option<&mut Window>,
+        cx: &mut gpui::Context<WindowShell>,
+    ) {
+        let notify = matches!(self, Self::MediaUri { .. });
+        shell.dispatch_launch_action_now(self, window, cx);
+        if notify {
+            shell.notify_ui(cx);
+        }
     }
 
     /// Only start a window's work after its profile has been restored.
@@ -582,28 +412,30 @@ impl WindowManager {
         });
     }
 
+    fn child_window_parent(id: u64, cx: &App) -> Option<ManagedWindow> {
+        let mgr = cx.try_global::<Self>()?;
+        if mgr.shutting_down_app {
+            return None;
+        }
+        mgr.windows
+            .iter()
+            .find(|w| w.id == id && w.is_live())
+            .cloned()
+    }
+
     fn open_or_focus_auxiliary_window_now(
         parent_window_id: u64,
         workbench_id: WorkbenchId,
         target_id: String,
         cx: &mut App,
     ) {
-        if !cx.has_global::<Self>() {
+        let Some(parent) = Self::child_window_parent(parent_window_id, cx) else {
+            return;
+        };
+        if cx.global::<Self>().launch_mode.is_safe_mode() {
             return;
         }
         let key = (parent_window_id, workbench_id, target_id.clone());
-        let mgr = cx.global::<Self>();
-        if mgr.shutting_down_app || mgr.launch_mode.is_safe_mode() {
-            return;
-        }
-        let Some(parent) = mgr
-            .windows
-            .iter()
-            .find(|w| w.id == parent_window_id && w.is_live())
-            .cloned()
-        else {
-            return;
-        };
         let Some(parent_shell) = parent.shell.upgrade() else {
             return;
         };
@@ -634,9 +466,9 @@ impl WindowManager {
         let attempt_id = match cx
             .global_mut::<Self>()
             .auxiliary_windows
-            .begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+            .reserve_auxiliary(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
         {
-            AuxiliaryOpenReserve::AlreadyOpen(handle) => {
+            Some(OpenReservation::AlreadyOpen(handle)) => {
                 if let Some(typed) =
                     handle.downcast::<crate::ui::workbench_view::AuxiliaryWorkbenchWindow>()
                 {
@@ -656,8 +488,8 @@ impl WindowManager {
                 }
                 return;
             }
-            AuxiliaryOpenReserve::AlreadyPending => return,
-            AuxiliaryOpenReserve::AtCapacity => {
+            Some(OpenReservation::AlreadyPending) => return,
+            None => {
                 parent_shell.update(cx, |shell, cx| {
                     shell.app.close_auxiliary_window(&target_id);
                     let msg = match shell.ui_locale() {
@@ -674,7 +506,7 @@ impl WindowManager {
                 });
                 return;
             }
-            AuxiliaryOpenReserve::Reserved(attempt_id) => attempt_id,
+            Some(OpenReservation::Reserved(attempt_id, _)) => attempt_id,
         };
 
         let options = Self::build_auxiliary_window_options(&parent, initial_size, aux_title, cx);
@@ -730,6 +562,26 @@ impl WindowManager {
         .detach();
     }
 
+    fn child_window_options(
+        bounds: Bounds<Pixels>,
+        display_id: Option<DisplayId>,
+        title: String,
+        minimum: gpui::Size<Pixels>,
+    ) -> WindowOptions {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            window_min_size: Some(minimum),
+            app_id: Some("app.iris.player".into()),
+            ..Default::default()
+        }
+    }
+
     fn build_auxiliary_window_options(
         parent: &ManagedWindow,
         initial_size: gpui::Size<Pixels>,
@@ -744,40 +596,33 @@ impl WindowManager {
                 (b, disp)
             })
             .ok();
-        let fallback_display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next())
-            .map(|d| (d.id(), d.visible_bounds()));
         let target_display = parent_geom
-            .as_ref()
-            .and_then(|(_, disp)| *disp)
-            .or(fallback_display);
+            .and_then(|(_, display)| display)
+            .filter(usable_display)
+            .or_else(|| {
+                cx.primary_display()
+                    .into_iter()
+                    .chain(cx.displays())
+                    .map(|d| (d.id(), d.visible_bounds()))
+                    .find(usable_display)
+            });
         let bounds = clamp_auxiliary_window_bounds(
             initial_size,
             parent_geom.map(|(b, _)| b),
             target_display.map(|(_, b)| b),
         );
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            display_id: target_display.map(|(id, _)| id),
-            titlebar: Some(TitlebarOptions {
-                title: Some(aux_title.into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            window_min_size: Some(size(
-                px(WORKBENCH_MIN_WIDTH as f32),
-                px(WORKBENCH_MIN_HEIGHT as f32),
-            )),
-            app_id: Some("app.iris.player".into()),
-            ..Default::default()
-        }
+        Self::child_window_options(
+            bounds,
+            target_display.map(|(id, _)| id),
+            aux_title,
+            WORKBENCH_MIN_SIZE,
+        )
     }
 
     fn finish_fenced_window_open<V: 'static>(
         label: &'static str,
         opened: anyhow::Result<WindowHandle<V>>,
-        activate_app: bool,
+        activate: impl FnOnce(&mut Window, &mut App),
         finish_ok: impl FnOnce(&mut Self, AnyWindowHandle) -> bool,
         finish_err: impl FnOnce(&mut App),
         cx: &mut App,
@@ -793,10 +638,7 @@ impl WindowManager {
                 let keep_open = finish_ok(cx.global_mut::<Self>(), handle.into());
                 let _ = handle.update(cx, |_, window, cx| {
                     if keep_open {
-                        window.activate_window();
-                        if activate_app {
-                            cx.activate(true);
-                        }
+                        activate(window, cx);
                     } else {
                         window.remove_window();
                     }
@@ -826,26 +668,25 @@ impl WindowManager {
                     wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&key.2)
                 })
         });
-        let err_key = key.clone();
         Self::finish_fenced_window_open(
             "auxiliary workbench",
             opened,
-            false,
-            move |mgr, raw| {
+            |window, _| window.activate_window(),
+            |mgr, raw| {
                 mgr.auxiliary_windows
                     .finish_open_ok(&key, attempt_id, raw, still_matching)
             },
-            move |cx| {
+            |cx| {
                 let owned_slot = cx
                     .global_mut::<Self>()
                     .auxiliary_windows
-                    .finish_open_err(&err_key, attempt_id);
+                    .finish_open_err(&key, attempt_id);
                 if owned_slot
                     && still_matching
                     && let Some(shell) = parent.shell.upgrade()
                 {
                     shell.update(cx, |shell, cx| {
-                        shell.app.close_auxiliary_window(&err_key.2);
+                        shell.app.close_auxiliary_window(&key.2);
                         shell.notify_ui(cx);
                     });
                 }
@@ -896,6 +737,35 @@ impl WindowManager {
             .take_for_parent(parent_window_id)
     }
 
+    // The operator can switch audience displays while the window is still
+    // opening. Read the same target as the in-window badge at activation time.
+    fn presenter_title(
+        parent: &ManagedWindow,
+        control_display: DisplayId,
+        initial_target: usize,
+        cx: &App,
+    ) -> Option<String> {
+        let shell = parent.shell.upgrade()?;
+        let shell = shell.read(cx);
+        if shell.chrome.presenter_origin_display != Some(control_display) {
+            return None;
+        }
+        let target = shell
+            .chrome
+            .presenter_target_display_num
+            .unwrap_or(initial_target);
+        Some(match shell.ui_locale() {
+            UiLocale::ZhHans => format!("投屏控制台 · 显示器 {target} — Iris"),
+            UiLocale::En => format!("Presenter Control · Display {target} — Iris"),
+        })
+    }
+
+    fn activate_presenter(window: &mut Window, title: &str, cx: &mut App) {
+        window.set_window_title(title);
+        window.activate_window();
+        cx.activate(true);
+    }
+
     /// Opens or focuses the companion Presenter Control Window on `control_display` for a parent
     /// player window presenting fullscreen on another display (#324).
     pub(in crate::ui) fn open_presenter_control(
@@ -904,37 +774,12 @@ impl WindowManager {
         target_display_num: usize,
         cx: &mut App,
     ) {
-        if !cx.has_global::<Self>() {
+        let Some(parent) = Self::child_window_parent(parent_window_id, cx) else {
             return;
-        }
-        let mgr = cx.global::<Self>();
-        if mgr.shutting_down_app {
-            return;
-        }
-        let Some(parent) = mgr
-            .windows
-            .iter()
-            .find(|w| w.id == parent_window_id && w.is_live())
-            .cloned()
+        };
+        let Some(title) = Self::presenter_title(&parent, control_display, target_display_num, cx)
         else {
             return;
-        };
-        let Some(parent_shell) = parent.shell.upgrade() else {
-            return;
-        };
-        let title = {
-            let shell = parent_shell.read(cx);
-            if shell.chrome.presenter_origin_display.is_none() {
-                return;
-            }
-            match shell.ui_locale() {
-                UiLocale::ZhHans => {
-                    format!("投屏控制台 · 显示器 {target_display_num} — Iris")
-                }
-                UiLocale::En => {
-                    format!("Presenter Control · Display {target_display_num} — Iris")
-                }
-            }
         };
 
         let (attempt_id, replaced_handle) = match cx
@@ -942,18 +787,14 @@ impl WindowManager {
             .presenter_windows
             .begin_open(parent_window_id, control_display)
         {
-            PresenterOpenReserve::AlreadyOpenSameDisplay(handle) => {
+            OpenReservation::AlreadyOpen(handle) => {
                 let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    cx.activate(true);
+                    Self::activate_presenter(window, &title, cx);
                 });
                 return;
             }
-            PresenterOpenReserve::AlreadyPendingSameDisplay => return,
-            PresenterOpenReserve::Reserved {
-                attempt_id,
-                replaced_handle,
-            } => (attempt_id, replaced_handle),
+            OpenReservation::AlreadyPending => return,
+            OpenReservation::Reserved(attempt_id, replaced_handle) => (attempt_id, replaced_handle),
         };
         if let Some(old_handle) = replaced_handle {
             let _ = old_handle.update(cx, |_, window, _| window.remove_window());
@@ -963,23 +804,19 @@ impl WindowManager {
             .displays()
             .into_iter()
             .find(|d| d.id() == control_display)
-            .map(|d| d.visible_bounds());
+            .map(|d| (d.id(), d.visible_bounds()))
+            .filter(usable_display)
+            .map(|(_, area)| area);
         let bounds = clamp_presenter_window_bounds(
             size(px(PRESENTER_DEFAULT_W), px(PRESENTER_DEFAULT_H)),
             work_area,
         );
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            display_id: Some(control_display),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            window_min_size: Some(size(px(PRESENTER_MIN_W), px(PRESENTER_MIN_H))),
-            app_id: Some("app.iris.player".into()),
-            ..Default::default()
-        };
+        let options = Self::child_window_options(
+            bounds,
+            Some(control_display),
+            title,
+            size(px(PRESENTER_MIN_W), px(PRESENTER_MIN_H)),
+        );
 
         let parent_root = parent.root.clone();
         let parent_handle = parent.handle;
@@ -991,7 +828,7 @@ impl WindowManager {
             });
             let attached = cx.has_global::<Self>()
                 && cx.global_mut::<Self>().presenter_windows.attach_in_builder(
-                    parent_window_id,
+                    &parent_window_id,
                     attempt_id,
                     window.window_handle(),
                 );
@@ -1004,7 +841,14 @@ impl WindowManager {
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             cx.update(|cx| {
-                Self::finish_open_presenter_control(parent, attempt_id, opened, cx);
+                Self::finish_open_presenter_control(
+                    parent,
+                    control_display,
+                    target_display_num,
+                    attempt_id,
+                    opened,
+                    cx,
+                );
             });
         })
         .detach();
@@ -1012,28 +856,32 @@ impl WindowManager {
 
     fn finish_open_presenter_control(
         parent: ManagedWindow,
+        control_display: DisplayId,
+        target_display_num: usize,
         attempt_id: u64,
         opened: anyhow::Result<WindowHandle<PresenterControlWindow>>,
         cx: &mut App,
     ) {
-        let still_presenting = parent
-            .shell
-            .upgrade()
-            .is_some_and(|shell| shell.read(cx).chrome.presenter_origin_display.is_some());
+        let title = Self::presenter_title(&parent, control_display, target_display_num, cx);
+        let still_presenting = title.is_some();
         let pid = parent.id;
         Self::finish_fenced_window_open(
             "presenter control",
             opened,
-            true,
+            |window, cx| {
+                if let Some(title) = title {
+                    Self::activate_presenter(window, &title, cx);
+                }
+            },
             move |mgr, raw| {
                 mgr.presenter_windows
-                    .finish_open_ok(pid, attempt_id, raw, still_presenting)
+                    .finish_open_ok(&pid, attempt_id, raw, still_presenting)
             },
             move |cx| {
                 let _ = cx
                     .global_mut::<Self>()
                     .presenter_windows
-                    .finish_open_err(pid, attempt_id);
+                    .finish_open_err(&pid, attempt_id);
             },
             cx,
         );
@@ -1055,7 +903,7 @@ impl WindowManager {
     ) -> Option<WindowHandle<PresenterControlWindow>> {
         cx.try_global::<Self>()?
             .presenter_windows
-            .open_for_parent(parent_window_id)?
+            .open_handle(&parent_window_id)?
             .downcast::<PresenterControlWindow>()
     }
 
@@ -1067,7 +915,7 @@ impl WindowManager {
         if let Some(handle) = cx
             .global_mut::<Self>()
             .presenter_windows
-            .remove_for_parent(parent_window_id)
+            .remove_key(&parent_window_id)
         {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -1118,10 +966,7 @@ impl WindowManager {
                 appears_transparent: true,
                 traffic_light_position,
             }),
-            window_min_size: Some(size(
-                px(WORKBENCH_MIN_WIDTH as f32),
-                px(WORKBENCH_MIN_HEIGHT as f32),
-            )),
+            window_min_size: Some(WORKBENCH_MIN_SIZE),
             // GPUI 0.3.0 clears `Opaque` windows to solid white (D3D11) / alpha=1.0 black (Metal),
             // hiding Iris's native video underlay. `Transparent` clears to alpha=0.0; on Windows,
             // the video surface resets Win11's accent tint during attachment.
@@ -1209,12 +1054,14 @@ impl WindowManager {
             return resolve_window_placement(initial, &displays, primary);
         }
         let anchor_info = Self::resolve_anchor_geometry(anchor_id, cx);
+        let mut screens = primary
+            .into_iter()
+            .chain(displays.iter().copied())
+            .filter(usable_display);
         let target_display = anchor_info
-            .and_then(|(_, _, disp_id)| {
-                disp_id.and_then(|did| displays.iter().copied().find(|&(id, _)| id == did))
-            })
-            .or(primary)
-            .or_else(|| displays.first().copied());
+            .and_then(|(_, _, display)| display)
+            .and_then(|id| screens.clone().find(|(candidate, _)| *candidate == id))
+            .or_else(|| screens.next());
         let sz = initial.size;
         let default_sz = size(px(sz.0), px(sz.1));
         let bounds = match target_display {
@@ -1354,7 +1201,7 @@ impl WindowManager {
             .handle
             .update(cx, |iris, window, cx| {
                 let mut bounds = window.bounds();
-                let mut normal = WindowShell::is_normal_window(window);
+                let mut normal = is_normal_window(window);
                 // Cascade from the same normal size that exiting the workbench
                 // restores. Its temporary frame belongs only to the source window.
                 if normal
@@ -1393,7 +1240,7 @@ impl WindowManager {
         {
             mru.update(cx, |shell, cx| {
                 let loc = shell.ui_locale();
-                shell.show_error_toast(loc.pick("新建窗口失败", "Failed to open new window"), cx);
+                shell.show_error_toast(feedback::window_open_failed(loc), cx);
             });
         }
     }
@@ -1439,159 +1286,36 @@ impl WindowManager {
         }
     }
 
-    fn collect_occupancies(windows: &[ManagedWindow], cx: &App) -> Vec<WindowOccupancy> {
-        windows
-            .iter()
-            .map(|w| {
-                w.shell
-                    .upgrade()
-                    .map_or(WindowOccupancy::Idle, |e| e.read(cx).window_occupancy())
-            })
-            .collect()
-    }
-
-    fn single_window_enabled(windows: &[ManagedWindow], anchor_id: Option<u64>, cx: &App) -> bool {
-        anchor_id
-            .and_then(|id| windows.iter().find(|w| w.id == id))
-            .or_else(|| windows.first())
-            .and_then(|w| w.shell.upgrade())
-            .is_some_and(|e| e.read(cx).settings().single_window)
-    }
-
-    /// Routes an external OS open request (macOS Finder/Dock `on_open_urls`, Windows
-    /// single-instance IPC) according to the approved multi-window occupancy policy.
-    /// Resolves once routing is complete, including registration for newly opened windows.
+    /// Routes an external OS open request (macOS Finder/Dock or Windows single-instance IPC).
+    /// Acknowledge newly opened windows only after registration.
     pub(crate) fn route_external_open(paths: Vec<PathBuf>, cx: &mut App) -> Task<bool> {
-        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
-            return Task::ready(false);
-        }
-        let target = classify_open_paths(&paths);
-        let windows = Self::live_windows(cx);
-        let occupancies = Self::collect_occupancies(&windows, cx);
-        let single_window = Self::single_window_enabled(&windows, None, cx);
-        let decision = route_open_request(
-            OpenOrigin::ExternalOs,
-            target,
-            None,
-            &occupancies,
-            single_window,
-        );
-        Self::execute_paths_route(decision, None, paths, &windows, cx)
+        Self::route_paths(None, OpenOrigin::ExternalOs, paths, cx)
     }
 
-    /// Routes an in-app explicit open (`File → Open`, `Open Folder`) or drag-and-drop
-    /// originating on `source_id`.
     pub(in crate::ui) fn route_open_paths_from_window(
         source_id: u64,
         origin: OpenOrigin,
         paths: Vec<PathBuf>,
         cx: &mut App,
     ) {
-        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
-            return;
-        }
-        let target = classify_open_paths(&paths);
-        let windows = Self::live_windows(cx);
-        let current_ix = windows.iter().position(|w| w.id == source_id);
-        let occupancies = Self::collect_occupancies(&windows, cx);
-        let single_window = Self::single_window_enabled(&windows, Some(source_id), cx);
-        let decision = route_open_request(origin, target, current_ix, &occupancies, single_window);
-        Self::execute_paths_route(decision, Some(source_id), paths, &windows, cx).detach();
+        Self::route_paths(Some(source_id), origin, paths, cx).detach();
     }
 
-    fn execute_paths_route(
-        decision: OpenRouteDecision,
-        anchor_id: Option<u64>,
+    fn route_paths(
+        source_id: Option<u64>,
+        origin: OpenOrigin,
         paths: Vec<PathBuf>,
-        windows: &[ManagedWindow],
         cx: &mut App,
     ) -> Task<bool> {
-        let target = match decision {
-            OpenRouteDecision::ActivateOnly => {
-                Self::activate_or_reopen(cx);
-                return Task::ready(true);
-            }
-            OpenRouteDecision::OpenNewWindow => None,
-            OpenRouteDecision::UseCurrentWindow => anchor_id
-                .and_then(|id| windows.iter().find(|w| w.id == id))
-                .or_else(|| windows.first()),
-            OpenRouteDecision::ReuseWindow(ix)
-            | OpenRouteDecision::AttachSubtitles(ix)
-            | OpenRouteDecision::ReviewPluginPackage(ix) => windows.get(ix),
-        };
-        let Some(win) = target else {
-            return Self::spawn_window_with_action_task(
-                anchor_id,
-                WindowLaunchAction::paths(paths),
-                cx,
-            );
-        };
-        let opened = win
-            .handle
-            .update(cx, |iris, window, cx| {
-                window.activate_window();
-                if !paths.is_empty() {
-                    iris.open_paths(paths, window, cx);
-                }
-            })
-            .is_ok();
-        if opened {
-            cx.activate(true);
-        }
-        Task::ready(opened)
-    }
-
-    fn route_media_action_from_window(
-        source_id: u64,
-        origin: OpenOrigin,
-        launch_action: WindowLaunchAction,
-        apply_in_shell: impl FnOnce(&mut WindowShell, &mut gpui::Context<WindowShell>),
-        cx: &mut App,
-    ) {
-        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
-            return;
-        }
-        let windows = Self::live_windows(cx);
-        let current_ix = windows.iter().position(|w| w.id == source_id);
-        let occupancies = Self::collect_occupancies(&windows, cx);
-        let single_window = Self::single_window_enabled(&windows, Some(source_id), cx);
-        let decision = route_open_request(
+        Self::route_open(
+            source_id,
             origin,
-            OpenBatchTarget::Media,
-            current_ix,
-            &occupancies,
-            single_window,
-        );
-        match decision {
-            OpenRouteDecision::UseCurrentWindow => {
-                if let Some(shell) = current_ix
-                    .and_then(|ix| windows.get(ix))
-                    .and_then(|win| win.shell.upgrade())
-                {
-                    shell.update(cx, apply_in_shell);
-                }
-            }
-            OpenRouteDecision::ReuseWindow(ix) => {
-                if let Some(win) = windows.get(ix) {
-                    let _ = win.handle.update(cx, |iris, window, cx| {
-                        window.activate_window();
-                        iris.shell_entity().update(cx, apply_in_shell);
-                    });
-                    cx.activate(true);
-                }
-            }
-            OpenRouteDecision::OpenNewWindow => {
-                Self::spawn_window_with_action(Some(source_id), launch_action, cx);
-            }
-            OpenRouteDecision::ActivateOnly => {
-                Self::activate_or_reopen(cx);
-            }
-            OpenRouteDecision::AttachSubtitles(_) | OpenRouteDecision::ReviewPluginPackage(_) => {}
-        }
+            classify_open_paths(&paths),
+            WindowLaunchAction::paths(paths),
+            cx,
+        )
     }
 
-    /// Routes an explicit `MediaUri` open (e.g. Sidebar Recent / Command Palette Recent)
-    /// from `source_id`: opens in a new cascaded window when `source_id` is protected.
     pub(in crate::ui) fn route_open_media_uri_from_window(
         source_id: u64,
         origin: OpenOrigin,
@@ -1599,24 +1323,16 @@ impl WindowManager {
         title: Option<String>,
         cx: &mut App,
     ) {
-        let launch_uri = uri.clone();
-        let launch_title = title.clone();
-        Self::route_media_action_from_window(
-            source_id,
+        Self::route_open(
+            Some(source_id),
             origin,
-            WindowLaunchAction::MediaUri {
-                uri: launch_uri,
-                title: launch_title,
-            },
-            move |m, cx| {
-                m.open_media_uri(&uri, title, cx);
-                m.notify_ui(cx);
-            },
+            OpenBatchTarget::Media,
+            WindowLaunchAction::MediaUri { uri, title },
             cx,
-        );
+        )
+        .detach();
     }
 
-    /// Routes a user-submitted Open URL dialog request (`OpenUrl` -> `OpenOrigin::InAppExplicit`).
     pub(in crate::ui) fn route_open_user_url_from_window(
         source_id: u64,
         origin: OpenOrigin,
@@ -1624,20 +1340,83 @@ impl WindowManager {
         resolver: String,
         cx: &mut App,
     ) {
-        let launch_url = url.clone();
-        let launch_resolver = resolver.clone();
-        Self::route_media_action_from_window(
-            source_id,
+        Self::route_open(
+            Some(source_id),
             origin,
-            WindowLaunchAction::UserUrl {
-                url: launch_url,
-                resolver: launch_resolver,
-            },
-            move |m, cx| {
-                let _ = m.open_user_url(&url, &resolver, cx);
-            },
+            OpenBatchTarget::Media,
+            WindowLaunchAction::UserUrl { url, resolver },
             cx,
-        );
+        )
+        .detach();
+    }
+
+    fn route_open(
+        source_id: Option<u64>,
+        origin: OpenOrigin,
+        target: OpenBatchTarget,
+        action: WindowLaunchAction,
+        cx: &mut App,
+    ) -> Task<bool> {
+        if cx
+            .try_global::<Self>()
+            .is_none_or(|mgr| mgr.shutting_down_app)
+        {
+            return Task::ready(false);
+        }
+        let windows = Self::live_windows(cx);
+        let current = source_id.and_then(|id| windows.iter().position(|w| w.id == id));
+        let single_window = windows
+            .get(current.unwrap_or(0))
+            .and_then(|w| w.shell.upgrade())
+            .is_some_and(|e| e.read(cx).settings().single_window);
+        let occupancies: Vec<_> = windows
+            .iter()
+            .map(|w| {
+                w.shell
+                    .upgrade()
+                    .map_or(WindowOccupancy::Idle, |e| e.read(cx).window_occupancy())
+            })
+            .collect();
+        let decision = route_open_request(origin, target, current, &occupancies, single_window);
+        let destination = match decision {
+            OpenRouteDecision::ActivateOnly => {
+                Self::activate_or_reopen(cx);
+                return Task::ready(true);
+            }
+            OpenRouteDecision::OpenNewWindow => None,
+            OpenRouteDecision::UseCurrentWindow => current,
+            OpenRouteDecision::ReuseWindow(ix)
+            | OpenRouteDecision::AttachSubtitles(ix)
+            | OpenRouteDecision::ReviewPluginPackage(ix) => Some(ix),
+        };
+        let Some(win) = destination.and_then(|ix| windows.get(ix)) else {
+            return Self::spawn_window_with_action_task(source_id, action, cx);
+        };
+        // A URL or recent item in the initiating shell does not take focus.
+        // Path batches need the actual window for package review and subtitle drops.
+        if decision == OpenRouteDecision::UseCurrentWindow
+            && !matches!(action, WindowLaunchAction::Paths(_))
+        {
+            let Some(shell) = win.shell.upgrade() else {
+                return Task::ready(false);
+            };
+            shell.update(cx, |m, cx| action.dispatch_existing(m, None, cx));
+            return Task::ready(true);
+        }
+        let opened = win
+            .handle
+            .update(cx, |iris, window, cx| {
+                window.activate_window();
+                if target != OpenBatchTarget::Empty {
+                    iris.shell_entity()
+                        .update(cx, |m, cx| action.dispatch_existing(m, Some(window), cx));
+                }
+            })
+            .is_ok();
+        if opened {
+            cx.activate(true);
+        }
+        Task::ready(opened)
     }
 
     /// Updates MRU ordering when a window becomes active (and refreshes macOS Now Playing).
@@ -1730,7 +1509,7 @@ impl WindowManager {
             if let Some(presenter_handle) = cx
                 .global_mut::<Self>()
                 .presenter_windows
-                .remove_for_parent(parent_id)
+                .remove_key(&parent_id)
             {
                 let _ = presenter_handle.update(cx, |_, window, _| window.remove_window());
             }
@@ -1835,8 +1614,8 @@ mod tests {
     use iris_api::v2::Id as WorkbenchId;
 
     use super::{
-        AuxiliaryOpenReserve, AuxiliaryWindowRegistry, MAX_TOTAL_AUXILIARY_WINDOWS,
-        PresenterOpenReserve, PresenterWindowRegistry,
+        AuxiliaryWindowRegistry, MAX_TOTAL_AUXILIARY_WINDOWS, OpenReservation,
+        PresenterWindowRegistry,
     };
 
     #[test]
@@ -1845,59 +1624,43 @@ mod tests {
         let d1 = DisplayId::new(1);
         let d2 = DisplayId::new(2);
 
-        let PresenterOpenReserve::Reserved {
-            attempt_id: a1,
-            replaced_handle: None,
-        } = reg.begin_open(7, d1)
-        else {
+        let OpenReservation::Reserved(a1, None) = reg.begin_open(7, d1) else {
             panic!("first presenter open should reserve");
         };
-        assert_eq!(
-            reg.begin_open(7, d1),
-            PresenterOpenReserve::AlreadyPendingSameDisplay
-        );
-        assert!(reg.attach_in_builder(7, a1, 101));
-        assert!(reg.finish_open_ok(7, a1, 101, true));
-        assert_eq!(reg.open_for_parent(7), Some(101));
-        assert_eq!(reg.open_for_parent(8), None);
-        assert_eq!(
-            reg.begin_open(7, d1),
-            PresenterOpenReserve::AlreadyOpenSameDisplay(101)
-        );
+        assert_eq!(reg.begin_open(7, d1), OpenReservation::AlreadyPending);
+        assert!(reg.attach_in_builder(&7, a1, 101));
+        assert!(!reg.attach_in_builder(&7, a1, 102));
+        assert!(!reg.finish_open_ok(&7, a1, 102, false));
+        assert!(reg.finish_open_ok(&7, a1, 101, true));
+        assert_eq!(reg.open_handle(&7), Some(101));
+        assert_eq!(reg.open_handle(&8), None);
+        assert_eq!(reg.begin_open(7, d1), OpenReservation::AlreadyOpen(101));
 
         // Moving console to another display returns the old live handle to close and reserves a new attempt.
-        let PresenterOpenReserve::Reserved {
-            attempt_id: a2,
-            replaced_handle: Some(101),
-        } = reg.begin_open(7, d2)
-        else {
+        let OpenReservation::Reserved(a2, Some(101)) = reg.begin_open(7, d2) else {
             panic!("changing console display should replace old handle");
         };
         assert_ne!(a1, a2);
-        assert_eq!(reg.open_for_parent(7), None);
+        assert_eq!(reg.open_handle(&7), None);
         // Stale builder/error from a1 cannot disturb a2.
-        assert!(!reg.attach_in_builder(7, a1, 999));
-        assert!(!reg.finish_open_err(7, a1));
+        assert!(!reg.attach_in_builder(&7, a1, 999));
+        assert!(!reg.finish_open_err(&7, a1));
 
-        assert!(reg.attach_in_builder(7, a2, 202));
-        assert!(reg.finish_open_ok(7, a2, 202, true));
-        assert_eq!(reg.open_for_parent(7), Some(202));
+        assert!(reg.attach_in_builder(&7, a2, 202));
+        assert!(reg.finish_open_ok(&7, a2, 202, true));
+        assert_eq!(reg.open_handle(&7), Some(202));
         // Closing via window handle removes cleanly.
         assert_eq!(reg.remove_by_handle(|&h| h == 202), Some(7));
-        assert_eq!(reg.open_for_parent(7), None);
-        assert_eq!(reg.remove_for_parent(7), None);
+        assert_eq!(reg.open_handle(&7), None);
+        assert_eq!(reg.remove_key(&7), None);
 
         // If parent exited fullscreen before open completed, `finish_open_ok` rejects and cleans slot.
-        let PresenterOpenReserve::Reserved {
-            attempt_id: a3,
-            replaced_handle: None,
-        } = reg.begin_open(7, d1)
-        else {
+        let OpenReservation::Reserved(a3, None) = reg.begin_open(7, d1) else {
             panic!("reopen after close should reserve");
         };
-        assert!(reg.attach_in_builder(7, a3, 303));
-        assert!(!reg.finish_open_ok(7, a3, 303, false));
-        assert_eq!(reg.remove_for_parent(7), None);
+        assert!(reg.attach_in_builder(&7, a3, 303));
+        assert!(!reg.finish_open_ok(&7, a3, 303, false));
+        assert_eq!(reg.remove_key(&7), None);
     }
 
     #[test]
@@ -1905,20 +1668,20 @@ mod tests {
         let mut reg = AuxiliaryWindowRegistry::<u32>::default();
         let key = (1, WorkbenchId(7), "lyrics".to_owned());
 
-        let AuxiliaryOpenReserve::Reserved(attempt1) =
-            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        let Some(OpenReservation::Reserved(attempt1, _)) =
+            reg.reserve_auxiliary(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
         else {
             panic!("first open should reserve");
         };
         assert_eq!(
-            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
-            AuxiliaryOpenReserve::AlreadyPending
+            reg.reserve_auxiliary(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
+            Some(OpenReservation::AlreadyPending)
         );
 
         // Parent closes pending attempt #1, then immediately reopens attempt #2.
         assert_eq!(reg.remove_key(&key), None);
-        let AuxiliaryOpenReserve::Reserved(attempt2) =
-            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        let Some(OpenReservation::Reserved(attempt2, _)) =
+            reg.reserve_auxiliary(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
         else {
             panic!("reopen should reserve a fresh attempt");
         };
@@ -1932,8 +1695,8 @@ mod tests {
         assert!(reg.attach_in_builder(&key, attempt2, 202));
         assert!(reg.finish_open_ok(&key, attempt2, 202, true));
         assert_eq!(
-            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
-            AuxiliaryOpenReserve::AlreadyOpen(202)
+            reg.reserve_auxiliary(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
+            Some(OpenReservation::AlreadyOpen(202))
         );
     }
 
@@ -1942,15 +1705,15 @@ mod tests {
         let mut reg = AuxiliaryWindowRegistry::<u32>::default();
         let key = (1, WorkbenchId(7), "lyrics".to_owned());
 
-        let AuxiliaryOpenReserve::Reserved(attempt1) =
-            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        let Some(OpenReservation::Reserved(attempt1, _)) =
+            reg.reserve_auxiliary(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
         else {
             panic!("first open should reserve");
         };
         assert_eq!(reg.remove_key(&key), None);
 
-        let AuxiliaryOpenReserve::Reserved(attempt2) =
-            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        let Some(OpenReservation::Reserved(attempt2, _)) =
+            reg.reserve_auxiliary(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
         else {
             panic!("reopen should reserve");
         };
@@ -1961,8 +1724,8 @@ mod tests {
         assert!(!reg.finish_open_err(&key, attempt1));
         assert!(reg.contains_key(&key));
         assert_eq!(
-            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
-            AuxiliaryOpenReserve::AlreadyOpen(202)
+            reg.reserve_auxiliary(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
+            Some(OpenReservation::AlreadyOpen(202))
         );
 
         // Closing the parent cleans up attempt #2's live handle cleanly.
@@ -1976,14 +1739,23 @@ mod tests {
         let k1 = (1, WorkbenchId(1), "a".to_owned());
         let k2 = (1, WorkbenchId(1), "b".to_owned());
 
-        let AuxiliaryOpenReserve::Reserved(a1) = reg.begin_open(k1.clone(), 1) else {
+        let Some(OpenReservation::Reserved(a1, _)) = reg.reserve_auxiliary(k1.clone(), 1) else {
             panic!("expected reservation");
         };
-        assert_eq!(reg.begin_open(k2, 1), AuxiliaryOpenReserve::AtCapacity);
+        assert_eq!(reg.reserve_auxiliary(k2.clone(), 1), None);
+        assert_eq!(
+            reg.reserve_auxiliary(k1.clone(), 1),
+            Some(OpenReservation::AlreadyPending)
+        );
         assert!(reg.attach_in_builder(&k1, a1, 11));
         // If parent switched workbenches before completion (`still_matching == false`),
         // `finish_open_ok` removes the slot and tells caller to destroy the window.
         assert!(!reg.finish_open_ok(&k1, a1, 11, false));
         assert!(!reg.contains_key(&k1));
+        let Some(OpenReservation::Reserved(a2, None)) = reg.reserve_auxiliary(k2.clone(), 1) else {
+            panic!("mismatched open should release capacity");
+        };
+        assert!(reg.take_for_parent(1).is_empty());
+        assert!(!reg.attach_in_builder(&k2, a2, 22));
     }
 }

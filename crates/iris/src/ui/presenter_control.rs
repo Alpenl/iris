@@ -33,7 +33,9 @@ use iris_core::player::{SeekStatus, format_time};
 
 use super::IrisWindow;
 use super::kit::list_row::{drag_scrollbar, interactive_scrollbar};
-use super::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, tip, vstack};
+use super::kit::{
+    Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, text_label, tip, vstack,
+};
 use super::volume::{VOLUME_BAR_COUNT, volume_filled_bars, volume_from_bar_ratio};
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
@@ -233,7 +235,6 @@ fn presenter_playlist(
     let weak = model.downgrade();
     let t = ThemeTokens::of(cx);
     let scrollbar = interactive_scrollbar(
-        "presenter-queue-scrollbar",
         scroll,
         presenter.queue_grab.is_some(),
         0.,
@@ -323,7 +324,7 @@ fn presenter_playlist(
                 .track_scroll(scroll)
                 .size_full(),
             )
-            .children(scrollbar)
+            .child(scrollbar)
         })
 }
 
@@ -815,12 +816,9 @@ impl Render for PresenterControlWindow {
             .justify_between()
             .gap(px(SPACE_SM))
             .child(
-                div()
+                vstack(2.)
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
                     .child(
                         hstack(SPACE_SM)
                             .min_w_0()
@@ -835,13 +833,7 @@ impl Render for PresenterControlWindow {
                     .child(
                         hstack(8.)
                             .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(t.text_xs)
-                                    .text_color(t.accent)
-                                    .child(display_badge),
-                            )
+                            .child(text_label(display_badge, t.text_xs, t.accent).flex_none())
                             .when_some(media_meta, |d, meta| {
                                 d.child(
                                     ellipsis_text(meta)

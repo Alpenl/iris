@@ -1,8 +1,12 @@
 //! The layout has no binding, command, or state getter for the provider's data.
+use super::super::ContentProvider;
 use super::{IrisWindow, LayoutNodeCtx, model_listener};
-use crate::ui::{kit::form::chip_button, plugin_ui::render_plugin_sidebar};
+use crate::ui::{
+    kit::{form::chip_button, stable_element_id},
+    plugin_ui::render_plugin_sidebar,
+};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
@@ -15,7 +19,7 @@ pub(super) fn render(
     let shell = ctx.model.read(cx);
     let loc = shell.ui_locale();
     let t = ctx.rctx.tokens;
-    let instance = ctx.rctx.workbench_instance_id;
+    let instance = ctx.rctx.pages.instance;
     let surface = div()
         .id(ctx.rctx.element_id("content", id))
         .flex_1()
@@ -27,19 +31,33 @@ pub(super) fn render(
         .bg(t.panel)
         .text_color(t.text)
         .text_size(t.text_sm);
-    if let Some(pid) = shell.workbench_content_provider() {
-        let switch = chip_button(
-            ctx.rctx.element_id("change-content", id),
+    let selected = shell.selected_content_provider();
+    let provider_button = |target: ContentProvider, label: String| {
+        let switching = selected.is_some();
+        let key = stable_element_id("workbench-content", (id, &target, switching));
+        chip_button(key, label, false, t).on_click(model_listener(
+            ctx.model,
+            move |shell, _, window, cx| {
+                // A release can arrive before the new owner or page is painted.
+                if shell.selected_content_provider() != switching.then_some(&target)
+                    || (!switching && !shell.content_provider_available(&target))
+                {
+                    return;
+                }
+                shell.workbench_ui.content_provider = (!switching).then(|| target.clone());
+                shell.sync_view_timer(cx);
+                if switching {
+                    shell.reconcile_input_focus(window, cx);
+                }
+                shell.notify_ui(cx);
+            },
+        ))
+    };
+    if let Some(target @ (_, pid, _)) = selected {
+        let switch = provider_button(
+            target.clone(),
             format!("{} · {pid}", loc.pick("切换内容", "Change provider")),
-            false,
-            t,
-        )
-        .on_click(model_listener(ctx.model, move |shell, _, window, cx| {
-            shell.workbench_ui.content_provider = None;
-            shell.sync_view_timer(cx);
-            shell.reconcile_input_focus(window, cx);
-            shell.notify_ui(cx);
-        }));
+        );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         let switch = {
             let provider = pid.to_owned();
@@ -56,12 +74,13 @@ pub(super) fn render(
             .child(render_plugin_sidebar(ctx.model, pid, window, cx))
             .into_any_element();
     }
-    let choices = shell
+    let mut choices = shell
         .visible_sidebar_panels()
-        .into_iter()
-        .filter_map(|(pid, panel)| Some((pid, panel, shell.plugins().window().content_owner(pid)?)))
-        .collect::<Vec<_>>();
-    let heading = if choices.is_empty() {
+        .filter_map(|(pid, panel, _)| {
+            Some((pid, panel, shell.plugins().window().content_owner(pid)?))
+        })
+        .peekable();
+    let heading = if choices.peek().is_none() {
         loc.pick("暂无可用内容面板", "No active content panels")
     } else {
         loc.pick("选择内容来源", "Choose content provider")
@@ -72,27 +91,12 @@ pub(super) fn render(
         .overflow_y_scroll()
         .child(heading);
     for (pid, panel, owner) in choices {
-        let pid = pid.to_owned();
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let key = pid.clone();
-        let button = chip_button(
-            SharedString::from(format!("content-picker-{id}-{pid}")),
+        let key = pid.to_owned();
+        let button = provider_button(
+            (instance, pid.to_owned(), owner),
             format!("{} · {pid}", panel.title),
-            false,
-            t,
-        )
-        .on_click(model_listener(ctx.model, move |shell, _, _, cx| {
-            if shell.plugins().window().content_owner(&pid).as_ref() == Some(&owner)
-                && shell
-                    .app
-                    .active_custom_workbench()
-                    .is_some_and(|wb| wb.workbench_instance_id == instance)
-            {
-                shell.workbench_ui.content_provider = Some((instance, pid.clone(), owner.clone()));
-                shell.sync_view_timer(cx);
-                shell.notify_ui(cx);
-            }
-        }));
+        );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         let button = div()
             .relative()

@@ -151,7 +151,8 @@ pub fn audio_segment(
     let until = Instant::now() + Duration::from_secs(20);
     let mut selected = false;
     let mut left = 0.;
-    let cap = (duration * 16000.).round() as usize * 2;
+    let pcm_bytes = |seconds: f64| (seconds * f64::from(STUDY_AUDIO_RATE)).round() as usize * 2;
+    let cap = pcm_bytes(duration);
     loop {
         ensure!(
             !cancel.is_cancelled() && Instant::now() < until,
@@ -193,7 +194,7 @@ pub fn audio_segment(
     drop(player);
     let mut pcm =
         fs_util::read_regular_file_bounded(output.path(), cap + 8192)?.context("missing audio")?;
-    let length = (left.clamp(0., duration) * 16000.) as usize * 2;
+    let length = pcm_bytes(left.clamp(0., duration));
     pcm.resize(pcm.len().max(length).min(cap), 0);
     ensure!(
         !cancel.is_cancelled() && !pcm.is_empty() && pcm.len().is_multiple_of(2),
@@ -284,6 +285,10 @@ fn audio_with_gaps_stays_on_the_timeline() -> Result<()> {
             assert_eq!(loud, ms < 100 || matches!(ms / 1000, 2 | 4), "{start} {ms}");
         }
     }
+    let silent = audio_segment(&path, 1, 5.5, 1.001, &CancelToken::default())?;
+    assert_eq!(silent.len(), 16_016 * 2);
+    assert!(silent.iter().all(|&byte| byte == 0));
+
     // Only the end of the file makes a result shorter.
     let last = audio_segment(&path, 1, 7., 5., &CancelToken::default())?;
     assert_eq!(last.len(), 32000);

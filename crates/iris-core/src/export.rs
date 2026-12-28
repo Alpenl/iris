@@ -8,6 +8,7 @@ use crate::fs_util;
 #[derive(Debug)]
 pub(crate) enum ExportError {
     DestinationExists,
+    ProtectedDestination,
     Io(io::Error),
 }
 
@@ -25,13 +26,18 @@ pub(crate) fn write_file(
     bytes: &[u8],
     append_extension: Option<&str>,
 ) -> Result<(), ExportError> {
-    let Some(extension) = append_extension else {
-        // Match the owner-only Unix permissions of the auto-suffixed file below.
-        return fs_util::atomic_write_private(path, bytes).map_err(Into::into);
-    };
     let mut dest = path.to_owned();
-    if !dest.add_extension(extension) {
+    if let Some(extension) = append_extension
+        && !dest.add_extension(extension)
+    {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+    }
+    if crate::profile_restore::protected_export(&dest)? {
+        return Err(ExportError::ProtectedDestination);
+    }
+    if append_extension.is_none() {
+        // Match the owner-only Unix permissions of the auto-suffixed file below.
+        return fs_util::atomic_write_private(&dest, bytes).map_err(Into::into);
     }
     fs_util::create_parent(&dest)?;
     let mut stage = tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;

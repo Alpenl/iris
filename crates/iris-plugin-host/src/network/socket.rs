@@ -69,9 +69,7 @@ impl Socket {
             .set_nonblocking()
             .map_err(|_| ErrorCode::IoError)?;
         grant.check_live()?;
-        if socket_cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&socket_cancel)?;
         let poll = Poll::new().map_err(|_| ErrorCode::IoError)?;
         let wake = Arc::new(Waker::new(poll.registry(), Token(1)).map_err(|_| ErrorCode::IoError)?);
         let cancel_wake = socket_cancel
@@ -104,17 +102,13 @@ impl Socket {
         action: Action,
         context: TaskContext,
     ) -> Result<Operation, ErrorCode> {
-        if context.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&context.cancel)?;
         {
             let queue = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(error) = queue.closed {
                 return Err(error);
             }
-            if self.0.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&self.0.cancel)?;
         }
         let write = matches!(action, Action::Write { .. });
         match &action {
@@ -145,9 +139,7 @@ impl Socket {
             if let Some(error) = queue.closed {
                 return Err(error);
             }
-            if inner.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&inner.cancel)?;
             if queue.requests.len() >= 2 {
                 return Err(ErrorCode::Backpressure);
             }

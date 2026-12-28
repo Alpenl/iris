@@ -8,15 +8,17 @@ use gpui::{
 };
 use iris_app::{PluginSourceView, SourceError, SourceErrorKind, SourceHealth, UiLocale};
 
-use super::super::home_crumb;
+use super::super::{home_crumb, search_row};
 use super::should_collapse_source_tabs;
 use crate::assets::Icon;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::context_menu::ContextTarget;
 use crate::ui::kit::IconSize;
-use crate::ui::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use crate::ui::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, icon, tip, vstack};
+use crate::ui::kit::{
+    Button, ButtonSize, ButtonVariant, ellipsis_text, hbetween, hstack, icon, text_label, tip,
+    vstack,
+};
 use crate::ui::plugin_runtime::sources::render_source_filters;
 use crate::ui::state::BrowsePage;
 use crate::ui::views::model_listener;
@@ -69,13 +71,7 @@ fn render_source_breadcrumbs(
             (!label.is_empty()).then(|| (ix, crumb.folder_id.clone(), label.to_owned()))
         })
         .collect();
-    let crumb_sep = || {
-        div()
-            .flex_none()
-            .text_size(t.text_xs)
-            .text_color(t.text_faint)
-            .child("/")
-    };
+    let crumb_sep = || text_label("/", t.text_xs, t.text_faint).flex_none();
     let crumb = |id: ElementId, label: String| {
         div()
             .id(id)
@@ -91,13 +87,10 @@ fn render_source_breadcrumbs(
             .child(ellipsis_text(label))
     };
 
-    let mut crumbs = div()
+    let mut crumbs = hstack(SPACE_XS)
         .flex_1()
         .min_w_0()
-        .flex()
         .flex_wrap()
-        .items_center()
-        .gap(px(SPACE_XS))
         .when(!exclusive, |d| d.child(home_crumb(model, loc, t)));
     {
         let pid = ps.plugin_id.clone();
@@ -113,7 +106,7 @@ fn render_source_breadcrumbs(
                 .when(at_root, |d| d.text_color(t.text))
                 .on_click(model_listener(model, move |this, _, _, cx| {
                     this.clear_search_on_navigation();
-                    this.browse_plugin_source(&pid, &sid, None, None, None, cx);
+                    this.browse_plugin_source(&pid, &sid, None, cx);
                 })),
         );
     }
@@ -136,7 +129,7 @@ fn render_source_breadcrumbs(
                     model,
                     move |this, _, _, cx| {
                         this.clear_search_on_navigation();
-                        this.browse_plugin_source(&pid, &sid, folder_id.clone(), None, None, cx);
+                        this.browse_plugin_source(&pid, &sid, folder_id.clone(), cx);
                     },
                 )),
             );
@@ -289,44 +282,21 @@ fn render_source_search_row(
 ) -> Option<AnyElement> {
     let loc = m.ui_locale();
     if m.text_inputs.search_open {
+        let placeholder = if ps.supports_search {
+            loc.pick("搜索（Enter 远程搜索）…", "Search (Enter for remote)…")
+        } else {
+            loc.pick("筛选当前列表…", "Filter list…")
+        };
         return Some(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .child(
-                    div().flex_1().min_w_0().child(render_text_field(
-                        model,
-                        TextFieldSpec {
-                            id: "sidebar-search-input".into(),
-                            kind: TextFieldKind::Search,
-                            placeholder: if ps.supports_search {
-                                loc.pick("搜索（Enter 远程搜索）…", "Search (Enter for remote)…")
-                            } else {
-                                loc.pick("筛选当前列表…", "Filter list…")
-                            }
-                            .into(),
-                            height: t.control_h_sm,
-                            leading_icon: Some(Icon::Search),
-                            borderless: false,
-                        },
-                        Some(window),
-                        cx,
-                    )),
-                )
-                .child(
-                    Button::compact_icon("sb-search-close", Icon::Close, t)
-                        .tooltip(tip(
-                            loc.pick("退出搜索", "Close Search"),
-                            Some("Esc".into()),
-                        ))
-                        .stop_mouse_down(MouseButton::Left)
-                        .on_click(model_listener(model, |this, _, w, cx| {
-                            this.toggle_search(&crate::ui::actions::ToggleSearch, w, cx);
-                        })),
-                )
-                .into_any_element(),
+            search_row(
+                model,
+                window,
+                placeholder,
+                loc.pick("退出搜索", "Close Search"),
+                t,
+                cx,
+            )
+            .into_any_element(),
         );
     }
 
@@ -369,7 +339,7 @@ fn render_source_search_row(
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.toggle_search(&crate::ui::actions::ToggleSearch, w, cx);
+                this.toggle_search(w, cx)
             }))
             .into_any_element(),
     )
@@ -426,11 +396,12 @@ fn render_source_tabs_row(
                     .text_color(t.text),
             )
             .child(
-                div()
-                    .flex_none()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .child(if dropdown_open { "▴" } else { "▾" }),
+                text_label(
+                    if dropdown_open { "▴" } else { "▾" },
+                    t.text_xs,
+                    t.text_faint,
+                )
+                .flex_none(),
             );
         let menu = dropdown_open.then(|| {
             div()
@@ -471,31 +442,20 @@ fn render_source_tabs_row(
                         .on_click(model_listener(model, move |this, _, _, cx| {
                             this.catalog_ui.source_tab_dropdown_open = false;
                             if !active {
-                                this.browse_plugin_source(&pid, &sid, None, None, None, cx);
+                                this.browse_plugin_source(&pid, &sid, None, cx);
                             } else {
                                 this.notify_ui(cx);
                             }
                         }))
                 }))
         });
-        return Some(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_XS))
-                .child(trigger)
-                .children(menu),
-        );
+        return Some(vstack(SPACE_XS).w_full().child(trigger).children(menu));
     }
 
     Some(
-        div()
+        hstack(SPACE_XS)
             .w_full()
-            .flex()
             .flex_wrap()
-            .items_center()
-            .gap(px(SPACE_XS))
             .children(sources.into_iter().enumerate().map(|(i, (sid, label))| {
                 let active = sid == ps.source_id;
                 let pid = ps.plugin_id.clone();
@@ -516,7 +476,7 @@ fn render_source_tabs_row(
                     .child(label)
                     .on_click(model_listener(model, move |this, _, _, cx| {
                         if !active {
-                            this.browse_plugin_source(&pid, &sid, None, None, None, cx);
+                            this.browse_plugin_source(&pid, &sid, None, cx);
                         }
                     }))
             })),
@@ -584,14 +544,7 @@ pub(super) fn source_banner(
         loc,
         t,
     );
-    let crumb_row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(BANNER_GAP))
-        .child(crumbs)
-        .child(tools);
+    let crumb_row = hbetween(BANNER_GAP).w_full().child(crumbs).child(tools);
     let search_row = render_source_search_row(model, m, ps, standalone, window, t, cx);
     let tab_row = (!standalone)
         .then(|| render_source_tabs_row(model, m, ps, sources, sidebar_w, t))
@@ -617,12 +570,11 @@ pub(super) fn source_banner(
             d.child(render_source_filters(model, cx))
         })
         .when(loading_folder && has_rows, |d| {
-            d.child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(loc.pick("正在加载远程目录…", "Loading remote folder…")),
-            )
+            d.child(text_label(
+                loc.pick("正在加载远程目录…", "Loading remote folder…"),
+                t.text_sm,
+                t.text_dim,
+            ))
         })
 }
 
@@ -665,12 +617,7 @@ pub(super) fn source_error_recovery_card(
             },
         ))
     };
-    let actions = div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(BANNER_GAP));
+    let actions = hstack(BANNER_GAP).w_full().flex_wrap();
     let actions = match (err.kind, configurable) {
         (SourceErrorKind::Auth, true) => actions
             .child(edit(
@@ -726,12 +673,7 @@ pub(super) fn source_error_recovery_card(
                                 .text_color(t.text),
                         ),
                 )
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_muted)
-                        .child(err.message.clone()),
-                )
+                .child(text_label(err.message.clone(), t.text_xs, t.text_muted))
                 .child(actions),
         )
 }
@@ -760,12 +702,7 @@ pub(super) fn login_card(
             .bg(t.card_bg)
             .border_1()
             .border_color(t.line)
-            .child(
-                div()
-                    .text_size(t.text_md)
-                    .text_color(t.text)
-                    .child(ps.plugin_name.clone()),
-            )
+            .child(text_label(ps.plugin_name.clone(), t.text_md, t.text))
             .child(
                 div()
                     .text_center()

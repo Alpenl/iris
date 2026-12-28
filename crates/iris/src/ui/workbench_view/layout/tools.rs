@@ -103,7 +103,7 @@ struct Candidate {
 }
 
 fn view(ctx: &LayoutNodeCtx<'_>, cx: &App) -> Option<ComponentView> {
-    let mount = ctx.rctx.mount.as_ref()?;
+    let mount = ctx.rctx.pages.mount.as_ref()?;
     ctx.model
         .read(cx)
         .plugins()
@@ -214,7 +214,7 @@ fn tool_button(
     label: impl Into<SharedString>,
     source: (&str, &str, &'static str),
     picker: Option<(bool, &gpui::FocusHandle)>,
-    cx: &App,
+    _cx: &App,
     action: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + Clone + 'static,
 ) -> AnyElement {
     let label = label.into();
@@ -224,47 +224,20 @@ fn tool_button(
     } else {
         button.aria_label(format!("{label} · {} · {}", source.0, source.1))
     };
-    #[cfg(not(any(debug_assertions, feature = "devtools")))]
-    {
-        let _ = cx;
-        button.into_any_element()
-    }
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    {
-        let probes = ctx.model.read(cx).workbench_ui.probes.buttons.clone();
-        let plugin_id = source.0.to_owned();
-        let node_id = source.1.to_owned();
-        let intent = source.2;
-        div()
-            .min_w(px(0.))
-            .max_w_full()
-            .relative()
-            .child(button)
-            .child(
-                gpui::canvas(
-                    move |rect, window, _| {
-                        let bounds = rect.intersect(&window.content_mask().bounds);
-                        if !bounds.is_empty() {
-                            probes
-                                .borrow_mut()
-                                .push(super::super::WorkbenchButtonProbe {
-                                    plugin_id,
-                                    node_id,
-                                    action: intent,
-                                    in_slot: true,
-                                    disabled: false,
-                                    bounds,
-                                });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
-            .into_any_element()
-    }
+    let button = div()
+        .min_w(px(0.))
+        .max_w_full()
+        .relative()
+        .child(button)
+        .child(ctx.model.read(_cx).workbench_ui.probes.button(
+            source.0,
+            source.1.to_owned(),
+            source.2,
+            true,
+            false,
+        ));
+    button.into_any_element()
 }
 fn picker(ctx: &LayoutNodeCtx<'_>, slot: &LayoutId, all: &[Candidate], cx: &App) -> AnyElement {
     let shell = ctx.model.read(cx);
@@ -359,6 +332,54 @@ fn picker(ctx: &LayoutNodeCtx<'_>, slot: &LayoutId, all: &[Candidate], cx: &App)
         list = list.child(row);
     }
     list.into_any_element()
+}
+
+fn mount_slot(
+    ctx: &LayoutNodeCtx<'_>,
+    id: &str,
+    item: &Candidate,
+    root: &ViewNode,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> Option<(WorkbenchRenderCtx, u64)> {
+    let key = &item.key;
+    let mut rctx = ctx.rctx.enter_slot(
+        id,
+        key.plugin.clone(),
+        &key.contribution,
+        crate::assets::format_digest_hex(&key.digest),
+        item.bundle.clone(),
+    )?;
+    let scope = rctx.slot_scope.as_mut()?;
+    scope.push_str(&format!(
+        "/{}/{}/mount{}",
+        key.installation, rctx.digest_hex, ctx.path
+    ));
+    let key = rctx.element_id("history", "pages");
+    let state = window.use_keyed_state(key, cx, |_, cx| {
+        let generation = cx.entity_id().as_u64();
+        let weak = ctx.model.downgrade();
+        cx.on_release(move |_, cx| {
+            let _ = weak.update(cx, |shell, cx| {
+                shell.app.plugins_mut().unmount_component(generation);
+                if let Some(wb) = shell.app.active_custom_workbench_mut()
+                    && cancel_unmounted_range(&mut wb.range, generation)
+                {
+                    shell.notify_ui(cx);
+                }
+            });
+        })
+        .detach();
+        Rc::new(RefCell::new(WorkbenchPages::from_view(root)))
+    });
+    let generation = state.entity_id().as_u64();
+    rctx.pages.mount = Some(Rc::new(super::super::SlotMount {
+        component: item.dynamic.then(|| item.key.clone()),
+        generation,
+        pages: Rc::downgrade(state.read(cx)),
+        host_path: ctx.path.to_owned(),
+    }));
+    Some((rctx, generation))
 }
 
 pub(super) fn render_slot(
@@ -491,24 +512,10 @@ pub(super) fn render_slot(
         let Some(doc) = item.bundle.component_slot_views.get(&key.contribution) else {
             continue;
         };
-        let Some(mut rctx) = ctx.rctx.enter_slot(
-            id,
-            key.plugin.clone(),
-            &key.contribution,
-            crate::assets::format_digest_hex(&key.digest),
-            item.bundle.clone(),
-        ) else {
+        let Some((rctx, generation)) = mount_slot(ctx, id, item, &doc.root, window, cx) else {
             continue;
         };
-        let branch = format!("{}/{}/mount{}", key.installation, rctx.digest_hex, ctx.path);
-        mount_history(ctx.model, &mut rctx, &branch, ctx.path, window, cx, || {
-            WorkbenchPages::from_view(&doc.root)
-        });
         let provider_id = rctx.element_id("provider", id);
-        let Some(mount) = rctx.mount.as_mut() else {
-            continue;
-        };
-        let generation = mount.generation;
         let mut frame = div()
             .id(provider_id)
             .min_w(px(0.))
@@ -520,8 +527,7 @@ pub(super) fn render_slot(
             .gap(px(4.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if item.dynamic {
-            mount.component = Some(key.clone());
-            let page = rctx.page_target();
+            let page = rctx.pages.clone();
             let current = ctx
                 .model
                 .read(cx)
@@ -546,7 +552,7 @@ pub(super) fn render_slot(
                     .size_full(),
                 );
             }
-            let instance = rctx.workbench_instance_id;
+            let instance = rctx.pages.instance;
             if current.is_none() && approved {
                 let weak = ctx.model.downgrade();
                 window.on_next_frame(move |_, cx| {
@@ -664,7 +670,7 @@ pub(super) fn render_slot(
             );
         }
         let child = render_view_node(
-            &LayoutNodeCtx::slot(ctx.model, &rctx, width, ctx.allocated_h),
+            &LayoutNodeCtx::root(ctx.model, &rctx, width, ctx.allocated_h),
             &doc.root,
             window,
             cx,

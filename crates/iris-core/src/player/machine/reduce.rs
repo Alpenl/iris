@@ -17,7 +17,7 @@ use crate::settings::{
 
 use super::super::enhance::ExternalTrack;
 use super::super::model::{
-    ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, SubtitleSlot, TrackKind,
+    ScreenshotCompletion, SeekStatus, SessionEvent, SessionUpdate, SubtitleSlot, Track, TrackKind,
 };
 use super::super::mpv_path;
 use super::{
@@ -108,7 +108,6 @@ impl PlayerMachine {
         let MediaSourceState::Loaded {
             transport,
             deferred_local_subs,
-            dirty,
             ..
         } = &mut self.source
         else {
@@ -124,7 +123,6 @@ impl PlayerMachine {
         let restore_policy =
             matches!(transport, LoadedTransport::PluginScoped { .. }) || has_any_plugin_tracks;
         let deferred = std::mem::take(deferred_local_subs);
-        dirty.tracks = true;
         deferred
             .into_iter()
             .flat_map(|pending| self.attach_local_subtitle_ops(pending, restore_policy))
@@ -147,7 +145,7 @@ impl PlayerMachine {
             pending.show_on_select = request.show_on_select;
         } else if let Some(id) = self.existing_external_subtitle_id(&request.utf8_path) {
             return request.slot.map_or_else(Vec::new, |slot| {
-                self.assign_subtitle_to_slot(slot, id, request.show_on_select)
+                self.assign_subtitle_to_slot(slot, Some(id), request.show_on_select)
             });
         } else {
             ops.push(MpvOp::DisableHlsPolicy);
@@ -161,6 +159,7 @@ impl PlayerMachine {
             }
             self.pending_external_subtitles.push(request);
         }
+        self.source.mark_tracks_dirty();
         // A failed sub-add must not reveal the previously selected track.
         // Apply visibility together with the slot once its track id is known.
         ops
@@ -172,12 +171,9 @@ impl PlayerMachine {
     }
 
     fn existing_external_subtitle_id(&self, utf8_path: &str) -> Option<i64> {
-        self.state
-            .tracks
-            .iter()
+        self.available_tracks(TrackKind::Sub)
             .find(|track| {
-                track.kind == TrackKind::Sub
-                    && track.external
+                track.external
                     && track
                         .external_path
                         .as_deref()
@@ -200,7 +196,7 @@ impl PlayerMachine {
             let Some(slot) = entry.slot else { continue };
             match self.existing_external_subtitle_id(&entry.utf8_path) {
                 Some(id) => {
-                    ops.extend(self.assign_subtitle_to_slot(slot, id, entry.show_on_select))
+                    ops.extend(self.assign_subtitle_to_slot(slot, Some(id), entry.show_on_select))
                 }
                 None => unresolved.push(entry),
             }
@@ -209,101 +205,88 @@ impl PlayerMachine {
         ops
     }
 
-    /// Places track `id` into `slot`, swapping with the other slot when the track
-    /// already occupies it. Clearing the vacated slot keeps both slots exclusive.
-    pub(in crate::player) fn assign_subtitle_to_slot(
+    fn assign_subtitle_to_slot(
         &mut self,
         slot: SubtitleSlot,
-        id: i64,
+        id: Option<i64>,
         show_on_select: bool,
     ) -> Vec<MpvOp> {
-        let id_str = id.to_string();
-        let other_id = match slot {
-            SubtitleSlot::Primary => self.state.secondary_sub.parse::<i64>().ok(),
-            SubtitleSlot::Secondary => self.selected_primary_subtitle_id(),
+        let primary = self.selected_primary_subtitle_id();
+        let secondary = self.state.secondary_sub.parse().ok();
+        let (other, old, occupied) = match slot {
+            SubtitleSlot::Primary => (SubtitleSlot::Secondary, primary, secondary),
+            SubtitleSlot::Secondary => (SubtitleSlot::Primary, secondary, primary),
         };
-        let old_slot_id = match slot {
-            SubtitleSlot::Primary => self.selected_primary_subtitle_id(),
-            SubtitleSlot::Secondary => self.state.secondary_sub.parse::<i64>().ok(),
-        };
-        let swap = other_id == Some(id);
+        let swap = id.is_some() && occupied == id;
         let mut ops = Vec::new();
-        match slot {
-            SubtitleSlot::Primary => {
-                self.set_primary_subtitle_selected(id);
-                ops.push(MpvOp::cmd_async(&["set", "sid", &id_str]));
-                if show_on_select {
-                    self.state.subs_visible = true;
-                    ops.push(self.sub_visibility_op());
-                }
-                if swap {
-                    match old_slot_id.filter(|old| *old != id) {
-                        Some(old) => {
-                            let old_str = old.to_string();
-                            self.state.secondary_sub.clone_from(&old_str);
-                            ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &old_str]));
-                            if show_on_select {
-                                self.state.secondary_subs_visible = true;
-                                ops.push(self.secondary_sub_visibility_op());
-                            }
-                        }
-                        None => {
-                            self.state.secondary_sub.clear();
-                            ops.push(MpvOp::cmd_async(&["set", "secondary-sid", "no"]));
-                        }
-                    }
-                }
-            }
-            SubtitleSlot::Secondary => {
-                self.state.secondary_sub.clone_from(&id_str);
-                ops.push(MpvOp::cmd_async(&["set", "secondary-sid", &id_str]));
-                if show_on_select {
-                    self.state.secondary_subs_visible = true;
-                    ops.push(self.secondary_sub_visibility_op());
-                }
-                if swap {
-                    match old_slot_id.filter(|old| *old != id) {
-                        Some(old) => {
-                            self.set_primary_subtitle_selected(old);
-                            let old_str = old.to_string();
-                            ops.push(MpvOp::cmd_async(&["set", "sid", &old_str]));
-                            if show_on_select {
-                                self.state.subs_visible = true;
-                                ops.push(self.sub_visibility_op());
-                            }
-                        }
-                        None => {
-                            self.clear_primary_subtitle_selected();
-                            ops.push(MpvOp::cmd_async(&["set", "sid", "no"]));
-                        }
-                    }
-                }
-            }
+        // mpv rejects a track still selected in the other slot. Release it
+        // before moving it, then put the displaced track in the vacated slot.
+        if swap {
+            self.set_subtitle_slot(other, None, false, &mut ops);
+        }
+        self.set_subtitle_slot(slot, id, show_on_select, &mut ops);
+        if swap && old.is_some() && old != id {
+            self.set_subtitle_slot(other, old, show_on_select, &mut ops);
         }
         ops
     }
 
-    pub(super) fn selected_primary_subtitle_id(&self) -> Option<i64> {
-        self.state
-            .tracks
-            .iter()
-            .find(|track| track.kind == TrackKind::Sub && track.selected)
-            .map(|track| track.id)
-    }
-
-    fn set_primary_subtitle_selected(&mut self, id: i64) {
-        for track in &mut self.state.tracks {
-            if track.kind == TrackKind::Sub {
-                track.selected = track.id == id;
+    fn set_subtitle_slot(
+        &mut self,
+        slot: SubtitleSlot,
+        id: Option<i64>,
+        show: bool,
+        ops: &mut Vec<MpvOp>,
+    ) {
+        ops.push(MpvOp::SetSubtitleTrack(slot, id));
+        match slot {
+            SubtitleSlot::Primary => {
+                self.select_track(TrackKind::Sub, id);
+                if show && id.is_some() {
+                    self.state.subs_visible = true;
+                    ops.push(self.sub_visibility_op());
+                }
+            }
+            SubtitleSlot::Secondary => {
+                self.state.secondary_sub = id.map(|id| id.to_string()).unwrap_or_default();
+                if show && id.is_some() {
+                    self.state.secondary_subs_visible = true;
+                    ops.push(self.secondary_sub_visibility_op());
+                }
             }
         }
     }
 
-    pub(super) fn clear_primary_subtitle_selected(&mut self) {
-        for track in &mut self.state.tracks {
-            if track.kind == TrackKind::Sub {
-                track.selected = false;
+    pub(in crate::player) fn available_tracks(
+        &self,
+        kind: TrackKind,
+    ) -> impl Iterator<Item = &Track> {
+        self.state
+            .tracks
+            .iter()
+            .chain(&self.extra_tracks)
+            .filter(move |t| t.kind == kind)
+    }
+
+    pub(super) fn selected_primary_subtitle_id(&self) -> Option<i64> {
+        self.available_tracks(TrackKind::Sub)
+            .find(|t| t.selected)
+            .map(|t| t.id)
+    }
+
+    fn select_track(&mut self, kind: TrackKind, id: Option<i64>) {
+        for track in self.state.tracks.iter_mut().chain(&mut self.extra_tracks) {
+            if track.kind == kind {
+                track.selected = Some(track.id) == id;
             }
+        }
+    }
+
+    fn observe_track(&mut self, kind: TrackKind, value: &str) {
+        if self.state.tracks.is_empty() && self.extra_tracks.is_empty() {
+            self.source.mark_tracks_dirty();
+        } else {
+            self.select_track(kind, value.parse().ok());
         }
     }
 
@@ -427,9 +410,7 @@ impl PlayerMachine {
                     _ => false,
                 };
                 if scoped_done || enh.plugin_reply_done {
-                    if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
-                        dirty.tracks = true;
-                    }
+                    self.source.mark_tracks_dirty();
                     ops.extend(self.drain_deferred_local_subs(
                         enh.has_pending_plugin_adds,
                         enh.has_any_plugin_tracks,
@@ -477,20 +458,7 @@ impl PlayerMachine {
             // While withheld, mpv reports the host's "no", not the user's choice.
             SessionEvent::Subtitles(v) if !self.subs_withheld => self.state.subs_visible = *v,
             SessionEvent::Subtitles(_) => {}
-            SessionEvent::SubtitleTrack(v) => {
-                if self.state.tracks.is_empty() {
-                    if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
-                        dirty.tracks = true;
-                    }
-                } else {
-                    let selected_id = v.parse::<i64>().ok();
-                    for t in &mut self.state.tracks {
-                        if t.kind == TrackKind::Sub {
-                            t.selected = selected_id == Some(t.id);
-                        }
-                    }
-                }
-            }
+            SessionEvent::SubtitleTrack(v) => self.observe_track(TrackKind::Sub, v),
             SessionEvent::SecondarySubtitles(v) if !self.subs_withheld => {
                 self.state.secondary_subs_visible = *v;
             }
@@ -535,18 +503,7 @@ impl PlayerMachine {
                     self.reset_audio_track();
                     self.state.audio.clone_from(v);
                 }
-                if self.state.tracks.is_empty() {
-                    if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
-                        dirty.tracks = true;
-                    }
-                } else {
-                    let selected_id = v.parse::<i64>().ok();
-                    for t in &mut self.state.tracks {
-                        if t.kind == TrackKind::Audio {
-                            t.selected = selected_id == Some(t.id);
-                        }
-                    }
-                }
+                self.observe_track(TrackKind::Audio, v);
             }
             SessionEvent::AudioDelay(v) => {
                 if v.is_finite() {
@@ -560,22 +517,16 @@ impl PlayerMachine {
             SessionEvent::AbEnd(v) => self.state.ab_end = *v,
             SessionEvent::Chapter(v) => {
                 if !enh.has_timeline_owner {
-                    // mpv uses -1 for "before the first chapter". Keep
-                    // malformed lower values from leaking into navigation and
-                    // snapshots as arbitrary negative chapter indexes.
-                    self.state.current_chapter = (*v).max(-1);
+                    self.observe_native_chapter(*v);
                 }
             }
             SessionEvent::ChaptersChanged => {
-                if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
-                    dirty.chapters = true;
+                if !enh.has_timeline_owner {
+                    self.clear_chapters();
                 }
+                self.source.mark_chapters_dirty();
             }
-            SessionEvent::TracksChanged => {
-                if let MediaSourceState::Loaded { dirty, .. } = &mut self.source {
-                    dirty.tracks = true;
-                }
-            }
+            SessionEvent::TracksChanged => self.source.mark_tracks_dirty(),
             SessionEvent::Buffering(v) => self.state.buffering = *v,
             SessionEvent::CacheEnd(v) => {
                 self.state.cache_end = v.filter(|t| t.is_finite() && *t > 0.);
@@ -668,69 +619,55 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
 /// exact ordering around lifecycle barrier events (`Loaded`, `Ended`, `Seek`,
 /// `CommandReply`, `Paused`, `Error`, `QueueOverflow`).
 pub fn coalesce_updates(mut batch: Vec<SessionUpdate>) -> Vec<SessionUpdate> {
-    let len = batch.len();
-    if len <= 1 {
+    if batch.len() <= 1 {
         return batch;
     }
-    // Mark surviving indices using a reverse pass per barrier-delimited segment:
-    // keeping the last occurrence of each `(playlist_entry_id, slot)` preserves exact
-    // order of last occurrence without shifting elements. Linear for a bounded
-    // number of entry IDs per segment. The extra_seen scan is O(N * distinct IDs)
-    // when a single segment spans many playlist entries.
-    let mut stack_keep = [0u64; 16];
-    let mut heap_keep: Vec<u64> = Vec::new();
-    let keep_words: &mut [u64] = if len <= stack_keep.len() * 64 {
-        &mut stack_keep
+    // One word covers a full UI batch. Larger drains need one bit per event.
+    let mut stack = [0u64; 1];
+    let mut heap;
+    let skip: &mut [u64] = if batch.len() <= 64 {
+        &mut stack
     } else {
-        heap_keep.resize(len.div_ceil(64), 0);
-        &mut heap_keep
+        heap = vec![0; batch.len().div_ceil(64)];
+        &mut heap
     };
-    let mut extra_seen: Vec<(Option<i64>, u32)> = Vec::new();
-    let mut seg_start = 0usize;
-    while seg_start < len {
-        let mut seg_end = seg_start;
-        while seg_end < len && property_coalesce_slot(&batch[seg_end].event).is_some() {
-            seg_end += 1;
+    // Mark earlier observations in one backwards pass. Keep the common
+    // single-entry segment inline, resetting at every lifecycle barrier.
+    let mut primary = None;
+    let mut seen = 0u32;
+    let mut other = None;
+    let mut duplicates = false;
+    for (i, update) in batch.iter().enumerate().rev() {
+        let Some(slot) = property_coalesce_slot(&update.event) else {
+            seen = 0;
+            other = None;
+            continue;
+        };
+        if seen == 0 {
+            primary = update.playlist_entry_id;
         }
-        if seg_end > seg_start {
-            let primary_id = batch[seg_end - 1].playlist_entry_id;
-            let mut primary_mask = 0u32;
-            extra_seen.clear();
-            for i in (seg_start..seg_end).rev() {
-                let slot = property_coalesce_slot(&batch[i].event).expect("coalescable");
-                let bit = 1u32 << slot;
-                let entry_id = batch[i].playlist_entry_id;
-                let unseen = if entry_id == primary_id {
-                    let fresh = (primary_mask & bit) == 0;
-                    primary_mask |= bit;
-                    fresh
-                } else if let Some((_, mask)) =
-                    extra_seen.iter_mut().find(|(id, _)| *id == entry_id)
-                {
-                    let fresh = (*mask & bit) == 0;
-                    *mask |= bit;
-                    fresh
-                } else {
-                    extra_seen.push((entry_id, bit));
-                    true
-                };
-                if unseen {
-                    keep_words[i >> 6] |= 1u64 << (i & 63);
-                }
-            }
-        }
-        if seg_end < len {
-            keep_words[seg_end >> 6] |= 1u64 << (seg_end & 63);
-            seg_start = seg_end + 1;
+        let mask = if update.playlist_entry_id == primary {
+            &mut seen
         } else {
-            break;
+            other
+                .get_or_insert_with(std::collections::BTreeMap::new)
+                .entry(update.playlist_entry_id)
+                .or_default()
+        };
+        let bit = 1u32 << slot;
+        if *mask & bit != 0 {
+            skip[i / 64] |= 1 << (i % 64);
+            duplicates = true;
         }
+        *mask |= bit;
     }
-    let mut idx = 0usize;
-    batch.retain(|_| {
-        let keep = (keep_words[idx >> 6] & (1u64 << (idx & 63))) != 0;
-        idx += 1;
-        keep
-    });
+    if duplicates {
+        let mut index = 0;
+        batch.retain(|_| {
+            let keep = skip[index / 64] & (1 << (index % 64)) == 0;
+            index += 1;
+            keep
+        });
+    }
     batch
 }

@@ -22,6 +22,7 @@ use super::MonitorLutFilter;
 use super::enhance::ExternalTrack;
 use super::model::{
     AspectMode, Chapter, PlaybackState, RemoteMediaRequest, ScreenshotCompletion, SubtitleSlot,
+    Track,
 };
 use super::relay::PlaybackRelay;
 use super::scoped::{ScopedAttachment, ScopedPlayback, ScopedStream};
@@ -64,6 +65,7 @@ pub(in crate::player) enum MpvOp {
     },
     /// Publish the new cached speed only once mpv accepts the submission.
     SetSpeed(f64),
+    SetSubtitleTrack(SubtitleSlot, Option<i64>),
     SetPropertyF64Async {
         name: String,
         value: f64,
@@ -84,6 +86,22 @@ pub(in crate::player) enum MpvOp {
 impl MpvOp {
     pub(in crate::player) fn cmd_async(args: &[&str]) -> Self {
         Self::CommandAsync(args.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    // Transport submissions attach a receipt to the final CommandAsync, including "set".
+    fn set_async(name: &str, value: &str) -> Self {
+        Self::cmd_async(&["set", name, value])
+    }
+
+    fn set_flag_async(name: &str, enabled: bool) -> Self {
+        Self::set_async(name, if enabled { "yes" } else { "no" })
+    }
+
+    fn set_f64_async(name: &str, value: f64) -> Self {
+        Self::SetPropertyF64Async {
+            name: name.into(),
+            value,
+        }
     }
 
     pub(in crate::player) fn cmd_reply(receipt: u64, args: &[&str]) -> Self {
@@ -121,7 +139,7 @@ pub(in crate::player) enum OpeningTransport {
     PluginScoped {
         playback: Arc<ScopedPlayback>,
         pending_tracks: Vec<ScopedAttachment>,
-        pending_chapters: Option<(String, Vec<Chapter>)>,
+        pending_chapters: Option<(String, Arc<[Chapter]>)>,
     },
 }
 
@@ -159,7 +177,7 @@ pub(in crate::player) enum FailedTransport {
 pub(in crate::player) struct FailedEnhancements {
     pub lut: Option<Weak<dyn MonitorLutFilter>>,
     pub tracks: Vec<Weak<dyn ExternalTrack>>,
-    pub timeline: Option<(String, Vec<Chapter>)>,
+    pub timeline: Option<(String, Arc<[Chapter]>)>,
 }
 
 /// Pre-failure playback parameters preserved inside [`MediaSourceState::Failed`]
@@ -308,7 +326,6 @@ impl MediaSourceState {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_in_flight_scoped_adds(&self) -> bool {
         matches!(
             self,
@@ -327,6 +344,12 @@ impl MediaSourceState {
                 ..
             } if !deferred_local_subs.is_empty()
         )
+    }
+
+    fn mark_tracks_dirty(&mut self) {
+        if let Self::Loaded { dirty, .. } = self {
+            dirty.tracks = true;
+        }
     }
 
     pub fn mark_chapters_dirty(&mut self) {
@@ -382,6 +405,13 @@ pub(in crate::player) struct EnhancementView {
 /// Pure playback state machine testable without `libmpv` or OS threads.
 pub(in crate::player) struct PlayerMachine {
     pub state: PlaybackState,
+    /// A partial native list cannot rule out an explicitly requested track id.
+    pub tracks_complete: bool,
+    /// Rows past the menu cap can still be selected or matched by external path.
+    pub extra_tracks: Vec<Track>,
+    /// Native slot of each visible chapter, in increasing order on filtered lists.
+    /// Valid and plugin timelines need no extra allocation.
+    pub native_chapter_slots: Vec<usize>,
     pub audio_filter: Option<super::audio::AnalysisFilter>,
     pub source: MediaSourceState,
     pub user_hwdec: Hwdec,
@@ -412,6 +442,9 @@ impl PlayerMachine {
     pub fn new(receipts: CommandReceipts) -> Self {
         Self {
             state: PlaybackState::default(),
+            tracks_complete: false,
+            extra_tracks: Vec::new(),
+            native_chapter_slots: Vec::new(),
             audio_filter: None,
             source: MediaSourceState::default(),
             user_hwdec: Hwdec::AutoSafe,
@@ -532,11 +565,7 @@ impl PlayerMachine {
         }
         self.state.is_live = next_live;
         self.state.loop_file = !next_live && self.on_eof.is_loop_file();
-        vec![MpvOp::cmd_async(&[
-            "set",
-            "loop-file",
-            self.loop_value(next_live),
-        ])]
+        vec![MpvOp::set_async("loop-file", self.loop_value(next_live))]
     }
 
     /// Applies queried `duration` / `seekable` properties (e.g. at `FileLoaded` or overflow
@@ -737,6 +766,28 @@ impl PlayerMachine {
         self.state.audio_parameters = Default::default();
     }
 
+    pub fn clear_chapters(&mut self) {
+        // Refresh installs new vectors, so an idle player cannot reuse these buffers.
+        self.native_chapter_slots = Vec::new();
+        self.state.chapters = Arc::default();
+        self.state.chapter_target = None;
+        self.state.current_chapter = -1;
+    }
+
+    pub fn observe_native_chapter(&mut self, slot: i64) {
+        let visible = if self.native_chapter_slots.is_empty() {
+            slot.clamp(-1, self.state.chapters.len() as i64 - 1)
+        } else {
+            let count = self
+                .native_chapter_slots
+                .partition_point(|&s| s as i64 <= slot);
+            count as i64 - 1
+        };
+        self.state
+            .observe_transport(&super::SessionEvent::Chapter(visible));
+        self.state.current_chapter = visible;
+    }
+
     fn reset_media_state(&mut self, photo: Option<&Photo>, is_live: bool, loop_file: bool) {
         self.state.reset_transport();
         self.state.is_live = is_live;
@@ -765,8 +816,9 @@ impl PlayerMachine {
         self.state.video_codec.clear();
         self.state.rotation = 0;
         self.state.tracks.clear();
-        self.state.chapters.clear();
-        self.state.current_chapter = -1;
+        self.tracks_complete = false;
+        self.extra_tracks.clear();
+        self.clear_chapters();
         self.state.tags = Default::default();
     }
 
@@ -1015,12 +1067,7 @@ impl PlayerMachine {
                             && super::enhance::validate_plugin_chapters(&chapters).is_ok()
                         {
                             self.state.chapters = chapters;
-                            self.state.current_chapter = self
-                                .state
-                                .chapters
-                                .iter()
-                                .rposition(|c| c.time <= self.state.time_pos)
-                                .map_or(-1, |v| v as i64);
+                            self.state.update_timeline_chapter();
                             installed_chapters = true;
                             ops.push(MpvOp::InstallTimelineOwner(owner));
                         }

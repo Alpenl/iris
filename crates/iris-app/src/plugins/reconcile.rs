@@ -11,6 +11,7 @@ use iris_plugin_host::{BeginSubtitleTranslationParams, SubtitleTransferGrant};
 use super::PluginController;
 use super::enhance::step_overlay_frame_inner;
 use super::ports::{PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort};
+use super::queries::fallback_source_summaries;
 use super::sources::{ActiveSource, SourceHealth};
 
 impl PluginController {
@@ -232,64 +233,35 @@ impl PluginController {
         active_source: &mut ActiveSource,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        // Prune cached last-seen listings / health for sources that no longer exist.
-        let live_sources: Vec<(String, String, String, String, bool, Option<String>)> = self
-            .window
-            .media_sources()
-            .into_iter()
-            .map(|(pid, pname, src)| {
-                (
-                    pid.to_owned(),
-                    pname.to_owned(),
-                    src.id.clone(),
-                    src.name.clone(),
-                    src.supports_search,
-                    src.auth_command_id.clone(),
-                )
+        let live = self.window.media_sources();
+        let summaries = fallback_source_summaries(&self.window);
+        let descriptor = |pid: &str, sid: &str| {
+            live.iter()
+                .copied()
+                .find(|(plugin, _, source)| *plugin == pid && source.id == sid)
+        };
+        let has_summary = |pid: &str, sid: &str| {
+            summaries.iter().any(|&(plugin, _, entries)| {
+                plugin == pid && entries.iter().any(|entry| entry.entry_id == sid)
             })
-            .collect();
-        let live_summaries: Vec<(String, String)> = self
-            .window
-            .source_summaries()
-            .into_iter()
-            .flat_map(|(pid, _, entries)| {
-                entries
-                    .iter()
-                    .map(move |entry| (pid.to_owned(), entry.entry_id.clone()))
-            })
-            .collect();
+        };
         self.browse.retain_live_sources(|pid, sid| {
-            live_sources
-                .iter()
-                .any(|(live_pid, _, live_sid, _, _, _)| live_pid == pid && live_sid == sid)
-                || live_summaries
-                    .iter()
-                    .any(|(sum_pid, sum_sid)| sum_pid == pid && sum_sid == sid)
+            descriptor(pid, sid).is_some() || has_summary(pid, sid)
         });
         let ActiveSource::Plugin(ps) = active_source else {
             return out;
         };
-        if let Some((_, fresh_pname, _, fresh_name, fresh_search, fresh_auth)) = live_sources
-            .iter()
-            .find(|(pid, _, sid, _, _, _)| pid == &ps.plugin_id && sid == &ps.source_id)
+        if let Some((_, plugin_name, source)) = descriptor(&ps.plugin_id, &ps.source_id) {
+            out.domain.catalog_changed = ps.sync_metadata(
+                plugin_name,
+                &source.name,
+                source.supports_search,
+                source.auth_command_id.as_deref(),
+            );
+        } else if !self.has_pending_browse_intent_for(&ps.plugin_id, &ps.source_id)
+            && !has_summary(&ps.plugin_id, &ps.source_id)
         {
-            if ps.sync_metadata(
-                fresh_pname,
-                fresh_name,
-                *fresh_search,
-                fresh_auth.as_deref(),
-            ) {
-                out.domain.catalog_changed = true;
-            }
-        } else if self.has_pending_browse_intent_for(&ps.plugin_id, &ps.source_id)
-            || live_summaries
-                .iter()
-                .any(|(pid, sid)| pid == &ps.plugin_id && sid == &ps.source_id)
-        {
-            // Keep the loading placeholder while a Dormant source plugin wakes up.
-        } else {
             let (pid, sid) = (ps.plugin_id.clone(), ps.source_id.clone());
-            self.browse.evict_last_seen(Some(&pid), Some(&sid));
             out.merge(self.cancel_requests_for(active_source, Some(&pid), Some(&sid)));
             *active_source = ActiveSource::Local;
             out.domain.catalog_changed = true;

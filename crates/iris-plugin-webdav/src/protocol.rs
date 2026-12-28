@@ -713,6 +713,51 @@ mod batches {
     use super::*;
 
     #[test]
+    fn natural_order_applies_to_decoded_children_and_display_names_without_changing_paths() {
+        use std::fmt::Write as _;
+        let url = Url::parse("https://nas.example/dav/").unwrap();
+        let expected = [
+            ("EP1", "mp4", Kind::Video),
+            ("ep001", "mp4", Kind::Video),
+            ("İ2", "JPG", Kind::Photo),
+            ("i\u{307}10", "JPG", Kind::Photo),
+            ("K2", "mp3", Kind::Audio),
+            ("k10", "mp3", Kind::Audio),
+            ("Σ2", "mp4", Kind::Video),
+            ("ς10", "mp4", Kind::Video),
+        ];
+        let mut xml = String::from("<multistatus xmlns='DAV:'>");
+        for (i, (stem, ext, _)) in expected.iter().enumerate().rev() {
+            let encoded = utf8_percent_encode(stem, PATH_SEGMENT_ENCODE_SET);
+            write!(
+                xml,
+                "<response><href>/dav/{encoded}/</href></response>\
+                 <response><href>/dav/{encoded}.srt</href></response>\
+                 <response><href>/dav/id{i}</href><prop>\
+                 <displayname>{stem}.{ext}</displayname></prop></response>"
+            )
+            .unwrap();
+        }
+        xml.push_str("</multistatus>");
+        let listing = Propfind::new(&url, "/")
+            .unwrap()
+            .push(&url, xml.as_bytes(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(listing.subfolders.len(), expected.len());
+        assert_eq!(listing.entries.len(), expected.len());
+        assert_eq!(listing.subtitles.len(), expected.len());
+        for (i, (stem, ext, kind)) in expected.into_iter().enumerate() {
+            assert_eq!(listing.subfolders[i].name, stem);
+            assert_eq!(listing.subtitles[i].name, format!("{stem}.srt"));
+            let entry = &listing.entries[i];
+            assert_eq!(entry.name, format!("{stem}.{ext}"));
+            assert_eq!(entry.path, format!("/id{i}"));
+            assert_eq!(entry.kind, kind);
+        }
+    }
+
+    #[test]
     fn every_split_retains_xml_context_and_commits_only_at_eof() {
         let url = Url::parse("https://nas.example/dav/").unwrap();
         let xml = concat!(

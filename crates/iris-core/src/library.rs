@@ -121,20 +121,16 @@ pub fn is_subtitle(path: &Path) -> bool {
 
 /// Returns the canonical lowercase ASCII subtitle extension if `path` is a supported subtitle.
 pub fn safe_subtitle_extension(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?;
-    (ext.len() == 3)
-        .then(|| {
-            SUBTITLE_EXT
-                .iter()
-                .copied()
-                .find(|k| ext.eq_ignore_ascii_case(k))
-        })
-        .flatten()
+    let ext = path.extension()?;
+    SUBTITLE_EXT
+        .iter()
+        .copied()
+        .find(|k| ext.eq_ignore_ascii_case(k))
 }
 
 /// Returns the canonical lowercase ASCII video or audio extension if `path` is timed media.
 pub fn safe_timed_media_extension(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?;
+    let ext = path.extension()?;
     VIDEO_EXT
         .iter()
         .chain(AUDIO_EXT.iter())
@@ -150,13 +146,11 @@ fn is_archive_ext_bytes(ext: &[u8]) -> bool {
 /// Returns `true` when `path` has a supported read-only archive extension (`.zip` / `.cbz`).
 pub fn is_archive(path: &Path) -> bool {
     path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| is_archive_ext_bytes(e.as_bytes()))
+        .is_some_and(|e| is_archive_ext_bytes(e.as_encoded_bytes()))
 }
 
 pub fn kind_of(path: &Path) -> Option<Kind> {
-    let ext = path.extension()?.to_str()?;
-    kind_of_ext_bytes(ext.as_bytes())
+    kind_of_ext_bytes(path.extension()?.as_encoded_bytes())
 }
 
 /// Returns the media kind implied by the URL path, or `None` when the final
@@ -183,7 +177,9 @@ pub fn stream_kind(url: &url::Url) -> Kind {
     stream_kind_hint(url).unwrap_or(Kind::Video)
 }
 
-fn meta_size_and_mtime(meta: Option<std::fs::Metadata>) -> (u64, u64) {
+/// File size and Unix modification time for a single metadata snapshot.
+/// Unknown or unavailable values are represented by zero.
+pub fn meta_size_and_mtime(meta: Option<std::fs::Metadata>) -> (u64, u64) {
     meta.map_or((0, 0), |m| {
         let secs = m
             .modified()
@@ -195,13 +191,22 @@ fn meta_size_and_mtime(meta: Option<std::fs::Metadata>) -> (u64, u64) {
 }
 
 pub fn entry_from_path(path: PathBuf) -> Option<Entry> {
+    entry_with_metadata(path, |path| {
+        if is_slow_network_path(path) {
+            None
+        } else {
+            path.metadata().ok()
+        }
+    })
+}
+
+pub(crate) fn entry_with_metadata(
+    path: PathBuf,
+    metadata: impl FnOnce(&Path) -> Option<std::fs::Metadata>,
+) -> Option<Entry> {
     let kind = kind_of(&path)?;
     let name = path.file_name()?.to_string_lossy().into_owned();
-    let (size, modified_secs) = if is_slow_network_path(&path) {
-        (0, 0)
-    } else {
-        meta_size_and_mtime(std::fs::metadata(&path).ok())
-    };
+    let (size, modified_secs) = meta_size_and_mtime(metadata(&path));
     Some(Entry {
         path,
         name,
@@ -566,11 +571,12 @@ fn join_dir_entry_path(dir: &Path, name: &OsStr) -> PathBuf {
 /// caller falls back transparently to `std::fs::read_dir`.
 #[cfg(target_os = "macos")]
 fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
-    use std::ffi::CString;
+    use std::ffi::CStr;
     use std::io;
     use std::mem::size_of;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
 
     // `<sys/attr.h>` & `<sys/vnode.h>` constants not re-exported by `libc`.
     const ATTR_CMN_ERROR: libc::attrgroup_t = 0x2000_0000;
@@ -581,43 +587,17 @@ fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
     const _: () = assert!(size_of::<libc::timespec>() == 16);
     const _: () = assert!(size_of::<libc::off_t>() == 8);
 
-    #[inline]
-    fn read_u32(slice: &[u8], off: &mut usize) -> Option<u32> {
-        let end = off.checked_add(4)?;
-        let bytes: [u8; 4] = slice.get(*off..end)?.try_into().ok()?;
-        *off = end;
-        Some(u32::from_ne_bytes(bytes))
+    fn take<const N: usize>(fields: &mut &[u8]) -> Option<[u8; N]> {
+        let (value, rest) = fields.split_first_chunk()?;
+        *fields = rest;
+        Some(*value)
     }
 
-    #[inline]
-    fn read_i32(slice: &[u8], off: &mut usize) -> Option<i32> {
-        let end = off.checked_add(4)?;
-        let bytes: [u8; 4] = slice.get(*off..end)?.try_into().ok()?;
-        *off = end;
-        Some(i32::from_ne_bytes(bytes))
-    }
-
-    #[inline]
-    fn read_i64(slice: &[u8], off: &mut usize) -> Option<i64> {
-        let end = off.checked_add(8)?;
-        let bytes: [u8; 8] = slice.get(*off..end)?.try_into().ok()?;
-        *off = end;
-        Some(i64::from_ne_bytes(bytes))
-    }
-
-    let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `c_dir` is a valid NUL-terminated path string.
-    let fd = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: `fd` is a newly opened directory descriptor owned exclusively by this scope.
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let dir_fd = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+        .ok()?;
 
     let mut attrlist = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -661,29 +641,23 @@ fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
         }
 
         // SAFETY: `raw_words` is initialized for `buf_len` bytes and no mutable alias exists here.
-        let buf = unsafe { std::slice::from_raw_parts(raw_words.as_ptr().cast::<u8>(), buf_len) };
-        let mut entry_start = 0usize;
+        let mut buf =
+            unsafe { std::slice::from_raw_parts(raw_words.as_ptr().cast::<u8>(), buf_len) };
         for _ in 0..count {
-            let mut header_off = entry_start;
-            let entry_len = read_u32(buf, &mut header_off)? as usize;
-            let entry_end = entry_start.checked_add(entry_len)?;
-            if entry_len < 4 + 20 || entry_end > buf.len() {
-                return None;
-            }
-            let entry = &buf[entry_start..entry_end];
-            entry_start = entry_end;
+            let len = u32::from_ne_bytes(*buf.first_chunk()?) as usize;
+            let (entry, rest) = buf.split_at_checked(len)?;
+            buf = rest;
 
-            let mut off = 4usize;
-            // `ATTR_CMN_RETURNED_ATTRS` (`attribute_set_t`: 5 x u32) is always first.
-            let ret_common = read_u32(entry, &mut off)?;
-            let _ret_vol = read_u32(entry, &mut off)?;
-            let _ret_dir = read_u32(entry, &mut off)?;
-            let ret_file = read_u32(entry, &mut off)?;
-            let _ret_fork = read_u32(entry, &mut off)?;
+            // Skip the record length. attribute_set_t contains five u32 fields.
+            let mut fields = entry.get(4..)?;
+            let ret_common = u32::from_ne_bytes(take(&mut fields)?);
+            let _volume_and_directory = take::<8>(&mut fields)?;
+            let ret_file = u32::from_ne_bytes(take(&mut fields)?);
+            let _fork = take::<4>(&mut fields)?;
 
             // Per `getattrlistbulk(2)`, `ATTR_CMN_ERROR` immediately follows `ATTR_CMN_RETURNED_ATTRS`.
             if ret_common & ATTR_CMN_ERROR != 0 {
-                let entry_err = read_u32(entry, &mut off)?;
+                let entry_err = u32::from_ne_bytes(take(&mut fields)?);
                 if entry_err != 0 {
                     continue;
                 }
@@ -691,13 +665,13 @@ fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
             if ret_common & libc::ATTR_CMN_NAME == 0 {
                 continue;
             }
-            let name_ref_pos = off;
-            let name_offset = read_i32(entry, &mut off)?;
-            let name_len = read_u32(entry, &mut off)? as usize;
+            let name_ref_pos = entry.len() - fields.len();
+            let name_offset = i32::from_ne_bytes(take(&mut fields)?);
+            let name_len = u32::from_ne_bytes(take(&mut fields)?) as usize;
             let name_start = name_ref_pos.checked_add_signed(name_offset as isize)?;
             let name_end = name_start.checked_add(name_len)?;
             let raw_name = entry.get(name_start..name_end)?;
-            let name_bytes = raw_name.split(|&b| b == 0).next().unwrap_or(raw_name);
+            let name_bytes = CStr::from_bytes_until_nul(raw_name).map_or(raw_name, CStr::to_bytes);
             if name_bytes.is_empty() || name_bytes[0] == b'.' {
                 continue;
             }
@@ -706,16 +680,16 @@ fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
             if ret_common & libc::ATTR_CMN_OBJTYPE == 0 {
                 return None;
             }
-            let obj_type = read_u32(entry, &mut off)?;
+            let obj_type = u32::from_ne_bytes(take(&mut fields)?);
             let mod_secs = if ret_common & libc::ATTR_CMN_MODTIME != 0 {
-                let tv_sec = read_i64(entry, &mut off)?;
-                let _tv_nsec = read_i64(entry, &mut off)?;
+                let tv_sec = i64::from_ne_bytes(take(&mut fields)?);
+                let _tv_nsec = take::<8>(&mut fields)?;
                 Some(u64::try_from(tv_sec).unwrap_or(0))
             } else {
                 None
             };
             let file_size = if ret_file & libc::ATTR_FILE_DATALENGTH != 0 {
-                let len = read_i64(entry, &mut off)?;
+                let len = i64::from_ne_bytes(take(&mut fields)?);
                 Some(u64::try_from(len).unwrap_or(0))
             } else {
                 None
@@ -866,25 +840,38 @@ pub fn format_size(bytes: u64) -> String {
 /// case-insensitively. Names that only differ in case or leading zeros
 /// fall back to a plain comparison, so the order is total and stable.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    fn number<'a>(bytes: &'a [u8], index: &mut usize) -> &'a [u8] {
-        while bytes.get(*index) == Some(&b'0') {
-            *index += 1;
+    // Match iris_base::text, including the Greek final sigma.
+    fn fold(c: char) -> std::char::ToLowercase {
+        if c == 'ς' { 'σ' } else { c }.to_lowercase()
+    }
+
+    fn next_folded(rest: &mut std::char::ToLowercase, s: &str, i: &mut usize) -> Option<char> {
+        if rest.len() == 0 {
+            let c = s[*i..].chars().next()?;
+            *i += c.len_utf8();
+            *rest = fold(c);
         }
-        let start = *index;
-        while bytes.get(*index).is_some_and(u8::is_ascii_digit) {
-            *index += 1;
-        }
-        &bytes[start..*index]
+        rest.next()
+    }
+
+    fn shared_blocks<const N: usize>(a: &[u8], b: &[u8]) -> usize {
+        std::iter::zip(a.as_chunks::<N>().0, b.as_chunks::<N>().0)
+            .take_while(|(x, y)| x == y)
+            .count()
+            * N
     }
 
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    // Skip identical blocks without decoding or case-folding a shared series name.
-    const BLOCK: usize = 8;
-    let shared = std::iter::zip(ab.as_chunks::<BLOCK>().0, bb.as_chunks::<BLOCK>().0)
-        .take_while(|(x, y)| x == y)
-        .count()
-        * BLOCK;
-    let mut i = a.floor_char_boundary(shared);
+    // Skip prefix scanning and UTF-8 boundary checks for unrelated names.
+    let mut i = 0;
+    if let (Some((x, xs)), Some((y, ys))) =
+        (ab.split_first_chunk::<8>(), bb.split_first_chunk::<8>())
+        && x == y
+    {
+        i = 8 + shared_blocks::<8>(xs, ys);
+        i += shared_blocks::<4>(&ab[i..], &bb[i..]);
+        i = a.floor_char_boundary(i);
+    }
     // Keep the last shared nonzero digit (or the first zero) so zeros after
     // a significant digit still count towards the length of the number.
     if i > 0 && ab[i - 1].is_ascii_digit() {
@@ -896,9 +883,27 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut j = i;
     while let (Some(&x), Some(&y)) = (ab.get(i), bb.get(j)) {
         let ord = if x.is_ascii_digit() && y.is_ascii_digit() {
-            let m = number(ab, &mut i);
-            let n = number(bb, &mut j);
-            m.len().cmp(&n.len()).then_with(|| m.iter().cmp(n))
+            // Compare significant digits together. An extra digit outweighs
+            // any earlier mismatch, even when the number exceeds u64.
+            while ab.get(i) == Some(&b'0') {
+                i += 1;
+            }
+            while bb.get(j) == Some(&b'0') {
+                j += 1;
+            }
+            let mut first = Ordering::Equal;
+            while ab.get(i).is_some_and(u8::is_ascii_digit) {
+                if !bb.get(j).is_some_and(u8::is_ascii_digit) {
+                    return Ordering::Greater;
+                }
+                first = first.then_with(|| ab[i].cmp(&bb[j]));
+                i += 1;
+                j += 1;
+            }
+            if bb.get(j).is_some_and(u8::is_ascii_digit) {
+                return Ordering::Less;
+            }
+            first
         } else if x.is_ascii() && y.is_ascii() {
             i += 1;
             j += 1;
@@ -914,7 +919,14 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             if c == d {
                 continue;
             }
-            c.to_lowercase().cmp(d.to_lowercase())
+            // A single scalar may match several on the other side (İ vs i + U+0307).
+            // Resume numeric comparisons as soon as both expansions are exhausted.
+            let (mut left, mut right) = (fold(c), fold(d));
+            let mut ord = left.next().cmp(&right.next());
+            while ord == Ordering::Equal && (left.len() != 0 || right.len() != 0) {
+                ord = next_folded(&mut left, a, &mut i).cmp(&next_folded(&mut right, b, &mut j));
+            }
+            ord
         };
         if ord != Ordering::Equal {
             return ord;
@@ -1013,6 +1025,54 @@ mod tests {
     }
 
     #[test]
+    fn mixed_names_match_a_total_order_in_both_directions() {
+        // Groups with equal folded spelling and equal numeric value are ordered
+        // solely by the original bytes, independently of the production comparator.
+        let stems: &[&[&str]] = &[
+            &["i", "I"],
+            &["İ", "i\u{307}", "I\u{307}"],
+            &["k", "K", "K"],
+            &["é", "É"],
+            &["Σ", "ς", "σ"],
+            &["景"],
+        ];
+        let numbers: &[&[&str]] = &[&[""], &["0", "00"], &["2", "002"], &["10"]];
+        let mut names = Vec::new();
+        for &group in stems {
+            for &digits in numbers {
+                let start = names.len();
+                for stem in group {
+                    for n in digits {
+                        names.push(format!("{stem}{n}.jpg"));
+                    }
+                }
+                names[start..].sort();
+            }
+        }
+        // Checking every ordered pair against its rank covers symmetry and transitivity.
+        for (i, a) in names.iter().enumerate() {
+            for (j, b) in names.iter().enumerate() {
+                assert_eq!(natural_cmp(a, b), i.cmp(&j), "{a:?} vs {b:?}");
+            }
+        }
+        let mut entries: Vec<_> = names
+            .iter()
+            .map(|name| Entry {
+                path: PathBuf::from(name),
+                name: name.clone(),
+                kind: Kind::Photo,
+                size: 0,
+                modified_secs: 0,
+            })
+            .collect();
+        for order in [SortOrder::Desc, SortOrder::Asc] {
+            names.reverse();
+            sort_entries(&mut entries, SortBy::Name, order);
+            assert!(entries.iter().map(|e| &e.name).eq(&names));
+        }
+    }
+
+    #[test]
     fn shared_prefix_may_end_inside_a_character_or_number() {
         for len in 0..=24 {
             let prefix = "x".repeat(len);
@@ -1028,7 +1088,12 @@ mod tests {
                 ("000000000a", "0b"),
                 ("0002a", "02b"),
                 ("09", "9"),
+                ("0009a", "10a"),
+                ("000123a02b", "123A2c"),
+                ("99", "100"),
                 ("K2", "k10"),
+                ("İ2", "i\u{307}10"),
+                ("Σ2", "ς10"),
             ] {
                 let (a, b) = (format!("{prefix}{left}"), format!("{prefix}{right}"));
                 assert_eq!(natural_cmp(&a, &b), Less, "{a} vs {b}");

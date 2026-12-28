@@ -33,39 +33,83 @@ pub fn is_subtitle(path: &Path) -> bool {
 /// case-insensitively. Names that only differ in case or leading zeros
 /// fall back to a plain comparison, so the order is total and stable.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    fn number<'a>(s: &mut &'a str) -> &'a str {
+        let end = s.bytes().take_while(u8::is_ascii_digit).count();
+        let (digits, rest) = s.split_at(end);
+        *s = rest;
+        digits.trim_start_matches('0')
+    }
+
+    // Match the catalog search and local natural order, including final sigma.
+    fn fold(c: char) -> std::char::ToLowercase {
+        if c == 'ς' { 'σ' } else { c }.to_lowercase()
+    }
+
+    fn next_folded(s: &mut &str, lower: &mut std::char::ToLowercase) -> Option<char> {
+        if lower.len() == 0 {
+            let c = s.chars().next()?;
+            *s = &s[c.len_utf8()..];
+            *lower = fold(c);
+        }
+        lower.next()
+    }
+
     let (mut ra, mut rb) = (a, b);
-    loop {
-        match (ra.chars().next(), rb.chars().next()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let (m, rest_a) = take_digits(ra);
-                let (n, rest_b) = take_digits(rb);
-                ra = rest_a;
-                rb = rest_b;
-                let (m, n) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
-                let ord = m.len().cmp(&n.len()).then_with(|| m.cmp(n));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+    while let (Some(c), Some(d)) = (ra.chars().next(), rb.chars().next()) {
+        let ord = if c.is_ascii_digit() && d.is_ascii_digit() {
+            let (m, n) = (number(&mut ra), number(&mut rb));
+            m.len().cmp(&n.len()).then_with(|| m.cmp(n))
+        } else {
+            ra = &ra[c.len_utf8()..];
+            rb = &rb[d.len_utf8()..];
+            if c == d {
+                continue;
             }
-            (Some(c), Some(d)) => {
-                let ord = c.to_lowercase().cmp(d.to_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                ra = &ra[c.len_utf8()..];
-                rb = &rb[d.len_utf8()..];
+            // A single scalar such as İ can match several on the other side.
+            let (mut x, mut y) = (fold(c), fold(d));
+            let mut ord = x.next().cmp(&y.next());
+            while ord.is_eq() && (x.len() != 0 || y.len() != 0) {
+                ord = next_folded(&mut ra, &mut x).cmp(&next_folded(&mut rb, &mut y));
             }
+            ord
+        };
+        if !ord.is_eq() {
+            return ord;
         }
     }
+    ra.len().cmp(&rb.len()).then_with(|| a.cmp(b))
 }
 
-fn take_digits(s: &str) -> (&str, &str) {
-    let end = s
-        .bytes()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(s.len());
-    (&s[..end], &s[end..])
+#[test]
+fn mixed_names_and_number_ties_form_a_total_order() {
+    let ranked = [
+        "",
+        "0",
+        "00",
+        "002",
+        "2",
+        "10",
+        "999999999999999999999",
+        "1000000000000000000000",
+        "i",
+        "I2",
+        "i02",
+        "i\u{307}",
+        "İ",
+        "i\u{307}02",
+        "İ2",
+        "I\u{307}10",
+        "K2",
+        "k10",
+        "Σ02",
+        "σ2",
+        "ς10",
+        "第2集",
+        "第10集",
+    ];
+    for (i, a) in ranked.iter().enumerate() {
+        for (j, b) in ranked.iter().enumerate() {
+            assert_eq!(natural_cmp(a, b), i.cmp(&j), "{a:?} vs {b:?}");
+        }
+    }
 }

@@ -268,13 +268,8 @@ impl WindowSession {
     pub fn set_current_local_file(&self, path: Option<PathBuf>, audio_track: Option<i64>) {
         let media = self.generation().media;
         for info in self.list() {
-            if let Ok(access) = self.client.access(&info.id) {
-                let _ = access.files.set_current_path(
-                    media,
-                    access.generation,
-                    path.clone(),
-                    audio_track,
-                );
+            if let Some((files, generation)) = self.client.file_access(&info.id) {
+                let _ = files.set_current_path(media, generation, path.clone(), audio_track);
             }
         }
     }
@@ -575,7 +570,9 @@ impl WindowSession {
             .available_info(&params.plugin_id)
             .filter(|p| p.manifest.is_some())
             .ok_or(ErrorCode::StaleHandle)?;
-        let installed = info.effective_installed().ok_or(ErrorCode::StaleHandle)?;
+        // Bind both the grant and its deferred delivery to the translator
+        // observed by this window, even when a sibling restarts the same package.
+        let (installed, origin) = self.client.observed_origin(info, true)?;
 
         // A delayed confirmation cannot rebind a grant to a different window,
         // media item, subtitle revision or a workbench which has already closed.
@@ -593,7 +590,6 @@ impl WindowSession {
         params.session_id = self.subtitle_session_id;
         // Seeking within this item preserves a track-scoped authorization.
         params.generation = current;
-        let plugin_id = params.plugin_id.clone();
 
         let issued = registry.begin(
             params,
@@ -608,7 +604,7 @@ impl WindowSession {
         )?;
         if let Err(err) =
             self.client
-                .send_wake_with_blob(&plugin_id, issued.event, true, issued.attachment)
+                .send_with_options(&info.id, issued.event, origin, true, issued.attachment)
         {
             registry.revoke_request(issued.grant.request_id);
             return Err(err);
@@ -627,11 +623,13 @@ impl WindowSession {
     }
 
     pub fn browse(&self, plugin: &str, target: BrowseTarget) -> Result<(Id, Id), ErrorCode> {
-        self.client.browse(plugin, target)
+        self.client
+            .browse(self.catalog.active_plugin(plugin)?, target)
     }
 
     pub fn next_page(&self, plugin: &str, view: Id, cursor: &str) -> Result<Id, ErrorCode> {
-        self.client.next_page(plugin, view, cursor)
+        self.client
+            .next_page(self.catalog.active_plugin(plugin)?, view, cursor)
     }
 
     pub fn close_view(&self, plugin: &str, view: Id) -> Result<(), ErrorCode> {
@@ -647,16 +645,29 @@ impl WindowSession {
         variant: Option<String>,
         next_media: bool,
     ) -> Result<Id, ErrorCode> {
-        self.client
-            .resolve(plugin, source, folder, entry, variant, next_media)
+        self.client.resolve(
+            self.catalog.active_plugin(plugin)?,
+            source,
+            folder,
+            entry,
+            variant,
+            next_media,
+        )
     }
 
     pub fn resolve_url(&self, plugin: &str, url: &str) -> Result<Id, ErrorCode> {
-        self.client.resolve_url(plugin, url)
+        self.client
+            .resolve_url(self.catalog.active_plugin(plugin)?, url)
     }
 
     pub fn cancel_request(&self, plugin: &str, request: Id) -> Result<(), ErrorCode> {
-        self.client.cancel_request(plugin, request)
+        self.client.cancel_request(plugin, request).map(drop)
+    }
+
+    /// False only when a live page is already queued and owns completion.
+    /// A stale or missing ticket alone must never keep a window waiting.
+    pub fn expire_source_request(&self, plugin: &str, request: Id) -> bool {
+        self.client.cancel_request(plugin, request) != Ok(false)
     }
 
     pub fn review_package(&self, path: PathBuf) -> Result<Id, ErrorCode> {
@@ -777,9 +788,17 @@ impl WindowSession {
     /// Bounded, non-blocking poll draining at most [`POLL_NOTICE_LIMIT`] notices,
     /// [`POLL_ACTION_LIMIT`] guest commands, and [`POLL_EFFECT_LIMIT`] [`ReadyEffect`]s.
     pub fn poll(&mut self) -> PollReport {
+        self.poll_with_retirements(&mut |_| {})
+    }
+
+    /// Retire cached data before processing replies from a replacement. An
+    /// uninstall and reinstall can occur entirely between two window polls.
+    pub fn poll_with_retirements(&mut self, retire: &mut dyn FnMut(&str)) -> PollReport {
         let mut report = PollReport::default();
         let prior_modal = self.modal_order_in_slots();
-        let ready = self.client.ready_installations();
+        let (notices, ready) = self
+            .client
+            .poll_bounded(POLL_NOTICE_LIMIT, POLL_ACTION_LIMIT);
         if ready != self.ready {
             self.ready = ready;
             report.status_changed = true;
@@ -799,7 +818,7 @@ impl WindowSession {
                 || catalog_status_changed(&self.catalog.plugins, &catalog.plugins);
             let mut removed = Vec::new();
             for (id, slots) in &self.slots {
-                let current = catalog.plugins.iter().find(|p| p.id == *id);
+                let current = catalog.plugin(id);
                 if current.is_none_or(|p| {
                     !p.enabled
                         || p.status != PluginStatus::Ready
@@ -838,6 +857,24 @@ impl WindowSession {
                 }
             }
             if status_changed {
+                for info in &self.catalog.plugins {
+                    if !info.enabled || info.installed.is_none() {
+                        continue;
+                    }
+                    let current = catalog.plugin(&info.id);
+                    if current.is_some_and(|p| info.same_activation(p)) {
+                        continue;
+                    }
+                    self.enhance.pending_annotation_grants.remove(&info.id);
+                    report.dirty.panels = true;
+                    // A failed load must still report its own error to pending callers.
+                    if !matches!(
+                        current.map(|p| &p.status),
+                        Some(PluginStatus::Failed(_) | PluginStatus::FaultSuspended)
+                    ) {
+                        retire(&info.id);
+                    }
+                }
                 report.status_changed = true;
             }
             if sources_changed {
@@ -853,10 +890,7 @@ impl WindowSession {
         }
         let current_generation = self.generation();
         self.flush_pending_annotation_grants(current_generation.media, &mut report);
-        for notice in self
-            .client
-            .poll_bounded(POLL_NOTICE_LIMIT, POLL_ACTION_LIMIT)
-        {
+        for notice in notices {
             let Notice::Commands(batch) = notice else {
                 report.notices.push(notice);
                 continue;
@@ -914,16 +948,13 @@ impl WindowSession {
                     continue;
                 }
                 let mut order = self.modal_order;
-                if let HostCommand::OpenModal { modal } = command {
+                if let HostCommand::OpenModal { .. } = command {
                     if submission.is_some() && foreground != Some(state.modal_order) {
                         // A different form opened while this one was submitting.
                         // Update the covered form in place, without taking focus.
                         order = state.modal_order;
                     } else {
-                        // A close and reopen can both arrive in this poll.
-                        report.active_modal_replied |= submission.is_some()
-                            || (prior_modal == Some(state.modal_order)
-                                && state.modal().is_none_or(|previous| previous.id != modal.id));
+                        report.active_modal_replied |= submission.is_some();
                         self.modal_order = self.modal_order.saturating_add(1);
                         order = self.modal_order;
                     }
@@ -1085,24 +1116,18 @@ impl WindowSession {
     }
 
     pub fn send_to(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
-        if matches!(event, HostEvent::ModalSubmit { .. }) {
-            return Self::sent(Some(plugin), self.send_modal(plugin, event, false));
-        }
-        Self::sent(Some(plugin), self.client.send(plugin, event))
+        Self::sent(Some(plugin), self.send_event(plugin, event, false))
     }
 
     /// Dispatches a user-initiated interactive event (`Command`, clicked `Action`,
     /// `ModalSubmit`, or `SourceEntryAction`) that permits `CopyToClipboard` / `ActivatePreset`.
     pub fn send_user_event(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
-        if matches!(event, HostEvent::ModalSubmit { .. }) {
-            return Self::sent(Some(plugin), self.send_modal(plugin, event, true));
-        }
         if let HostEvent::Command { id, .. } | HostEvent::Action { id, .. } = &event
             && self.component_command_busy(plugin, id)
         {
             return Self::sent(Some(plugin), Err(ErrorCode::Backpressure));
         }
-        Self::sent(Some(plugin), self.client.send_user_event(plugin, event))
+        Self::sent(Some(plugin), self.send_event(plugin, event, true))
     }
 
     /// Dispatches `HostEvent::PresetActivated` exclusively to the owning plugin.
@@ -1151,49 +1176,35 @@ impl WindowSession {
         self.client.update_snapshot(snapshot)
     }
 
-    pub fn broadcast(&self, event: &HostEvent<serde_json::Value>) -> PollReport {
+    pub fn broadcast(&self, event: Event) -> PollReport {
         let mut report = PollReport::default();
-        if let HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } =
-            event
-        {
-            report
-                .notices
-                .extend(Self::sent(None, self.update_snapshot(snapshot.clone())).notices);
-        }
-        for info in &self.catalog.plugins {
-            if let HostEvent::MediaOpened { snapshot, .. } = event
-                && let Some(kind) = snapshot.kind
-                && self.client.media_trigger(info) == Some(kind)
-            {
-                // Send once, including when already attached. Never mark an
-                // automatic notification as a click or hold the UI open.
-                let sent = self
-                    .client
-                    .send_wake_with_blob(&info.id, event.clone(), false, None);
-                report
-                    .notices
-                    .extend(Self::sent(Some(&info.id), sent).notices);
-                continue;
-            }
-            if !self.is_info_enabled(info) {
-                continue;
-            }
-            let Some(binding) = info.binding.as_ref() else {
-                continue;
-            };
-            if binding.manifest.entry.is_none()
-                || !crate::runtime::accepts_broadcast(
-                    event,
-                    &binding.installed.grants,
-                    &binding.manifest.subscribe_events,
-                )
-            {
-                continue;
-            }
-            report.notices.extend(
-                Self::sent(Some(&info.id), self.client.send(&info.id, event.clone())).notices,
-            );
-        }
+        let recipients = self
+            .catalog
+            .plugins
+            .iter()
+            .filter_map(|info| {
+                // A media trigger can wake a dormant plugin. An attached plugin
+                // with a trigger must still get a single, non-interactive event.
+                if let HostEvent::MediaOpened { snapshot, .. } = &event
+                    && let Some(kind) = snapshot.kind
+                    && self.client.media_trigger(info) == Some(kind)
+                {
+                    return Some((info.id.as_str(), true));
+                }
+                let binding = info.binding.as_ref()?;
+                (self.is_info_enabled(info)
+                    && binding.manifest.entry.is_some()
+                    && crate::runtime::accepts_broadcast(
+                        &event,
+                        &binding.installed.grants,
+                        &binding.manifest.subscribe_events,
+                    ))
+                .then_some((info.id.as_str(), false))
+            })
+            .collect::<Vec<_>>();
+        self.client.broadcast(event, &recipients, |plugin, result| {
+            report.notices.extend(Self::sent(plugin, result).notices);
+        });
         report
     }
 
@@ -1491,9 +1502,14 @@ impl WindowSession {
     }
 
     pub fn sidebar_panels(&self) -> Vec<(&str, &SidebarPanel)> {
-        self.enabled_slots()
-            .filter_map(|(id, s)| s.sidebar().map(|p| (id, p)))
+        self.sidebar_panel_sessions()
+            .map(|(id, panel, _)| (id, panel))
             .collect()
+    }
+
+    pub fn sidebar_panel_sessions(&self) -> impl Iterator<Item = (&str, &SidebarPanel, u64)> {
+        self.enabled_slots()
+            .filter_map(|(id, s)| Some((id, s.sidebar()?, s.session?)))
     }
 
     pub fn status_badges(&self) -> Vec<(&str, &StatusBadge)> {
@@ -1588,10 +1604,20 @@ impl WindowSession {
     }
 
     pub fn active_modal(&self) -> Option<(&str, &PluginModal)> {
+        self.active_modal_session()
+            .map(|(id, modal, _)| (id, modal))
+    }
+
+    /// Refreshes of an open form keep its session. Closing it, changing
+    /// the form ID or replacing the controller starts a different session.
+    pub fn active_modal_session(&self) -> Option<(&str, &PluginModal, u64)> {
         self.enabled_slots()
-            .filter_map(|(id, s)| s.modal().map(|m| (s.modal_order, id, m)))
-            .max_by_key(|(order, _, _)| *order)
-            .map(|(_, id, m)| (id, m))
+            .filter_map(|(id, s)| {
+                s.modal_session()
+                    .map(|(m, session)| (s.modal_order, id, m, session))
+            })
+            .max_by_key(|(order, ..)| *order)
+            .map(|(_, id, modal, session)| (id, modal, session))
     }
 
     pub fn dismiss_modal(&mut self, id: &str) {
@@ -1623,37 +1649,48 @@ impl WindowSession {
             iris_api::v2::MESSAGE_LIMIT - 1024,
         )
     }
-    fn send_modal(
+    fn send_event(
         &self,
         plugin: &str,
         event: Event,
         user_initiated: bool,
     ) -> Result<(), ErrorCode> {
-        let HostEvent::ModalSubmit { id, action, .. } = &event else {
-            return Err(ErrorCode::InvalidArgument);
+        let (binding, modal) = match &event {
+            HostEvent::ModalSubmit { id, action, .. } => {
+                super::validation::identifier(id)?;
+                if let Some(action) = action {
+                    super::validation::identifier(action)?;
+                }
+                if self
+                    .active_modal()
+                    .is_none_or(|(pid, m)| pid != plugin || m.id != *id)
+                {
+                    return Err(ErrorCode::StaleHandle);
+                }
+                let slot = self.slots.get(plugin).ok_or(ErrorCode::StaleHandle)?;
+                (&slot.binding, Some((slot, Arc::new(()))))
+            }
+            HostEvent::SourceEntryAction { .. } => {
+                (self.binding(plugin).ok_or(ErrorCode::StaleHandle)?, None)
+            }
+            _ => {
+                return self
+                    .client
+                    .send_from_window(&self.catalog, plugin, event, user_initiated);
+            }
         };
-        super::validation::identifier(id)?;
-        if let Some(action) = action {
-            super::validation::identifier(action)?;
-        }
-        if self
-            .active_modal()
-            .is_none_or(|(pid, m)| pid != plugin || m.id != *id)
-        {
-            return Err(ErrorCode::StaleHandle);
-        }
-        let slot = self.slots.get(plugin).ok_or(ErrorCode::StaleHandle)?;
-        let submission = Arc::new(());
         self.client.send_workbench(
             plugin,
             event,
-            crate::hub::EventOrigin::Modal {
-                binding: Arc::downgrade(&slot.binding),
-                submission: Arc::downgrade(&submission),
+            crate::hub::EventOrigin::Interaction {
+                binding: Arc::downgrade(binding),
+                submission: modal.as_ref().map(|(_, token)| Arc::downgrade(token)),
                 user_initiated,
             },
         )?;
-        slot.begin_submission(submission);
+        if let Some((slot, token)) = modal {
+            slot.begin_submission(token);
+        }
         Ok(())
     }
 
@@ -1798,6 +1835,7 @@ fn plugin_sources_surface_same(a: &PluginInfo, b: &PluginInfo) -> bool {
 
 fn plugin_status_surface_same(a: &PluginInfo, b: &PluginInfo) -> bool {
     a.id == b.id
+        && a.activation.matches(&b.activation)
         && a.enabled == b.enabled
         && a.status == b.status
         && (a.runtime_state == b.runtime_state

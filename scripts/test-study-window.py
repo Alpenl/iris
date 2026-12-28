@@ -322,8 +322,12 @@ def exercise_reader(s, movie):
     """Filtering and browsing timed notes must never seek without a row click."""
     root = s.private_dir / "notes"
     root.mkdir(exist_ok=True)
-    source = "".join(f"[{i}](#t={i*1000}) {'Match' if i in (3, 12) else 'Other'} {i}\n\n" for i in range(30))
-    (root / "notes.md").write_text(source, encoding="utf-8")
+    count = 1100  # More than the Markdown preview can mount at once.
+    source = "".join(
+        f"[{i}](#t={i*1000}) {'Match' if i in (3, 12) else 'Other'} {i}{' K' if i >= 2 else ''}\n\n"
+        for i in range(count)
+    ).encode("utf-8")
+    (root / "notes.md").write_bytes(source)
 
     def doc():
         return json.loads(reply(s, "panel-state"))["docs"][0]
@@ -340,7 +344,7 @@ def exercise_reader(s, movie):
     s.wait_for("[iris/control] panel-state ")
     wait(doc, lambda d: d["bounds"][2], "reader ready")
     click(990, 88)
-    wait(doc, lambda d: d["hits"] == 30, "time-linked notes")
+    wait(doc, lambda d: d["hits"] == count, "time-linked notes")
     assert reply(s, "wheel 970 320 -4") == "ok"
     wait(doc, lambda d: d["manual"], "manual scroll suspends follow")
     click(1118, 126)
@@ -354,8 +358,17 @@ def exercise_reader(s, movie):
     assert abs(float(s.get_prop("time-pos")) - before) < 0.05
     click(933, 171)
     wait(lambda: float(s.get_prop("time-pos")), lambda pos: abs(pos - 3) < 0.1, "click result to seek")
+    click(875, 126)
+    driver["key"](s, driver["MOD"] + "-a")
+    for stroke, hits in [("k", count - 2), ("z", 0), ("backspace", count - 2)]:
+        driver["key"](s, stroke)
+        wait(doc, lambda d: d["hits"] == hits, f"folded search after {stroke}")
+    assert abs(float(s.get_prop("time-pos")) - 3) < 0.1
+    click(933, 171)
+    wait(lambda: float(s.get_prop("time-pos")), lambda pos: abs(pos - 2) < 0.1, "first restored match")
     click(882, 88)
     wait(doc, lambda d: d["tab"] == "Body" and d["bytes"] == len(source), "unchanged note")
+    assert (root / "notes.md").read_bytes() == source
     print("PASS transcript search, manual scroll, follow and click-to-seek")
 
 

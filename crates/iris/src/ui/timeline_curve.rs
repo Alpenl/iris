@@ -35,13 +35,39 @@ pub(in crate::ui) struct CurveSprites {
     pub(in crate::ui) rest: Arc<RenderImage>,
 }
 
-struct CachedHeatCurve {
-    heat: Vec<HeatRange>,
+#[derive(Default)]
+struct CurveCache<T> {
+    samples: Vec<T>,
     duration_bits: u64,
     curve: Option<Arc<[f32]>>,
 }
 
+impl<T: Copy + Eq> CurveCache<T> {
+    fn resolve(
+        &mut self,
+        duration: f64,
+        samples: impl Iterator<Item = T> + Clone,
+        build: impl FnOnce() -> Option<Arc<[f32]>>,
+    ) -> Option<Arc<[f32]>> {
+        if self.duration_bits != duration.to_bits()
+            || self.samples.iter().copied().ne(samples.clone())
+        {
+            self.duration_bits = duration.to_bits();
+            self.samples.clear();
+            self.samples.extend(samples);
+            self.curve = if self.samples.is_empty() {
+                None
+            } else {
+                build()
+            };
+        }
+        self.curve.clone()
+    }
+}
+
 struct CachedCurveSprites {
+    duration: f64,
+    peaks: Vec<f64>,
     curve: Arc<[f32]>,
     phys_h: u32,
     played_bgra: [u8; 4],
@@ -77,36 +103,33 @@ pub(in crate::ui) struct TimelineCurveState {
     job: Option<ScanJob>,
     /// Most recent last. A silent track is remembered as `None`.
     finished: VecDeque<(LoudnessKey, Option<Arc<[f32]>>)>,
-    heat_cache: Option<CachedHeatCurve>,
-    activity_cache: Option<(Vec<iris_api::v2::enhance::ActivitySample>, u64, Arc<[f32]>)>,
+    heat_cache: CurveCache<(u64, u64, u8)>,
+    activity_cache: CurveCache<(u64, u32, u32)>,
     stream: Option<Arc<[f32]>>,
-    peaks: Vec<f64>,
     thumbnails: VecDeque<(f64, Arc<RenderImage>)>,
     capture: Option<Task<()>>,
     last_capture: Option<std::time::Instant>,
-    peak_duration: f64,
     sprites: Option<CachedCurveSprites>,
     image_rev: u64,
 }
 
 impl TimelineCurveState {
     pub(super) fn peaks(&self) -> &[f64] {
-        if self.sprites.is_some() {
-            &self.peaks
-        } else {
-            &[]
-        }
+        self.sprites
+            .as_ref()
+            .map_or(&[], |entry| entry.peaks.as_slice())
     }
     pub(super) fn needs_live_levels(&self) -> bool {
         self.curve.is_none() && self.job.is_none()
     }
+
     pub(super) fn stream_levels(&mut self, levels: &[f32]) {
         self.stream = Some(smooth_curve(levels).into());
     }
     pub(super) fn reset_stream(&mut self) {
         self.clear_peak_frames();
         self.stream = None;
-        self.activity_cache = None;
+        self.activity_cache = CurveCache::default();
         self.clear_sprites();
     }
     pub(super) fn clear_peak_frames(&mut self) {
@@ -146,7 +169,7 @@ impl TimelineCurveState {
         self.stop();
         self.reset_stream();
         self.finished.clear();
-        self.heat_cache = None;
+        self.heat_cache = CurveCache::default();
     }
 
     fn clear_sprites(&mut self) {
@@ -156,32 +179,20 @@ impl TimelineCurveState {
     }
 
     fn memoized_heat_curve(&mut self, heat: &[HeatRange], duration: f64) -> Option<Arc<[f32]>> {
-        let duration_bits = duration.to_bits();
-        if let Some(cached) = &self.heat_cache
-            && cached.duration_bits == duration_bits
-            && cached.heat.as_slice() == heat
-        {
-            return cached.curve.clone();
-        }
-        let curve = heat_curve(heat, duration);
-        self.heat_cache = Some(CachedHeatCurve {
-            heat: heat.to_vec(),
-            duration_bits,
-            curve: curve.clone(),
-        });
-        curve
+        self.heat_cache.resolve(
+            duration,
+            heat.iter().map(|h| (h.start_ms.0, h.end_ms.0, h.intensity)),
+            || heat_curve(heat, duration),
+        )
     }
 
     fn sync_sprites_for_curve(
         &mut self,
-        curve: Option<Arc<[f32]>>,
+        curve: Arc<[f32]>,
+        duration: f64,
         t: ThemeTokens,
         scale_factor: f32,
     ) {
-        let Some(curve) = curve.filter(|samples| samples.len() >= 2) else {
-            self.clear_sprites();
-            return;
-        };
         let scale = if scale_factor.is_finite() {
             scale_factor.clamp(1., 4.)
         } else {
@@ -195,12 +206,16 @@ impl TimelineCurveState {
         let played_bgra = rgba_to_bgra(played);
         let rest_bgra = rgba_to_bgra(rest);
 
-        if let Some(cached) = &self.sprites
+        if let Some(cached) = &mut self.sprites
             && Arc::ptr_eq(&cached.curve, &curve)
             && cached.phys_h == phys_h
             && cached.played_bgra == played_bgra
             && cached.rest_bgra == rest_bgra
         {
+            if cached.duration != duration {
+                cached.duration = duration;
+                cached.peaks = super::highlights::peaks(&curve, duration);
+            }
             return;
         }
 
@@ -211,6 +226,8 @@ impl TimelineCurveState {
             return;
         };
         self.sprites = Some(CachedCurveSprites {
+            duration,
+            peaks: super::highlights::peaks(&curve, duration),
             curve,
             phys_h,
             played_bgra,
@@ -378,35 +395,25 @@ impl WindowShell {
 
     /// Only a drawable plugin curve supersedes live audio sampling.
     pub(super) fn plugin_timeline_curve(&mut self, duration: f64) -> Option<Arc<[f32]>> {
-        let plugin_curve = match self.app.plugins().timeline_ranges() {
-            Some((heat, _)) if !heat.is_empty() => {
-                // Borrow `app` and `timeline_curve` as disjoint fields of `WindowShell`.
-                self.timeline_curve.memoized_heat_curve(heat, duration)
-            }
-            _ => {
-                self.timeline_curve.heat_cache = None;
-                None
-            }
-        };
-        let samples = self.app.plugins().window().timeline_activity();
+        let plugins = self.app.plugins();
         let timeline = &mut self.timeline_curve;
-        if samples.is_empty() || plugin_curve.is_some() {
-            timeline.activity_cache = None;
-        } else if timeline
-            .activity_cache
-            .as_ref()
-            .is_none_or(|(s, d, _)| *d != duration.to_bits() || s != samples)
-        {
-            timeline.activity_cache = super::highlights::density(samples, duration)
-                .map(|c| (samples.to_vec(), duration.to_bits(), c.into()));
+        let heat = plugins.timeline_ranges().map_or(&[][..], |(heat, _)| heat);
+        if let Some(curve) = timeline.memoized_heat_curve(heat, duration) {
+            timeline.activity_cache = CurveCache::default();
+            return Some(curve);
         }
-        plugin_curve.or_else(|| timeline.activity_cache.as_ref().map(|(_, _, v)| v.clone()))
+        // Highlight text is read live by the tooltip and never affects density.
+        let activity = plugins.window().timeline_activity();
+        timeline.activity_cache.resolve(
+            duration,
+            activity.iter().map(|s| (s.start_ms.0, s.count, s.likes)),
+            || super::highlights::density(activity, duration).map(Into::into),
+        )
     }
 
     /// Synchronizes the pre-rasterized timeline curve sprites for the current
     /// frame before [`super::state::PresentedImages::take_retired`] collects
-    /// retired GPU textures. Steady frames hit the cache in O(1) with zero
-    /// allocations.
+    /// retired GPU textures. Reuses sprites while samples, theme and DPI match.
     pub(in crate::ui) fn sync_timeline_curve_sprites(&mut self, t: ThemeTokens, scale_factor: f32) {
         if !self.settings().timeline_curve
             || self.settings().timeline_visibility == TimelineVisibility::Never
@@ -425,24 +432,15 @@ impl WindowShell {
         if plugin_curve.is_some() && matches!(timeline.source, Some(CurveSource::Stream { .. })) {
             timeline.job = None;
         }
-        let active = plugin_curve
-            .or_else(|| timeline.curve.clone())
-            .or_else(|| timeline.stream.clone());
         // Keep a flat, seekable silhouette while data is pending or absent.
         static FLAT: std::sync::LazyLock<Arc<[f32]>> =
             std::sync::LazyLock::new(|| Arc::from([0., 0.]));
-        let curve = active.unwrap_or_else(|| Arc::clone(&FLAT));
-        if timeline.peak_duration != duration
-            || timeline
-                .sprites
-                .as_ref()
-                .is_none_or(|s| !Arc::ptr_eq(&s.curve, &curve))
-        {
-            timeline.peaks = super::highlights::peaks(&curve, duration);
-            timeline.peak_duration = duration;
-        }
+        let curve = plugin_curve
+            .or_else(|| self.timeline_curve.curve.clone())
+            .or_else(|| self.timeline_curve.stream.clone())
+            .unwrap_or_else(|| Arc::clone(&FLAT));
         self.timeline_curve
-            .sync_sprites_for_curve(Some(curve), t, scale_factor);
+            .sync_sprites_for_curve(curve, duration, t, scale_factor);
     }
 
     fn start_stream_curve(&mut self, source: CurveSource, cx: &mut Context<Self>) {
@@ -832,12 +830,12 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
 
         let t = ThemeTokens::default();
-        state.sync_sprites_for_curve(Some(Arc::clone(&first)), t, 2.);
+        state.sync_sprites_for_curve(Arc::clone(&first), 100., t, 2.);
         let rev_after_create = state.live_image_revision();
         let sp1 = state.sprites().unwrap();
 
         // Repeated steady frames with identical curve, theme, and DPI must not re-rasterize.
-        state.sync_sprites_for_curve(Some(Arc::clone(&second)), t, 2.);
+        state.sync_sprites_for_curve(Arc::clone(&second), 100., t, 2.);
         assert_eq!(state.live_image_revision(), rev_after_create);
         assert_eq!(state.sprites().unwrap().played.id, sp1.played.id);
 
@@ -853,7 +851,7 @@ mod tests {
                 .is_empty()
         );
 
-        state.sync_sprites_for_curve(Some(first), t, 1.);
+        state.sync_sprites_for_curve(first, 100., t, 1.);
         assert!(state.live_image_revision() > rev_after_create);
         let retired = presented.take_retired(&video, &photos, &svgs, &audio, &state, [None; 3]);
         assert_eq!(retired.len(), 2);

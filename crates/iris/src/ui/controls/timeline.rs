@@ -1,23 +1,23 @@
 //! Scrubbable timeline: live stream indicator, buffered segment,
 //! chapter tick marks, and hover timestamp/chapter preview bubble.
 
+use crate::ui::strings::feedback;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, Corners, Entity, HoverListenerMode,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, point,
-    prelude::FluentBuilder, px, relative,
+    StatefulInteractiveElement, Styled, StyledImage, canvas, div, point, prelude::FluentBuilder,
+    px, relative,
 };
 use iris_core::library::Kind;
 use iris_core::player::format_time;
 use iris_core::store::{AnnotationEdit, TimeMarker};
 
 use super::super::WindowShell;
-use super::super::actions::AddTimeMarker;
-use super::super::kit::ellipsis_text;
-use super::super::timeline_curve::{CURVE_MAX_H, CurveSprites};
+use super::super::kit::{ellipsis_text, hstack};
+use super::super::timeline_curve::{CURVE_BASE_H, CURVE_MAX_H, CurveSprites};
 use super::super::views::model_listener;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
@@ -25,9 +25,8 @@ use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 const PREVIEW_MAX_W: f32 = 160.;
 const PREVIEW_MAX_H: f32 = 90.;
 const TIMELINE_HIT_H: f32 = 18.;
-// Align the centre of the quietest part of the silhouette with the timestamps.
-const CURVE_BASE_H: f32 = super::super::timeline_curve::CURVE_BASE_H;
 const ACTIVE_RADIUS: f32 = 5.;
+// Align the centre of the quietest part of the silhouette with the timestamps.
 const TIMELINE_CURVE_HIT_H: f32 =
     ACTIVE_RADIUS + CURVE_MAX_H - CURVE_BASE_H * 0.5 + TIMELINE_HIT_H * 0.5;
 const TIMELINE_MIN_W: f32 = 64.;
@@ -146,10 +145,10 @@ fn nearest_time_marker_label<'a>(
 }
 
 fn ab_tick_left_px(ratio: f32, track_w: f32) -> f32 {
-    if !ratio.is_finite() || !track_w.is_finite() || track_w <= 3. {
+    if !ratio.is_finite() || !track_w.is_finite() || track_w <= AB_TICK_W {
         return 0.;
     }
-    (ratio.clamp(0., 1.) * track_w - 1.5).clamp(0., track_w - 3.)
+    (ratio.clamp(0., 1.) * track_w - AB_TICK_W * 0.5).clamp(0., track_w - AB_TICK_W)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,25 +182,27 @@ fn timeline_bubble_layout(x: f32, width: f32, max_box: f32) -> Option<(f32, f32,
     Some((left, box_w, align))
 }
 
-fn pick_adjacent_marker(
-    markers: &[(f64, String)],
+fn pick_adjacent_marker<'a>(
+    markers: impl Iterator<Item = &'a TimeMarker>,
     cur_pos: f64,
     next: bool,
 ) -> Option<(f64, String)> {
-    if next {
-        markers.iter().find(|(t, _)| *t > cur_pos + 0.5).cloned()
+    let times = markers.map(|m| (m.position_ms as f64 / 1000., &m.label));
+    // At equal times the first marker wins forward, the last backward.
+    let (target, label) = if next {
+        times
+            .filter(|(time, _)| *time > cur_pos + 0.5)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     } else {
-        markers.iter().rfind(|(t, _)| *t < cur_pos - 0.8).cloned()
-    }
+        times
+            .filter(|(time, _)| *time < cur_pos - 0.8)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+    }?;
+    Some((target, label.clone()))
 }
 
 impl WindowShell {
-    pub(in crate::ui) fn add_time_marker(
-        &mut self,
-        _: &AddTimeMarker,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::ui) fn add_time_marker(&mut self, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
         }
@@ -220,23 +221,11 @@ impl WindowShell {
         };
         let loc = self.ui_locale();
         if !matches!(kind, Some(Kind::Video | Kind::Audio)) || !loaded || is_live {
-            self.show_toast(
-                loc.pick(
-                    "当前媒体不支持添加时间标记",
-                    "Time markers are unavailable for this media",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::cannot_mark_time(loc), cx);
             return;
         }
         if !can_share || !has_uri {
-            self.show_toast(
-                loc.pick(
-                    "此链接仅用于本次播放，无法保存标记",
-                    "This session-only link cannot save markers",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::session_link_marker_unavailable(loc), cx);
             return;
         }
         let secs = time_pos.max(0.);
@@ -276,22 +265,20 @@ impl WindowShell {
                 .flatten();
             (uri, st.time_pos)
         };
-        let mut markers: Vec<(f64, String)> = uri
-            .and_then(|u| self.catalog().store().annotations(&u))
-            .into_iter()
-            .flat_map(|a| a.markers.values())
-            .map(|m| (m.position_ms as f64 / 1000., m.label.clone()))
-            .collect();
         let loc = self.ui_locale();
-        if markers.is_empty() {
+        let Some(annotations) = uri
+            .and_then(|u| self.catalog().store().annotations(&u))
+            .filter(|a| !a.markers.is_empty())
+        else {
             self.show_osd(
                 loc.pick("当前媒体没有时间标记", "No time markers for this media"),
                 cx,
             );
             return;
-        }
-        markers.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((target, label)) = pick_adjacent_marker(&markers, cur_pos, next) else {
+        };
+        let Some((target, label)) =
+            pick_adjacent_marker(annotations.markers.values(), cur_pos, next)
+        else {
             self.show_osd(
                 if next {
                     loc.pick("已是最后一个时间标记", "Already at last marker")
@@ -326,7 +313,6 @@ struct TimelineGeometry {
     track: f32,
     track_top: f32,
     track_radius: Pixels,
-    track_w: Option<f32>,
     duration: f64,
     valid_dur: bool,
     active: bool,
@@ -389,13 +375,27 @@ fn render_curve(
     .into_any_element()
 }
 
-fn timeline_shell(id: &'static str, hit_h: f32) -> gpui::Stateful<gpui::Div> {
+fn timeline_shell(
+    id: &'static str,
+    hit_h: f32,
+    slot: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .relative()
         .flex_1()
         .min_w(px(TIMELINE_MIN_W))
         .h(px(hit_h))
+        .child(
+            canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+                .size_full(),
+        )
+}
+
+fn track_band(top: f32, height: f32, radius: Pixels) -> gpui::Div {
+    div().absolute().top(px(top)).h(px(height)).rounded(radius)
 }
 
 fn render_live_timeline(
@@ -404,177 +404,139 @@ fn render_live_timeline(
     curve_enabled: bool,
     t: ThemeTokens,
 ) -> AnyElement {
-    let live_track_top = track_center(curve_enabled) - TRACK_REST_H * 0.5;
+    let top = track_center(curve_enabled) - TRACK_REST_H * 0.5;
+    let track = || track_band(top, TRACK_REST_H, track_radius).right_0();
     let mut live_tint = t.accent;
     live_tint.a = 0.45;
-    timeline_shell("timeline-live", timeline_hit_height(curve_enabled))
-        .child(
-            canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                .absolute()
-                .inset_0()
-                .size_full(),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(live_track_top))
-                .left_0()
-                .right_0()
-                .h(px(TRACK_REST_H))
-                .rounded(track_radius)
-                .bg(t.timeline_track),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(live_track_top))
-                .left_0()
-                .right_0()
-                .h(px(TRACK_REST_H))
-                .rounded(track_radius)
-                .bg(live_tint),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(live_track_top))
-                .right_0()
-                .w(px(SPACE_SM))
-                .h(px(TRACK_REST_H))
-                .rounded(track_radius)
-                .bg(t.accent),
-        )
+    timeline_shell("timeline-live", timeline_hit_height(curve_enabled), slot)
+        .child(track().left_0().bg(t.timeline_track))
+        .child(track().left_0().bg(live_tint))
+        .child(track().w(px(SPACE_SM)).bg(t.accent))
         .into_any_element()
 }
 
-fn render_ab_overlay(
-    ab_start: Option<f64>,
-    ab_end: Option<f64>,
+fn render_ab_range(
+    start: Option<f64>,
+    end: Option<f64>,
     geom: TimelineGeometry,
     t: ThemeTokens,
-) -> (Option<AnyElement>, Vec<AnyElement>) {
-    let range_fill = match (ab_start, ab_end) {
-        (Some(a), Some(b))
-            if geom.valid_dur && a.is_finite() && b.is_finite() && a >= 0. && b >= 0. =>
-        {
-            let lo = (a.min(b) / geom.duration).clamp(0., 1.) as f32;
-            let hi = (a.max(b) / geom.duration).clamp(0., 1.) as f32;
-            (hi > lo).then(|| {
-                let mut fill = t.timeline_ab;
-                fill.a = 0.28;
-                div()
-                    .absolute()
-                    .top(px(geom.track_top))
-                    .left(relative(lo))
-                    .w(relative(hi - lo))
-                    .h(px(geom.track))
-                    .rounded(geom.track_radius)
-                    .bg(fill)
-                    .into_any_element()
-            })
-        }
-        _ => None,
-    };
-
-    let marks = [ab_start, ab_end]
-        .into_iter()
-        .flatten()
-        .filter(|time| geom.valid_dur && time.is_finite() && *time >= 0. && *time <= geom.duration)
-        .map(|time| {
-            let ratio = (time / geom.duration).clamp(0., 1.) as f32;
-            let tick = div()
-                .absolute()
-                .top(px(geom.track_top - 3.))
-                .w(px(AB_TICK_W))
-                .h(px(geom.track + 6.))
-                .bg(t.timeline_ab);
-            match geom.track_w {
-                Some(w) => tick.left(px(ab_tick_left_px(ratio, w))).into_any_element(),
-                None => {
-                    let shift = if ratio <= 0.001 {
-                        0.
-                    } else if ratio >= 0.999 {
-                        -AB_TICK_W
-                    } else {
-                        -AB_TICK_W * 0.5
-                    };
-                    tick.left(relative(ratio)).ml(px(shift)).into_any_element()
-                }
-            }
-        })
-        .collect();
-
-    (range_fill, marks)
-}
-
-fn render_chapter_marks(
-    chapters: &[iris_core::player::Chapter],
-    geom: TimelineGeometry,
-    t: ThemeTokens,
-) -> Vec<AnyElement> {
-    if !geom.valid_dur {
-        return Vec::new();
+) -> Option<AnyElement> {
+    let (a, b) = (start?, end?);
+    if !geom.valid_dur || !a.is_finite() || !b.is_finite() || a < 0. || b < 0. {
+        return None;
     }
-    chapters
-        .iter()
-        .filter(|c| c.time.is_finite() && c.time > 0.5 && c.time < geom.duration - 0.5)
-        .map(|c| {
-            let ratio = (c.time / geom.duration).clamp(0., 1.) as f32;
-            div()
-                .absolute()
-                .top(px(geom.track_top - 1.))
-                .left(relative(ratio))
-                .w(px(CHAPTER_TICK_W))
-                .h(px(geom.track + 2.))
-                .bg(t.window_bg)
-                .into_any_element()
-        })
-        .collect()
+    let lo = (a.min(b) / geom.duration).min(1.) as f32;
+    let hi = (a.max(b) / geom.duration).min(1.) as f32;
+    (hi > lo).then(|| {
+        let mut fill = t.timeline_ab;
+        fill.a = 0.28;
+        track_band(geom.track_top, geom.track, geom.track_radius)
+            .left(relative(lo))
+            .w(relative(hi - lo))
+            .bg(fill)
+            .into_any_element()
+    })
 }
 
-fn render_annotation_marks(
-    annotations: Option<&iris_core::store::Annotations>,
-    geom: TimelineGeometry,
-    t: ThemeTokens,
-) -> Vec<AnyElement> {
-    annotations
-        .into_iter()
-        .flat_map(|a| a.markers.values())
-        .filter(|marker| marker.position_ms as f64 / 1000. <= geom.duration)
-        .map(|marker| {
-            div()
-                .absolute()
-                .top(px(geom.track_top - 2.))
-                .left(relative(
-                    (marker.position_ms as f64 / 1000. / geom.duration) as f32,
-                ))
-                .w(px(MARKER_TICK_W))
-                .h(px(geom.track + 4.))
-                .bg(t.timeline_marker)
-                .into_any_element()
-        })
-        .collect()
+// Each layer keeps its place relative to plugin ranges and the A/B fill.
+// Only the timeline itself handles pointer input.
+#[derive(Clone, Copy)]
+enum Tick {
+    Chapter,
+    Marker,
+    Ab,
+}
+
+impl Tick {
+    fn bounds(
+        self,
+        track: Bounds<Pixels>,
+        scale: f32,
+        thickness: f32,
+        ratio: f32,
+    ) -> Bounds<Pixels> {
+        // Match GPUI's layout in physical pixels. Explicit sizes snap first,
+        // then both edges snap independently, with ties toward zero.
+        let snap = |d: f32| (d.abs() - 0.5).ceil().copysign(d);
+        let dp = track.to_device_pixels(scale);
+        let offset = match self {
+            Self::Ab => snap(ab_tick_left_px(ratio, track.size.width.into()) * scale),
+            _ => dp.size.width.0 as f32 * ratio,
+        };
+        let x = dp.origin.x.0 as f32 + offset;
+        let edge = |d| px(snap(d) / scale);
+        Bounds::from_corners(
+            point(edge(x), track.top()),
+            point(edge(x + snap(thickness * scale)), track.bottom()),
+        )
+    }
+
+    fn layer(
+        self,
+        times: impl Iterator<Item = f64>,
+        geom: TimelineGeometry,
+        t: ThemeTokens,
+    ) -> Option<AnyElement> {
+        if !geom.valid_dur {
+            return None;
+        }
+        let mut times = times
+            .filter(|&time| match self {
+                Self::Chapter => time > 0.5 && time < geom.duration - 0.5,
+                Self::Marker | Self::Ab => (0. ..=geom.duration).contains(&time),
+            })
+            .peekable();
+        times.peek()?;
+        let mut ratios = Vec::with_capacity(times.size_hint().1.unwrap_or(0));
+        ratios.extend(times.map(|time| (time / geom.duration) as f32));
+        let (thickness, color) = match self {
+            Self::Chapter => (CHAPTER_TICK_W, t.window_bg),
+            Self::Marker => (MARKER_TICK_W, t.timeline_marker),
+            Self::Ab => (AB_TICK_W, t.timeline_ab),
+        };
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |track, _, window, _| {
+                    let scale = window.scale_factor();
+                    for ratio in ratios {
+                        let rect = self.bounds(track, scale, thickness, ratio);
+                        window.paint_quad(gpui::fill(rect, color));
+                    }
+                },
+            )
+            .absolute()
+            .left_0()
+            .top(px(geom.track_top - thickness))
+            .w_full()
+            .h(px(geom.track + thickness * 2.))
+            .into_any_element(),
+        )
+    }
+}
+
+fn hover_position(m: &WindowShell, active: bool) -> Option<(f32, f32)> {
+    if !active {
+        return None;
+    }
+    let bounds = m.chrome.probes.progress_bounds.get()?;
+    let width = f32::from(bounds.size.width);
+    if !width.is_finite() || width <= 0. {
+        return None;
+    }
+    let x = f32::from(m.chrome.mouse_pos?.x - bounds.origin.x).clamp(0., width);
+    Some((x, width))
 }
 
 fn render_hover_preview_bubble(
     m: &WindowShell,
+    (x, width): (f32, f32),
     annotations: Option<&iris_core::store::Annotations>,
     geom: TimelineGeometry,
     t: ThemeTokens,
     cx: &App,
 ) -> Option<AnyElement> {
-    if !geom.active || !geom.valid_dur {
-        return None;
-    }
-    let b = m.chrome.probes.progress_bounds.get()?;
-    let p = m.chrome.mouse_pos?;
-    let width = f32::from(b.size.width);
-    if !width.is_finite() || width <= 0. {
-        return None;
-    }
     let session = m.playback_view();
-    let state = session.state();
-    let x = f32::from(p.x - b.origin.x).clamp(0., width);
     let hover_t = x as f64 / width as f64 * geom.duration;
     let loc = m.ui_locale();
     let chapter_title = session
@@ -587,7 +549,7 @@ fn render_hover_preview_bubble(
     let marker_label = annotations.and_then(|a| {
         nearest_time_marker_label(a.markers.values(), hover_t, geom.duration, width, loc)
     });
-    let preview_image = (session.kind() == Some(Kind::Video) && !state.is_live)
+    let preview_image = (session.kind() == Some(Kind::Video))
         .then(|| session.current())
         .flatten()
         .and_then(|path| {
@@ -658,10 +620,7 @@ fn render_hover_preview_bubble(
         )
         .when_some(marker_label, |d, lbl| {
             d.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_XS))
+                hstack(SPACE_XS)
                     .min_w_0()
                     .max_w(px(marker_max_w))
                     .overflow_hidden()
@@ -806,43 +765,39 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         track,
         track_top: track_center(curve_enabled) - track * 0.5,
         track_radius,
-        track_w: m
-            .chrome
-            .probes
-            .progress_bounds
-            .get()
-            .map(|b| f32::from(b.size.width))
-            .filter(|w| w.is_finite() && *w > AB_TICK_W),
         duration,
         valid_dur,
         active,
     };
 
-    let (ab_range_fill, ab_marks) = render_ab_overlay(state.ab_start, state.ab_end, geom, t);
-    let chapter_marks = render_chapter_marks(&state.chapters, geom, t);
+    let ab_range_fill = render_ab_range(state.ab_start, state.ab_end, geom, t);
+    let ab_marks = Tick::Ab.layer(
+        [state.ab_start, state.ab_end].into_iter().flatten(),
+        geom,
+        t,
+    );
+    let chapter_marks = Tick::Chapter.layer(state.chapters.iter().map(|c| c.time), geom, t);
     let annotations = session
         .current_media_uri()
         .filter(|_| session.may_share_current_identity() && valid_dur)
         .and_then(|uri| m.catalog().store().annotations(&uri));
-    let annotation_marks = render_annotation_marks(annotations, geom, t);
+    let annotation_marks = annotations.and_then(|a| {
+        Tick::Marker.layer(
+            a.markers.values().map(|m| m.position_ms as f64 / 1000.),
+            geom,
+            t,
+        )
+    });
     let watched = m.catalog().store().watched().filter(|_| {
         valid_dur
             && !m.settings().privacy_mode
             && m.settings().resume_playback
             && !m.media_load_pending()
     });
-    let hover_cursor_x = active
-        .then(|| {
-            let b = m.chrome.probes.progress_bounds.get()?;
-            let p = m.chrome.mouse_pos?;
-            let width = f32::from(b.size.width);
-            if !width.is_finite() || width <= 2. {
-                return None;
-            }
-            Some(f32::from(p.x - b.origin.x).clamp(0., width))
-        })
-        .flatten();
-    let label = render_hover_preview_bubble(m, annotations, geom, t, cx);
+    let hover = hover_position(m, active);
+    let hover_cursor_x = hover.filter(|(_, w)| *w > 2.).map(|(x, _)| x);
+    let label =
+        hover.and_then(|point| render_hover_preview_bubble(m, point, annotations, geom, t, cx));
     let cursor_bottom = geom.track_top + geom.track + 2.;
     let curve = sprites.map(|sprites| render_curve(sprites, watched.copied(), geom));
     // The hover line crosses the curve so a peak can be aimed at directly.
@@ -863,7 +818,7 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         cx,
     );
 
-    timeline_shell("timeline", geom.hit_h)
+    timeline_shell("timeline", geom.hit_h, slot)
         .when(valid_dur, |d| d.cursor_pointer())
         .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
         .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
@@ -902,12 +857,6 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
                 this.notify_ui(cx);
             }),
         )
-        .child(
-            canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                .absolute()
-                .inset_0()
-                .size_full(),
-        )
         .map(|shell| match curve {
             Some(shape) => shell.child(shape),
             None => {
@@ -925,39 +874,13 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
                                 .rounded_full()
                                 .bg(t.timeline_marker)
                         });
+                let bar = || track_band(geom.track_top, geom.track, geom.track_radius).left_0();
                 shell
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(geom.track_top))
-                            .left_0()
-                            .right_0()
-                            .h(px(geom.track))
-                            .rounded(geom.track_radius)
-                            .bg(t.timeline_track),
-                    )
+                    .child(bar().right_0().bg(t.timeline_track))
                     .when(buf_pct > 0., |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(geom.track_top))
-                                .left_0()
-                                .w(relative(buf_pct))
-                                .h(px(geom.track))
-                                .rounded(geom.track_radius)
-                                .bg(t.timeline_buffer),
-                        )
+                        d.child(bar().w(relative(buf_pct)).bg(t.timeline_buffer))
                     })
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(geom.track_top))
-                            .left_0()
-                            .w(relative(pct))
-                            .h(px(geom.track))
-                            .rounded(geom.track_radius)
-                            .bg(t.timeline_fill),
-                    )
+                    .child(bar().w(relative(pct)).bg(t.timeline_fill))
                     .children(watched_marks)
             }
         })
@@ -1028,6 +951,22 @@ mod tests {
             assert!(track_center(false) + h * 0.5 + 4. <= timeline_hit_height(false));
         }
         assert_eq!(track_center(false), 9.);
+    }
+
+    #[test]
+    fn tick_edges_follow_the_current_track_and_device_pixel_grid() {
+        use super::{AB_TICK_W, CHAPTER_TICK_W, MARKER_TICK_W, Tick};
+        use gpui::{Bounds, point, size};
+        let track = |left, width| Bounds::new(point(px(left), px(5.)), size(px(width), px(8.)));
+        let ab = |w| Tick::Ab.bounds(track(0., w), 2., AB_TICK_W, 0.75).left();
+        assert_eq!(ab(960.), px(718.5));
+        assert_eq!(ab(320.), px(238.5));
+        let chapter = Tick::Chapter
+            .bounds(track(0., 100.), 1.5, CHAPTER_TICK_W, 0.25)
+            .to_device_pixels(1.5);
+        assert_eq!((chapter.origin.x.0, chapter.size.width.0), (37, 1));
+        let marker = Tick::Marker.bounds(track(5., 407.5), 2., MARKER_TICK_W, 0.3);
+        assert_eq!((marker.left(), marker.right()), (px(127.5), px(129.)));
     }
 
     #[test]
@@ -1118,21 +1057,22 @@ mod tests {
             None
         );
 
-        let sorted = [(10.0, "A".into()), (30.0, "B".into()), (60.0, "C".into())];
-        assert_eq!(
-            pick_adjacent_marker(&sorted, 5.0, true),
-            Some((10.0, "A".into()))
-        );
-        assert_eq!(
-            pick_adjacent_marker(&sorted, 10.2, true),
-            Some((30.0, "B".into()))
-        );
-        assert_eq!(pick_adjacent_marker(&sorted, 60.0, true), None);
-        assert_eq!(
-            pick_adjacent_marker(&sorted, 30.2, false),
-            Some((10.0, "A".into()))
-        );
-        assert_eq!(pick_adjacent_marker(&sorted, 10.2, false), None);
+        let unordered =
+            [(60, "C"), (30, "B"), (10, "A"), (30, "D")].map(|(time, label)| TimeMarker {
+                id: label.into(),
+                position_ms: time * 1000,
+                label: label.into(),
+                color: None,
+            });
+        let step = |pos, next| pick_adjacent_marker(unordered.iter(), pos, next);
+        assert_eq!(step(30.8, false), Some((10., "A".into())));
+        assert_eq!(step(30.9, false), Some((30., "D".into())));
+        assert_eq!(step(29.5, true), Some((60., "C".into())));
+        assert_eq!(step(5.0, true), Some((10.0, "A".into())));
+        assert_eq!(step(10.2, true), Some((30.0, "B".into())));
+        assert_eq!(step(60.0, true), None);
+        assert_eq!(step(30.2, false), Some((10.0, "A".into())));
+        assert_eq!(step(10.2, false), None);
     }
 
     #[test]

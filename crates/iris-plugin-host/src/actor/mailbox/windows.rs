@@ -166,9 +166,7 @@ impl Mailbox {
         )?;
         {
             let mut state = self.lock();
-            if self.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&self.cancel)?;
             if state.windows.contains_key(&window) {
                 return Err(ErrorCode::BadState);
             }
@@ -194,9 +192,7 @@ impl Mailbox {
         }
         self.executor.window_changed(window, Some(generation));
         let mut state = self.lock();
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         let Some(scope) = state.windows.get(&window) else {
             drop(state);
             self.executor.window_changed(window, None);
@@ -245,9 +241,7 @@ impl Mailbox {
     ) -> Result<(), ErrorCode> {
         let (cancel, context_cancel) = {
             let mut state = self.lock();
-            if self.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&self.cancel)?;
             let scope = state
                 .windows
                 .get_mut(&window)
@@ -426,9 +420,7 @@ impl Mailbox {
             &[(Resource::HostBytes, (bytes.len() + 1024) as u64)],
         )?;
         let mut state = self.lock();
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         let win_scope = state.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
         if !scope.matches(generation, win_scope.generation) {
             return Err(ErrorCode::StaleHandle);

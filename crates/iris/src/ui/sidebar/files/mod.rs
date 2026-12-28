@@ -11,7 +11,7 @@ use gpui::{
     AnyElement, App, Div, Entity, InteractiveElement, IntoElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
-use iris_app::{ActiveSource, BrowseRecentItem, CatalogCounts, DirRow, UiLocale};
+use iris_app::{ActiveSource, BrowseRecentItem, CatalogCounts, CatalogPage, UiLocale};
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::MediaFilter;
 use iris_core::media_uri::MediaUri;
@@ -22,15 +22,13 @@ use self::rows::{DirRowCtx, render_dir_row};
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
-use crate::ui::actions::{OpenFile, OpenFolder};
 use crate::ui::kit::IconSize;
 use crate::ui::kit::list_row::{interactive_scrollbar, sidebar_row_height};
 use crate::ui::kit::{
     Button, ButtonSize, ButtonVariant, bordered_button, ellipsis_text, hbetween, hstack, icon,
-    section_label, tip, vstack,
+    section_label, text_label, tip, vstack,
 };
-use crate::ui::nav::ListCursor;
-use crate::ui::state::{AutoLoadMoreKey, PendingVideoThumbnails, ScrollbarTarget};
+use crate::ui::state::{PendingVideoThumbnails, ScrollbarTarget};
 use crate::ui::strings::chrome as s_chrome;
 use crate::ui::views::model_listener;
 
@@ -172,16 +170,13 @@ fn filter_chips(
     cx: &App,
 ) -> Div {
     let mono_font = ThemeFonts::of(cx).mono;
-    div()
+    hstack(SPACE_XS)
         .w_full()
         .flex_none()
         .px(px(SPACE_SM))
         .pt(px(FILTER_STRIP_PT))
         .pb(px(FILTER_STRIP_PB))
-        .flex()
         .flex_wrap()
-        .items_center()
-        .gap(px(SPACE_XS))
         .children(chips.into_iter().map(|(f, cnt)| {
             let active = f == filter;
             let lbl = s_chrome::media_filter_label(loc, f);
@@ -225,7 +220,7 @@ fn inline_filter_empty_bar(
         .px(px(SPACE_SM))
         .pb(px(SPACE_XS))
         .child(
-            div()
+            hbetween(SPACE_XS)
                 .w_full()
                 .px(px(SPACE_SM))
                 .py(px(SPACE_XS))
@@ -233,17 +228,14 @@ fn inline_filter_empty_bar(
                 .bg(t.panel)
                 .border_1()
                 .border_color(t.line)
-                .flex()
                 .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_XS))
                 .child(
-                    div()
-                        .min_w_0()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(s_chrome::media_filter_empty_label(loc, filter)),
+                    text_label(
+                        s_chrome::media_filter_empty_label(loc, filter),
+                        t.text_xs,
+                        t.text_dim,
+                    )
+                    .min_w_0(),
                 )
                 .child(
                     Button::text(
@@ -382,7 +374,7 @@ fn render_empty_local_cta(
                     t,
                 )
                 .on_click(model_listener(model, |this, _, w, cx| {
-                    this.open_folder(&OpenFolder, w, cx);
+                    this.open_folder(w, cx)
                 })),
             )
         })
@@ -399,7 +391,7 @@ fn render_empty_local_cta(
                 t,
             )
             .on_click(model_listener(model, |this, _, w, cx| {
-                this.open_file(&OpenFile, w, cx);
+                this.open_file(w, cx)
             })),
         );
 
@@ -498,20 +490,6 @@ fn render_files_empty_state(
             None,
             t,
         ),
-        ActiveSource::Plugin(ps) if ps.error.is_some() => {
-            let retry_pid = ps.plugin_id.clone();
-            let retry_sid = ps.source_id.clone();
-            let retry_btn = bordered_button("dir-empty-retry", loc.pick("重试", "Retry"), false, t)
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.refresh_plugin_source(&retry_pid, &retry_sid, cx);
-                }));
-            empty_list_box(
-                loc.pick("远程目录加载失败", "Failed to load remote folder"),
-                true,
-                Some(retry_btn),
-                t,
-            )
-        }
         ActiveSource::Plugin(ps) => filtered_or_empty(
             has_search || ps.remote_search_query.is_some(),
             loc.pick("此远程目录为空", "This remote folder is empty"),
@@ -543,7 +521,7 @@ fn schedule_files_list_followups(
     model: &Entity<WindowShell>,
     missing_thumbs: Vec<MediaUri>,
     videos: Option<PendingVideoThumbnails>,
-    auto_load_more: Option<AutoLoadMoreKey>,
+    auto_load_more: Option<(u64, CatalogPage)>,
     cx: &mut App,
 ) {
     if missing_thumbs.is_empty() && videos.is_none() && auto_load_more.is_none() {
@@ -560,17 +538,10 @@ fn schedule_files_list_followups(
             {
                 this.request_local_video_thumbnails(paths, cx);
             }
-            if let Some(key) = auto_load_more
-                && this.catalog().dir_generation() == key.dir_generation
-                && this.catalog_ui.auto_load_more_key.as_ref() != Some(&key)
+            if let Some((generation, page)) = auto_load_more
+                && this.automatic_page() == Some((generation, &page))
             {
-                this.auto_load_more_plugin_source(
-                    key.plugin_id,
-                    key.source_id,
-                    key.folder_id,
-                    key.next_page,
-                    cx,
-                );
+                this.load_catalog_page(&page, cx);
             }
         });
     });
@@ -588,7 +559,7 @@ pub(super) fn render_sidebar_files(
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let filter = m.catalog().filter();
-    let row_count = m.catalog().rows().len();
+    let row_count = m.catalog().row_count();
     let playable_count = m.catalog().playable_count();
     let counts = m.catalog().counts();
     let favorite_count = counts.favorite;
@@ -596,30 +567,24 @@ pub(super) fn render_sidebar_files(
         && m.catalog().favorite_items().is_empty()
         && favorite_count > 0;
     let dir_scroll = &m.catalog_ui.dir_scroll;
-    let has_source_filters = !m.plugins().source_filters().is_empty();
+    let plugin = m.catalog().visible_plugin_source();
     let hide_dividers = m.hide_shell_dividers();
-    let plugin_loading = matches!(
-        m.catalog().active_source(),
-        ActiveSource::Plugin(ps) if ps.loading
-    );
+    let plugin_loading = plugin.is_some_and(|ps| ps.loading);
     let has_search = !m.catalog().search_query().trim().is_empty()
-        || matches!(
-            m.catalog().active_source(),
-            ActiveSource::Plugin(ps) if ps.remote_search_query.is_some()
-        );
+        || plugin.is_some_and(|ps| ps.remote_search_query.is_some());
 
+    // The media chips navigate back to the underlying directory from Favorites.
     let has_source_context = match m.catalog().active_source() {
         ActiveSource::Local => m.catalog().local_dir().folder().is_some(),
         ActiveSource::Archive => m.catalog().archive_dir().is_some(),
         ActiveSource::Plugin(ps) => !ps.loading || row_count > 0 || filter != MediaFilter::All,
     };
-    let banner = match m.catalog().active_source() {
-        ActiveSource::Local | ActiveSource::Archive => None,
-        ActiveSource::Plugin(ps) => Some(source_banner(
+    let banner = plugin.map(|ps| {
+        source_banner(
             model,
             SourceBannerSpec {
                 ps,
-                has_source_filters,
+                has_source_filters: !m.plugins().source_filters().is_empty(),
                 has_rows: row_count > 0,
                 hide_dividers,
                 compact_header,
@@ -628,29 +593,32 @@ pub(super) fn render_sidebar_files(
             window,
             t,
             cx,
-        )),
-    };
-    let login = match m.catalog().active_source() {
-        ActiveSource::Plugin(ps) if !ps.authenticated && ps.auth_command_id.is_some() => {
-            Some(login_card(model, ps, t, cx))
-        }
-        _ => None,
-    };
-    let error_card = if login.is_none() {
-        match m.catalog().active_source() {
-            ActiveSource::Plugin(ps) if !ps.loading => ps.error.as_ref().map(|err| {
-                let configurable =
-                    m.plugins().browsable_media_sources().into_iter().any(|s| {
-                        s.plugin_id == ps.plugin_id && s.id == ps.source_id && s.configurable
-                    });
-                source_error_recovery_card(model, ps, err, configurable, loc, t)
-            }),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let dimmed_last_seen = error_card.is_some() && row_count > 0;
+        )
+    });
+    let login = plugin
+        .filter(|ps| !ps.authenticated && ps.auth_command_id.is_some())
+        .map(|ps| login_card(model, ps, t, cx));
+    // Append errors belong to the load-more row and retain its cursor.
+    let error_card = plugin
+        .filter(|ps| login.is_none() && !ps.loading && ps.next_page.is_none())
+        .and_then(|ps| {
+            let err = ps.error.as_ref()?;
+            let configurable = m
+                .plugins()
+                .browsable_media_sources()
+                .into_iter()
+                .any(|s| s.plugin_id == ps.plugin_id && s.id == ps.source_id && s.configurable);
+            Some(source_error_recovery_card(
+                model,
+                ps,
+                err,
+                configurable,
+                loc,
+                t,
+            ))
+        });
+    let dimmed_last_seen =
+        error_card.is_some() && row_count > 0 && plugin.is_some_and(|ps| ps.stale_listing);
     let chips = if error_card.is_none() {
         visible_filter_chips(counts, filter, has_source_context)
     } else {
@@ -680,7 +648,6 @@ pub(super) fn render_sidebar_files(
         .is_some_and(|d| d.target == ScrollbarTarget::Files);
     let weak_scroll = model.downgrade();
     let scrollbar = interactive_scrollbar(
-        "files-vscroll",
         dir_scroll,
         dragging_scroll,
         scrollbar_right_inset,
@@ -702,27 +669,26 @@ pub(super) fn render_sidebar_files(
             let m = model.read(cx);
             let t = ThemeTokens::of(cx);
             let cur_uri = m.playback_view().current_media_uri();
-            let total_rows = m.catalog().rows().len();
+            let total_rows = m.catalog().row_count();
             let range_end = range.end;
             let focused_ix = if m.text_inputs.search_focus.is_focused(window)
                 || m.catalog_ui.sidebar_kb_active
             {
-                ListCursor::clamp(m.catalog_ui.dir_focus_index, total_rows)
+                m.directory_focus_index()
             } else {
                 None
-            };
-            let (plugin_loading, plugin_has_error) = match m.catalog().active_source() {
-                ActiveSource::Plugin(ps) => (ps.loading, ps.error.is_some()),
-                ActiveSource::Local | ActiveSource::Archive => (false, false),
             };
             let density =
                 effective_sidebar_row_density(m.settings().sidebar_row_density, sidebar_w);
             let row_h = sidebar_row_height(t, density);
             let row_ctx = DirRowCtx {
+                generation: m.catalog().dir_generation(),
                 current_row: m.catalog().current_row_index(cur_uri.as_ref()),
+                view: m
+                    .catalog()
+                    .visible_source()
+                    .and_then(|source| m.plugins().live_browse_view(source)),
                 focused_ix,
-                plugin_loading,
-                plugin_has_error,
                 density,
                 row_h,
                 loc: m.ui_locale(),
@@ -732,7 +698,7 @@ pub(super) fn render_sidebar_files(
             let mut missing_local_video_thumbs: Vec<PathBuf> = Vec::new();
 
             let elements: Vec<AnyElement> = range
-                .map(|ix| match m.catalog().rows().get(ix).cloned() {
+                .map(|ix| match m.catalog().row_at(ix) {
                     Some(row) => render_dir_row(
                         &model,
                         ix,
@@ -746,29 +712,9 @@ pub(super) fn render_sidebar_files(
                 })
                 .collect();
 
-            let auto_load_more = if m.catalog().filter() == MediaFilter::All
-                && m.catalog().search_query().trim().is_empty()
-                && range_end >= total_rows.saturating_sub(4)
-                && !m.catalog().items().is_empty()
-                && let Some(DirRow::LoadMore {
-                    plugin_id,
-                    source_id,
-                    folder_id,
-                    next_page,
-                }) = m.catalog().rows().last().cloned()
-                && let ActiveSource::Plugin(ps) = m.catalog().active_source()
-                && !ps.loading
-                && ps.error.is_none()
-                && ps.remote_search_query.is_none()
-            {
-                let key = AutoLoadMoreKey {
-                    dir_generation: m.catalog().dir_generation(),
-                    plugin_id,
-                    source_id,
-                    folder_id,
-                    next_page,
-                };
-                (m.catalog_ui.auto_load_more_key.as_ref() != Some(&key)).then_some(key)
+            let auto_load_more = if range_end >= total_rows.saturating_sub(4) {
+                m.automatic_page()
+                    .map(|(generation, page)| (generation, page.clone()))
             } else {
                 None
             };
@@ -804,12 +750,11 @@ pub(super) fn render_sidebar_files(
                             .pt(px(LAST_SEEN_PAD))
                             .pb(px(SPACE_XS))
                             .child(section_label(loc.pick("上次看到的内容", "Last Seen"), t))
-                            .child(
-                                div()
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
-                                    .child(loc.pick("离线", "Offline")),
-                            ),
+                            .child(text_label(
+                                loc.pick("离线", "Offline"),
+                                t.text_xs,
+                                t.text_faint,
+                            )),
                     )
                 })
                 .children(filters)
@@ -849,7 +794,7 @@ pub(super) fn render_sidebar_files(
                                     .when(dimmed_last_seen, |inner| inner.opacity(0.45))
                                     .child(list),
                             )
-                            .children(scrollbar)
+                            .child(scrollbar)
                         }),
                 ),
         })
@@ -857,14 +802,12 @@ pub(super) fn render_sidebar_files(
 
 #[cfg(test)]
 mod tests {
-    use iris_app::{CatalogCounts, DirRow};
+    use iris_app::CatalogCounts;
     use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
     use iris_core::library::Kind;
     use iris_core::media_uri::MediaUri;
 
-    use super::rows::{
-        directory_action_id, directory_row_present, item_meta, item_meta_with_description,
-    };
+    use super::rows::{RowTarget, item_meta_with_description};
     use super::{
         DirectoryEmptyNotice, directory_empty_notice, format_tab_count, media_filter_chip_id,
         visible_filter_chips,
@@ -1036,9 +979,8 @@ mod tests {
         assert_eq!(format_tab_count(2_500_000), Some("2m+".into()));
     }
 
-    #[test]
-    fn item_meta_formats_subtitle_and_duration_cleanly() {
-        let base = |subtitle: Option<&str>, duration: Option<f64>| CatalogItem {
+    fn media_item(subtitle: Option<&str>, duration: Option<f64>) -> CatalogItem {
+        CatalogItem {
             source_row: None,
             unavailable: false,
             uri: MediaUri::HttpUrl("https://example.com/a.mp4".into()),
@@ -1050,32 +992,34 @@ mod tests {
             subtitle: subtitle.map(str::to_owned),
             is_live: false,
             variants: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn item_meta_formats_subtitle_and_duration_cleanly() {
+        let meta = |subtitle, duration, description| {
+            item_meta_with_description(&media_item(subtitle, duration), description)
         };
         assert_eq!(
-            item_meta(&base(Some("1080p"), Some(125.0))),
+            meta(Some("1080p"), Some(125.0), None),
             Some("1080p · 02:05".into())
         );
+        assert_eq!(meta(Some("Author"), None, None), Some("Author".into()));
+        assert_eq!(meta(None, Some(3661.0), None), Some("1:01:01".into()));
+        assert_eq!(meta(Some("  "), Some(0.0), None), None);
         assert_eq!(
-            item_meta(&base(Some("Author"), None)),
-            Some("Author".into())
-        );
-        assert_eq!(item_meta(&base(None, Some(3661.0))), Some("1:01:01".into()));
-        assert_eq!(item_meta(&base(Some("  "), Some(0.0))), None);
-        assert_eq!(
-            item_meta_with_description(&base(None, Some(90.0)), Some("Season 1 Premiere")),
+            meta(None, Some(90.0), Some("Season 1 Premiere")),
             Some("Season 1 Premiere · 01:30".into())
         );
         assert_eq!(
-            item_meta_with_description(
-                &base(Some("1080p"), Some(90.0)),
+            meta(
+                Some("1080p"),
+                Some(90.0),
                 Some("Ignored when subtitle present")
             ),
             Some("1080p · 01:30".into())
         );
-        assert_eq!(
-            item_meta_with_description(&base(None, None), Some("  ")),
-            None
-        );
+        assert_eq!(meta(None, None, Some("  ")), None);
     }
 
     #[test]
@@ -1102,31 +1046,46 @@ mod tests {
     }
 
     #[test]
-    fn directory_action_ids_follow_uri_and_stale_rows_are_rejected() {
+    fn directory_action_ids_follow_uri() {
+        let favorite = |uri| {
+            let item = CatalogItem {
+                uri,
+                ..media_item(None, None)
+            };
+            RowTarget::new(&item, 1).action_id("dir-fav", None, "favorite")
+        };
         let first = MediaUri::Local("/tmp/first.mp4".into());
         let second = MediaUri::Local("/tmp/second.mp4".into());
-        assert_eq!(
-            directory_action_id("dir-fav", &first, "favorite"),
-            directory_action_id("dir-fav", &first, "favorite")
-        );
-        assert_ne!(
-            directory_action_id("dir-fav", &first, "favorite"),
-            directory_action_id("dir-fav", &second, "favorite")
-        );
-        let rows = vec![DirRow::Item(CatalogItem {
-            source_row: None,
-            unavailable: false,
-            uri: second.clone(),
-            name: "second".into(),
-            kind: CatalogItemKind::Media(Kind::Video),
-            size: 0,
-            modified_secs: 0,
-            duration: None,
-            subtitle: None,
-            is_live: false,
-            variants: Vec::new(),
-        })];
-        assert!(!directory_row_present(&rows, &first));
-        assert!(directory_row_present(&rows, &second));
+        assert_eq!(favorite(first.clone()), favorite(first.clone()));
+        assert_ne!(favorite(first), favorite(second));
+        let plugin = |id: &str| MediaUri::Plugin {
+            plugin_id: "vendor.source".into(),
+            source_id: "video".into(),
+            entry_id: id.into(),
+        };
+        let mut item = CatalogItem {
+            uri: plugin("same-row"),
+            ..media_item(None, None)
+        };
+        let save = |item: &CatalogItem, generation, view| {
+            RowTarget::new(item, generation).action_id(
+                "dir-entry-act",
+                Some(iris_api::v2::Id(view)),
+                "save",
+            )
+        };
+        let id = save(&item, 1, 1);
+        assert_ne!(id, save(&item, 1, 2));
+        assert_ne!(id, save(&item, 2, 1));
+        item.name = "Renamed".into();
+        assert_eq!(id, save(&item, 1, 1));
+        item.uri = plugin("movie");
+        item.source_row = Some(Box::new(plugin("same-row")));
+        let id = save(&item, 1, 1);
+        item.source_row = Some(Box::new(plugin("other-row")));
+        assert_ne!(id, save(&item, 1, 1));
+        item.source_row = Some(Box::new(plugin("same-row")));
+        item.uri = plugin("replacement");
+        assert_ne!(id, save(&item, 1, 1));
     }
 }

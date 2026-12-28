@@ -104,6 +104,12 @@ impl CatalogVisit {
         self.mount.is_none() && self.fixed.is_none()
     }
 
+    fn row_focus(&self) -> Option<(u64, CatalogEntryKey)> {
+        let key = self.focus_entry_id.as_ref()?;
+        self.entry_index(key)?;
+        Some((self.visit_id, key.clone()))
+    }
+
     fn referenced_by(&self, path: &str, entry: &WorkbenchPageEntry) -> bool {
         // A parent may remember a row from a nested page. The child owns
         // that visit; a focus bookmark alone cannot keep a retired visit alive.
@@ -117,35 +123,33 @@ impl CatalogVisit {
 
 impl CatalogVisitManager {
     fn collect_unreferenced(&mut self, mount: Option<u64>, pages: &WorkbenchPages) {
-        for id in self.tab_order.clone() {
-            if let Some(v) = self.visit(id)
-                && v.mount == mount
+        self.close_matching(|v| {
+            v.mount == mount
                 && !(v.fixed.is_some() && v.fixed_owner.is_none())
                 && !pages.entries().any(|(path, e)| v.referenced_by(path, e))
-            {
-                self.close_visit(id);
-            }
-        }
+        });
     }
 
     /// Bound history by both page depth and the visit budget. Remove the
     /// oldest disposable history entries first, never a visible sibling.
     fn make_room(&mut self, mount: Option<u64>, pages: &mut WorkbenchPages) -> Option<()> {
-        if self.tab_order.len() < MAX_CATALOG_VISITS_PER_WINDOW {
+        if self.visits.len() < MAX_CATALOG_VISITS_PER_WINDOW {
             return Some(());
         }
-        let oldest = self.tab_order.iter().copied().find(|&id| {
-            self.visit(id).is_some_and(|v| {
+        let oldest = self
+            .visits
+            .values()
+            .find(|v| {
                 v.mount == mount
                     && v.fixed.is_none()
                     && !pages
                         .current_entries()
                         .any(|(path, e)| v.referenced_by(path, e))
-            })
-        })?;
+            })?
+            .visit_id;
         pages.retain_visits(|id| id != oldest);
         self.collect_unreferenced(mount, pages);
-        (self.tab_order.len() < MAX_CATALOG_VISITS_PER_WINDOW).then_some(())
+        (self.visits.len() < MAX_CATALOG_VISITS_PER_WINDOW).then_some(())
     }
 
     fn focus_row(&mut self, visit: u64, key: &CatalogEntryKey) -> bool {
@@ -163,28 +167,14 @@ impl CatalogVisitManager {
 
 impl PluginController {
     pub(in crate::plugins) fn close_provider_visits(&mut self, plugin: &str) {
-        for id in self.catalog_visits.tab_order.clone() {
-            if self
-                .catalog_visits
-                .visit(id)
-                .is_some_and(|v| v.plugin_id == plugin)
-            {
-                self.catalog_visits.close_visit(id);
-            }
-        }
+        self.catalog_visits
+            .close_matching(|v| v.plugin_id == plugin);
         self.close_retired_views();
     }
 
     pub(in crate::plugins) fn close_mounted_visits(&mut self, generation: u64) {
-        for id in self.catalog_visits.tab_order.clone() {
-            if self
-                .catalog_visits
-                .visit(id)
-                .is_some_and(|v| v.mount == Some(generation))
-            {
-                self.catalog_visits.close_visit(id);
-            }
-        }
+        self.catalog_visits
+            .close_matching(|v| v.mount == Some(generation));
         self.close_retired_views();
     }
 
@@ -295,7 +285,7 @@ impl PluginController {
                 jump,
             } => {
                 let v = origin(visit)?;
-                if v.page_generation != generation || bound != Some(visit) {
+                if v.page_generation != generation || bound != Some(visit) || !v.can_use_entries() {
                     return None;
                 }
                 let v = self.catalog_visits.visit_mut(visit)?;
@@ -316,7 +306,7 @@ impl PluginController {
                     Some(cursor.to_owned())
                 } else {
                     v.error()?;
-                    out.focus = v.focus_entry_id.clone().map(|key| (visit, key));
+                    out.focus = v.row_focus();
                     self.catalog_visits.retry_visit(visit);
                     None
                 };
@@ -367,7 +357,7 @@ impl PluginController {
                     .as_ref()
                     .map(|row| row.key.clone())
                     .or_else(|| v.selected_entry_id.clone());
-                out.focus = v.focus_entry_id.clone().map(|key| (id, key));
+                out.focus = v.row_focus();
                 Some(page?)
             }
             Nav::Browse {
@@ -407,10 +397,7 @@ impl PluginController {
             }
             Nav::OpenEntry { row, .. } | Nav::ShowEntry { row, .. } => {
                 let v = origin(row.visit_id)?;
-                if v.page_generation != row.page_generation
-                    || v.replacing_entries()
-                    || v.error().is_some()
-                {
+                if v.page_generation != row.page_generation || !v.can_use_entries() {
                     return None;
                 }
                 let item = v.find_entry(&row.key)?;
@@ -474,7 +461,7 @@ impl PluginController {
                 index,
             } => {
                 let v = origin(id)?;
-                if v.page_generation != generation || bound != Some(id) {
+                if v.page_generation != generation || bound != Some(id) || !v.can_use_entries() {
                     return None;
                 }
                 let entry = v.siblings.get(index)?.clone();
@@ -484,7 +471,7 @@ impl PluginController {
                 spec.query = None;
                 spec.filter.clear();
                 let key =
-                    CatalogEntryKey::new(&v.provider_installation_id, &v.source_id, &entry.id);
+                    CatalogEntryKey::for_entry(&v.provider_installation_id, &v.source_id, &entry);
                 folder = Some(CatalogVisitEntry { key, entry });
                 open = Some(spec);
                 None
@@ -510,6 +497,13 @@ impl PluginController {
             let v = self.catalog_visits.visit_mut(id)?;
             v.mount = mount;
             v.folder = folder;
+            // A deselected option must stay cleared even when another click
+            // lands before the provider replaces the previous filter metadata.
+            if let Nav::Filter { field, .. } = action
+                && let Some(filter) = v.filters.iter_mut().find(|f| f.id == field)
+            {
+                filter.selected = None;
+            }
             visit = Some(id);
             Some(id)
         } else {

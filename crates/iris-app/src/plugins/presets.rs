@@ -18,7 +18,7 @@ use iris_core::preset::{
     plugin_preset_id, sanitize_preset,
 };
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, DockStyle,
+    AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, DockStyle,
     FitWindowToVideoPreference, OnEof, OsdAnchor, PhotoDefault, Side, WindowFrame,
 };
 use iris_plugin_host::{PluginInfo, WindowSession};
@@ -56,6 +56,15 @@ const fn map_fit_window(fit: bool) -> FitWindowToVideoPreference {
     }
 }
 
+// Plugin presets can only request a fixed pin, with the same grant as SetAlwaysOnTop.
+fn map_preset_pin(pinned: Option<bool>, has_control: bool) -> Option<AlwaysOnTopMode> {
+    match (has_control, pinned) {
+        (true, Some(true)) => Some(AlwaysOnTopMode::Always),
+        (true, Some(false)) => Some(AlwaysOnTopMode::Never),
+        _ => None,
+    }
+}
+
 fn convert_layout_spec(
     plugin_id: &str,
     info: Option<&PluginInfo>,
@@ -88,8 +97,7 @@ fn convert_layout_spec(
         directory_open: spec.directory_open,
         sidebar_mode: spec.sidebar_mode.map(map_sidebar_tab),
         window_size: spec.window_size.map(|[w, h]| (w, h)),
-        // `SetAlwaysOnTop` requires `Capability::ControlPlayback`; gate preset pin identically.
-        always_on_top: has_control.then_some(spec.always_on_top).flatten(),
+        always_on_top: map_preset_pin(spec.always_on_top, has_control),
         photo_filmstrip: spec.photo_filmstrip,
         osd_anchor: spec.osd_anchor.map(map_osd_anchor),
         ui_size: None,
@@ -316,4 +324,29 @@ pub(super) fn plugin_preset_ids(window: &WindowSession) -> Vec<String> {
         .into_iter()
         .map(|(pid, _, _)| plugin_preset_id(pid))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AlwaysOnTopMode, PresetLayoutSpec, map_preset_pin};
+
+    #[test]
+    fn plugin_presets_can_only_request_fixed_pinning_with_control_playback() {
+        for (pinned, expected) in [
+            (true, AlwaysOnTopMode::Always),
+            (false, AlwaysOnTopMode::Never),
+        ] {
+            let spec: PresetLayoutSpec = serde_json::from_value(serde_json::json!({
+                "always_on_top": pinned
+            }))
+            .unwrap();
+            assert_eq!(map_preset_pin(spec.always_on_top, false), None);
+            assert_eq!(map_preset_pin(spec.always_on_top, true), Some(expected));
+        }
+        assert_eq!(map_preset_pin(None, true), None);
+        assert!(
+            serde_json::from_str::<PresetLayoutSpec>(r#"{"always_on_top":"while_playing"}"#)
+                .is_err()
+        );
+    }
 }

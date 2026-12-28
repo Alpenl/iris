@@ -205,9 +205,7 @@ impl Worker {
             self.expire_origins();
             self.poll_plugins();
             self.pump_uninstalls();
-            if !self.shutdown && !self.windows.is_empty() {
-                self.pump();
-            }
+            let retry_attach = self.pump();
             self.publish();
             if self.shutdown
                 && self.jobs == 0
@@ -222,20 +220,13 @@ impl Worker {
                     p.wants_control_reap(has_window)
                         && p.control().is_some_and(|c| !c.is_quiescent())
                 });
-            let pending_attach = !self.shutdown
-                && self.windows.keys().any(|win_id| {
-                    self.plugins.values().any(|p| {
-                        p.enabled
-                            && (p.is_declarative() || p.windows.want.contains(win_id))
-                            && p.control().is_some_and(|c| {
-                                matches!(c.status(), Status::Ready | Status::Initializing)
-                            })
-                            && !p.windows.attached.contains(win_id)
-                    })
-                });
             let pending_drain = !self.shutdown
                 && self.plugins.values().any(|p| {
-                    (!p.windows.pending_sends.is_empty() || !p.init_confirmed())
+                    (!p.init_confirmed()
+                        || p.windows
+                            .pending_sends
+                            .iter()
+                            .any(|send| p.windows.attached.contains(&send.window)))
                         && p.control().is_some_and(|c| c.status() == Status::Ready)
                 });
             let standby_timeout = self
@@ -259,7 +250,7 @@ impl Worker {
                     .min(Duration::from_millis(250))
                     .max(Duration::from_millis(20))
             });
-            let timeout = if cleaning || pending_attach || pending_drain {
+            let timeout = if cleaning || retry_attach || pending_drain {
                 Some(Duration::from_millis(50))
             } else {
                 self.reviews
@@ -346,7 +337,9 @@ impl Worker {
         if self.windows.is_empty() || self.shutdown {
             let telemetry = self.config.runtime.resources.telemetry.clone();
             for plugin in self.plugins.values_mut() {
-                plugin.stop_with_telemetry(&telemetry);
+                if !plugin.is_idle() {
+                    plugin.stop_with_telemetry(&telemetry);
+                }
                 // Pure declarative plugins re-apply on next window open; Wasm
                 // plugins stay dormant until explicitly activated again.
                 plugin.restart = !self.shutdown && plugin.enabled && plugin.is_declarative();
@@ -983,11 +976,29 @@ impl Worker {
             {
                 continue;
             }
-            let is_attached = self
-                .plugins
-                .get(id)
-                .is_some_and(|p| p.windows.attached.contains(&send.window));
-            if !is_attached {
+            // An obsolete request must not occupy a slot while a different
+            // installation attaches or waits for its own source descriptors.
+            let plugin = &self.plugins[id];
+            if send
+                .request
+                .as_ref()
+                .is_some_and(|r| r.cancel.is_cancelled())
+                || !send
+                    .origin
+                    .accepts_installation(plugin.record.as_ref().ok())
+                || !send.origin.accepts_binding(plugin.binding())
+            {
+                self.fail_pending_request(
+                    send.window,
+                    id,
+                    send.request,
+                    send.origin.modal_submission(),
+                    ErrorCode::StaleHandle,
+                    true,
+                );
+                continue;
+            }
+            if !plugin.windows.attached.contains(&send.window) {
                 if self.windows.contains_key(&send.window) {
                     remaining.push_back(send);
                 }
@@ -998,13 +1009,9 @@ impl Worker {
             // with `StaleHandle`. Once async init work settles without registering
             // `source_id`, dispatch proceeds and fails cleanly with `StaleHandle`.
             let waiting_for_source = self.windows.contains_key(&send.window)
-                && self
-                    .plugins
-                    .get(id)
-                    .and_then(Plugin::control)
-                    .is_some_and(|control| {
-                        Self::is_waiting_for_source(control, &send.event, send.request.as_ref())
-                    });
+                && plugin.control().is_some_and(|control| {
+                    Self::is_waiting_for_source(control, &send.event, send.request.as_ref())
+                });
             if waiting_for_source {
                 remaining.push_back(send);
                 continue;
@@ -1032,7 +1039,10 @@ impl Worker {
         }
     }
 
-    fn pump(&mut self) {
+    fn pump(&mut self) -> bool {
+        if self.shutdown || self.windows.is_empty() {
+            return false;
+        }
         if self.scan_state.should_start() && !self.has_uninstalling() {
             let installer = self.config.installer.clone();
             let bootstrap = self.config.bootstrap.clone();
@@ -1061,9 +1071,7 @@ impl Worker {
             self.surface_official_reviews();
         }
         let window_ids: Vec<Id> = self.windows.keys().copied().collect();
-        if window_ids.is_empty() {
-            return;
-        }
+        let mut retry_attach = false;
         let ids: Vec<_> = self.plugins.keys().cloned().collect();
         for id in ids {
             let plugin = &self.plugins[&id];
@@ -1090,11 +1098,12 @@ impl Worker {
             {
                 for &window_id in &window_ids {
                     if is_declarative || self.plugins[&id].windows.want.contains(&window_id) {
-                        self.attach_window(&id, window_id);
+                        retry_attach |= self.attach_window(&id, window_id);
                     }
                 }
             }
         }
+        retry_attach
     }
 
     pub(crate) fn publish(&mut self) {
@@ -1128,6 +1137,7 @@ impl Worker {
                 let live_binding = plugin.binding().filter(|b| b.is_live());
                 PluginInfo {
                     id: id.clone(),
+                    activation: plugin.activation.clone(),
                     enabled: plugin.enabled,
                     status,
                     runtime_state,
@@ -1474,7 +1484,7 @@ mod state_machine_tests {
         runtime::{Control, Resources, Setup},
         subtitle_transfer::SubtitleTransferRegistry,
     };
-    use futures::channel::mpsc::unbounded;
+    use futures::channel::mpsc::{UnboundedReceiver, unbounded};
     use iris_api::v2::{NetworkDeclaration, SourceEntrySummary};
     use iris_core::vault::CredentialVault;
     use std::io::{Cursor, Write};
@@ -1545,7 +1555,15 @@ mod state_machine_tests {
         }
 
         fn open_window(&mut self, id: Id, generation: Generation) -> Arc<Inbox> {
-            let (wake, _rx) = unbounded();
+            self.open_window_with_wake(id, generation).0
+        }
+
+        fn open_window_with_wake(
+            &mut self,
+            id: Id,
+            generation: Generation,
+        ) -> (Arc<Inbox>, UnboundedReceiver<()>) {
+            let (wake, rx) = unbounded();
             let lease = self
                 .resources
                 .ledger
@@ -1571,6 +1589,7 @@ mod state_machine_tests {
                     cancelled: BTreeMap::new(),
                     faults: BTreeMap::new(),
                     notices: VecDeque::new(),
+                    reserved_replay: 0,
                     lifecycle_overflow: false,
                     closed: false,
                     wake_pending: false,
@@ -1578,12 +1597,14 @@ mod state_machine_tests {
                 wake,
                 _lease: lease,
             });
-            self.worker.command(Command::Open {
-                inbox: inbox.clone(),
-                snapshot: Some(PlaybackSnapshot::default()),
+            self.worker.command(Command::Open(inbox.clone()));
+            self.worker.command(Command::Snapshot {
+                window: id,
+                generation,
+                snapshot: Box::default(),
             });
             self.inboxes.push(inbox.clone());
-            inbox
+            (inbox, rx)
         }
 
         fn install_plugin(
@@ -1653,6 +1674,33 @@ mod state_machine_tests {
             .unwrap()
         }
 
+        fn client(&self, inbox: &Arc<Inbox>) -> Client {
+            let hub = Hub(Arc::new(Connection(
+                self.worker.shared.clone(),
+                self.root.clone(),
+            )));
+            Client::connected(hub, inbox.clone())
+        }
+
+        fn install_status_provider(&mut self, plugin: &str) -> Arc<Binding> {
+            let record = self.install_plugin(
+                plugin,
+                Some(&minimal_wasm()),
+                &[Capability::MediaSource, Capability::UiStatus],
+            );
+            let control = self.load_control_sync(&record);
+            let binding = self.make_binding(&control);
+            let state = self.worker.plugins.get_mut(plugin).unwrap();
+            state.runtime = RuntimeSlot::Running(Box::new(RunningRuntime {
+                control,
+                binding: Some(binding.clone()),
+                sources: None,
+                init_confirmed: true,
+                standby: StandbyState::Active,
+            }));
+            binding
+        }
+
         fn make_binding(&self, control: &Control) -> Arc<Binding> {
             let lease = self
                 .resources
@@ -1667,7 +1715,9 @@ mod state_machine_tests {
                 installed: control.installed().clone(),
                 manifest: control.shared_manifest(),
                 workbench: control.shared_workbench(),
-                revoked: CancelToken::default(),
+                activation: self.worker.plugins[&control.installed().plugin_id]
+                    .activation
+                    .clone(),
                 _lease: lease,
             })
         }
@@ -1936,7 +1986,7 @@ mod state_machine_tests {
             queue_revision: 0,
             window: Id(1),
             plugin: "vendor.gate".into(),
-            event: Box::new(HostEvent::Command {
+            event: Arc::new(HostEvent::Command {
                 id: "run".into(),
                 snapshot: None,
             }),
@@ -2002,6 +2052,118 @@ mod state_machine_tests {
     }
 
     #[test]
+    fn late_playback_events_cannot_replace_the_snapshot_for_the_next_attachment() {
+        let mut rig = HubRig::new("late-snapshot");
+        let window = Id(1);
+        let current = Generation {
+            media: Id(8),
+            seek: Id(3),
+            ..Default::default()
+        };
+        let stale = Generation {
+            seek: Id(2),
+            ..current
+        };
+        let inbox = rig.open_window(window, current);
+        let client = rig.client(&inbox);
+        let changed = |generation, position| HostEvent::StateChanged {
+            generation,
+            snapshot: PlaybackSnapshot {
+                position,
+                duration: 120.,
+                ..Default::default()
+            },
+        };
+        let shared = rig.worker.shared.clone();
+        let mut publish = |event, listeners: &[(&str, bool)]| {
+            client.broadcast(event, listeners, |_, result| result.unwrap());
+            let batch = std::mem::take(&mut shared.gate.lock().unwrap().commands);
+            let mut payload = None;
+            for command in batch {
+                if let Command::Send { event, .. } = &command
+                    && let Some(first) = payload.replace(Arc::as_ptr(event))
+                {
+                    assert_eq!(first, Arc::as_ptr(event));
+                }
+                rig.worker.command(command);
+            }
+            rig.worker.windows[&window]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .position
+        };
+        let both = &[("vendor.first", false), ("vendor.second", false)];
+        assert_eq!(publish(changed(current, 37.), &[]), 37.);
+        assert_eq!(publish(changed(stale, 9.), &[]), 37.);
+        assert_eq!(publish(changed(current, 42.), both), 42.);
+        for event in [
+            changed(stale, 9.),
+            HostEvent::Tick {
+                generation: stale,
+                position: 4.,
+                duration: 120.,
+                paused: false,
+            },
+            HostEvent::Seeked {
+                generation: stale,
+                position: 3.,
+            },
+        ] {
+            assert_eq!(publish(event, both), 42.);
+        }
+        assert_eq!(
+            publish(
+                HostEvent::Seeked {
+                    generation: current,
+                    position: 57.
+                },
+                both
+            ),
+            57.
+        );
+    }
+
+    #[test]
+    fn region_sync_replaces_a_cleared_chapter_list_before_replay() {
+        let mut rig = HubRig::new("cleared-chapters");
+        let window = Id(1);
+        rig.open_window(window, Generation::default());
+        let chapter = iris_api::v2::enhance::Chapter {
+            start_ms: 0.into(),
+            title: "Old marker".into(),
+        };
+        for chapters in [vec![chapter], Vec::new()] {
+            rig.worker.command(Command::SyncChapters {
+                window,
+                generation: Generation::default(),
+                duration: 120.,
+                chapters: chapters.clone(),
+            });
+            let snapshot = rig.worker.windows[&window].snapshot.as_ref().unwrap();
+            assert_eq!(snapshot.duration, 120.);
+            assert_eq!(snapshot.chapters, chapters);
+        }
+        rig.worker.command(Command::SyncChapters {
+            window,
+            generation: Generation {
+                media: Id(42),
+                ..Default::default()
+            },
+            duration: 1.,
+            chapters: Vec::new(),
+        });
+        assert_eq!(
+            rig.worker.windows[&window]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .duration,
+            120.
+        );
+    }
+
+    #[test]
     fn standby_missed_windows_replays_to_all_attached_windows_and_stop_retire_clears_loading() {
         let mut rig = HubRig::new("a7-a8");
         let _w1 = rig.open_window(Id(1), Generation::default());
@@ -2022,29 +2184,27 @@ mod state_machine_tests {
 
         // A.8: stop_and_retire transitions RuntimeSlot::Loading -> Idle, and late Work::Loaded
         //      retires Control without installing into Running and marks dirty.
-        let cancel = CancelToken::new();
         {
             let p = rig.worker.plugins.get_mut("vendor.sb").unwrap();
+            let cancel = p.activation.0.clone();
             p.runtime = RuntimeSlot::Loading {
-                ticket: Id(42),
                 cancel: cancel.clone(),
             };
             p.stop_and_retire(&rig.resources.telemetry, &mut rig.worker.retiring);
             assert!(p.is_idle());
             assert!(cancel.is_cancelled());
         }
-        // Late loaded result for a cancelled Loading ticket must retire control & mark dirty.
+        // Late completion for a cancelled load must retire control and mark dirty.
         let late_cancel = CancelToken::new();
         late_cancel.cancel();
         rig.worker.plugins.get_mut("vendor.sb").unwrap().runtime = RuntimeSlot::Loading {
-            ticket: Id(43),
-            cancel: late_cancel,
+            cancel: late_cancel.clone(),
         };
         rig.worker.dirty = false;
         let control = rig.load_control_sync(&rec);
         rig.worker.completed(Work::Loaded {
             plugin: "vendor.sb".into(),
-            ticket: Id(43),
+            cancel: late_cancel,
             result: Ok(Box::new(control)),
         });
         assert!(
@@ -2064,16 +2224,16 @@ mod state_machine_tests {
             queue_revision: 0,
             window: Id(1),
             plugin: "vendor.absent".into(),
-            event: Box::new(HostEvent::ModalSubmit {
+            event: Arc::new(HostEvent::ModalSubmit {
                 id: "connect".into(),
                 values: Default::default(),
                 action: None,
             }),
             generation,
             request: None,
-            origin: crate::hub::EventOrigin::Modal {
+            origin: crate::hub::EventOrigin::Interaction {
                 binding: std::sync::Weak::new(),
-                submission: Arc::downgrade(&submission),
+                submission: Some(Arc::downgrade(&submission)),
                 user_initiated: true,
             },
             wake_if_dormant: true,
@@ -2107,7 +2267,7 @@ mod state_machine_tests {
             queue_revision: 0,
             window: Id(1),
             plugin: "vendor.source".into(),
-            event: Box::new(HostEvent::ResolveUrl {
+            event: Arc::new(HostEvent::ResolveUrl {
                 request_id,
                 url: url.into(),
             }),
@@ -2333,22 +2493,22 @@ mod state_machine_tests {
         );
     }
 
+    fn feed_target() -> BrowseTarget {
+        BrowseTarget {
+            source: "feed".into(),
+            folder: None,
+            query: None,
+            filters: Default::default(),
+        }
+    }
+
     fn queue_feed_page(inbox: &Inbox, binding: &Arc<Binding>) -> (Id, Arc<RequestTicket>) {
         let owner = &binding.installed.installation_id;
         let mut state = inbox.lock();
         let generation = state.generation;
         let (view, ticket) = state
             .requests
-            .open_view(
-                owner,
-                generation.context,
-                BrowseTarget {
-                    source: "feed".into(),
-                    folder: None,
-                    query: None,
-                    filters: Default::default(),
-                },
-            )
+            .open_view(owner, generation.context, feed_target())
             .unwrap();
         let page = state
             .requests
@@ -2369,15 +2529,279 @@ mod state_machine_tests {
     }
 
     #[test]
+    fn page_commit_requires_inbox_room_and_live_ownership_at_timeout() {
+        let mut rig = HubRig::new("page-commit");
+        let inbox = rig.open_window(Id(1), Generation::default());
+        let client = rig.client(&inbox);
+        let plugin = "vendor.feed";
+        let binding = rig.install_status_provider(plugin);
+        rig.worker.dirty = true;
+        rig.worker.publish();
+
+        let catalog = client.catalog();
+        let seen = catalog.active_plugin(plugin).unwrap();
+        let (view, first) = client.browse(seen, feed_target()).unwrap();
+        let reply = |id, next| {
+            let mut page: iris_api::v2::source::SourcePage =
+                serde_json::from_str(r#"{"source_id":"feed","title":"Feed"}"#).unwrap();
+            page.next_page = next;
+            crate::actor::Update::test_command(
+                Some(inbox.id),
+                iris_api::v2::HostCommand::ProvideSourcePage {
+                    request_id: id,
+                    page: Box::new(page),
+                },
+            )
+        };
+        rig.worker.deliver(plugin, reply(first, Some("p2".into())));
+        assert_eq!(client.cancel_request(plugin, first), Ok(false));
+        assert!(
+            matches!(client.poll().as_slice(), [Notice::Page { request, .. }] if *request == first)
+        );
+
+        let next = client.next_page(seen, view, "p2").unwrap();
+        for i in 0..super::super::INBOX_NORMAL_LIMIT {
+            inbox.push(Notice::OriginClosed(Id(i as u64))).unwrap();
+        }
+        rig.worker.deliver(plugin, reply(next, None));
+        assert!(matches!(client.poll().last(), Some(Notice::Error {
+            request: Some(id), code: ErrorCode::Backpressure, ..
+        }) if *id == next));
+        let retry = client.next_page(seen, view, "p2").unwrap();
+        rig.worker.deliver(plugin, reply(retry, None));
+        assert_eq!(client.cancel_request(plugin, retry), Ok(false));
+        client.close_view(plugin, view).unwrap();
+        assert_ne!(client.cancel_request(plugin, retry), Ok(false));
+        assert!(client.poll().is_empty());
+
+        let (_, unread) = queue_feed_page(&inbox, &binding);
+        binding.activation.0.cancel();
+        assert_ne!(client.cancel_request(plugin, unread.id), Ok(false));
+        assert!(matches!(
+            client.poll().as_slice(),
+            [Notice::Error {
+                code: ErrorCode::Cancelled,
+                ..
+            }]
+        ));
+    }
+
+    fn assert_reply_during_window_close(target: Option<Id>) {
+        let mut rig = HubRig::new("late-window-reply");
+        let closing = rig.open_window(Id(1), Generation::default());
+        let sibling = rig.open_window(Id(2), Generation::default());
+        let plugin = "vendor.late";
+        let binding = rig.install_status_provider(plugin);
+        let state = rig.worker.plugins.get_mut(plugin).unwrap();
+        state.windows.attached.extend([closing.id, sibling.id]);
+        let (_, ticket) = queue_feed_page(&sibling, &binding);
+
+        // Close on the client after the worker's close sweep and before it
+        // forwards an actor reply. No sleeps or worker scheduling required.
+        let client = rig.client(&closing);
+        client.shutdown();
+        assert!(closing.is_closed() && rig.worker.windows.contains_key(&closing.id));
+        let status = iris_api::v2::HostCommand::SetStatuses { badges: vec![] };
+        rig.worker
+            .deliver(plugin, crate::actor::Update::test_command(target, status));
+        assert_eq!(rig.worker.plugins[plugin].fault, FaultState::Clear);
+        assert!(binding.is_live() && !ticket.cancel.is_cancelled());
+        let state = sibling.lock();
+        assert!(
+            matches!(state.notices.front(), Some(Notice::Page { request, .. }) if *request == ticket.id)
+        );
+        assert_eq!(state.notices.len(), 1 + usize::from(target.is_none()));
+    }
+
+    #[test]
+    fn closing_window_does_not_revoke_sibling_on_direct_reply() {
+        assert_reply_during_window_close(Some(Id(1)));
+    }
+
+    #[test]
+    fn closing_window_does_not_revoke_sibling_on_global_reply() {
+        assert_reply_during_window_close(None);
+    }
+
+    #[test]
+    fn source_requests_recheck_package_before_and_during_deferred_attachment() {
+        let mut rig = HubRig::new("deferred-package");
+        let inbox = rig.open_window(Id(1), Generation::default());
+        let client = rig.client(&inbox);
+        let plugin = "vendor.feed";
+        let binding = rig.install_status_provider(plugin);
+        rig.worker.dirty = true;
+        rig.worker.publish();
+        let resolve = |seen| client.resolve(seen, "feed", None, "toyplane", None, false);
+        let catalog = client.catalog();
+        let seen = catalog.active_plugin(plugin).unwrap();
+        let mut replaced = binding.installed.clone();
+        replaced.digest[0] ^= 1;
+        let stale = PluginInfo {
+            installed: Some(replaced.clone()),
+            binding: None,
+            ..seen.clone()
+        };
+        assert_eq!(resolve(&stale), Err(ErrorCode::StaleHandle));
+        let (view, first) = client.browse(seen, feed_target()).unwrap();
+        let second = resolve(seen).unwrap();
+        let shared = rig.worker.shared.clone();
+        let next = || shared.gate.lock().unwrap().commands.pop_front().unwrap();
+        rig.worker.command(next());
+        assert_eq!(rig.worker.plugins[plugin].windows.pending_sends.len(), 1);
+        rig.worker.plugins.get_mut(plugin).unwrap().record = Ok(replaced);
+        rig.worker.command(next());
+        rig.worker.drain_pending_sends(plugin);
+        assert!(rig.worker.plugins[plugin].windows.pending_sends.is_empty());
+        let failed: Vec<_> = client
+            .poll()
+            .into_iter()
+            .map(|notice| match notice {
+                Notice::Error {
+                    request: Some(id),
+                    code: ErrorCode::StaleHandle,
+                    ..
+                } => id,
+                _ => panic!("unexpected notice"),
+            })
+            .collect();
+        assert_eq!(failed, [second, first]);
+        let owner = &binding.installed.installation_id;
+        let state = inbox.lock();
+        assert_eq!(state.requests.in_flight_count(owner), 0);
+        // A failed first page has no cursor and no owner left to close it.
+        assert_eq!(
+            state.requests.target(owner, view).err(),
+            Some(ErrorCode::StaleHandle)
+        );
+    }
+
+    #[test]
+    fn source_actions_remain_bound_before_and_after_entering_the_attachment_queue() {
+        let mut rig = HubRig::new("source-action-owner");
+        let inbox = rig.open_window(Id(1), Generation::default());
+        let plugin = "vendor.actions";
+        let original = rig.install_status_provider(plugin);
+        rig.worker.dirty = true;
+        rig.worker.publish();
+        let session = crate::WindowSession::new(rig.client(&inbox), None);
+        let action = || HostEvent::SourceEntryAction {
+            source_id: "feed".into(),
+            folder_id: Some("season".into()),
+            entry_id: "episode".into(),
+            action_id: "save".into(),
+        };
+        let shared = rig.worker.shared.clone();
+        let enqueue = |user| {
+            let report = if user {
+                session.send_user_event(plugin, action())
+            } else {
+                session.send_to(plugin, action())
+            };
+            assert!(report.notices.is_empty());
+            let command = shared.gate.lock().unwrap().commands.pop_front().unwrap();
+            let Command::Send { origin, .. } = &command else {
+                panic!("expected source action")
+            };
+            assert!(matches!(origin, crate::hub::EventOrigin::Interaction {
+                submission: None, user_initiated, ..
+            } if *user_initiated == user));
+            assert!(origin.accepts_binding(Some(&original)));
+            command
+        };
+        rig.worker.command(enqueue(true));
+        let delayed = enqueue(false);
+        assert_eq!(rig.worker.plugins[plugin].windows.pending_sends.len(), 1);
+        // Even an identical package restarted under the same installation
+        // must never receive an action from its predecessor.
+        let replacement = rig.make_binding(rig.worker.plugins[plugin].control().unwrap());
+        rig.worker
+            .plugins
+            .get_mut(plugin)
+            .unwrap()
+            .running_mut()
+            .unwrap()
+            .binding = Some(replacement.clone());
+        rig.worker.command(delayed);
+        let pending = &rig.worker.plugins[plugin].windows.pending_sends;
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].origin.accepts_binding(Some(&replacement)));
+        original.activation.0.cancel();
+        assert!(matches!(
+            session.send_user_event(plugin, action()).notices.as_slice(),
+            [Notice::Error {
+                code: ErrorCode::StaleHandle,
+                ..
+            }]
+        ));
+        assert!(shared.gate.lock().unwrap().commands.is_empty());
+    }
+
+    #[test]
+    fn global_replay_waits_for_room_before_marking_window_ready() {
+        let mut rig = HubRig::new("full-replay");
+        let (inbox, mut wake) = rig.open_window_with_wake(Id(3), Generation::default());
+        let client = rig.client(&inbox);
+        let plugin = "vendor.replay";
+        let binding = rig.install_status_provider(plugin);
+        let owner = &binding.installed.installation_id;
+        for _ in 0..2 {
+            let status = iris_api::v2::HostCommand::SetStatuses { badges: vec![] };
+            rig.worker
+                .deliver(plugin, crate::actor::Update::test_command(None, status));
+        }
+
+        let capacity = super::super::INBOX_NORMAL_LIMIT;
+        for i in 1..capacity {
+            inbox.push(Notice::OriginClosed(Id(i as u64))).unwrap();
+        }
+        // One slot cannot hold both updates. No partial replay, readiness
+        // or timer retry until the UI actually consumes a notice.
+        rig.worker.shared.gate.lock().unwrap().wake = false;
+        assert!(!rig.worker.attach_window(plugin, inbox.id));
+        assert!(
+            !rig.worker.plugins[plugin]
+                .windows
+                .attached
+                .contains(&inbox.id)
+        );
+        assert!(inbox.lock().ready.is_empty());
+        assert_eq!(inbox.lock().notices.len(), capacity - 1);
+        assert!(!rig.worker.shared.gate.lock().unwrap().wake);
+        assert!(wake.try_recv().is_ok() && wake.try_recv().is_err());
+
+        assert_eq!(client.poll_bounded(1, usize::MAX).0.len(), 1);
+        assert!(rig.worker.shared.gate.lock().unwrap().wake);
+        // The previous partial poll has already scheduled a wake. The
+        // attachment must be visible even when it coalesces with that wake.
+        assert!(!rig.worker.attach_window(plugin, inbox.id));
+        assert!(inbox.lock().ready.contains(owner));
+        assert!(wake.try_recv().is_ok() && wake.try_recv().is_err());
+        let (first, synced) =
+            client.poll_bounded(crate::POLL_NOTICE_LIMIT, crate::POLL_ACTION_LIMIT);
+        assert_eq!(first.len(), crate::POLL_NOTICE_LIMIT);
+        assert!(!synced.contains(owner));
+        assert!(wake.try_recv().is_ok() && wake.try_recv().is_err());
+        let (rest, synced) = client.poll_bounded(usize::MAX, 1);
+        assert!(matches!(rest.last(), Some(Notice::Commands(_))));
+        assert!(!synced.contains(owner));
+        assert!(wake.try_recv().is_ok() && wake.try_recv().is_err());
+        let (last, synced) = client.poll_bounded(usize::MAX, 1);
+        assert!(matches!(last.as_slice(), [Notice::Commands(_)]));
+        assert!(synced.contains(owner));
+        assert_eq!(first.len() + rest.len() + last.len(), capacity);
+        assert!(wake.try_recv().is_err());
+        client.shutdown();
+        assert!(inbox.lock().ready.is_empty());
+        assert!(wake.try_recv().is_err());
+    }
+
+    #[test]
     fn polling_after_revocation_finishes_unread_source_replies_before_cleanup() {
         let mut rig = HubRig::new("revoked-before-poll");
         let generation = Generation::default();
         let inbox = rig.open_window(Id(1), generation);
-        let hub = Hub(Arc::new(Connection(
-            rig.worker.shared.clone(),
-            rig.root.clone(),
-        )));
-        let client = Client::connected(hub, inbox.clone());
+        let client = rig.client(&inbox);
         let plugin = "vendor.source";
         let record = rig.install_plugin(plugin, Some(&minimal_wasm()), &[Capability::MediaSource]);
         let control = rig.load_control_sync(&record);
@@ -2389,7 +2813,7 @@ mod state_machine_tests {
         inbox.lock().requests.close_view(owner, closed).unwrap();
 
         // stop_with_telemetry revokes the binding before fail_plugin_requests.
-        binding.revoked.cancel();
+        binding.activation.0.cancel();
         let notices = client.poll();
         assert_eq!(notices.len(), 2);
         for (notice, expected) in notices.iter().zip([request, retained.id]) {
@@ -2526,7 +2950,7 @@ mod state_machine_tests {
             installed: rec.clone(),
             manifest: rig.worker.plugins["vendor.org"].manifest.clone().unwrap(),
             workbench: None,
-            revoked: CancelToken::default(),
+            activation: Default::default(),
             _lease: rig
                 .resources
                 .ledger

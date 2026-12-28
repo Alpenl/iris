@@ -22,7 +22,7 @@ use iris_core::locale::UiLocale;
 use super::WindowShell;
 use super::context_menu::ContextTarget;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{Button, ellipsis_text, icon, stable_element_id, tip};
+use super::kit::{Button, ellipsis_text, hstack, icon, stable_element_id, text_label, tip};
 use super::state::BrowsePage;
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -48,6 +48,39 @@ fn open_sidebar_folder_menu(
     );
 }
 
+fn search_row(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    placeholder: &'static str,
+    close_label: &'static str,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    hstack(SPACE_XS)
+        .w_full()
+        .child(div().flex_1().min_w_0().child(render_text_field(
+            model,
+            TextFieldSpec {
+                id: "sidebar-search-input".into(),
+                kind: TextFieldKind::Search,
+                placeholder: placeholder.into(),
+                height: t.control_h_sm,
+                leading_icon: Some(Icon::Search),
+                borderless: false,
+            },
+            Some(window),
+            cx,
+        )))
+        .child(
+            Button::compact_icon("sb-search-close", Icon::Close, t)
+                .tooltip(tip(close_label, Some("Esc".into())))
+                .stop_mouse_down(MouseButton::Left)
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.toggle_search(w, cx)
+                })),
+        )
+}
+
 fn files_action_bar(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -58,62 +91,36 @@ fn files_action_bar(
 ) -> Option<Div> {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let is_local_or_archive =
-        m.catalog().active_source().is_local() || m.catalog().active_source().is_archive();
-    let is_archive = m.catalog().active_source().is_archive();
-    let search_open = m.text_inputs.search_open;
-    let show_home_crumb = m.app.exclusive_sidebar_plugin().is_none();
     let metrics = sidebar_chrome_metrics(compact_header);
 
     let bar_h = f32::from(t.control_h_sm) + metrics.files_bar_extra_h;
-    if search_open {
-        let remote_searchable = matches!(
-            m.catalog().active_source(),
-            ActiveSource::Plugin(ps) if ps.supports_search
-        );
-        let placeholder = if remote_searchable {
+    if m.text_inputs.search_open {
+        let placeholder = if m.catalog().supports_remote_search() {
             loc.pick("筛选（Enter 远程搜索）…", "Filter (Enter remote)…")
         } else {
             loc.pick("筛选当前列表…", "Filter list…")
         };
         return Some(
-            div()
-                .w_full()
-                .min_h(px(bar_h))
-                .flex_none()
-                .px(px(FILES_BAR_PAD_X))
-                .py(px(metrics.files_bar_pad_y))
-                .flex()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-                .child(div().flex_1().min_w_0().child(render_text_field(
-                    model,
-                    TextFieldSpec {
-                        id: "sidebar-search-input".into(),
-                        kind: TextFieldKind::Search,
-                        placeholder: placeholder.into(),
-                        height: t.control_h_sm,
-                        leading_icon: Some(Icon::Search),
-                        borderless: false,
-                    },
-                    Some(window),
-                    cx,
-                )))
-                .child(
-                    Button::compact_icon("sb-search-close", Icon::Close, t)
-                        .tooltip(tip(
-                            loc.pick("退出筛选", "Close Filter"),
-                            Some("Esc".into()),
-                        ))
-                        .stop_mouse_down(MouseButton::Left)
-                        .on_click(model_listener(model, |this, _, w, cx| {
-                            this.toggle_search(&super::actions::ToggleSearch, w, cx);
-                        })),
-                ),
+            search_row(
+                model,
+                window,
+                placeholder,
+                loc.pick("退出筛选", "Close Filter"),
+                t,
+                cx,
+            )
+            .min_h(px(bar_h))
+            .flex_none()
+            .px(px(FILES_BAR_PAD_X))
+            .py(px(metrics.files_bar_pad_y))
+            .when(!hide_dividers, |d| d.border_b_1().border_color(t.line)),
         );
     }
 
+    let source = m.catalog().visible_source();
+    let is_local_or_archive = matches!(source, Some(ActiveSource::Local | ActiveSource::Archive));
+    let is_archive = matches!(source, Some(ActiveSource::Archive));
+    let show_home_crumb = m.app.exclusive_sidebar_plugin().is_none();
     let active_sort = m.catalog().active_sort();
     let sort_active = if is_local_or_archive {
         active_sort.is_some_and(|sort| sort != (SortBy::Name, SortOrder::Asc))
@@ -218,10 +225,10 @@ fn files_action_bar(
                         model_listener(model, open_sidebar_folder_menu),
                     )
                     .child(icon(
-                        if is_local_or_archive {
-                            Icon::Folder
+                        if source.is_none() {
+                            Icon::StarFill
                         } else {
-                            Icon::Globe
+                            Icon::Folder
                         },
                         IconSize::Sm,
                         if is_archive {
@@ -239,20 +246,11 @@ fn files_action_bar(
                             .text_size(t.text_sm)
                             .text_color(t.text),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child("▾"),
-                    ),
+                    .child(text_label("▾", t.text_xs, t.text_faint).flex_none()),
             )
             .child(
-                div()
+                hstack(BAR_TOOLS_GAP)
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(BAR_TOOLS_GAP))
                     .child(
                         Button::compact_icon("sb-search", Icon::Search, t)
                             .tooltip(tip(
@@ -260,10 +258,10 @@ fn files_action_bar(
                                 hint_search,
                             ))
                             .on_click(model_listener(model, |this, _, w, cx| {
-                                this.toggle_search(&super::actions::ToggleSearch, w, cx);
+                                this.toggle_search(w, cx)
                             })),
                     )
-                    .child(sort_button)
+                    .when(source.is_some(), |d| d.child(sort_button))
                     .child(
                         Button::compact_icon(
                             ("sb-density", usize::from(comfortable_rows)),
@@ -289,29 +287,34 @@ fn files_action_bar(
                             },
                         )),
                     )
-                    .child(
-                        Button::compact_icon(
-                            stable_element_id("sb-pin", &bookmark),
-                            Icon::Bookmark,
-                            t,
+                    .when(source.is_some(), |d| {
+                        d.child(
+                            Button::compact_icon(
+                                stable_element_id("sb-pin", &bookmark),
+                                Icon::Bookmark,
+                                t,
+                            )
+                            .selected(is_bookmarked)
+                            .accent_when_selected(true)
+                            .tooltip(tip(
+                                if is_bookmarked {
+                                    loc.pick(
+                                        "已固定为书签（点击移除）",
+                                        "Bookmarked (click to remove)",
+                                    )
+                                } else {
+                                    loc.pick("固定当前目录到常驻书签", "Pin Folder to Bookmarks")
+                                },
+                                None,
+                            ))
+                            .on_click(model_listener(
+                                model,
+                                move |this, _, _, cx| {
+                                    this.toggle_current_location_bookmark(bookmark.as_ref(), cx);
+                                },
+                            )),
                         )
-                        .selected(is_bookmarked)
-                        .accent_when_selected(true)
-                        .tooltip(tip(
-                            if is_bookmarked {
-                                loc.pick("已固定为书签（点击移除）", "Bookmarked (click to remove)")
-                            } else {
-                                loc.pick("固定当前目录到常驻书签", "Pin Folder to Bookmarks")
-                            },
-                            None,
-                        ))
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, _, cx| {
-                                this.toggle_current_location_bookmark(bookmark.as_ref(), cx);
-                            },
-                        )),
-                    )
+                    })
                     .child(
                         Button::compact_icon("sb-folder-more", Icon::More, t)
                             .selected(folder_menu_open)
@@ -330,11 +333,8 @@ fn files_action_bar(
 
 /// 「首页 /」 breadcrumb leading back to the 浏览 home.
 pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens) -> Div {
-    div()
+    hstack(SPACE_XS)
         .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_XS))
         .child(
             div()
                 .id("sb-crumb-home")
@@ -354,12 +354,7 @@ pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: T
                     this.show_browse_page(BrowsePage::Home, cx);
                 })),
         )
-        .child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-                .child("/"),
-        )
+        .child(text_label("/", t.text_xs, t.text_faint))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -462,8 +457,7 @@ pub(in crate::ui) fn render_panel(
     let browse_page = m.effective_browse_page();
     let mode_actions = match (mode, &browse_page) {
         (SidebarMode::Browse, BrowsePage::Location)
-            if m.catalog().active_source().is_local()
-                || m.catalog().active_source().is_archive() =>
+            if m.catalog().visible_plugin_source().is_none() =>
         {
             files_action_bar(model, window, hide_dividers, compact_header, t, cx)
         }

@@ -27,7 +27,7 @@ use gpui::{
 use iris_core::settings::Side;
 
 use super::WindowShell;
-use super::kit::ellipsis_text;
+use super::kit::{ellipsis_text, hstack};
 use super::views::model_listener;
 use crate::platform;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
@@ -92,7 +92,7 @@ pub(super) fn render_titlebar(
             )
         })
         .when(!mac && !m.is_fullscreen(), |d| {
-            let maximized = WindowShell::is_window_maximized(window);
+            let maximized = crate::ui::state::is_window_maximized(window);
             d.child(
                 // Leave the native top resize edge above the Windows drag area.
                 div()
@@ -207,11 +207,8 @@ fn titlebar_divider(hide_dividers: bool, t: ThemeTokens, margin_x: f32) -> Div {
 }
 
 fn render_brand_version(show_version: bool, t: ThemeTokens, cx: &App) -> Div {
-    div()
+    hstack(COMPACT_GAP)
         .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(COMPACT_GAP))
         .child(
             div()
                 .flex_none()
@@ -277,12 +274,9 @@ fn render_title_breadcrumb(
     let show_folder = !folder.is_empty() && win_w >= 680.;
     let folder_cap = (win_w * 0.15).clamp(56., 128.);
     Some(
-        div()
+        hstack(COMPACT_GAP)
             .flex_1()
             .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(COMPACT_GAP))
             .font_family(ThemeFonts::of(cx).mono)
             .text_size(t.text_sm)
             .when(show_folder, |d| {

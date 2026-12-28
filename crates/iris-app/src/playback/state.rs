@@ -46,6 +46,14 @@ struct AutomationRequests {
 
 const SPEED: ControlledStateKey = ControlledStateKey::PlaybackSpeed;
 
+// Match the player's bounds before arbitrating ownership or announcing the change.
+pub(super) fn validated_speed(speed: f64) -> Result<f64> {
+    if !speed.is_finite() {
+        return Err(anyhow!("invalid playback speed"));
+    }
+    Ok(speed.clamp(MIN_SPEED, MAX_SPEED))
+}
+
 impl AutomationRequests {
     fn invalidate_replaced_owner(&mut self, key: ControlledStateKey, next: &SessionOwnership) {
         if self
@@ -101,8 +109,14 @@ impl AutomationContext<'_> {
         session: &mut S,
         owner: AutomationOwner,
         key: ControlledStateKey,
-        command: Command,
+        mut command: Command,
     ) -> (AutomationOutcome, Result<()>) {
+        if let Command::SetSpeed(speed) = &mut command {
+            *speed = match validated_speed(*speed) {
+                Ok(speed) => speed,
+                Err(error) => return (AutomationOutcome::Failed, Err(error)),
+            };
+        }
         let mut candidate = self.requests.candidate(self.ownership, key);
         let outcome = candidate.request_automation(key, owner);
         match &outcome {
@@ -144,17 +158,14 @@ impl AutomationContext<'_> {
         command: Command,
     ) -> Result<AutomationOutcome> {
         if let Command::SetSpeed(speed) = command {
-            if !speed.is_finite() {
-                return Err(anyhow!("invalid automation speed"));
-            }
-            let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
             if self.boost.is_active() {
                 self.requests.invalidate_replaced_owner(key, &candidate);
                 self.requests.held_speed = Some((speed, candidate));
                 return Ok(AutomationOutcome::Deferred);
             }
-            self.baseline.get_or_insert(session.state().speed);
-            session.execute(Command::SetSpeed(speed))?;
+            let baseline = session.state().speed;
+            session.execute(command)?;
+            self.baseline.get_or_insert(baseline);
         } else {
             session.execute(command)?;
         }
@@ -271,21 +282,16 @@ pub const fn should_prevent_display_sleep(
 pub fn compute_now_playing<S: SessionPort>(
     session: PlaybackView<'_, S>,
 ) -> Option<NowPlayingSnapshot> {
-    match session.kind() {
-        Some(kind @ (Kind::Video | Kind::Audio)) if session.is_loaded() => {
-            let title = session.current_title().map(str::to_owned).or_else(|| {
-                session
-                    .current()
-                    .and_then(Path::file_name)
-                    .map(|name| name.to_string_lossy().into_owned())
-            })?;
-            Some(NowPlayingSnapshot {
-                title,
-                is_video: kind == Kind::Video,
-            })
-        }
-        _ => None,
+    let kind @ (Kind::Video | Kind::Audio) = session.kind()? else {
+        return None;
+    };
+    if !session.is_loaded() {
+        return None;
     }
+    Some(NowPlayingSnapshot {
+        title: session.now_playing_title()?,
+        is_video: kind == Kind::Video,
+    })
 }
 
 /// Explicit state machine governing cross-window exclusive playback claims and
@@ -373,14 +379,7 @@ impl PlaybackClaimState {
                 || !st.paused
                 || self.is_unpause_pending()
                 || self.is_awaiting_pause_ack();
-            if awaiting_pause_ack || load_generation.is_some() {
-                Self::Yielded {
-                    load_generation,
-                    awaiting_pause_ack,
-                }
-            } else {
-                Self::Active
-            }
+            Self::yielded(load_generation, awaiting_pause_ack)
         } else if st.pause_receipt.is_some()
             || st.paused
             || st.ended
@@ -393,21 +392,24 @@ impl PlaybackClaimState {
         !paused
     }
 
-    /// Clears `awaiting_pause_ack` once mpv reports `Paused(true)` while preserving any
-    /// `load_generation` yield mark for an in-flight or not-yet-loaded timed file.
+    pub(super) const fn yielded(load_generation: Option<u64>, awaiting_pause_ack: bool) -> Self {
+        if load_generation.is_some() || awaiting_pause_ack {
+            Self::Yielded {
+                load_generation,
+                awaiting_pause_ack,
+            }
+        } else {
+            Self::Active
+        }
+    }
+
+    /// The loaded item can remain yielded after its own pause is acknowledged.
     pub(super) fn acknowledge_pause(&mut self) {
         if let Self::Yielded {
-            load_generation,
-            awaiting_pause_ack: true,
+            load_generation, ..
         } = *self
         {
-            *self = match load_generation {
-                Some(gen_id) => Self::Yielded {
-                    load_generation: Some(gen_id),
-                    awaiting_pause_ack: false,
-                },
-                None => Self::Active,
-            };
+            *self = Self::yielded(load_generation, false);
         }
     }
 }
@@ -577,8 +579,8 @@ pub struct PlaybackOrchestrator<S = Session> {
     speed_before_automation: Option<f64>,
     requests: AutomationRequests,
     pub(super) playback_claim: PlaybackClaimState,
-    /// A confirmed seek position is ready to persist on scrub release.
-    pub(super) seek_progress_ready: bool,
+    /// A pause or seek needs a settled, non-dragging playback position.
+    pub(super) progress_flush_pending: bool,
     pub(super) pending_screenshot_clipboard: BTreeMap<u64, bool>,
 }
 
@@ -647,16 +649,15 @@ impl<S> PlaybackOrchestrator<S> {
             speed_before_automation: None,
             requests: AutomationRequests::default(),
             playback_claim: PlaybackClaimState::Active,
-            seek_progress_ready: false,
+            progress_flush_pending: false,
             pending_screenshot_clipboard: BTreeMap::new(),
         }
     }
 
-    /// Consumes a scrub-deferred seek flush after an explicit progress save (e.g.
-    /// non-drag timeline release, window blur, file switch, or shutdown) while leaving
-    /// an in-flight `AwaitingPosition` seek armed for its incoming post-seek timestamp.
+    /// An explicit save consumes the deferred request. An in-flight seek
+    /// still requests a fresh save when its new position arrives.
     pub(crate) fn clear_ready_seek_progress_flush(&mut self) {
-        self.seek_progress_ready = false;
+        self.progress_flush_pending = false;
     }
 
     pub fn set_privacy_mode(&mut self, enabled: bool) {
@@ -862,34 +863,12 @@ impl<S> PlaybackOrchestrator<S> {
         self.playback_claim = PlaybackClaimState::Active;
     }
 
-    pub(super) fn clear_yielded_load_generation(&mut self) {
-        if let PlaybackClaimState::Yielded {
-            load_generation: Some(_),
-            awaiting_pause_ack,
-        } = self.playback_claim
-        {
-            self.playback_claim = if awaiting_pause_ack {
-                PlaybackClaimState::Yielded {
-                    load_generation: None,
-                    awaiting_pause_ack: true,
-                }
-            } else {
-                PlaybackClaimState::Active
-            };
-        }
+    pub(super) const fn load_is_yielded(&self) -> bool {
+        matches!(self.playback_claim.yielded_load_generation(), Some(g) if g == self.load.generation)
     }
 
     pub(super) const fn is_yielded(&self) -> bool {
-        match self.playback_claim {
-            PlaybackClaimState::Yielded {
-                load_generation,
-                awaiting_pause_ack,
-            } => {
-                awaiting_pause_ack
-                    || matches!(load_generation, Some(generation) if generation == self.load.generation)
-            }
-            PlaybackClaimState::Active | PlaybackClaimState::UnpausePending => false,
-        }
+        self.playback_claim.is_awaiting_pause_ack() || self.load_is_yielded()
     }
 }
 
@@ -1014,31 +993,21 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.view().readable_subtitle_tracks()
     }
 
-    /// Bumps `content_revision` for every subtitle track currently present in the session
-    /// (called on media open and subtitle track updates), pruning removed track IDs, and
-    /// returns `(track_id, revision)` pairs.
-    pub fn bump_all_subtitle_track_revisions(&mut self, clear_prior: bool) -> Vec<(i64, u64)> {
-        let ids: Vec<i64> = self
+    /// Every current track gets a new revision, including reused IDs on media changes.
+    pub(crate) fn bump_all_subtitle_track_revisions(&mut self) {
+        let ids: Vec<_> = self
             .session
             .tracks_of(TrackKind::Sub)
-            .into_iter()
-            .map(|tr| tr.id)
+            .map(|track| track.id)
             .collect();
-        if clear_prior {
-            self.subtitle_track_revisions.clear();
-        } else {
-            self.subtitle_track_revisions
-                .retain(|id, _| ids.contains(id));
-        }
-        let mut updated = Vec::with_capacity(ids.len());
+        self.subtitle_track_revisions
+            .retain(|id, _| ids.contains(id));
         for id in ids {
-            let rev = self.bump_subtitle_track_revision(id);
-            updated.push((id, rev));
+            self.bump_subtitle_track_revision(id);
         }
-        updated
     }
 
-    fn uri_is_photo(uri: &MediaUri) -> bool {
+    pub(super) fn uri_is_photo(uri: &MediaUri) -> bool {
         match uri {
             MediaUri::Local(path) => library::kind_of(path) == Some(Kind::Photo),
             MediaUri::Archive { entry, .. } => {
@@ -1093,7 +1062,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Returns `true` when temporary hold-to-boost speed may engage (actively playing
     /// non-live video or audio).
     pub fn can_engage_temporary_speed_boost(&self) -> bool {
-        self.is_actively_playing() && !self.session.state().is_live
+        !self.is_yielded() && self.is_actively_playing() && !self.session.state().is_live
     }
 
     /// User/preset speed without transient automation or hold-to-boost overrides.
@@ -1101,15 +1070,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.speed_before_automation
             .or_else(|| self.temp_speed_boost.pre_boost_speed())
             .unwrap_or(self.session.state().speed)
-    }
-
-    pub(super) fn sanitized_current_speed(&self) -> f64 {
-        let cur = self.session.state().speed;
-        if cur.is_finite() {
-            cur.clamp(MIN_SPEED, MAX_SPEED)
-        } else {
-            1.0
-        }
     }
 
     pub(super) fn is_timed_media(&self) -> bool {

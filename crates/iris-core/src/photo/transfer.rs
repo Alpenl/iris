@@ -297,8 +297,7 @@ fn verify(file: &File, path: &Path) -> io::Result<()> {
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    let id = |file| super::version::windows_version(file).map(|(drive, hi, lo, _)| (drive, hi, lo));
-    if id(file).ok_or_else(changed)? != id(&current).ok_or_else(changed)? {
+    if !crate::fs_util::same_file(file, &current).map_err(|_| changed())? {
         return Err(changed());
     }
     Ok(())

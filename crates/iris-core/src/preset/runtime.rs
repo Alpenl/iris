@@ -7,9 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::catalog::SidebarMode;
-use crate::player::AspectMode;
 use crate::settings::{
     AlwaysOnTopMode, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
     MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH, MIN_SPEED,
@@ -26,21 +25,17 @@ use super::{
 const WINDOW_LOCAL_BITS: [u64; 3] = [mask::DIR_OPEN, mask::ON_TOP, mask::WIN_SIZE];
 const WINDOW_LOCAL_MASK: u64 = mask::DIR_OPEN | mask::ON_TOP | mask::WIN_SIZE;
 
-/// Bitset for transient non-`Settings` dimensions owned by an active preset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TransientFields(u8);
-
-impl TransientFields {
-    const SIDEBAR_MODE: u8 = 1 << 0;
-    const ASPECT: u8 = 1 << 1;
-    const OPEN_SOURCE: u8 = 1 << 2;
-
-    const fn set(&mut self, bit: u8) {
-        self.0 |= bit;
-    }
-
-    const fn has(self, bit: u8) -> bool {
-        self.0 & bit != 0
+impl PresetTransition {
+    /// Saving the current workspace can remove a rollback effect, but can't
+    /// apply a new one to the current window. Size is tracked by WIN_SIZE.
+    fn retain_layout_changes(&mut self, applied: &Self) {
+        self.sidebar_mode = applied.sidebar_mode.and(self.sidebar_mode);
+        self.aspect = applied.aspect.and(self.aspect);
+        self.speed = applied.speed.and(self.speed);
+        if applied.open_source.is_none() {
+            self.open_source = None;
+            self.restore_local_source = false;
+        }
     }
 }
 
@@ -50,10 +45,9 @@ struct ActivePresetRevert {
     initial_mask: u64,
     active_mask: u64,
     applied: Settings,
-    previous_layout: PresetLayout,
+    rollback: PresetTransition,
     previous_directory_open: bool,
     previous_pin: AlwaysOnTopMode,
-    transient: TransientFields,
     initial_plugins: BTreeMap<String, bool>,
     plugin_overrides: BTreeMap<String, bool>,
 }
@@ -69,7 +63,10 @@ pub enum PersistMode {
 /// Holds the user's clean daily `baseline` (`settings.conf`) and active revert state.
 #[derive(Clone, Debug)]
 pub struct PresetRuntime {
-    baseline: Settings,
+    baseline: Arc<Settings>,
+    // Compare local edits against the last accepted local values, never against a
+    // sibling's merged disk image. Clean windows and snapshots share both references.
+    saved_baseline: Arc<Settings>,
     plugin_capture_baseline: Vec<String>,
     active: Option<ActivePresetRevert>,
     /// A peer retired the preset without resizing this window. Exclude that
@@ -83,22 +80,13 @@ pub struct PresetRuntime {
 
 struct EvaluatedPreset {
     bits: u64,
-    transient: TransientFields,
-    sidebar_mode: Option<SidebarMode>,
-    window_size: Option<(f32, f32)>,
-    aspect: Option<AspectMode>,
-    speed: Option<f64>,
-    open_source: Option<(String, String)>,
+    changes: PresetTransition,
     plugin_overrides: BTreeMap<String, bool>,
 }
 
 fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> EvaluatedPreset {
     let mut bits = 0u64;
-    let mut transient = TransientFields::default();
-    let mut sidebar_mode = None;
-    let mut window_size = None;
-    let mut aspect = None;
-    let mut speed = None;
+    let mut changes = PresetTransition::default();
 
     macro_rules! put {
         ($(($opt:expr, $field:ident, $m:ident)),+ $(,)?) => {
@@ -125,17 +113,10 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             (l.fit_window_to_video, fit_window_to_video, FIT_WINDOW),
             (l.directory_side, directory_side, DIR_SIDE),
             (l.directory_open, directory_open, DIR_OPEN),
+            (l.always_on_top, always_on_top_mode, ON_TOP),
             (l.photo_filmstrip, photo_filmstrip, FILMSTRIP),
             (l.osd_anchor, osd_anchor, OSD_ANCHOR),
             (l.ui_size, ui_size, UI_SIZE),
-        }
-        if let Some(pinned) = l.always_on_top {
-            active.always_on_top_mode = if pinned {
-                AlwaysOnTopMode::Always
-            } else {
-                AlwaysOnTopMode::Never
-            };
-            bits |= mask::ON_TOP;
         }
         if let Some(w) = l
             .directory_width
@@ -146,10 +127,7 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             active.directory_width_auto = false;
             bits |= mask::DIR_WIDTH;
         }
-        if let Some(mode) = l.sidebar_mode {
-            sidebar_mode = Some(mode);
-            transient.set(TransientFields::SIDEBAR_MODE);
-        }
+        changes.sidebar_mode = l.sidebar_mode;
         if let Some((w, h)) = l
             .window_size
             .filter(|(w, h)| w.is_finite() && h.is_finite())
@@ -157,7 +135,7 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             let (cw, ch) = (w.clamp(480., 7680.), h.clamp(300., 4320.));
             active.window_width = Some(cw);
             active.window_height = Some(ch);
-            window_size = Some((cw, ch));
+            changes.window_size = Some((cw, ch));
             bits |= mask::WIN_SIZE;
         }
     }
@@ -169,7 +147,7 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             .map(|s| s.clamp(MIN_SPEED, MAX_SPEED))
         {
             active.speed = Some(sp);
-            speed = Some(sp);
+            changes.speed = Some(sp);
             bits |= mask::SPEED;
         }
         put! {
@@ -219,10 +197,7 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             (pb.photo_default, photo_default, PHOTO_DEFAULT),
             (pb.single_click_pause, single_click_pause, SINGLE_CLICK_PAUSE),
         }
-        if let Some(a) = pb.aspect {
-            aspect = Some(a);
-            transient.set(TransientFields::ASPECT);
-        }
+        changes.aspect = pb.aspect;
     }
 
     let mut plugin_overrides = BTreeMap::new();
@@ -244,19 +219,10 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
         }
     }
 
-    let open_source = preset.open_source.clone();
-    if open_source.is_some() {
-        transient.set(TransientFields::OPEN_SOURCE);
-    }
-
+    changes.open_source = preset.open_source.clone();
     EvaluatedPreset {
         bits,
-        transient,
-        sidebar_mode,
-        window_size,
-        aspect,
-        speed,
-        open_source,
+        changes,
         plugin_overrides,
     }
 }
@@ -267,8 +233,10 @@ impl PresetRuntime {
         settings_path: Option<PathBuf>,
         write_block: WriteBlock,
     ) -> Self {
+        let baseline = Arc::new(baseline);
         Self {
             plugin_capture_baseline: baseline.disabled_plugins.clone(),
+            saved_baseline: baseline.clone(),
             baseline,
             active: None,
             retired_window_size: None,
@@ -283,19 +251,24 @@ impl PresetRuntime {
         &self.baseline
     }
 
+    /// Last accepted values. Pending edits and failed saves do not advance this snapshot.
+    pub fn saved_baseline(&self) -> &Arc<Settings> {
+        &self.saved_baseline
+    }
+
     /// A secondary window starts with the effective preset but has no previous
     /// browser, source, aspect or live playback state to restore from its donor.
     pub fn for_secondary_window(&self, settings: &Settings) -> Self {
         let mut runtime = self.clone();
         if let Some(active) = &mut runtime.active {
-            active.previous_layout = PresetLayout {
+            active.rollback = PresetTransition {
                 window_size: self.baseline.window_width.zip(self.baseline.window_height),
-                speed: self.baseline.speed.unwrap_or(1.0),
-                ..PresetLayout::default()
+                speed: (active.active_mask & mask::SPEED != 0)
+                    .then_some(self.baseline.speed.unwrap_or(1.0)),
+                ..PresetTransition::default()
             };
             active.previous_directory_open = settings.directory_open;
             active.previous_pin = settings.always_on_top_mode;
-            active.transient = TransientFields::default();
             // Starting unpinned is local initialization, not an edit of the donor.
             for bit in WINDOW_LOCAL_BITS {
                 if !field_matches(bit, settings, &active.applied) {
@@ -308,11 +281,9 @@ impl PresetRuntime {
         runtime
     }
 
-    /// Synchronizes the clean personal baseline and active-preset revert state from a sibling
-    /// window without writing to disk, keeping `previous_layout`, transient non-`Settings`
-    /// dimensions, and unapplied window-local fields (`directory_open`, `always_on_top`,
-    /// `window_width`/`window_height`) strictly local to the receiving window so switching
-    /// back to `"default"` never hijacks this window with a sibling window's geometry or source.
+    /// Accepts the clean baseline and shared preset state without writing to disk.
+    /// Keep the rollback for live layout and window-specific settings (`directory_open`, `always_on_top`,
+    /// width and height) local, so a sibling's geometry or source cannot leak in.
     pub fn sync_external_runtime(&mut self, source: &Self, local_active_settings: &Settings) {
         if self.settings_path == source.settings_path {
             self.merge_settings_write_guard(&source.write_guard);
@@ -324,6 +295,7 @@ impl PresetRuntime {
         let prev_local_speed = self.baseline.speed.or(source.baseline.speed).unwrap_or(1.0);
         let same_preset = self.baseline.active_preset == source.baseline.active_preset;
         self.baseline = source.baseline.clone();
+        self.saved_baseline = source.saved_baseline.clone();
         self.plugin_capture_baseline = source.plugin_capture_baseline.clone();
 
         // A remote switch applies no local layout. Retire the old revert state
@@ -355,16 +327,12 @@ impl PresetRuntime {
                 initial_mask: src.initial_mask & !WINDOW_LOCAL_MASK,
                 active_mask: src.active_mask & !WINDOW_LOCAL_MASK,
                 applied: src.applied.clone(),
-                previous_layout: PresetLayout {
-                    window_size: local_active_settings
-                        .window_width
-                        .zip(local_active_settings.window_height),
-                    speed: prev_local_speed,
-                    ..PresetLayout::default()
+                rollback: PresetTransition {
+                    speed: (src.active_mask & mask::SPEED != 0).then_some(prev_local_speed),
+                    ..PresetTransition::default()
                 },
                 previous_directory_open: local_active_settings.directory_open,
                 previous_pin: local_active_settings.always_on_top_mode,
-                transient: TransientFields::default(),
                 initial_plugins: src.initial_plugins.clone(),
                 plugin_overrides: src.plugin_overrides.clone(),
             });
@@ -376,7 +344,7 @@ impl PresetRuntime {
     /// letting window-local toggles (`always_on_top`, `directory_open`) clobber peer edits.
     pub fn commit_shutdown_fields(&mut self, apply: impl FnOnce(&mut Settings)) {
         let mut next = self.baseline.clone();
-        apply(&mut next);
+        apply(Arc::make_mut(&mut next));
         if self.baseline != next || self.has_deferred_save() || self.settings_save_pending() {
             self.baseline = next;
             self.persist_baseline();
@@ -480,16 +448,23 @@ impl PresetRuntime {
         }
         self.save_pending = false;
         self.deferred_save_dirty = false;
-        self.baseline = imported.clone();
+        self.baseline = Arc::new(imported.clone());
+        self.saved_baseline = self.baseline.clone();
         self.plugin_capture_baseline = imported.disabled_plugins.clone();
         self.active = None;
         self.retired_window_size = None;
     }
 
+    fn select(&mut self, active_settings: &mut Settings, id: &str) {
+        id.clone_into(&mut active_settings.active_preset);
+        if self.baseline.active_preset != id {
+            id.clone_into(&mut Arc::make_mut(&mut self.baseline).active_preset);
+        }
+    }
+
     /// Resets `active_preset` to `"default"` on both `active_settings` and `baseline` and persists.
     pub fn reset_active_preset_to_default(&mut self, active_settings: &mut Settings) {
-        active_settings.active_preset = "default".into();
-        self.baseline.active_preset = "default".into();
+        self.select(active_settings, "default");
         self.active = None;
         self.retired_window_size = None;
         self.persist_baseline();
@@ -521,7 +496,7 @@ impl PresetRuntime {
         initial_layout: PresetLayout,
     ) -> PresetTransition {
         if preset.id == "default" {
-            active_settings.active_preset = "default".into();
+            self.select(active_settings, "default");
             return PresetTransition::default();
         }
         self.apply_preset(&preset.id, preset, active_settings, initial_layout)
@@ -536,32 +511,35 @@ impl PresetRuntime {
     ) -> PresetTransition {
         let previous_directory_open = active_settings.directory_open;
         let previous_pin = active_settings.always_on_top_mode;
-        let eval = evaluate_preset(preset, active_settings);
-        active_settings.active_preset = id.to_owned();
-        self.baseline.active_preset = id.to_owned();
+        let mut eval = evaluate_preset(preset, active_settings);
+        let speed = previous_layout.speed;
+        let mut rollback = PresetTransition {
+            sidebar_mode: Some(previous_layout.sidebar_mode),
+            aspect: Some(previous_layout.aspect),
+            speed: (speed.is_finite() && speed > 0.0)
+                .then_some(speed)
+                .or(self.baseline.speed),
+            window_size: previous_layout.window_size,
+            restore_local_source: previous_layout.active_source.is_none(),
+            open_source: previous_layout.active_source,
+            ..PresetTransition::default()
+        };
+        rollback.retain_layout_changes(&eval.changes);
+        self.select(active_settings, id);
         self.plugin_capture_baseline = self.baseline.disabled_plugins.clone();
-        let (enable_plugins, disable_plugins) = split_plugin_overrides(&eval.plugin_overrides);
+        (eval.changes.enable_plugins, eval.changes.disable_plugins) =
+            split_plugin_overrides(&eval.plugin_overrides);
         self.active = Some(ActivePresetRevert {
             initial_mask: eval.bits,
             active_mask: eval.bits,
             applied: active_settings.clone(),
-            previous_layout,
+            rollback,
             previous_directory_open,
             previous_pin,
-            transient: eval.transient,
             initial_plugins: eval.plugin_overrides.clone(),
             plugin_overrides: eval.plugin_overrides,
         });
-        PresetTransition {
-            sidebar_mode: eval.sidebar_mode,
-            window_size: eval.window_size,
-            speed: eval.speed,
-            aspect: eval.aspect,
-            open_source: eval.open_source,
-            restore_local_source: false,
-            enable_plugins,
-            disable_plugins,
-        }
+        eval.changes
     }
 
     fn revert_active_preset(
@@ -569,10 +547,10 @@ impl PresetRuntime {
         active_settings: &mut Settings,
         record_plugin_deltas: bool,
     ) -> PresetTransition {
-        let mut transition = PresetTransition::default();
         let Some(active) = self.active.take() else {
-            return transition;
+            return PresetTransition::default();
         };
+        let mut transition = active.rollback;
         let mut revert_bits = 0u64;
         for &bit in ALL_BITS {
             if active.active_mask & bit != 0 && field_matches(bit, active_settings, &active.applied)
@@ -592,29 +570,14 @@ impl PresetRuntime {
             active_settings.always_on_top_mode = active.previous_pin;
         }
         if revert_bits & mask::WIN_SIZE != 0 {
-            transition.window_size = active
-                .previous_layout
+            transition.window_size = transition
                 .window_size
                 .or_else(|| self.baseline.window_width.zip(self.baseline.window_height));
+        } else {
+            transition.window_size = None;
         }
-        if revert_bits & mask::SPEED != 0 {
-            let prev_speed = active.previous_layout.speed;
-            transition.speed = (prev_speed.is_finite() && prev_speed > 0.0)
-                .then_some(prev_speed)
-                .or(self.baseline.speed);
-        }
-        if active.transient.has(TransientFields::SIDEBAR_MODE) {
-            transition.sidebar_mode = Some(active.previous_layout.sidebar_mode);
-        }
-        if active.transient.has(TransientFields::ASPECT) {
-            transition.aspect = Some(active.previous_layout.aspect);
-        }
-        if active.transient.has(TransientFields::OPEN_SOURCE) {
-            if let Some(prev_src) = active.previous_layout.active_source {
-                transition.open_source = Some(prev_src);
-            } else {
-                transition.restore_local_source = true;
-            }
+        if revert_bits & mask::SPEED == 0 {
+            transition.speed = None;
         }
         for (pid, forced_disabled) in active.plugin_overrides {
             if active_settings.disabled_plugins.contains(&pid) == forced_disabled {
@@ -652,51 +615,44 @@ impl PresetRuntime {
             active_settings.window_width = Some(width);
             active_settings.window_height = Some(height);
         }
-        let prev_layout_for_next = match &self.active {
-            Some(active) => PresetLayout {
-                sidebar_mode: if active.transient.has(TransientFields::SIDEBAR_MODE) {
-                    active.previous_layout.sidebar_mode
-                } else {
-                    current_layout.sidebar_mode
-                },
-                window_size: if active.active_mask & mask::WIN_SIZE != 0 {
-                    active.previous_layout.window_size
-                } else {
-                    current_layout.window_size
-                },
-                speed: if active.active_mask & mask::SPEED != 0 {
-                    active.previous_layout.speed
-                } else {
-                    current_layout.speed
-                },
-                aspect: if active.transient.has(TransientFields::ASPECT) {
-                    active.previous_layout.aspect
-                } else {
-                    current_layout.aspect
-                },
-                active_source: if active.transient.has(TransientFields::OPEN_SOURCE) {
-                    active.previous_layout.active_source.clone()
-                } else {
-                    current_layout.active_source
-                },
-            },
-            None => current_layout,
-        };
+        // Keep an unknown original size unknown across a chain of presets.
+        let window_size = self
+            .active
+            .as_ref()
+            .filter(|a| a.active_mask & mask::WIN_SIZE != 0)
+            .map_or(current_layout.window_size, |a| a.rollback.window_size);
 
         // 1. Revert active fields owned by the outgoing preset.
         let mut transition = self.revert_active_preset(active_settings, true);
 
         // 2. Apply incoming preset if not `"default"`.
         if target_id == "default" || target.is_none() {
-            active_settings.active_preset = "default".into();
-            self.baseline.active_preset = "default".into();
+            self.select(active_settings, "default");
             self.plugin_capture_baseline = self.baseline.disabled_plugins.clone();
             self.persist_baseline();
             return transition;
         }
 
         let preset = target.expect("checked is_some above");
-        let incoming = self.apply_preset(target_id, preset, active_settings, prev_layout_for_next);
+        // The outgoing rollback is also the starting point for the incoming
+        // preset. Unowned dimensions come directly from the current window.
+        let previous_layout = PresetLayout {
+            sidebar_mode: transition
+                .sidebar_mode
+                .unwrap_or(current_layout.sidebar_mode),
+            aspect: transition.aspect.unwrap_or(current_layout.aspect),
+            speed: transition.speed.unwrap_or(current_layout.speed),
+            window_size,
+            active_source: if transition.restore_local_source {
+                None
+            } else {
+                transition
+                    .open_source
+                    .clone()
+                    .or(current_layout.active_source)
+            },
+        };
+        let incoming = self.apply_preset(target_id, preset, active_settings, previous_layout);
         transition.sidebar_mode = incoming.sidebar_mode.or(transition.sidebar_mode);
         transition.window_size = incoming.window_size.or(transition.window_size);
         transition.speed = incoming.speed.or(transition.speed);
@@ -734,18 +690,22 @@ impl PresetRuntime {
         if active_settings.active_preset != updated.id {
             return;
         }
-        let mut probe = self.baseline.clone();
-        let eval = evaluate_preset(updated, &mut probe);
+        let mut probe = (*self.baseline).clone();
+        let mut eval = evaluate_preset(updated, &mut probe);
         if active.active_mask & mask::DIR_OPEN == 0 {
             active.previous_directory_open = active_settings.directory_open;
         }
         if active.active_mask & mask::ON_TOP == 0 {
             active.previous_pin = active_settings.always_on_top_mode;
         }
+        // Capturing a size doesn't resize this window or take ownership of its bounds.
+        if active.active_mask & mask::WIN_SIZE == 0 {
+            eval.bits &= !mask::WIN_SIZE;
+        }
         active.initial_mask = eval.bits;
         active.active_mask = eval.bits;
         active.applied = active_settings.clone();
-        active.transient = eval.transient;
+        active.rollback.retain_layout_changes(&eval.changes);
         active.plugin_overrides = eval.plugin_overrides.clone();
         active.initial_plugins = eval.plugin_overrides;
     }
@@ -766,9 +726,14 @@ impl PresetRuntime {
             return false;
         }
 
-        let mut next = self.baseline.clone();
+        let mut next = self.baseline().clone();
         assign(&mut next);
         if let Some(active) = &mut self.active {
+            // A deliberate speed edit also releases the live player. A later
+            // save in either window must not resurrect the old playback speed.
+            if edited.speed != settings.speed {
+                active.rollback.speed = None;
+            }
             for &bit in ALL_BITS {
                 if active.active_mask & bit != 0
                     && !field_matches(bit, settings, &edited)
@@ -781,8 +746,8 @@ impl PresetRuntime {
             copy_masked_fields(active.active_mask, &mut next, &self.baseline);
         }
         *settings = edited;
-        if next != self.baseline {
-            self.baseline = next;
+        if next != *self.baseline {
+            self.baseline = Arc::new(next);
             self.deferred_save_dirty = !self.is_settings_write_blocked();
         }
         if mode == PersistMode::Immediate {
@@ -798,7 +763,11 @@ impl PresetRuntime {
             active.plugin_overrides.remove(id);
         }
         if self.baseline.disabled_plugins.iter().any(|p| p == id) != disabled {
-            set_plugin_disabled(&mut self.baseline.disabled_plugins, id, disabled);
+            set_plugin_disabled(
+                &mut Arc::make_mut(&mut self.baseline).disabled_plugins,
+                id,
+                disabled,
+            );
             self.deferred_save_dirty = !self.is_settings_write_blocked();
         }
         self.flush_deferred_save();
@@ -824,7 +793,7 @@ impl PresetRuntime {
         apply_appearance_defaults: impl Fn(&mut Settings),
     ) -> PresetTransition {
         let transition = self.revert_untouched_for_appearance_reset(active_settings);
-        for settings in [active_settings, &mut self.baseline] {
+        for settings in [active_settings, Arc::make_mut(&mut self.baseline)] {
             apply_appearance_defaults(settings);
             settings.active_preset = "default".into();
             for id in disabled_plugins {
@@ -920,8 +889,9 @@ impl PresetRuntime {
             self.deferred_save_dirty = false;
             return;
         };
-        match self.baseline.save_to(path) {
+        match self.baseline.write_to(path, Some(&self.saved_baseline)) {
             Ok(()) => {
+                self.saved_baseline = self.baseline.clone();
                 self.save_pending = false;
                 self.deferred_save_dirty = false;
             }

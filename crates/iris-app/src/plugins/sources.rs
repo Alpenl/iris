@@ -25,7 +25,7 @@ use super::ports::{
 use crate::playback::QueueReplay;
 use crate::state_util::{EpisodeGridLayout, ShufflePlan};
 
-pub const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SOURCE_TIMEOUT: Duration = iris_plugin_host::RequestTicket::TIMEOUT;
 
 /// An independent selection or queue row outlives its source page. Preserve the
 /// same effective revision used by visit_cover before charging its summary.
@@ -72,6 +72,19 @@ pub struct PluginSourceView {
 }
 
 impl PluginSourceView {
+    pub(crate) fn matches_browse(
+        &self,
+        plugin: &str,
+        source: &str,
+        folder: Option<&str>,
+        cursor: Option<&str>,
+    ) -> bool {
+        self.plugin_id == plugin
+            && self.source_id == source
+            && self.folder_id.as_deref() == folder
+            && cursor.is_none_or(|token| self.next_page.as_deref() == Some(token))
+    }
+
     /// Synchronizes live descriptor metadata onto an active view and reports whether any field changed.
     pub(super) fn sync_metadata(
         &mut self,
@@ -157,7 +170,6 @@ impl ActiveStreamMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingBrowseRequest {
     pub req_id: Id,
-    pub deadline: Instant,
     pub plugin_id: String,
     pub source_id: String,
     pub append: bool,
@@ -311,9 +323,9 @@ pub(super) struct BrowseState {
     /// Monotonic revision bumped whenever `pages` is cleared or appended, enabling O(1)
     /// catalog invalidation checks.
     pub pages_rev: u64,
-    /// O(1) index from `(source_id, entry_id)` -> `(page_index, entry_index)` across `pages`,
-    /// preserving first-match semantics of linear page scans.
-    entry_index: HashMap<(String, String), (usize, usize)>,
+    /// Group by source so lookup borrows both IDs and duplicate IDs in
+    /// different sources stay distinct. The first row wins across pages.
+    entry_index: HashMap<String, HashMap<String, (usize, usize)>>,
     /// Bounded cache of the last successful page set per `(plugin_id, source_id, folder_id)`
     /// so failed loads can render that folder's last-seen directory dimmed underneath the
     /// inline error card without cross-contaminating sibling folders.
@@ -328,30 +340,17 @@ pub(super) struct BrowseState {
 }
 
 impl BrowseState {
-    pub fn cancel_browse(
-        &mut self,
-        active_source: &mut ActiveSource,
-    ) -> Option<PendingBrowseRequest> {
-        let pending = self.pending_browse.take()?;
-        if let ActiveSource::Plugin(view) = active_source
-            && view.plugin_id == pending.plugin_id
-            && view.source_id == pending.source_id
-        {
-            view.loading = false;
-        }
-        Some(pending)
-    }
-
     pub fn cancel_resolve(&mut self) -> Option<PendingResolveRequest> {
         self.pending_resolve.take()
     }
 
-    pub fn take_error(
-        &mut self,
-        active_source: &mut ActiveSource,
-        plugin_id: &str,
-        req_id: Id,
-    ) -> Option<PendingSourceErrorTarget> {
+    fn browse_request(&self, plugin_id: &str, req_id: Id) -> Option<&PendingBrowseRequest> {
+        self.pending_browse
+            .as_ref()
+            .filter(|b| b.plugin_id == plugin_id && b.req_id == req_id)
+    }
+
+    pub fn take_error(&mut self, plugin_id: &str, req_id: Id) -> Option<PendingSourceErrorTarget> {
         if self
             .pending_resolve
             .as_ref()
@@ -361,12 +360,8 @@ impl BrowseState {
                 self.pending_resolve.take()?,
             )));
         }
-        if self
-            .pending_browse
-            .as_ref()
-            .is_some_and(|b| b.plugin_id == plugin_id && b.req_id == req_id)
-        {
-            let pending = self.cancel_browse(active_source)?;
+        if self.browse_request(plugin_id, req_id).is_some() {
+            let pending = self.pending_browse.take()?;
             return Some(PendingSourceErrorTarget::Browse {
                 source_id: pending.source_id,
                 append: pending.append,
@@ -392,25 +387,31 @@ impl BrowseState {
         self.pending_resolve.take()
     }
 
-    pub fn take_page(
+    pub fn take_page<'a>(
         &mut self,
-        active_source: &mut ActiveSource,
+        active_source: &'a mut ActiveSource,
         plugin_id: &str,
         req_id: Id,
-        source_id: &str,
-        now: Instant,
-    ) -> Option<bool> {
-        let matches = self.pending_browse.as_ref().is_some_and(|b| {
-            b.plugin_id == plugin_id
-                && b.req_id == req_id
-                && b.source_id == source_id
-                && now < b.deadline
-        });
-        if !matches {
+        page: &AcceptedPage,
+    ) -> Option<&'a mut PluginSourceView> {
+        let ActiveSource::Plugin(source) = active_source else {
+            return None;
+        };
+        let pending = self.browse_request(plugin_id, req_id)?;
+        if pending.source_id != page.page.source_id
+            || pending.append != page.append
+            || source.plugin_id != plugin_id
+            || source.source_id != pending.source_id
+            || self
+                .view
+                .as_ref()
+                .is_none_or(|(owner, id)| owner != plugin_id || *id != page.view)
+        {
             return None;
         }
-        let pending = self.cancel_browse(active_source)?;
-        Some(pending.append)
+        self.pending_browse = None;
+        source.loading = false;
+        Some(source)
     }
 
     pub fn has_browse_for(&self, pid: Option<&str>, sid: Option<&str>) -> bool {
@@ -435,11 +436,14 @@ impl BrowseState {
 
     pub fn push_page(&mut self, page: Arc<AcceptedPage>) {
         let page_ix = self.pages.len();
-        let src_id = &page.page.source_id;
-        self.entry_index.reserve(page.page.entries.len());
+        let entries = self
+            .entry_index
+            .entry(page.page.source_id.clone())
+            .or_default();
+        entries.reserve(page.page.entries.len());
         for (entry_ix, entry) in page.page.entries.iter().enumerate() {
-            self.entry_index
-                .entry((src_id.clone(), entry.id.clone()))
+            entries
+                .entry(entry.id.clone())
                 .or_insert((page_ix, entry_ix));
         }
         self.pages.push(page);
@@ -447,9 +451,7 @@ impl BrowseState {
     }
 
     pub fn find_entry(&self, source_id: &str, entry_id: &str) -> Option<&SourceEntry> {
-        let &(page_ix, entry_ix) = self
-            .entry_index
-            .get(&(source_id.to_owned(), entry_id.to_owned()))?;
+        let &(page_ix, entry_ix) = self.entry_index.get(source_id)?.get(entry_id)?;
         self.pages.get(page_ix)?.page.entries.get(entry_ix)
     }
 
@@ -480,6 +482,26 @@ impl BrowseState {
             self.last_seen_pages.remove(&evict_key);
         }
         self.last_seen_pages.insert(key, self.pages.clone());
+    }
+
+    /// A failed append did not replace the current view, consume its cursor or
+    /// invalidate its entries. Only a failed first page may need a stale preview.
+    pub fn fail_listing(
+        &mut self,
+        source: &mut PluginSourceView,
+        error: SourceError,
+        append: bool,
+    ) {
+        self.mark_source_failed(&source.plugin_id, &source.source_id);
+        source.error = Some(error);
+        if !append {
+            source.next_page = None;
+            source.stale_listing = self.restore_last_seen(
+                &source.plugin_id,
+                &source.source_id,
+                source.folder_id.as_deref(),
+            );
+        }
     }
 
     pub fn mark_source_failed(&mut self, plugin_id: &str, source_id: &str) {
@@ -557,13 +579,16 @@ impl BrowseState {
         if let Some((plugin, view)) = self.view.take() {
             let _ = window.close_view(&plugin, view);
         }
-        self.cancel_browse(active_source);
+        self.pending_browse = None;
+        if let ActiveSource::Plugin(source) = active_source {
+            source.loading = false;
+        }
         if clear_pages {
             self.clear_pages();
             self.page_binding = None;
+            self.source_filters.clear();
+            self.filter_values.clear();
         }
-        self.source_filters.clear();
-        self.filter_values.clear();
         let mut out = PluginBatchOutcome::default();
         if clear_pages {
             out.effects.push(PluginSideEffect::ResetSourceThumbnails);
@@ -585,8 +610,7 @@ pub(super) struct StreamPlaybackState {
     pub playlist_folder: Option<String>,
     pub playlist_start: Option<PlaybackStart>,
     pub playlist_anchor: Option<MediaUri>,
-    pub playlist_budget: Option<iris_plugin_host::PlaylistBudget>,
-    pub playlist_snapshot: Option<String>,
+    pub group_source: Option<super::catalog_visits::GroupSource>,
     pub active_binding: Option<Arc<Binding>>,
     pub playlist_shuffle: ShufflePlan,
     pub episode_grid: OnceLock<Option<EpisodeGridLayout>>,
@@ -614,8 +638,7 @@ impl StreamPlaybackState {
 
     pub fn clear_playlist(&mut self) {
         self.playlist_revision = self.playlist_revision.wrapping_add(1);
-        self.playlist_budget = None;
-        self.playlist_snapshot = None;
+        self.group_source = None;
         self.playlist_start = None;
         self.playlist_folder = None;
         self.playlist_anchor = None;

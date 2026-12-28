@@ -10,9 +10,8 @@ use windows::Win32::{
     Graphics::{
         Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Gdi::{
-            ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST,
-            MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromRect,
-            MonitorFromWindow, ScreenToClient,
+            ClientToScreen, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+            MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient,
         },
     },
     UI::{
@@ -24,7 +23,10 @@ use windows::Win32::{
     },
 };
 
-use super::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, appearance, hwnd};
+use super::{
+    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, appearance,
+    centered_window_rect_on_work_area, hwnd, monitor_info,
+};
 use crate::platform::{TouchZoom, WindowAspectLock};
 
 type ClientResize = Arc<dyn Fn((u32, u32), bool) + Send + Sync>;
@@ -60,33 +62,29 @@ struct WinWindowState {
 static WIN_WINDOW_STATES: LazyLock<Mutex<HashMap<isize, WinWindowState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(super) fn set_restore_maximized(hwnd: HWND, value: bool) {
-    let key = hwnd.0 as isize;
-    if let Some(st) = WIN_WINDOW_STATES
+fn lock_window_states() -> std::sync::MutexGuard<'static, HashMap<isize, WinWindowState>> {
+    WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get_mut(&key)
-    {
+}
+
+pub(super) fn set_restore_maximized(hwnd: HWND, value: bool) {
+    let key = hwnd.0 as isize;
+    if let Some(st) = lock_window_states().get_mut(&key) {
         st.restore_maximized = value;
     }
 }
 
 pub(super) fn is_fullscreen_or_live_resize(hwnd: HWND) -> bool {
     let key = hwnd.0 as isize;
-    WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    lock_window_states()
         .get(&key)
         .is_some_and(|st| st.is_fullscreen || st.live_resize)
 }
 
 pub(super) fn is_fullscreen(hwnd: HWND) -> Option<bool> {
     let key = hwnd.0 as isize;
-    WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .map(|st| st.is_fullscreen)
+    lock_window_states().get(&key).map(|st| st.is_fullscreen)
 }
 
 /// Arms fullscreen state synchronously before `window.toggle_fullscreen()` enters fullscreen,
@@ -117,11 +115,7 @@ pub(super) fn begin_fullscreen_enter_on_monitor(hwnd: HWND, target_monitor: Opti
         }
     };
     let key = hwnd.0 as isize;
-    if let Some(st) = WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_mut(&key)
-    {
+    if let Some(st) = lock_window_states().get_mut(&key) {
         st.is_fullscreen = true;
         st.pending_fullscreen_monitor = target_monitor.map(|m| m.0 as isize);
         st.fullscreen_restore_rect = saved;
@@ -133,10 +127,7 @@ pub(super) fn begin_fullscreen_enter_on_monitor(hwnd: HWND, target_monitor: Opti
 /// disturbing the captured pre-fullscreen restore geometry.
 pub(super) fn set_pending_fullscreen_monitor(hwnd: HWND, target_monitor: Option<HMONITOR>) {
     let key = hwnd.0 as isize;
-    if let Some(st) = WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_mut(&key)
+    if let Some(st) = lock_window_states().get_mut(&key)
         && st.is_fullscreen
     {
         st.pending_fullscreen_monitor = target_monitor.map(|m| m.0 as isize);
@@ -148,11 +139,7 @@ pub(super) fn set_pending_fullscreen_monitor(hwnd: HWND, target_monitor: Option<
 /// preserves the original physical dimensions instead of re-scaling them.
 pub(super) fn begin_fullscreen_exit(hwnd: HWND) {
     let key = hwnd.0 as isize;
-    if let Some(st) = WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_mut(&key)
-    {
+    if let Some(st) = lock_window_states().get_mut(&key) {
         st.is_fullscreen = false;
         st.pending_fullscreen_monitor = None;
         st.exiting_fullscreen_restore = st.fullscreen_restore_rect.take();
@@ -164,9 +151,7 @@ pub(super) fn begin_fullscreen_exit(hwnd: HWND) {
 /// hand it to the shell for the one full-monitor placement at fullscreen sync.
 pub(super) fn update_fullscreen_state(hwnd: HWND, fullscreen: bool) -> (bool, Option<HMONITOR>) {
     let key = hwnd.0 as isize;
-    let mut guard = WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut guard = lock_window_states();
     if let Some(st) = guard.get_mut(&key) {
         st.is_fullscreen = fullscreen;
         let target = st.pending_fullscreen_monitor.take();
@@ -187,10 +172,6 @@ pub(super) fn update_fullscreen_state(hwnd: HWND, fullscreen: bool) -> (bool, Op
     }
 }
 
-fn rects_equal(a: RECT, b: RECT) -> bool {
-    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MonitorCandidate {
     rect: RECT,
@@ -198,27 +179,7 @@ struct MonitorCandidate {
 }
 
 pub(super) fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {
-    if monitor.is_invalid() {
-        return None;
-    }
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `mi` is stack-allocated and initialized with `cbSize`.
-    unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() }.then_some(mi.rcMonitor)
-}
-
-fn monitor_work_rect(monitor: HMONITOR) -> Option<RECT> {
-    if monitor.is_invalid() {
-        return None;
-    }
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `mi` is stack-allocated and initialized with `cbSize`.
-    unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() }.then_some(mi.rcWork)
+    Some(monitor_info(monitor)?.rcMonitor)
 }
 
 /// Determines whether a `WM_WINDOWPOSCHANGING` event is GPUI's borderless fullscreen entry
@@ -261,12 +222,7 @@ fn fullscreen_exit_offscreen_fallback(
         return None;
     }
     let work = nearest_work.filter(|rc| rc.right > rc.left && rc.bottom > rc.top)?;
-    let work_w = (work.right - work.left).max(1);
-    let work_h = (work.bottom - work.top).max(1);
-    let w = (proposed.right - proposed.left).max(1).min(work_w);
-    let h = (proposed.bottom - proposed.top).max(1).min(work_h);
-    let left = work.left + ((work_w - w) / 2).max(0);
-    let top = work.top + ((work_h - h) / 2).max(0);
+    let (left, top, w, h) = centered_window_rect_on_work_area(proposed, work);
     Some(RECT {
         left,
         top,
@@ -343,7 +299,7 @@ fn resolve_dpi_changed_rect(
         return target_monitor_rect;
     }
     exiting_restore
-        .filter(|saved| current_window_rect.is_some_and(|current| rects_equal(current, saved.rect)))
+        .filter(|saved| current_window_rect == Some(saved.rect))
         .map(|saved| scale_restore_rect(saved.rect, saved.dpi, new_dpi))
 }
 
@@ -367,9 +323,7 @@ unsafe fn sync_monitor_change(hwnd: HWND, key: isize, prev: WNDPROC) -> Option<(
     }
     let raw = monitor.0 as isize;
     let changed = {
-        let mut guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_window_states();
         let state = guard.get_mut(&key)?;
         if state.last_monitor == raw {
             false
@@ -401,9 +355,7 @@ unsafe fn handle_wm_windowposchanged_snap(
         return;
     }
     let should_snap = {
-        let guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_window_states();
         guard.get(&key).is_some_and(|state| {
             state.is_fullscreen && !state.in_fullscreen_monitor_snap && !state.in_dpi_changed
         })
@@ -417,13 +369,11 @@ unsafe fn handle_wm_windowposchanged_snap(
     };
     let mut wr = RECT::default();
     // SAFETY: `GetWindowRect` writes to stack storage for a live window.
-    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() || rects_equal(wr, mon) {
+    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() || wr == mon {
         return;
     }
     {
-        let mut guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_window_states();
         let Some(state) = guard.get_mut(&key) else {
             return;
         };
@@ -435,11 +385,7 @@ unsafe fn handle_wm_windowposchanged_snap(
     struct SnapGuard(isize);
     impl Drop for SnapGuard {
         fn drop(&mut self) {
-            if let Some(state) = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&self.0)
-            {
+            if let Some(state) = lock_window_states().get_mut(&self.0) {
                 state.in_fullscreen_monitor_snap = false;
             }
         }
@@ -483,9 +429,7 @@ unsafe fn handle_wm_dpichanged(
 ) -> LRESULT {
     let new_dpi = (wparam.0 & 0xffff) as u32;
     let enter = {
-        let mut guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_window_states();
         guard.get_mut(&key).and_then(|state| {
             if state.in_dpi_changed {
                 return None;
@@ -508,11 +452,7 @@ unsafe fn handle_wm_dpichanged(
     struct DpiGuard(isize);
     impl Drop for DpiGuard {
         fn drop(&mut self) {
-            if let Some(state) = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&self.0)
-            {
+            if let Some(state) = lock_window_states().get_mut(&self.0) {
                 state.in_dpi_changed = false;
             }
         }
@@ -598,9 +538,7 @@ unsafe fn handle_wm_dpichanged(
         }
     }
     let (before_move, before_size) = {
-        let guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_window_states();
         match guard.get(&key) {
             Some(state) => (state.move_msg_gen, state.size_msg_gen),
             // SAFETY: Unregistered HWND forwards directly to `prev`.
@@ -620,9 +558,7 @@ unsafe fn handle_wm_dpichanged(
     }
 
     let (after_move, after_size) = {
-        let guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_window_states();
         match guard.get(&key) {
             Some(state) => (state.move_msg_gen, state.size_msg_gen),
             None => return res,
@@ -678,82 +614,68 @@ unsafe fn handle_wm_dpichanged(
     res
 }
 
-fn fit_maximized_to_work_area(hwnd: HWND) {
-    // SAFETY: Runs on the UI thread owning `hwnd`; stack `MONITORINFO` is sized with `cbSize`.
+/// Absolute outer frame and its monitor. SetWindowPos uses screen coordinates,
+/// while WM_GETMINMAXINFO needs the same origin relative to that monitor.
+fn maximized_frame(hwnd: HWND) -> Option<(RECT, RECT)> {
+    // SAFETY: Both callers run on the UI thread that owns the live window.
     unsafe {
         if (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as i32) == 0 {
-            return;
+            return None;
         }
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_invalid() {
-            return;
-        }
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            return;
-        }
+        let info = monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))?;
         let dpi = match GetDpiForWindow(hwnd) {
             0 => 96,
             d => d,
         };
+        // Match GPUI 0.3's hidden-titlebar WM_NCCALCSIZE, including its use of
+        // the horizontal frame metric at the top of a maximized window.
         let frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME.0, dpi)
             + GetSystemMetricsForDpi(SM_CXPADDEDBORDER.0, dpi);
-        let rc_work = mi.rcWork;
+        let work = info.rcWork;
+        let outer = RECT {
+            left: work.left - frame,
+            top: work.top - frame,
+            right: work.right + frame,
+            bottom: work.bottom + frame,
+        };
+        Some((outer, info.rcMonitor))
+    }
+}
+
+fn fit_maximized_to_work_area(hwnd: HWND) {
+    let Some((outer, _)) = maximized_frame(hwnd) else {
+        return;
+    };
+    // SAFETY: Runs on the UI thread owning this live HWND.
+    unsafe {
         let _ = SetWindowPos(
             hwnd,
             None,
-            rc_work.left - frame,
-            rc_work.top - frame,
-            (rc_work.right - rc_work.left) + frame * 2,
-            (rc_work.bottom - rc_work.top) + frame * 2,
+            outer.left,
+            outer.top,
+            outer.right - outer.left,
+            outer.bottom - outer.top,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
 }
 
 unsafe fn handle_wm_getminmaxinfo(hwnd: HWND, key: isize, lparam: LPARAM) {
-    let is_fullscreen = WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    let is_fullscreen = lock_window_states()
         .get(&key)
         .is_some_and(|s| s.is_fullscreen);
     if is_fullscreen || lparam.0 == 0 {
         return;
     }
-    // SAFETY: Caller invokes this from `WM_GETMINMAXINFO` on `hwnd`'s UI thread with a
-    // non-null `lparam` pointing to Win32's writable `MINMAXINFO` struct.
-    unsafe {
-        if (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as i32) == 0 {
-            return;
-        }
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_invalid() {
-            return;
-        }
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            return;
-        }
-        let dpi = match GetDpiForWindow(hwnd) {
-            0 => 96,
-            d => d,
-        };
-        let frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME.0, dpi)
-            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER.0, dpi);
-        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-        let rc_work = mi.rcWork;
-        let rc_mon = mi.rcMonitor;
-        mmi.ptMaxPosition.x = (rc_work.left - rc_mon.left) - frame;
-        mmi.ptMaxPosition.y = (rc_work.top - rc_mon.top) - frame;
-        mmi.ptMaxSize.x = (rc_work.right - rc_work.left) + frame * 2;
-        mmi.ptMaxSize.y = (rc_work.bottom - rc_work.top) + frame * 2;
-    }
+    let Some((outer, monitor)) = maximized_frame(hwnd) else {
+        return;
+    };
+    // SAFETY: WM_GETMINMAXINFO supplies a writable MINMAXINFO for this callback.
+    let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+    mmi.ptMaxPosition.x = outer.left - monitor.left;
+    mmi.ptMaxPosition.y = outer.top - monitor.top;
+    mmi.ptMaxSize.x = outer.right - outer.left;
+    mmi.ptMaxSize.y = outer.bottom - outer.top;
 }
 
 /// Invisible DWM drop-shadow/resize frame margins (`visible - outer`, clamped `>= 0`).
@@ -932,9 +854,7 @@ unsafe fn handle_wm_moving(hwnd: HWND, key: isize, lparam: LPARAM) -> bool {
         }
 
         let (unsnapped, sibling_keys) = {
-            let mut guard = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = lock_window_states();
             let Some(st) = guard.get_mut(&key) else {
                 return false;
             };
@@ -967,16 +887,9 @@ unsafe fn handle_wm_moving(hwnd: HWND, key: isize, lparam: LPARAM) -> bool {
         };
 
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_invalid() {
+        let Some(mi) = monitor_info(monitor) else {
             return true;
-        }
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
         };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            return true;
-        }
 
         let mut siblings = Vec::with_capacity(sibling_keys.len());
         for sib_key in sibling_keys {
@@ -1010,9 +923,7 @@ unsafe fn handle_wm_sizing(hwnd: HWND, key: isize, wparam: WPARAM, lparam: LPARA
             return false;
         };
         let (is_fullscreen, lock, fallback_scale) = {
-            let guard = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let guard = lock_window_states();
             match guard.get(&key) {
                 Some(st) => (st.is_fullscreen, st.aspect_lock, st.scale_factor),
                 None => return false,
@@ -1077,9 +988,7 @@ pub(crate) fn touchscreen_pinches(
 ) -> Option<futures::channel::mpsc::Receiver<gpui::PinchEvent>> {
     let key = hwnd(window)?.0 as isize;
     let (tx, rx) = futures::channel::mpsc::channel(8);
-    let mut states = WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut states = lock_window_states();
     states.get_mut(&key)?.touch_zoom = Some(TouchZoom { baseline: None, tx });
     Some(rx)
 }
@@ -1113,9 +1022,7 @@ fn handle_touch_zoom(hwnd: HWND, lparam: LPARAM) -> bool {
         gpui::TouchPhase::Moved
     };
     {
-        let mut states = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut states = lock_window_states();
         let Some(state) = states.get_mut(&(hwnd.0 as isize)) else {
             return false;
         };
@@ -1145,9 +1052,7 @@ fn begin_window_resize(hwnd: HWND, pos: &WINDOWPOS) {
     if (pos.flags & (SWP_NOSIZE | SWP_SHOWWINDOW | SWP_HIDEWINDOW)).0 != 0
         || pos.cx <= 0
         || pos.cy <= 0
-        || WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        || lock_window_states()
             .get(&(hwnd.0 as isize))
             .is_none_or(|state| state.live_resize)
     {
@@ -1176,9 +1081,7 @@ unsafe fn handle_wm_windowposchanging(hwnd: HWND, key: isize, lparam: LPARAM) {
     // non-null writable `WINDOWPOS*` in `lparam`.
     let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
     let (is_fullscreen, pending_mon, has_exiting_restore) = {
-        let guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_window_states();
         match guard.get(&key) {
             Some(st) => (
                 st.is_fullscreen,
@@ -1212,7 +1115,7 @@ unsafe fn handle_wm_windowposchanging(hwnd: HWND, key: isize, lparam: LPARAM) {
         let nearest_work = (!overlaps)
             .then(|| {
                 let nearest = unsafe { MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST) };
-                monitor_work_rect(nearest)
+                monitor_info(nearest).map(|info| info.rcWork)
             })
             .flatten();
         if let Some(fallback) = fullscreen_exit_offscreen_fallback(
@@ -1223,11 +1126,7 @@ unsafe fn handle_wm_windowposchanging(hwnd: HWND, key: isize, lparam: LPARAM) {
             overlaps,
             nearest_work,
         ) {
-            if let Some(st) = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&key)
-            {
+            if let Some(st) = lock_window_states().get_mut(&key) {
                 st.exiting_fullscreen_restore = None;
             }
             pos.x = fallback.left;
@@ -1248,9 +1147,7 @@ unsafe extern "system" fn window_subclass_wndproc(
 ) -> LRESULT {
     let key = hwnd.0 as isize;
     let prev = {
-        let guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_window_states();
         guard.get(&key).and_then(|s| s.prev_wndproc)
     };
     match msg {
@@ -1296,11 +1193,7 @@ unsafe extern "system" fn window_subclass_wndproc(
             res
         }
         WM_MOVE => {
-            if let Some(state) = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&key)
-            {
+            if let Some(state) = lock_window_states().get_mut(&key) {
                 state.move_msg_gen = state.move_msg_gen.wrapping_add(1);
             }
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
@@ -1321,9 +1214,7 @@ unsafe extern "system" fn window_subclass_wndproc(
             let is_minimized = wparam.0 == SIZE_MINIMIZED as usize;
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let notify = {
-                    let mut guard = WIN_WINDOW_STATES
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut guard = lock_window_states();
                     guard.get_mut(&key).and_then(|state| {
                         let was_minimized = std::mem::replace(&mut state.minimized, is_minimized);
                         if !is_minimized {
@@ -1341,11 +1232,7 @@ unsafe extern "system" fn window_subclass_wndproc(
             unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
         }
         WM_ENTERSIZEMOVE => {
-            if let Some(state) = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&key)
-            {
+            if let Some(state) = lock_window_states().get_mut(&key) {
                 state.exiting_fullscreen_restore = None;
                 state.move_grab = None;
             }
@@ -1369,11 +1256,7 @@ unsafe extern "system" fn window_subclass_wndproc(
             // Mark the native live-resize gesture before evaluating the aspect
             // lock. Fit-to-video reads this flag on the next GPUI frame and
             // leaves the user's intermediate geometry untouched.
-            if let Some(state) = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&key)
-            {
+            if let Some(state) = lock_window_states().get_mut(&key) {
                 state.live_resize = true;
                 state.exiting_fullscreen_restore = None;
             }
@@ -1392,21 +1275,14 @@ unsafe extern "system" fn window_subclass_wndproc(
         WM_EXITSIZEMOVE => {
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
-            if let Some(state) = WIN_WINDOW_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(&key)
-            {
+            if let Some(state) = lock_window_states().get_mut(&key) {
                 state.live_resize = false;
             }
             res
         }
         WM_NCDESTROY => {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                let removed = WIN_WINDOW_STATES
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&key);
+                let removed = lock_window_states().remove(&key);
                 if let Some(st) = removed {
                     // SAFETY: `hwnd` is being destroyed on its UI thread; restore the original
                     // `WNDPROC` only if our subclass procedure is still at the head of the chain.
@@ -1435,9 +1311,7 @@ fn install_window_subclass(
 ) -> anyhow::Result<()> {
     let key = top_hwnd.0 as isize;
     {
-        let guard = WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_window_states();
         anyhow::ensure!(!guard.contains_key(&key), "video host already registered");
     }
     // SAFETY: Runs on the UI thread owning `top_hwnd`; restored on `WM_NCDESTROY`.
@@ -1461,33 +1335,30 @@ fn install_window_subclass(
     let minimized = unsafe { IsIconic(top_hwnd).as_bool() };
     // SAFETY: `top_hwnd` is a valid live window handle owned by this UI thread.
     let last_monitor = unsafe { MonitorFromWindow(top_hwnd, MONITOR_DEFAULTTONULL).0 as isize };
-    WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            key,
-            WinWindowState {
-                resize,
-                prev_wndproc,
-                prev_wndproc_raw: prev_raw,
-                scale_factor,
-                last_monitor,
-                move_msg_gen: 0,
-                size_msg_gen: 0,
-                in_dpi_changed: false,
-                in_fullscreen_monitor_snap: false,
-                is_fullscreen,
-                minimized,
-                restore_maximized: false,
-                live_resize: false,
-                pending_fullscreen_monitor: None,
-                fullscreen_restore_rect: None,
-                exiting_fullscreen_restore: None,
-                aspect_lock: None,
-                touch_zoom: None,
-                move_grab: None,
-            },
-        );
+    lock_window_states().insert(
+        key,
+        WinWindowState {
+            resize,
+            prev_wndproc,
+            prev_wndproc_raw: prev_raw,
+            scale_factor,
+            last_monitor,
+            move_msg_gen: 0,
+            size_msg_gen: 0,
+            in_dpi_changed: false,
+            in_fullscreen_monitor_snap: false,
+            is_fullscreen,
+            minimized,
+            restore_maximized: false,
+            live_resize: false,
+            pending_fullscreen_monitor: None,
+            fullscreen_restore_rect: None,
+            exiting_fullscreen_restore: None,
+            aspect_lock: None,
+            touch_zoom: None,
+            move_grab: None,
+        },
+    );
     // SAFETY: `top_hwnd` is a valid live window handle owned by this UI thread.
     if !is_fullscreen && unsafe { IsZoomed(top_hwnd).as_bool() } {
         fit_maximized_to_work_area(top_hwnd);
@@ -1497,11 +1368,7 @@ fn install_window_subclass(
 
 fn uninstall_window_subclass(top_hwnd: HWND) {
     let key = top_hwnd.0 as isize;
-    let Some(state) = WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&key)
-    else {
+    let Some(state) = lock_window_states().remove(&key) else {
         return;
     };
     // SAFETY: The subclass was installed on this HWND by `install_window_subclass`.
@@ -1551,9 +1418,7 @@ impl Drop for WinVideoHost {
 /// Returns whether the native window is in a live edge-resize gesture.
 pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
     hwnd(window).is_some_and(|hwnd| {
-        WIN_WINDOW_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock_window_states()
             .get(&(hwnd.0 as isize))
             .is_some_and(|state| state.live_resize)
     })
@@ -1563,11 +1428,7 @@ pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
 pub(crate) fn sync_window_aspect_lock(window: &gpui::Window, lock: Option<WindowAspectLock>) {
     let Some(hwnd) = hwnd(window) else { return };
     let key = hwnd.0 as isize;
-    if let Some(st) = WIN_WINDOW_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_mut(&key)
-    {
+    if let Some(st) = lock_window_states().get_mut(&key) {
         st.aspect_lock = if window.is_fullscreen() { None } else { lock };
     }
 }
@@ -1592,7 +1453,7 @@ mod tests {
     use super::{
         FullscreenRestoreRect, MonitorCandidate, begin_fullscreen_enter, begin_fullscreen_exit,
         install_window_subclass, monitor_rect, pack_signed_lparam, pack_unsigned_lparam,
-        rects_equal, resolve_dpi_changed_rect, scale_restore_rect, select_dpi_changed_monitor_rect,
+        resolve_dpi_changed_rect, scale_restore_rect, select_dpi_changed_monitor_rect,
         uninstall_window_subclass, update_fullscreen_state,
     };
 
@@ -2013,7 +1874,7 @@ mod tests {
         MOCK_GPUI_STATE.with(|cell| {
             let st = cell.borrow();
             assert_eq!(st.scale_factor, 1.75);
-            assert!(rects_equal(st.last_dpi_rect.unwrap(), mon_rc));
+            assert_eq!(st.last_dpi_rect.unwrap(), mon_rc);
             assert!((st.logical_size.0 - cli_w / 1.75).abs() < 0.01);
             assert!((st.logical_size.1 - cli_h / 1.75).abs() < 0.01);
             assert!((st.origin.0 - screen_origin.x as f32 / 1.75).abs() < 0.01);
@@ -2049,7 +1910,7 @@ mod tests {
         MOCK_GPUI_STATE.with(|cell| {
             let st = cell.borrow();
             assert_eq!(st.scale_factor, 1.5);
-            assert!(rects_equal(st.last_dpi_rect.unwrap(), mon_rc));
+            assert_eq!(st.last_dpi_rect.unwrap(), mon_rc);
             assert!((st.logical_size.0 - cli_w / 1.5).abs() < 0.01);
             assert!((st.logical_size.1 - cli_h / 1.5).abs() < 0.01);
             assert!((st.origin.0 - screen_origin.x as f32 / 1.5).abs() < 0.01);
@@ -2115,11 +1976,11 @@ mod tests {
         unsafe {
             GetWindowRect(win.0, &mut restored_rc).unwrap();
         }
-        assert!(rects_equal(restored_rc, pre_fs));
+        assert_eq!(restored_rc, pre_fs);
         MOCK_GPUI_STATE.with(|cell| {
             let st = cell.borrow();
             assert_eq!(st.scale_factor, 1.75);
-            assert!(rects_equal(st.last_dpi_rect.unwrap(), pre_fs));
+            assert_eq!(st.last_dpi_rect.unwrap(), pre_fs);
             // `SWP_FRAMECHANGED` must run before `prev(WM_DPICHANGED)` so GPUI's
             // `border_offset.update(handle)` reads the new DPI's non-client metrics.
             assert!(st.nccalcsize_at_last_dpi_change > nccalc_before_exit_dpi);
@@ -2148,7 +2009,7 @@ mod tests {
         MOCK_GPUI_STATE.with(|cell| {
             let st = cell.borrow();
             assert_eq!(st.scale_factor, 1.5);
-            assert!(rects_equal(st.last_dpi_rect.unwrap(), normal_suggested));
+            assert_eq!(st.last_dpi_rect.unwrap(), normal_suggested);
         });
     }
 
@@ -2554,7 +2415,7 @@ mod tests {
         unsafe {
             GetWindowRect(win.0, &mut fs_rc).unwrap();
         }
-        assert!(rects_equal(fs_rc, mon_rc));
+        assert_eq!(fs_rc, mon_rc);
         // The shell must still know the requested monitor even after the
         // borderless placement, independent of MonitorFromWindow's timing.
         assert_eq!(update_fullscreen_state(win.0, true), (false, Some(mon)));

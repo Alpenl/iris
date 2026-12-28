@@ -671,7 +671,7 @@ impl WindowShell {
                 eprintln!("[iris/control] sidebar {arg}");
             }
             "filter" => {
-                self.catalog_ui.dir_focus_index = None;
+                self.catalog_ui.dir_focus = None;
                 let applied = self.app.debug_apply_filter(arg);
                 self.sync_favorite_scan_handle();
                 self.scan_visible_favorites(cx);
@@ -918,7 +918,7 @@ impl WindowShell {
                 "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
                 "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
                 "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
-                "\"settings_controls\":[{},{},{},{}],",
+                "\"settings_controls\":[{}],\"settings_scroll_y\":{},",
                 "\"telemetry_controls\":[{},{}],\"account_actions\":[{},{}],",
                 "\"playlist_selected_slot\":{},\"playlist_preview_ready\":{},\"playlist_upcoming_expanded\":{},",
                 "\"painted_preview\":{},\"timeline\":{}}}"
@@ -930,7 +930,7 @@ impl WindowShell {
             self.focus.is_focused(window),
             self.text_inputs.search_focus.is_focused(window),
             self.text_inputs.search_focus.is_focused(window)
-                && self.catalog_ui.dir_focus_index.is_some(),
+                && self.directory_focus_index().is_some(),
             self.text_inputs.overlay_focus.is_focused(window),
             self.text_inputs.form_focus.is_focused(window),
             window.is_window_active(),
@@ -990,10 +990,13 @@ impl WindowShell {
             covers,
             culling,
             json_bounds(self.chrome.probes.retry_settings.get()),
-            json_bounds(self.chrome.probes.settings_controls[0].get()),
-            json_bounds(self.chrome.probes.settings_controls[1].get()),
-            json_bounds(self.chrome.probes.settings_controls[2].get()),
-            json_bounds(self.chrome.probes.settings_controls[3].get()),
+            self.chrome
+                .probes
+                .settings_controls
+                .each_ref()
+                .map(|slot| json_bounds(slot.get()))
+                .join(","),
+            f32::from(self.overlays.settings_scroll.offset().y),
             json_bounds(self.chrome.probes.account_controls[0].get()),
             json_bounds(self.chrome.probes.account_controls[1].get()),
             json_bounds(self.chrome.probes.account_controls[2].get()),

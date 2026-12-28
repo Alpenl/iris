@@ -89,6 +89,10 @@ impl Drop for DispatchTimer {
 pub(super) const HOOK_LOAD: u64 = 1;
 pub(super) const HOOK_PRELOADED: u64 = 2;
 const EVENT_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+// mpv can suppress the final notification when a decoder rebuild restores
+// the same format. Sample one frame (at 120 Hz) after the first signal.
+// Later notifications for this entry must not postpone the read.
+const AUDIO_FORMAT_DELAY: Duration = Duration::from_millis(8);
 const MPV_LOG_COOLDOWN: Duration = Duration::from_secs(5);
 const MPV_LOG_MAX_TRACKED: usize = 32;
 
@@ -528,15 +532,25 @@ impl PumpLoop {
     fn run(mut self) {
         let mut next_sample: Option<Instant> = None;
         let mut seek_entry = None;
+        let mut audio_refresh: Option<(i64, Instant)> = None;
         while !self.shutdown.is_cancelled() {
             drain_ready_load_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
             if next_sample.is_some_and(|due| due <= Instant::now()) {
                 next_sample = self.audio.flush(Instant::now());
             }
-            let timeout = next_sample.map_or(EVENT_WAIT_TIMEOUT, |due| {
+            if let Some((entry, _)) =
+                audio_refresh.take_if(|(_, start)| start.elapsed() >= AUDIO_FORMAT_DELAY)
+                && self.playing == Some(entry)
+            {
+                self.publish_audio_parameters(entry);
+            }
+            let mut timeout = next_sample.map_or(EVENT_WAIT_TIMEOUT, |due| {
                 due.saturating_duration_since(Instant::now())
                     .min(EVENT_WAIT_TIMEOUT)
             });
+            if let Some((_, start)) = audio_refresh {
+                timeout = timeout.min(AUDIO_FORMAT_DELAY.saturating_sub(start.elapsed()));
+            }
             let Some(raw) = self.mpv.wait_event(timeout.as_secs_f64()) else {
                 continue;
             };
@@ -582,7 +596,9 @@ impl PumpLoop {
                 DispatchAction::Continue => continue,
                 DispatchAction::Break => break,
             };
-            let refresh_audio = audio_parameters_changed(&raw);
+            if audio_parameters_changed(&raw) && audio_refresh.map(|(entry, _)| entry) != scope {
+                audio_refresh = scope.map(|entry| (entry, Instant::now()));
+            }
             if let Some(event) = SessionEvent::from_backend(raw) {
                 match event {
                     // mpv keeps pause across files. Scope its observations to the
@@ -611,31 +627,31 @@ impl PumpLoop {
                     event,
                 });
             }
-            if refresh_audio && let Some(entry) = scope {
-                // Property reads are synchronous but not atomic. Discard a
-                // snapshot spanning a second selection or a file change.
-                let Ok(track) = self.mpv.get_property_string("aid") else {
-                    continue;
-                };
-                let params = audio::read_parameters(&self.mpv);
-                if self
-                    .mpv
-                    .get_property_string("aid")
-                    .is_ok_and(|aid| aid == track)
-                    && active_playlist_entry_id(&self.mpv) == Some(entry)
-                {
-                    let _ = self.tx.unbounded_send(SessionUpdate {
-                        playlist_entry_id: Some(entry),
-                        event: SessionEvent::AudioParameters {
-                            track,
-                            parameters: Box::new(params),
-                        },
-                    });
-                }
-            }
         }
         emit_mpv_log_emission(self.log_limiter.drain_suppressed(), None);
         cancel_pending_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
+    }
+
+    fn publish_audio_parameters(&self, entry: i64) {
+        // Property reads are synchronous but not atomic. Discard a
+        // snapshot spanning a second selection or a file change.
+        // A transient missing format must not clear an unchanged track.
+        if let Ok(track) = self.mpv.get_property_string("aid")
+            && let Some(params) = audio::read_parameters(&self.mpv)
+            && self
+                .mpv
+                .get_property_string("aid")
+                .is_ok_and(|aid| aid == track)
+            && active_playlist_entry_id(&self.mpv) == Some(entry)
+        {
+            let _ = self.tx.unbounded_send(SessionUpdate {
+                playlist_entry_id: Some(entry),
+                event: SessionEvent::AudioParameters {
+                    track,
+                    parameters: Box::new(params),
+                },
+            });
+        }
     }
 
     fn publish_position(&self, scope: Option<i64>) {
@@ -986,12 +1002,14 @@ impl SessionEvent {
                 (prop::SOURCE_ROTATION, Value::Int(v)) => Self::SourceRotation(v),
                 (prop::TRACK_COUNT, Value::Int(_)) => Self::TracksChanged,
                 (prop::LOOP_FILE, Value::Str(v)) => Self::LoopFile(v == "inf" || v == "yes"),
-                (prop::AB_START, Value::Str(v)) => {
-                    Self::AbStart(v.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.))
+                (prop::AB_START, Value::Double(v)) => {
+                    Self::AbStart((v.is_finite() && v >= 0.).then_some(v))
                 }
-                (prop::AB_END, Value::Str(v)) => {
-                    Self::AbEnd(v.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.))
+                (prop::AB_START, Value::None) => Self::AbStart(None),
+                (prop::AB_END, Value::Double(v)) => {
+                    Self::AbEnd((v.is_finite() && v >= 0.).then_some(v))
                 }
+                (prop::AB_END, Value::None) => Self::AbEnd(None),
                 (prop::CHAPTER, Value::Int(v)) => Self::Chapter(v),
                 (prop::CHAPTER, Value::None) => Self::Chapter(-1),
                 (prop::CHAPTER_COUNT, Value::Int(_)) => Self::ChaptersChanged,
@@ -1396,6 +1414,26 @@ mod async_hls_probe_tests {
         frame.repeat(20)
     }
 
+    #[track_caller]
+    fn open_audio(session: &mut Session, playback_url: String, title: &str) {
+        session
+            .open_remote(
+                RemoteMediaRequest {
+                    uri: MediaUri::HttpUrl(playback_url.clone()),
+                    playback_url,
+                    title: title.into(),
+                    headers: BTreeMap::new(),
+                    kind: Kind::Audio,
+                    is_live: false,
+                    photo: None,
+                    subtitles: Vec::new(),
+                },
+                &Settings::default(),
+                0.0,
+            )
+            .unwrap();
+    }
+
     #[test]
     fn slow_hls_probe_does_not_block_get_property_reply_or_shutdown() {
         let _guard = HLS_PROBE_TEST_LOCK
@@ -1418,22 +1456,7 @@ mod async_hls_probe_tests {
         let mut session = Session::new_headless(true).unwrap();
         let recovery = session.video_recovery();
         let playback_url = format!("http://{addr}/slow.m3u8");
-        session
-            .open_remote(
-                RemoteMediaRequest {
-                    uri: MediaUri::HttpUrl(playback_url.clone()),
-                    playback_url,
-                    title: "Slow probe fixture".into(),
-                    headers: BTreeMap::new(),
-                    kind: Kind::Audio,
-                    is_live: false,
-                    photo: None,
-                    subtitles: Vec::new(),
-                },
-                &Settings::default(),
-                0.0,
-            )
-            .unwrap();
+        open_audio(&mut session, playback_url, "Slow probe fixture");
 
         probe_started_rx
             .recv_timeout(Duration::from_secs(5))
@@ -1531,22 +1554,7 @@ mod async_hls_probe_tests {
         let recovery = session.video_recovery();
         let mut events = session.events().unwrap();
         let playback_url = format!("http://{addr}/hls/index.m3u8");
-        session
-            .open_remote(
-                RemoteMediaRequest {
-                    uri: MediaUri::HttpUrl(playback_url.clone()),
-                    playback_url,
-                    title: "Delayed HLS completion".into(),
-                    headers: BTreeMap::new(),
-                    kind: Kind::Audio,
-                    is_live: false,
-                    photo: None,
-                    subtitles: Vec::new(),
-                },
-                &Settings::default(),
-                0.0,
-            )
-            .unwrap();
+        open_audio(&mut session, playback_url, "Delayed HLS completion");
 
         probe_started_rx
             .recv_timeout(Duration::from_secs(5))
@@ -1669,22 +1677,7 @@ mod async_hls_probe_tests {
         let mut session = Session::new_headless(true).unwrap();
         let mut events = session.events().unwrap();
         let slow_url = format!("http://{addr}/slow1.m3u8");
-        session
-            .open_remote(
-                RemoteMediaRequest {
-                    uri: MediaUri::HttpUrl(slow_url.clone()),
-                    playback_url: slow_url,
-                    title: "Slow HLS".into(),
-                    headers: BTreeMap::new(),
-                    kind: Kind::Audio,
-                    is_live: false,
-                    photo: None,
-                    subtitles: Vec::new(),
-                },
-                &Settings::default(),
-                0.0,
-            )
-            .unwrap();
+        open_audio(&mut session, slow_url, "Slow HLS");
 
         probe_started_rx
             .recv_timeout(Duration::from_secs(5))
@@ -1693,22 +1686,7 @@ mod async_hls_probe_tests {
         // Rapidly switch to a second remote stream while the first probe is still blocked,
         // then release the first probe so its HLS result arrives late.
         let fast_url = format!("http://{addr}/fast2.mp3");
-        session
-            .open_remote(
-                RemoteMediaRequest {
-                    uri: MediaUri::HttpUrl(fast_url.clone()),
-                    playback_url: fast_url,
-                    title: "Fast MP3".into(),
-                    headers: BTreeMap::new(),
-                    kind: Kind::Audio,
-                    is_live: false,
-                    photo: None,
-                    subtitles: Vec::new(),
-                },
-                &Settings::default(),
-                0.0,
-            )
-            .unwrap();
+        open_audio(&mut session, fast_url, "Fast MP3");
         let _ = release_tx.send(());
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1842,22 +1820,7 @@ mod async_hls_probe_tests {
         session.mpv_has_zlib = false;
         let mut events = session.events().unwrap();
         let playback_url = format!("http://{addr}/episode.mkv");
-        session
-            .open_remote(
-                RemoteMediaRequest {
-                    uri: MediaUri::HttpUrl(playback_url.clone()),
-                    playback_url,
-                    title: "Episode 01.mkv".into(),
-                    headers: BTreeMap::new(),
-                    kind: Kind::Audio,
-                    is_live: false,
-                    photo: None,
-                    subtitles: Vec::new(),
-                },
-                &Settings::default(),
-                0.0,
-            )
-            .unwrap();
+        open_audio(&mut session, playback_url, "Episode 01.mkv");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !session.is_loaded() {

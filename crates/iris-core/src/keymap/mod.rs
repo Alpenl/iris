@@ -4,14 +4,15 @@
 mod catalog;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::fs_util;
 use crate::text::{has_control_or_bidi, is_control_or_bidi};
-use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
+use crate::write_guard::{WriteGuard, save_fail_closed_json};
 
 pub(crate) const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
 
@@ -153,10 +154,7 @@ impl std::error::Error for KeymapImportError {
 
 /// Returns the user keymap JSON path (`IRIS_KEYMAP` override or `<data_dir>/keymap.json`).
 pub fn keymap_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("IRIS_KEYMAP") {
-        return Some(PathBuf::from(p));
-    }
-    fs_util::data_dir().map(|d| d.join("keymap.json"))
+    crate::profile_restore::PortableProfileFile::Keymap.path()
 }
 
 fn split_keystroke_parts(spec: &str) -> Option<(Option<&str>, &str)> {
@@ -268,27 +266,18 @@ pub fn normalize_gpui_keystroke_for_os(
     is_macos: bool,
 ) -> Option<String> {
     let key = if key == " " { "space" } else { key };
-    let mut spec = String::new();
-    for (on, prefix) in [
-        (
-            if is_macos {
-                modifiers_cmd
-            } else {
-                modifiers_ctrl
-            },
-            "secondary-",
-        ),
-        (modifiers_cmd && !is_macos, "cmd-"),
-        (modifiers_ctrl && is_macos, "ctrl-"),
-        (modifiers_alt, "alt-"),
-        (modifiers_shift, "shift-"),
-    ] {
-        if on {
-            spec.push_str(prefix);
-        }
-    }
-    spec.push_str(key);
-    canonical_binding(&spec)
+    let flags = ModFlags {
+        secondary: if is_macos {
+            modifiers_cmd
+        } else {
+            modifiers_ctrl
+        },
+        cmd: modifiers_cmd && !is_macos,
+        ctrl: modifiers_ctrl && is_macos,
+        alt: modifiers_alt,
+        shift: modifiers_shift,
+    };
+    Some(portable_binding(normalize_chord(flags, key)?))
 }
 
 #[derive(Default)]
@@ -298,18 +287,22 @@ struct ModFlags {
     alt: bool,
     shift: bool,
     secondary: bool,
-    explicit_ctrl: bool,
 }
 
-fn parse_mod_flags(mods: Option<&str>) -> Option<ModFlags> {
-    let mut flags = ModFlags::default();
-    let Some(prefix) = mods else {
-        return Some(flags);
-    };
-    for m in prefix.split('-') {
+impl ModFlags {
+    fn parse(mods: Option<&str>) -> Option<Self> {
+        let mut flags = ModFlags::default();
+        if let Some(prefix) = mods {
+            for m in prefix.split('-') {
+                flags.add(m)?;
+            }
+        }
+        Some(flags)
+    }
+
+    fn add(&mut self, m: &str) -> Option<()> {
         if m.eq_ignore_ascii_case("secondary") {
-            flags.secondary = true;
-            flags.ctrl = true;
+            self.secondary = true;
         } else if m.eq_ignore_ascii_case("cmd")
             || m.eq_ignore_ascii_case("command")
             || m.eq_ignore_ascii_case("platform")
@@ -317,22 +310,23 @@ fn parse_mod_flags(mods: Option<&str>) -> Option<ModFlags> {
             || m.eq_ignore_ascii_case("meta")
             || m.eq_ignore_ascii_case("win")
         {
-            flags.cmd = true;
+            self.cmd = true;
         } else if m.eq_ignore_ascii_case("ctrl") || m.eq_ignore_ascii_case("control") {
-            flags.ctrl = true;
-            flags.explicit_ctrl = true;
+            self.ctrl = true;
         } else if m.eq_ignore_ascii_case("alt") || m.eq_ignore_ascii_case("option") {
-            flags.alt = true;
+            self.alt = true;
         } else if m.eq_ignore_ascii_case("shift") {
-            flags.shift = true;
+            self.shift = true;
         } else {
             return None;
         }
+        Some(())
     }
-    Some(flags)
 }
 
-fn normalize_key_cow(raw: &str) -> Option<Cow<'_, str>> {
+// Return aliases without allocating. Key release compares names directly
+// while stored bindings use lowercase ASCII.
+fn key_name(raw: &str) -> Option<&str> {
     if raw.is_empty()
         || (raw.as_bytes().contains(&b'-') && raw != "-")
         || raw
@@ -341,68 +335,47 @@ fn normalize_key_cow(raw: &str) -> Option<Cow<'_, str>> {
     {
         return None;
     }
-    // Reject bare modifier tokens and map common key aliases without heap allocation.
-    if raw.eq_ignore_ascii_case("shift")
-        || raw.eq_ignore_ascii_case("control")
-        || raw.eq_ignore_ascii_case("ctrl")
-        || raw.eq_ignore_ascii_case("alt")
-        || raw.eq_ignore_ascii_case("option")
-        || raw.eq_ignore_ascii_case("cmd")
-        || raw.eq_ignore_ascii_case("command")
-        || raw.eq_ignore_ascii_case("platform")
-        || raw.eq_ignore_ascii_case("super")
-        || raw.eq_ignore_ascii_case("meta")
-        || raw.eq_ignore_ascii_case("win")
-        || raw.eq_ignore_ascii_case("capslock")
-        || raw.eq_ignore_ascii_case("fn")
-        || raw.eq_ignore_ascii_case("function")
-        || raw.eq_ignore_ascii_case("secondary")
-    {
-        return None;
+    if raw.len() > 1 {
+        if ModFlags::default().add(raw).is_some()
+            || ["capslock", "fn", "function"]
+                .iter()
+                .any(|token| raw.eq_ignore_ascii_case(token))
+        {
+            return None;
+        }
+        for (alias, key) in [
+            ("esc", "escape"),
+            ("return", "enter"),
+            ("pgup", "pageup"),
+            ("pgdn", "pagedown"),
+            ("del", "delete"),
+            ("ins", "insert"),
+            ("arrowleft", "left"),
+            ("arrowright", "right"),
+            ("arrowup", "up"),
+            ("arrowdown", "down"),
+        ] {
+            if raw.eq_ignore_ascii_case(alias) {
+                return Some(key);
+            }
+        }
     }
-    if raw.eq_ignore_ascii_case("esc") {
-        return Some(Cow::Borrowed("escape"));
-    }
-    if raw.eq_ignore_ascii_case("return") {
-        return Some(Cow::Borrowed("enter"));
-    }
-    if raw.eq_ignore_ascii_case("pgup") {
-        return Some(Cow::Borrowed("pageup"));
-    }
-    if raw.eq_ignore_ascii_case("pgdn") {
-        return Some(Cow::Borrowed("pagedown"));
-    }
-    if raw.eq_ignore_ascii_case("del") {
-        return Some(Cow::Borrowed("delete"));
-    }
-    if raw.eq_ignore_ascii_case("ins") {
-        return Some(Cow::Borrowed("insert"));
-    }
-    if raw.eq_ignore_ascii_case("arrowleft") {
-        return Some(Cow::Borrowed("left"));
-    }
-    if raw.eq_ignore_ascii_case("arrowright") {
-        return Some(Cow::Borrowed("right"));
-    }
-    if raw.eq_ignore_ascii_case("arrowup") {
-        return Some(Cow::Borrowed("up"));
-    }
-    if raw.eq_ignore_ascii_case("arrowdown") {
-        return Some(Cow::Borrowed("down"));
-    }
-    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
-        Some(Cow::Borrowed(raw))
-    } else {
-        Some(Cow::Owned(raw.to_ascii_lowercase()))
-    }
+    Some(raw)
 }
 
 fn parse_normalized_chord(spec: &str) -> Option<(ModFlags, Cow<'_, str>)> {
     let (mods, raw_key) = split_keystroke_parts(spec)?;
-    let mut flags = parse_mod_flags(mods)?;
-    let mut key = normalize_key_cow(raw_key)?;
+    normalize_chord(ModFlags::parse(mods)?, raw_key)
+}
+
+fn normalize_chord(mut flags: ModFlags, raw_key: &str) -> Option<(ModFlags, Cow<'_, str>)> {
+    let key = key_name(raw_key)?;
+    let mut key = Cow::Borrowed(key);
+    if key.bytes().any(|c| c.is_ascii_uppercase()) {
+        key.to_mut().make_ascii_lowercase();
+    }
     flags.shift |= raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_uppercase();
-    if flags.cmd || flags.ctrl || flags.alt {
+    if flags.secondary || flags.cmd || flags.ctrl || flags.alt {
         // Modified glyph aliases carry an implicit Shift: Ctrl+? is Ctrl+Shift+/.
         if let Some(base) = punctuation_equivalent(&key, SHIFTED_KEYS, UNSHIFTED_KEYS) {
             key = Cow::Borrowed(base);
@@ -422,21 +395,37 @@ fn parse_normalized_chord(spec: &str) -> Option<(ModFlags, Cow<'_, str>)> {
 
 /// Normalizes spelling and rejects malformed chords for storage and conflict checks.
 pub fn canonical_binding(spec: &str) -> Option<String> {
-    let (flags, key) = parse_normalized_chord(spec)?;
-    let mut out = String::with_capacity(spec.len());
-    for (on, prefix) in [
-        (flags.secondary, "secondary-"),
-        (flags.cmd, "cmd-"),
-        (flags.ctrl && flags.explicit_ctrl, "ctrl-"),
-        (flags.alt, "alt-"),
-        (flags.shift, "shift-"),
-    ] {
+    Some(portable_binding(parse_normalized_chord(spec)?))
+}
+
+#[inline]
+fn portable_binding((flags, key): (ModFlags, Cow<'_, str>)) -> String {
+    prefixed(
+        &[
+            (flags.secondary, "secondary-"),
+            (flags.cmd, "cmd-"),
+            (flags.ctrl, "ctrl-"),
+            (flags.alt, "alt-"),
+            (flags.shift, "shift-"),
+        ],
+        key,
+    )
+}
+
+#[inline]
+fn prefixed(modifiers: &[(bool, &str)], key: Cow<'_, str>) -> String {
+    let len: usize = modifiers.iter().filter(|m| m.0).map(|m| m.1.len()).sum();
+    if len == 0 {
+        return key.into_owned();
+    }
+    let mut out = String::with_capacity(len + key.len());
+    for &(on, prefix) in modifiers {
         if on {
             out.push_str(prefix);
         }
     }
     out.push_str(&key);
-    Some(out)
+    out
 }
 
 const UNSHIFTED_KEYS: &str = "`1234567890-=[]\\;',./";
@@ -491,23 +480,25 @@ impl HeldKey {
     }
 
     pub fn matches_key_up(&self, raw: &str) -> bool {
-        fn base(key: &str) -> Cow<'_, str> {
+        fn base(key: &str) -> Option<&str> {
             if key == " " {
-                return Cow::Borrowed("space");
+                return Some("space");
             }
-            if let Some(unshifted) = punctuation_equivalent(key, SHIFTED_KEYS, UNSHIFTED_KEYS) {
-                return Cow::Borrowed(unshifted);
-            }
-            normalize_key_cow(key).unwrap_or(Cow::Borrowed(key))
+            punctuation_equivalent(key, SHIFTED_KEYS, UNSHIFTED_KEYS).or_else(|| key_name(key))
         }
-        base(&self.key) == base(raw)
-            || (!raw.contains('-')
-                && parse_mod_flags(Some(raw)).is_some_and(|m| {
-                    (self.shift && m.shift)
-                        || (self.control && m.ctrl)
-                        || (self.alt && m.alt)
-                        || (self.platform && m.cmd)
-                }))
+        if self.key == raw
+            || base(&self.key)
+                .zip(base(raw))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return true;
+        }
+        let mut m = ModFlags::default();
+        m.add(raw).is_some()
+            && (self.shift && m.shift
+                || self.control && (m.ctrl || m.secondary)
+                || self.alt && m.alt
+                || self.platform && m.cmd)
     }
 
     pub const fn matches_modifiers_released(
@@ -527,14 +518,14 @@ impl HeldKey {
 /// Converts a portable shortcut into GPUI's keybinding spelling. GPUI reports the
 /// shifted glyph and clears Shift for these keys, even with other modifiers held.
 pub fn gpui_binding(spec: &str) -> Option<String> {
-    let mut binding = canonical_binding(spec)?;
-    if let Some((prefix, key)) = binding.rsplit_once("shift-")
-        && let Some(glyph) = punctuation_equivalent(key, UNSHIFTED_KEYS, SHIFTED_KEYS)
+    let (mut flags, mut key) = parse_normalized_chord(spec)?;
+    if flags.shift
+        && let Some(glyph) = punctuation_equivalent(&key, UNSHIFTED_KEYS, SHIFTED_KEYS)
     {
-        binding.truncate(prefix.len());
-        binding.push_str(glyph);
+        flags.shift = false;
+        key = Cow::Borrowed(glyph);
     }
-    Some(binding)
+    Some(portable_binding((flags, key)))
 }
 
 /// Returns the canonical bare key name when `spec` is an unmodified single key
@@ -610,63 +601,48 @@ pub fn format_keystroke_display(spec: &str, is_macos: bool) -> String {
     let Some(chord) = canonicalize_for_host(spec, is_macos) else {
         return String::new();
     };
-    let (has_cmd, has_ctrl, has_alt, has_shift) = (chord.cmd, chord.ctrl, chord.alt, chord.shift);
-    let key_lower = chord.key.as_ref();
-    let is_fkey = key_lower
-        .strip_prefix('f')
-        .and_then(|n| n.parse::<u8>().ok())
-        .is_some_and(|n| (1..=24).contains(&n));
-    let key_label: String = match key_lower {
-        "space" => "Space".into(),
-        "left" => "←".into(),
-        "right" => "→".into(),
-        "up" => "↑".into(),
-        "down" => "↓".into(),
-        "enter" | "return" => if is_macos { "↩" } else { "Enter" }.into(),
-        "escape" | "esc" => "Esc".into(),
-        "backspace" => if is_macos { "⌫" } else { "Backspace" }.into(),
-        "delete" => if is_macos { "⌦" } else { "Del" }.into(),
-        "insert" => "Ins".into(),
-        "tab" => "Tab".into(),
-        "pageup" => "PgUp".into(),
-        "pagedown" => "PgDn".into(),
-        "home" => "Home".into(),
-        "end" => "End".into(),
-        other if other.len() == 1 || is_fkey => other.to_ascii_uppercase(),
-        other => other.to_string(),
+    let key = chord.key.as_ref();
+    let label = |mac, win| if is_macos { mac } else { win };
+    let shown = match key {
+        "space" => "Space",
+        "left" => "←",
+        "right" => "→",
+        "up" => "↑",
+        "down" => "↓",
+        "enter" => label("↩", "Enter"),
+        "escape" => "Esc",
+        "backspace" => label("⌫", "Backspace"),
+        "delete" => label("⌦", "Del"),
+        "insert" => "Ins",
+        "tab" => "Tab",
+        "pageup" => "PgUp",
+        "pagedown" => "PgDn",
+        "home" => "Home",
+        "end" => "End",
+        other => other,
     };
-
-    if is_macos {
-        let mut out = String::new();
-        for (on, sym) in [
-            (has_ctrl, '⌃'),
-            (has_alt, '⌥'),
-            (has_shift, '⇧'),
-            (has_cmd, '⌘'),
-        ] {
-            if on {
-                out.push(sym);
-            }
-        }
-        out.push_str(&key_label);
-        out
-    } else {
-        let mut tokens: Vec<String> = [
-            (has_ctrl, "Ctrl"),
-            (has_alt, "Alt"),
-            (has_shift, "Shift"),
-            (has_cmd, "Win"),
-        ]
-        .into_iter()
-        .filter(|&(on, _)| on)
-        .map(|(_, t)| t.to_string())
-        .collect();
-        tokens.push(key_label);
-        tokens.join("+")
+    let mut out = prefixed(
+        &[
+            (chord.ctrl, label("⌃", "Ctrl+")),
+            (chord.alt, label("⌥", "Alt+")),
+            (chord.shift, label("⇧", "Shift+")),
+            (chord.cmd, label("⌘", "Win+")),
+        ],
+        Cow::Borrowed(shown),
+    );
+    if key.len() == 1
+        || key
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=24).contains(&n))
+    {
+        let start = out.len() - shown.len();
+        out[start..].make_ascii_uppercase();
     }
+    out
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CanonicalChord<'a> {
     cmd: bool,
     ctrl: bool,
@@ -679,7 +655,7 @@ fn canonicalize_for_host<'a>(spec: &'a str, is_macos: bool) -> Option<CanonicalC
     let (flags, key) = parse_normalized_chord(spec)?;
     Some(CanonicalChord {
         cmd: flags.cmd || (flags.secondary && is_macos),
-        ctrl: flags.explicit_ctrl || (flags.secondary && !is_macos),
+        ctrl: flags.ctrl || (flags.secondary && !is_macos),
         alt: flags.alt,
         shift: flags.shift,
         key,
@@ -735,14 +711,23 @@ fn override_scope(id: &str) -> Option<u8> {
 }
 
 /// Pre-validated keymap payload returned by [`Keymap::validate_import_json`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ValidatedKeymap {
     pub scheme: KeymapScheme,
     pub overrides: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_bindings: BTreeMap<String, Vec<String>>,
 }
 
 impl ValidatedKeymap {
+    fn encode(&self) -> io::Result<String> {
+        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        if json.len() > MAX_KEYMAP_JSON_BYTES {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(json)
+    }
+
     /// Returns the number of distinct customized target IDs across primary and extra bindings.
     pub fn custom_target_count(&self) -> usize {
         distinct_custom_target_count(&self.overrides, &self.extra_bindings)
@@ -814,16 +799,21 @@ fn strip_matching_extra(
     removed
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedKeymap {
     scheme: KeymapScheme,
     overrides: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     extra_bindings: BTreeMap<String, Vec<String>>,
 }
 
 impl PersistedKeymap {
+    fn decode(text: &str) -> io::Result<Self> {
+        crate::bounded_json::decode(text.as_bytes(), MAX_KEYMAP_JSON_BYTES)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
     /// Disk and clipboard input share one normalization policy. An empty
     /// binding disables a built-in default but has no meaning for plugins.
     fn into_bindings(self) -> ValidatedKeymap {
@@ -867,15 +857,12 @@ impl PersistedKeymap {
                 MAX_BINDINGS_PER_ACTION
             };
 
-            let mut seen_specs: Vec<String> = Vec::with_capacity(MAX_BINDINGS_PER_ACTION);
-            if let Some(p) = primary_spec
-                && !p.is_empty()
-            {
-                seen_specs.push(p.to_owned());
-            }
             let mut promoted: Option<String> = None;
             let mut cleaned: Vec<String> = Vec::new();
             for raw_spec in raw_specs {
+                if cleaned.len() == max_extras {
+                    break;
+                }
                 let trimmed = raw_spec.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -889,15 +876,19 @@ impl PersistedKeymap {
                 let Some(chord) = canonicalize_for_host(&spec, is_macos) else {
                     continue;
                 };
-                if seen_specs.iter().any(|existing| {
-                    canonicalize_for_host(existing, is_macos).as_ref() == Some(&chord)
-                }) {
+                if primary_spec
+                    .into_iter()
+                    .chain(promoted.as_deref())
+                    .chain(cleaned.iter().map(String::as_str))
+                    .any(|existing| {
+                        canonicalize_for_host(existing, is_macos).as_ref() == Some(&chord)
+                    })
+                {
                     continue;
                 }
-                seen_specs.push(spec.clone());
                 if promote && promoted.is_none() {
                     promoted = Some(spec);
-                } else if cleaned.len() < max_extras {
+                } else {
                     cleaned.push(spec);
                 }
             }
@@ -948,11 +939,8 @@ impl Keymap {
             };
         }
         let mut km = Self {
-            scheme: KeymapScheme::default(),
-            overrides: BTreeMap::new(),
-            extra_bindings: BTreeMap::new(),
             backing_path: Some(path.to_path_buf()),
-            write_guard: WriteGuard::default(),
+            ..Self::default()
         };
         match fs_util::read_regular_file_bounded(path, MAX_KEYMAP_JSON_BYTES) {
             Ok(Some(bytes)) => {
@@ -1016,7 +1004,7 @@ impl Keymap {
             &self.write_guard,
             "keymap.json",
             MAX_KEYMAP_JSON_BYTES,
-            |existing| self.to_persisted_json(existing),
+            |existing| Ok((self.to_persisted_json(existing)?, ())),
         )
     }
 
@@ -1094,21 +1082,23 @@ impl Keymap {
         scope: u8,
         is_macos: bool,
     ) -> impl Iterator<Item = &'a str> {
+        self.key_specs(id)
+            .filter(move |key| self.binding_scope_for_os(id, key, is_macos) & scope != 0)
+    }
+
+    fn key_specs<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a str> + use<'a> {
         let primary = self
             .overrides
             .get(id)
             .map(String::as_str)
             .or_else(|| find_action(id).map(|entry| entry.key_for_scheme(self.scheme)));
-        primary
-            .into_iter()
-            .chain(
-                self.extra_bindings
-                    .get(id)
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
-            )
-            .filter(move |key| self.binding_scope_for_os(id, key, is_macos) & scope != 0)
+        primary.into_iter().chain(
+            self.extra_bindings
+                .get(id)
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        )
     }
 
     /// Returns the primary display key for `action_id` (first active binding, or `""`).
@@ -1126,8 +1116,19 @@ impl Keymap {
 
     /// Fixed application entries remain available after unbinding an editable key.
     pub fn key_hint_string(&self, action_id: &str, scope: u8, is_macos: bool) -> Option<String> {
-        self.key_specs_in_scope(action_id, scope, is_macos)
-            .next()
+        self.format_hint(action_id, is_macos, |key| {
+            self.binding_scope_for_os(action_id, key, is_macos) & scope != 0
+        })
+    }
+
+    fn format_hint(
+        &self,
+        action_id: &str,
+        is_macos: bool,
+        active: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        self.key_specs(action_id)
+            .find(|key| active(key))
             .or_else(|| fixed_binding(action_id, is_macos))
             .map(|key| format_keystroke_display(key, is_macos))
     }
@@ -1146,12 +1147,7 @@ impl Keymap {
         default
     }
 
-    fn custom_claims<'a>(
-        &'a self,
-        owner: &str,
-        chord: &CanonicalChord<'_>,
-        is_macos: bool,
-    ) -> impl Iterator<Item = (&'a str, u8)> {
+    fn custom_specs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.overrides
             .iter()
             .chain(
@@ -1159,12 +1155,22 @@ impl Keymap {
                     .iter()
                     .flat_map(|(id, keys)| keys.iter().map(move |key| (id, key))),
             )
+            .map(|(id, key)| (id.as_str(), key.as_str()))
+    }
+
+    fn custom_claims<'a>(
+        &'a self,
+        owner: &str,
+        chord: &CanonicalChord<'_>,
+        is_macos: bool,
+    ) -> impl Iterator<Item = (&'a str, u8)> {
+        self.custom_specs()
             .filter(move |(id, key)| {
-                id.as_str() != owner
+                *id != owner
                     && canonicalize_for_host(key, is_macos).as_ref() == Some(chord)
                     && active_chord(id, chord, is_macos)
             })
-            .filter_map(|(id, _)| Some((id.as_str(), override_scope(id)?)))
+            .filter_map(|(id, _)| Some((id, override_scope(id)?)))
     }
 
     fn binding_source(
@@ -1191,11 +1197,6 @@ impl Keymap {
         }
     }
 
-    // An explicit key shadows an intersecting default. Among explicit bindings
-    // a strictly narrower scope wins only its intersection. Both assignments
-    // survive reload and resetting the narrow one restores the broader one.
-    // An imported file can also have competing explicit owners with no such
-    // precedence. Suppress just the ambiguous intersection until resolved.
     fn chord_scope(
         &self,
         id: &str,
@@ -1203,55 +1204,28 @@ impl Keymap {
         source: BindingSource,
         is_macos: bool,
     ) -> u8 {
-        let declared = override_scope(id).unwrap_or_default();
-        let mut scope = declared;
-        for (_, claimed) in self.custom_claims(id, chord, is_macos) {
-            if source == BindingSource::Scheme || !strictly_narrower(declared, claimed) {
-                scope &= !claimed;
-            }
+        remaining_scope(id, source, self.custom_claims(id, chord, is_macos))
+    }
+
+    fn active_binding<'a>(
+        &self,
+        id: &str,
+        key: &'a str,
+        is_macos: bool,
+    ) -> Option<(CanonicalChord<'a>, BindingSource)> {
+        let chord = canonicalize_for_host(key, is_macos)?;
+        if !active_chord(id, &chord, is_macos) {
+            return None;
         }
-        scope
+        let source = self.binding_source(id, &chord, is_macos)?;
+        Some((chord, source))
     }
 
     fn binding_scope_for_os(&self, id: &str, key: &str, is_macos: bool) -> u8 {
-        let Some(chord) = canonicalize_for_host(key, is_macos) else {
-            return 0;
-        };
-        if !active_chord(id, &chord, is_macos) {
-            return 0;
-        }
-        self.binding_source(id, &chord, is_macos)
-            .map_or(0, |source| self.chord_scope(id, &chord, source, is_macos))
-    }
-
-    /// Narrow an existing GPUI predicate, preserving its focus and navigation guards.
-    /// A broad Workspace/Viewport predicate must still work when no media is open.
-    pub fn binding_context(
-        &self,
-        id: &str,
-        key: &str,
-        context: &'static str,
-    ) -> Option<Cow<'static, str>> {
-        let active = self.binding_scope_for_os(id, key, cfg!(target_os = "macos"));
-        if active == override_scope(id)? {
-            return Some(Cow::Borrowed(context));
-        }
-        let mask = scope_mask_for_context(context);
-        if active & mask == 0 {
-            return None;
-        }
-        let mut predicate = Cow::Borrowed(context);
-        for (bit, guard) in [
-            (SCOPE_VIDEO, " && !(Viewport && media == video)"),
-            (SCOPE_AUDIO, " && !(Viewport && media == audio)"),
-            (SCOPE_IMAGE, " && !(Viewport && media == image)"),
-            (SCOPE_DOCUMENT, " && !(Viewport && Document)"),
-        ] {
-            if mask & !active & bit != 0 {
-                predicate.to_mut().push_str(guard);
-            }
-        }
-        Some(predicate)
+        self.active_binding(id, key, is_macos)
+            .map_or(0, |(chord, source)| {
+                self.chord_scope(id, &chord, source, is_macos)
+            })
     }
 
     fn remove_key_from_target(
@@ -1650,19 +1624,14 @@ impl Keymap {
             ));
         }
         if let Some(text) = original {
-            crate::bounded_json::decode::<PersistedKeymap>(text.as_bytes(), MAX_KEYMAP_JSON_BYTES)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            PersistedKeymap::decode(text)?;
         }
-        let payload = PersistedKeymap {
+        ValidatedKeymap {
             scheme: self.scheme,
             overrides: self.overrides.clone(),
             extra_bindings: self.extra_bindings.clone(),
-        };
-        let json = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
-        if json.len() > MAX_KEYMAP_JSON_BYTES {
-            return Err(std::io::ErrorKind::FileTooLarge.into());
         }
-        Ok(json)
+        .encode()
     }
 
     /// Validates a serialized keymap JSON payload using bounded JSON decoding (`<= 256 KiB`,
@@ -1677,60 +1646,79 @@ impl Keymap {
         Ok(parsed.into_bindings())
     }
 
-    /// Applies pre-validated scheme, overrides, and extra bindings, persisting to `keymap.json`
-    /// BEFORE mutating in-memory state. Returns `WriteBlocked` if the backing file failed to
-    /// load, or `Io` if persisting fails (leaving prior in-memory bindings untouched).
+    // An ordinary edit was resolved against this exact set of bindings. Applying
+    // it over a different file could remove a newly assigned key or a conflict.
     fn commit(
         &mut self,
         scheme: KeymapScheme,
         overrides: BTreeMap<String, String>,
         extra_bindings: BTreeMap<String, Vec<String>>,
     ) -> Result<usize, KeymapImportError> {
-        if self.is_write_blocked() {
-            return Err(KeymapImportError::WriteBlocked);
-        }
-        let next = commit_shadow_write(&self.write_guard, |candidate_guard| {
-            let next = Self {
+        self.install(
+            ValidatedKeymap {
                 scheme,
                 overrides,
                 extra_bindings,
-                backing_path: self.backing_path.clone(),
-                write_guard: candidate_guard.clone(),
-            };
-            let saved = match next.persistence_path() {
-                Some(path) => next.save_to(&path),
-                None => next.export_json().map(drop),
-            };
-            if let Err(err) = saved {
-                candidate_guard.merge_from(&next.write_guard);
-                if next.is_write_blocked() {
-                    log::warn!(
-                        "keymap save blocked by unreadable or incompatible disk file: {err}"
-                    );
-                    return Err(KeymapImportError::WriteBlocked);
-                }
-                if err.kind() == std::io::ErrorKind::FileTooLarge {
-                    return Err(KeymapImportError::TooLarge);
-                }
-                log::error!("saving keymap failed: {err}");
-                return Err(KeymapImportError::Io(err));
+            },
+            false,
+        )
+    }
+
+    fn install(
+        &mut self,
+        next: ValidatedKeymap,
+        replace_all: bool,
+    ) -> Result<usize, KeymapImportError> {
+        if self.is_write_blocked() {
+            return Err(KeymapImportError::WriteBlocked);
+        }
+        let saved = if let Some(path) = &self.backing_path {
+            save_fail_closed_json(
+                path,
+                &self.write_guard,
+                "keymap.json",
+                MAX_KEYMAP_JSON_BYTES,
+                |existing| {
+                    let disk = existing.map(PersistedKeymap::decode).transpose()?;
+                    let json = next.encode()?;
+                    if !replace_all && existing != Some(&json) {
+                        let current = disk.map(PersistedKeymap::into_bindings).unwrap_or_default();
+                        if current.scheme != self.scheme
+                            || current.overrides != self.overrides
+                            || current.extra_bindings != self.extra_bindings
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ResourceBusy,
+                                "keymap.json changed since load",
+                            ));
+                        }
+                    }
+                    Ok((json, ()))
+                },
+            )
+        } else {
+            next.encode().map(drop)
+        };
+        if let Err(err) = saved {
+            if self.is_write_blocked() {
+                log::warn!("keymap save blocked by unreadable or incompatible disk file: {err}");
+                return Err(KeymapImportError::WriteBlocked);
             }
-            Ok(next)
-        })?;
-        let count = next.custom_target_count();
+            if err.kind() == io::ErrorKind::FileTooLarge {
+                return Err(KeymapImportError::TooLarge);
+            }
+            log::error!("saving keymap failed: {err}");
+            return Err(KeymapImportError::Io(err));
+        }
         self.scheme = next.scheme;
         self.overrides = next.overrides;
         self.extra_bindings = next.extra_bindings;
-        Ok(count)
+        Ok(self.custom_target_count())
     }
 
     pub fn import_json(&mut self, raw: &str) -> Result<usize, KeymapImportError> {
-        let validated = Self::validate_import_json(raw)?;
-        self.commit(
-            validated.scheme,
-            validated.overrides,
-            validated.extra_bindings,
-        )
+        // An explicit import replaces the entire map after validating the disk original.
+        self.install(Self::validate_import_json(raw)?, true)
     }
 
     pub fn reset_binding(&mut self, target_id: &str) -> bool {
@@ -1750,30 +1738,133 @@ impl Keymap {
                 .is_ok()
     }
 
-    fn custom_target_keys<'a>(&'a self, id: &'a str, is_macos: bool) -> Vec<&'a str> {
+    /// Resolve a batch of registrations or settings rows against one immutable view.
+    pub fn bindings(&self) -> ResolvedBindings<'_> {
+        ResolvedBindings::new(self, cfg!(target_os = "macos"))
+    }
+}
+
+// An explicit key shadows an intersecting default. Among explicit bindings
+// a strictly narrower scope wins only its intersection. Both assignments
+// survive reload and resetting the narrow one restores the broader one.
+// An imported file can also have competing explicit owners with no such
+// precedence. Suppress just the ambiguous intersection until resolved.
+fn remaining_scope<'a>(
+    id: &str,
+    source: BindingSource,
+    claims: impl IntoIterator<Item = (&'a str, u8)>,
+) -> u8 {
+    let declared = override_scope(id).unwrap_or_default();
+    let mut scope = declared;
+    for (other, claimed) in claims {
+        if other != id && (source == BindingSource::Scheme || !strictly_narrower(declared, claimed))
+        {
+            scope &= !claimed;
+            if scope == 0 {
+                break;
+            }
+        }
+    }
+    scope
+}
+
+/// The borrowed index cannot outlive an edit or availability change. A one-off
+/// hint still scans the sparse custom assignments without allocating an index.
+pub struct ResolvedBindings<'a> {
+    keymap: &'a Keymap,
+    is_macos: bool,
+    claims: HashMap<CanonicalChord<'a>, Vec<(&'a str, u8)>>,
+}
+
+impl<'a> ResolvedBindings<'a> {
+    fn new(keymap: &'a Keymap, is_macos: bool) -> Self {
+        let mut claims = HashMap::<_, Vec<_>>::with_capacity(keymap.overrides.len());
+        for (id, key) in keymap.custom_specs() {
+            if let Some(chord) = canonicalize_for_host(key, is_macos)
+                && active_chord(id, &chord, is_macos)
+                && let Some(mask) = override_scope(id)
+            {
+                claims.entry(chord).or_default().push((id, mask));
+            }
+        }
+        Self {
+            keymap,
+            is_macos,
+            claims,
+        }
+    }
+
+    fn scope(&self, id: &str, key: &str) -> u8 {
+        let Some((chord, source)) = self.keymap.active_binding(id, key, self.is_macos) else {
+            return 0;
+        };
+        remaining_scope(
+            id,
+            source,
+            self.claims.get(&chord).into_iter().flatten().copied(),
+        )
+    }
+
+    pub fn is_overridden(&self, id: &str) -> bool {
+        self.keymap.is_overridden(id)
+    }
+
+    /// Look up a batch of hints against the same active claims used by dispatch.
+    pub fn key_hint(&self, id: &str, scope: u8) -> Option<String> {
+        self.keymap
+            .format_hint(id, self.is_macos, |key| self.scope(id, key) & scope != 0)
+    }
+
+    /// Narrow an existing GPUI predicate, preserving its focus and navigation guards.
+    /// A broad Workspace/Viewport predicate must still work when no media is open.
+    pub fn binding_context(
+        &self,
+        id: &str,
+        key: &str,
+        context: &'static str,
+    ) -> Option<Cow<'static, str>> {
+        let active = self.scope(id, key);
+        if active == override_scope(id)? {
+            return Some(Cow::Borrowed(context));
+        }
+        let mask = scope_mask_for_context(context);
+        if active & mask == 0 {
+            return None;
+        }
+        let mut predicate = Cow::Borrowed(context);
+        for (bit, guard) in [
+            (SCOPE_VIDEO, " && !(Viewport && media == video)"),
+            (SCOPE_AUDIO, " && !(Viewport && media == audio)"),
+            (SCOPE_IMAGE, " && !(Viewport && media == image)"),
+            (SCOPE_DOCUMENT, " && !(Viewport && Document)"),
+        ] {
+            if mask & !active & bit != 0 {
+                predicate.to_mut().push_str(guard);
+            }
+        }
+        Some(predicate)
+    }
+
+    pub fn effective_keys(&self, id: &str) -> Vec<&'a str> {
         let mut out = Vec::new();
-        for key in self.key_specs_in_scope(id, SCOPE_ALL, is_macos) {
-            push_unique_host_key(&mut out, key, is_macos, |spec| spec);
+        for key in self.keymap.key_specs(id) {
+            if self.scope(id, key) != 0 {
+                push_unique_host_key(&mut out, key, self.is_macos, |s| s);
+            }
         }
         out
     }
 
-    fn bindings_with_prefix<'a, T: 'a, R>(
-        &'a self,
+    fn bindings_with_prefix<T: 'a, R>(
+        &self,
         parse_id: impl Fn(&'a str) -> Option<T>,
         mut map_pair: impl FnMut(&T, &'a str) -> R,
     ) -> Vec<R> {
-        let is_macos = cfg!(target_os = "macos");
-        let ids: BTreeSet<&str> = self
-            .overrides
-            .keys()
-            .chain(self.extra_bindings.keys())
-            .map(String::as_str)
-            .collect();
+        let ids: BTreeSet<&str> = self.keymap.dynamic_targets().collect();
         let mut out = Vec::new();
         for id in ids {
             if let Some(parsed) = parse_id(id) {
-                for key in self.custom_target_keys(id, is_macos) {
+                for key in self.effective_keys(id) {
                     out.push(map_pair(&parsed, key));
                 }
             }
@@ -1781,11 +1872,11 @@ impl Keymap {
         out
     }
 
-    pub fn preset_bindings(&self) -> Vec<(&str, &str)> {
+    pub fn preset_bindings(&self) -> Vec<(&'a str, &'a str)> {
         self.bindings_with_prefix(preset_target, |&preset_id, key| (preset_id, key))
     }
 
-    pub fn plugin_bindings(&self) -> Vec<(&str, &str, &str)> {
+    pub fn plugin_bindings(&self) -> Vec<(&'a str, &'a str, &'a str)> {
         self.bindings_with_prefix(plugin_target, |&(plugin_id, cmd_id), key| {
             (plugin_id, cmd_id, key)
         })
@@ -1806,6 +1897,67 @@ mod tests {
     use std::collections::BTreeMap;
 
     const MAC: bool = cfg!(target_os = "macos");
+
+    #[test]
+    fn registered_scopes_match_individual_hints_for_all_schemes_and_hosts() {
+        let mut km = Keymap::default();
+        for (id, key) in [
+            ("photo_trash", "secondary-t"),
+            ("toggle_pause", "space"),
+            ("plugin:demo:toggle", "cmd-t"),
+            ("preset:cinema", "ctrl-t"),
+            ("plugin:demo:quit", "secondary-q"),
+            ("retired_action", "right"),
+        ] {
+            km.overrides.insert(id.into(), key.into());
+        }
+        km.extra_bindings.insert(
+            "preset:cinema".into(),
+            vec!["space".into(), "ctrl-t".into()],
+        );
+        km.extra_bindings
+            .insert("toggle_pause".into(), vec!["left".into(), "a".into()]);
+        for &scheme in KeymapScheme::ALL {
+            km.scheme = scheme;
+            for mac in [true, false] {
+                let resolved = super::ResolvedBindings::new(&km, mac);
+                for entry in ACTIONS {
+                    assert!(entry.gpui_contexts_for_os("ctrl-shift", mac).is_empty());
+                }
+                for id in ACTIONS
+                    .iter()
+                    .map(|entry| entry.id)
+                    .chain(km.dynamic_targets())
+                {
+                    assert_eq!(
+                        resolved.effective_keys(id),
+                        km.effective_keys_for_os(id, super::SCOPE_ALL, mac),
+                        "{id} {scheme:?} mac={mac}"
+                    );
+                    for scope in [
+                        super::SCOPE_ALL,
+                        super::SCOPE_VIDEO,
+                        super::SCOPE_AUDIO,
+                        super::SCOPE_IMAGE,
+                        super::SCOPE_DOCUMENT,
+                    ] {
+                        assert_eq!(
+                            resolved.key_hint(id, scope),
+                            km.key_hint_string(id, scope, mac),
+                            "{id} {scheme:?} mac={mac} scope={scope}"
+                        );
+                    }
+                    for key in km.key_specs(id) {
+                        assert_eq!(
+                            resolved.scope(id, key),
+                            km.binding_scope_for_os(id, key, mac),
+                            "{id} {key} {scheme:?} mac={mac}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn bind(km: &mut Keymap, id: &str, mode: ShortcutRecordMode, key: &str) -> bool {
         match km.record_binding(id, &mode, key, MAC, &Default::default()) {
@@ -1869,7 +2021,10 @@ mod tests {
         assert_eq!(original.len(), 5);
         assert!(!original.keys().any(|id| id.contains('\u{202e}')));
         assert!(!original.values().any(|spec| spec.contains('\u{202e}')));
-        assert!(km.preset_bindings().is_empty() && km.plugin_bindings().is_empty());
+        assert!(
+            km.bindings().preset_bindings().is_empty()
+                && km.bindings().plugin_bindings().is_empty()
+        );
         assert_eq!(km.effective_key("rate_photo_2"), "2");
         assert_eq!(conflicts(&km, "rate_photo_2", "2", MAC), []);
         assert!(!bind(&mut km, "retired_action", Replace(None), "2"));
@@ -2154,6 +2309,13 @@ mod tests {
         assert_eq!(format_keystroke_display("insert", true), "Ins");
         assert_eq!(format_keystroke_display("ctrl-insert", false), "Ctrl+Ins");
         assert!(find_action("open_folder").is_some());
+        // Only the binding parser accepts a whole chord. A GPUI key name
+        // cannot inject an absent modifier, even with a nonempty prefix.
+        for raw in ["ctrl-k", "shift-/", "cmd--", "\tz"] {
+            assert!(normalize_gpui_keystroke(raw, false, false, false, false).is_none());
+            assert!(normalize_gpui_keystroke(raw, false, false, true, false).is_none());
+        }
+        assert_eq!(canonical_binding("ctrl-k").as_deref(), Some("ctrl-k"));
         assert_eq!(
             normalize_gpui_keystroke(" ", false, false, false, false),
             Some("space".into())
@@ -2187,7 +2349,7 @@ mod tests {
         );
         let reloaded = Keymap::load_from(&file);
         assert_eq!(
-            reloaded.plugin_bindings(),
+            reloaded.bindings().plugin_bindings(),
             vec![("iris.guides", "thirds", "shift-g")]
         );
 
@@ -2384,10 +2546,14 @@ mod tests {
             km.effective_keys_in_scope("zoom_in", SCOPE_IMAGE),
             ["alt-7"]
         );
-        assert!(km.preset_bindings().is_empty() && km.plugin_bindings().is_empty());
+        assert!(
+            km.bindings().preset_bindings().is_empty()
+                && km.bindings().plugin_bindings().is_empty()
+        );
         assert!(km.effective_keys("photo_advance").is_empty());
         assert_eq!(
             km.for_available_targets(|id| id != "plugin:demo:play")
+                .bindings()
                 .preset_bindings(),
             [("cinema", "space")]
         );
@@ -2407,7 +2573,7 @@ mod tests {
             km.confirm_binding(&shown, &Default::default()),
             BindingResult::Applied
         );
-        assert_eq!(km.preset_bindings(), [("cinema", "space")]);
+        assert_eq!(km.bindings().preset_bindings(), [("cinema", "space")]);
         assert!(!km.is_overridden("plugin:demo:play"));
         assert!(km.extra_bindings.is_empty());
         assert!(km.reset_binding("zoom_in"));
@@ -2434,8 +2600,8 @@ mod tests {
             assert!(active.effective_keys("toggle_pause").is_empty());
             assert_eq!(active.key_hint_string("toggle_mute", SCOPE_ALL, MAC), None);
             let inactive = km.for_available_targets(|_| false);
-            assert!(inactive.plugin_bindings().is_empty());
-            assert!(inactive.preset_bindings().is_empty());
+            assert!(inactive.bindings().plugin_bindings().is_empty());
+            assert!(inactive.bindings().preset_bindings().is_empty());
             assert_eq!(
                 inactive.effective_keys_in_scope("toggle_pause", SCOPE_VIDEO),
                 ["space"]
@@ -2486,7 +2652,7 @@ mod tests {
             km.confirm_binding(&revised, &disabled),
             BindingResult::Applied
         );
-        assert!(km.plugin_bindings().is_empty());
+        assert!(km.bindings().plugin_bindings().is_empty());
         assert!(km.effective_keys("toggle_pause").is_empty());
         assert!(km.effective_keys("photo_advance").is_empty());
         assert!(km.reset_binding("open_settings"));
@@ -2528,8 +2694,15 @@ mod tests {
                     .effective_keys_for_os("new_window", SCOPE_ALL, !mac),
                 [key, "alt-9"]
             );
-            assert_eq!(loaded.custom_target_keys("plugin:demo:cmd", mac), ["alt-8"]);
-            assert!(loaded.custom_target_keys("preset:study", mac).is_empty());
+            assert_eq!(
+                super::ResolvedBindings::new(&loaded, mac).effective_keys("plugin:demo:cmd"),
+                ["alt-8"]
+            );
+            assert!(
+                super::ResolvedBindings::new(&loaded, mac)
+                    .effective_keys("preset:study")
+                    .is_empty()
+            );
             let BindingResult::Conflict(fixed) =
                 loaded.record_binding("new_window", &Add, key, mac, &Default::default())
             else {
@@ -2739,6 +2912,26 @@ mod tests {
         assert_eq!(km, before);
         assert!(!km.is_write_blocked());
         assert_eq!(std::fs::read(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn stale_edits_cannot_replace_changed_or_removed_shortcuts() {
+        let dir = TestDir::new("stale-keymap");
+        let path = dir.join("keymap.json");
+        let mut first = Keymap::load_from(&path);
+        let mut second = first.clone();
+        assert!(first.set_scheme(KeymapScheme::PotPlayer));
+        let stored = std::fs::read(&path).unwrap();
+        let before = second.clone();
+        assert!(!second.set_scheme(KeymapScheme::MpvClassic));
+        assert_eq!(second, before);
+        assert_eq!(std::fs::read(&path).unwrap(), stored);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!first.set_scheme(KeymapScheme::Iina));
+        assert!(!first.is_write_blocked());
+        assert!(!path.exists());
+        assert!(second.set_scheme(KeymapScheme::MpvClassic));
+        assert_eq!(Keymap::load_from(&path), second);
     }
 
     #[test]
@@ -3099,7 +3292,7 @@ mod tests {
         assert!(bind(&mut km, "preset:cinema", Add, "alt-1"));
         assert!(bind(&mut km, "preset:cinema", Add, "alt-2"));
         assert_eq!(
-            km.preset_bindings(),
+            km.bindings().preset_bindings(),
             vec![("cinema", "alt-1"), ("cinema", "alt-2")]
         );
         assert_eq!(
@@ -3109,7 +3302,7 @@ mod tests {
         assert!(bind(&mut km, "plugin:iris.guides:thirds", Add, "alt-3"));
         assert!(bind(&mut km, "plugin:iris.guides:thirds", Add, "alt-4"));
         assert_eq!(
-            km.plugin_bindings(),
+            km.bindings().plugin_bindings(),
             vec![
                 ("iris.guides", "thirds", "alt-3"),
                 ("iris.guides", "thirds", "alt-4"),
@@ -3126,8 +3319,14 @@ mod tests {
             reloaded.effective_keys("seek_forward"),
             vec!["right", "d", "alt-d", "shift-d"]
         );
-        assert_eq!(reloaded.preset_bindings(), km.preset_bindings());
-        assert_eq!(reloaded.plugin_bindings(), km.plugin_bindings());
+        assert_eq!(
+            reloaded.bindings().preset_bindings(),
+            km.bindings().preset_bindings()
+        );
+        assert_eq!(
+            reloaded.bindings().plugin_bindings(),
+            km.bindings().plugin_bindings()
+        );
 
         let exported = km.export_json().unwrap();
         assert!(exported.contains("extra_bindings"));
@@ -3139,7 +3338,10 @@ mod tests {
             km2.effective_keys("seek_forward"),
             vec!["right", "d", "alt-d", "shift-d"]
         );
-        assert_eq!(km2.preset_bindings(), km.preset_bindings());
+        assert_eq!(
+            km2.bindings().preset_bindings(),
+            km.bindings().preset_bindings()
+        );
 
         // 5. Removing primary promotes the first extra binding to primary!
         assert!(km.remove_binding("seek_forward", "right"));

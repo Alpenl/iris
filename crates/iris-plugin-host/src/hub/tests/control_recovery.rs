@@ -61,7 +61,7 @@ fn non_quarantine_control_failure_fails_in_flight_requests_and_clears_readiness(
     f.install_bytes(&archive.finish().unwrap().into_inner());
 
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     activate(&client, "test.timeout");
     wait(|| {
         client.is_ready("test.timeout")
@@ -73,9 +73,11 @@ fn non_quarantine_control_failure_fails_in_flight_requests_and_clears_readiness(
     });
     assert!(client.access("test.timeout").is_ok());
 
+    let catalog = client.catalog();
+    let observed = catalog.active_plugin("test.timeout").unwrap();
     let (_view, req_id) = client
         .browse(
-            "test.timeout",
+            observed,
             crate::requests::BrowseTarget {
                 source: "src".into(),
                 folder: None,
@@ -123,7 +125,7 @@ fn non_quarantine_control_failure_fails_in_flight_requests_and_clears_readiness(
     assert_eq!(
         client
             .browse(
-                "test.timeout",
+                observed,
                 crate::requests::BrowseTarget {
                     source: "src".into(),
                     folder: None,
@@ -135,7 +137,7 @@ fn non_quarantine_control_failure_fails_in_flight_requests_and_clears_readiness(
         Some(ErrorCode::StaleHandle)
     );
 
-    drop((info, client, hub));
+    drop((info, catalog, client, hub));
     wait(|| f.resources.ledger.used(None, Resource::HostBytes) == 0);
 }
 
@@ -165,7 +167,7 @@ fn plugin_manager_poll_stays_clean_when_zero_plugins_are_ready() {
         disabled: BTreeSet::from(["test.disabled".into()]),
     })
     .unwrap();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     let mut ui = WindowSession::new(client, None);
     wait(|| {
         ui.poll();

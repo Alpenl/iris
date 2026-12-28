@@ -99,6 +99,14 @@ use sources::{BrowseState, StreamPlaybackState};
 
 const TICK_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Changes are compared to the original immutable chapter table. The wire
+/// list is materialized only for delivery to chapter readers.
+#[derive(Clone, Debug, PartialEq)]
+struct BroadcastState {
+    fields: PlaybackSnapshot,
+    chapters: Arc<[iris_core::player::Chapter]>,
+}
+
 /// Cached workspace, queue, and codec metadata mirrored into `PlaybackSnapshot` and
 /// opt-in `WorkspaceChanged` / `QueueChanged` plugin events.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -202,7 +210,7 @@ pub struct PluginController {
         ActiveThemeSummary,
     )>,
     cached_state_listener_bindings: Vec<Arc<iris_plugin_host::Binding>>,
-    last_state_snapshot: Option<PlaybackSnapshot>,
+    last_state_snapshot: Option<BroadcastState>,
     last_workspace_event: Option<WorkspaceEventDigest>,
     last_queue_event: Option<QueueEventDigest>,
     locale: UiLocale,
@@ -285,8 +293,10 @@ impl PluginController {
                 .open_window(cfg.disabled_plugins, effective_theme_id)
         };
         let mut modal = PluginModalState::default();
-        if !cfg.safe_mode && window.active_modal().is_some() {
-            modal.mark_focus_pending();
+        if !cfg.safe_mode
+            && let Some((_, _, session)) = window.active_modal_session()
+        {
+            modal.on_presentation(Some(session));
         }
         let mut github = GithubPluginOrchestrator::default();
         github.handle = if cfg.safe_mode {
@@ -350,8 +360,14 @@ impl PluginController {
     }
 
     /// Uninstalls an installed third-party plugin directly on disk in Safe Mode.
-    pub fn safe_mode_uninstall(&self, plugin_id: &str, delete_data: bool) -> Result<(), ErrorCode> {
-        self.host.safe_mode_uninstall(plugin_id, delete_data)
+    pub fn safe_mode_uninstall(
+        &self,
+        plugin_id: &str,
+        installation_id: &str,
+        delete_data: bool,
+    ) -> Result<(), ErrorCode> {
+        self.host
+            .safe_mode_uninstall(plugin_id, installation_id, delete_data)
     }
 
     /// Returns atomic plugin lifecycle counters from the underlying [`PluginHost`].

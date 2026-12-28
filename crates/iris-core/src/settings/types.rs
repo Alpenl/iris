@@ -109,14 +109,53 @@ pub const DEFAULT_DIRECTORY_WIDTH: f32 = 288.;
 pub const MIN_DIRECTORY_WIDTH: f32 = 216.;
 pub const MAX_DIRECTORY_WIDTH: f32 = 520.;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UiSize {
-    Small,
-    #[default]
-    Standard,
-    Large,
-    XLarge,
+/// Each variant owns its settings.conf spelling. Serde names belong to a separate format.
+pub(super) trait ConfEnum: Sized {
+    fn from_conf(value: &str) -> Option<Self>;
+}
+
+macro_rules! conf_enum {
+    ($(#[$attr:meta])* pub enum $name:ident {
+        $($(#[$variant_attr:meta])* $variant:ident => $text:literal),+ $(,)?
+    }) => {
+        $(#[$attr])*
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($(#[$variant_attr])* $variant,)+
+        }
+        conf_enum!(impl $name { $($variant => $text),+ });
+    };
+    (impl $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        impl ConfEnum for $name {
+            fn from_conf(value: &str) -> Option<Self> {
+                match value {
+                    $($text => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl $name {
+            pub(super) const fn conf_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+    };
+}
+
+conf_enum! {
+    #[derive(Hash)]
+    pub enum UiSize {
+        Small => "small",
+        #[default]
+        Standard => "standard",
+        Large => "large",
+        #[serde(rename = "xlarge")]
+        XLarge => "xlarge",
+    }
 }
 
 impl UiSize {
@@ -136,17 +175,9 @@ impl UiSize {
     }
 
     pub fn step(self, delta: i32) -> Self {
-        Self::ALL[(self as i32 + delta).clamp(0, 3) as usize]
+        let index = (self as i32).saturating_add(delta);
+        Self::ALL[index.clamp(0, Self::ALL.len() as i32 - 1) as usize]
     }
-}
-
-impl ConfEnum for UiSize {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("small", Self::Small),
-        ("standard", Self::Standard),
-        ("large", Self::Large),
-        ("xlarge", Self::XLarge),
-    ];
 }
 
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1280., 800.);
@@ -154,77 +185,77 @@ pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1280., 800.);
 pub(super) const DEFAULT_THEME_ID: &str = "graphite";
 pub(super) const DEFAULT_AUDIO_DEVICE: &str = "auto";
 
-/// Window frame: a standard titlebar, or frameless (titlebar hidden; window controls and
-/// media info appear on top-edge hover, and dragging the picture moves the window).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WindowFrame {
-    #[default]
-    Standard,
-    Frameless,
+conf_enum! {
+    /// Window frame: a standard titlebar, or frameless (titlebar hidden; window controls and
+    /// media info appear on top-edge hover, and dragging the picture moves the window).
+    pub enum WindowFrame {
+        #[default]
+        Standard => "standard",
+        Frameless => "frameless",
+    }
 }
 
-/// Form of the bottom playback dock, independent of the window frame.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DockStyle {
-    /// Full-width bar along the bottom edge.
-    #[default]
-    Standard,
-    /// Rounded capsule floating above the bottom edge.
-    Floating,
+conf_enum! {
+    /// Form of the bottom playback dock, independent of the window frame.
+    pub enum DockStyle {
+        /// Full-width bar along the bottom edge.
+        #[default]
+        Standard => "standard",
+        /// Rounded capsule floating above the bottom edge.
+        Floating => "floating",
+    }
 }
 
-/// Local 24-hour time in the fullscreen viewport.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FullscreenClock {
-    #[default]
-    Off,
-    Minutes,
-    Seconds,
+conf_enum! {
+    /// Local 24-hour time in the fullscreen viewport.
+    pub enum FullscreenClock {
+        #[default]
+        Off => "off",
+        Minutes => "minutes",
+        Seconds => "seconds",
+    }
 }
 
-/// Controls whether the playback timeline is shown with the transport dock.
-/// `Auto` follows the pointer hover policy, while `Always` and `Never` pin the
-/// timeline visibility for users who need a persistent or distraction-free bar.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TimelineVisibility {
-    #[default]
-    Auto,
-    Always,
-    Never,
+conf_enum! {
+    /// Controls whether the playback timeline is shown with the transport dock.
+    /// `Auto` follows the pointer hover policy, while `Always` and `Never` pin the
+    /// timeline visibility for users who need a persistent or distraction-free bar.
+    pub enum TimelineVisibility {
+        #[default]
+        Auto => "auto",
+        Always => "always",
+        Never => "never",
+    }
 }
 
-/// User preference for resizing and aspect-locking the windowed frame to the active video.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FitWindowToVideoPreference {
-    /// Always fit windowed playback to the video's display aspect ratio.
-    On,
-    /// Never resize or aspect-lock the window to the video.
-    #[default]
-    Off,
+conf_enum! {
+    /// User preference for resizing and aspect-locking the windowed frame to the active video.
+    pub enum FitWindowToVideoPreference {
+        /// Always fit windowed playback to the video's display aspect ratio.
+        On => "on",
+        /// Never resize or aspect-lock the window to the video.
+        #[default]
+        Off => "off",
+    }
 }
 
-/// Initial window / display size applied when opening a video.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenWindowSize {
-    /// Keep the current window size and mode (existing default behavior).
-    #[default]
-    Default,
-    /// Resize windowed frame to 50% of video pixel dimensions (bounded by min size and desktop work area).
-    Scale50,
-    /// Resize windowed frame to 100% of video pixel dimensions (shrinking proportionally if larger than work area).
-    Scale100,
-    /// Resize windowed frame to 150% of video pixel dimensions (clamped to desktop work area).
-    Scale150,
-    /// Resize windowed frame to 200% of video pixel dimensions (clamped to desktop work area).
-    Scale200,
-    /// Enter fullscreen when opening a video.
-    Fullscreen,
+conf_enum! {
+    /// Initial window / display size applied when opening a video.
+    pub enum OpenWindowSize {
+        /// Keep the current window size and mode (existing default behavior).
+        #[default]
+        Default => "default",
+        /// Resize windowed frame to 50% of video pixel dimensions (bounded by min size and desktop work area).
+        Scale50 => "50%",
+        /// Resize windowed frame to 100% of video pixel dimensions (shrinking proportionally if larger than work area).
+        Scale100 => "100%",
+        /// Resize windowed frame to 150% of video pixel dimensions (clamped to desktop work area).
+        Scale150 => "150%",
+        /// Resize windowed frame to 200% of video pixel dimensions (clamped to desktop work area).
+        Scale200 => "200%",
+        /// Enter fullscreen when opening a video.
+        Fullscreen => "fullscreen",
+    }
 }
 
 impl OpenWindowSize {
@@ -250,21 +281,21 @@ impl OpenWindowSize {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    #[default]
-    Left,
-    Right,
+conf_enum! {
+    pub enum Side {
+        #[default]
+        Left => "left",
+        Right => "right",
+    }
 }
 
-/// Row density for sidebar media/file lists (`comfortable` = 2x large-cover rows, `compact` = 1x).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SidebarRowDensity {
-    Compact,
-    #[default]
-    Comfortable,
+conf_enum! {
+    /// Row density for sidebar media/file lists (`comfortable` = 2x large-cover rows, `compact` = 1x).
+    pub enum SidebarRowDensity {
+        Compact => "compact",
+        #[default]
+        Comfortable => "comfortable",
+    }
 }
 
 impl SidebarRowDensity {
@@ -290,21 +321,22 @@ impl SidebarRowDensity {
     }
 }
 
-/// What happens when a video or audio track reaches its end.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnEof {
-    /// Stay on the last frame (Space replays from start).
-    #[default]
-    Pause,
-    /// Advance sequentially through the active list and stop at the end.
-    Next,
-    /// Advance sequentially through the active list and wrap from the last item to the first.
-    RepeatAll,
-    /// Loop the current track seamlessly via mpv `loop-file=inf`.
-    Loop,
-    /// Advance through the active list in shuffled order (re-shuffling cleanly on wrap).
-    Shuffle,
+conf_enum! {
+    /// What happens when a video or audio track reaches its end.
+    #[derive(Hash)]
+    pub enum OnEof {
+        /// Stay on the last frame (Space replays from start).
+        #[default]
+        Pause => "pause",
+        /// Advance sequentially through the active list and stop at the end.
+        Next => "next",
+        /// Advance sequentially through the active list and wrap from the last item to the first.
+        RepeatAll => "repeat_all",
+        /// Loop the current track seamlessly via mpv `loop-file=inf`.
+        Loop => "loop",
+        /// Advance through the active list in shuffled order (re-shuffling cleanly on wrap).
+        Shuffle => "shuffle",
+    }
 }
 
 impl OnEof {
@@ -340,41 +372,32 @@ impl OnEof {
     }
 
     pub const fn wire_name(self) -> &'static str {
-        match self {
-            Self::Pause => "pause",
-            Self::Next => "next",
-            Self::RepeatAll => "repeat_all",
-            Self::Loop => "loop",
-            Self::Shuffle => "shuffle",
-        }
+        self.conf_name()
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Hwdec {
-    #[default]
-    AutoSafe,
-    Off,
+conf_enum! {
+    pub enum Hwdec {
+        #[default]
+        AutoSafe => "auto-safe",
+        Off => "no",
+    }
 }
 
 impl Hwdec {
     pub(crate) fn mpv_value(self) -> &'static str {
-        match self {
-            Hwdec::AutoSafe => "auto-safe",
-            Hwdec::Off => "no",
-        }
+        self.conf_name()
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubLang {
-    #[default]
-    ZhHans,
-    ZhHant,
-    En,
-    Auto,
+conf_enum! {
+    pub enum SubLang {
+        #[default]
+        ZhHans => "zh-hans",
+        ZhHant => "zh-hant",
+        En => "en",
+        Auto => "auto",
+    }
 }
 
 impl SubLang {
@@ -515,80 +538,76 @@ impl SubLang {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VideoWheel {
-    #[default]
-    Volume,
-    Seek,
-    Speed,
-    None,
+conf_enum! {
+    pub enum VideoWheel {
+        #[default]
+        Volume => "volume",
+        Seek => "seek",
+        Speed => "speed",
+        None => "none",
+    }
 }
 
-/// Modifier-assisted wheel action (`Ctrl/⌘ + Wheel`, `Shift + Wheel`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WheelAction {
-    #[default]
-    Zoom,
-    Volume,
-    Seek,
-    Speed,
-    None,
+conf_enum! {
+    /// Modifier-assisted wheel action (`Ctrl/⌘ + Wheel`, `Shift + Wheel`).
+    pub enum WheelAction {
+        #[default]
+        Zoom => "zoom",
+        Volume => "volume",
+        Seek => "seek",
+        Speed => "speed",
+        None => "none",
+    }
 }
 
-/// Configurable mouse click action (middle-click, video double-click).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MouseAction {
-    None,
-    TogglePlayback,
-    #[default]
-    ToggleFullscreen,
-    ToggleMute,
-    ToggleAlwaysOnTop,
-    OpenPalette,
-    OpenFile,
+conf_enum! {
+    /// Configurable mouse click action (middle-click, video double-click).
+    pub enum MouseAction {
+        None => "none",
+        TogglePlayback => "toggle_playback",
+        #[default]
+        ToggleFullscreen => "toggle_fullscreen",
+        ToggleMute => "toggle_mute",
+        ToggleAlwaysOnTop => "toggle_always_on_top",
+        OpenPalette => "open_palette",
+        OpenFile => "open_file",
+    }
 }
 
-/// Configurable mouse side-button (Back / Forward) mapping.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SideButtonsMode {
-    #[default]
-    MediaPrevNext,
-    SeekStep,
-    VolumeStep,
-    None,
+conf_enum! {
+    /// Configurable mouse side-button (Back / Forward) mapping.
+    pub enum SideButtonsMode {
+        #[default]
+        MediaPrevNext => "media_prev_next",
+        SeekStep => "seek_step",
+        VolumeStep => "volume_step",
+        None => "none",
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PhotoDefault {
-    #[default]
-    Fit,
-    Actual,
+conf_enum! {
+    pub enum PhotoDefault {
+        #[default]
+        Fit => "fit",
+        Actual => "actual",
+    }
 }
 
-/// Supported auto-advance intervals for the photo slideshow.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SlideshowInterval {
-    Sec3,
-    #[default]
-    Sec5,
-    Sec10,
+conf_enum! {
+    /// Supported auto-advance intervals for the photo slideshow.
+    pub enum SlideshowInterval {
+        Sec3 => "3s",
+        #[default]
+        Sec5 => "5s",
+        Sec10 => "10s",
+    }
 }
 
 impl SlideshowInterval {
     pub const ALL: &'static [Self] = &[Self::Sec3, Self::Sec5, Self::Sec10];
 
     pub const fn duration(self) -> Duration {
-        match self {
-            Self::Sec3 => Duration::from_secs(3),
-            Self::Sec5 => Duration::from_secs(5),
-            Self::Sec10 => Duration::from_secs(10),
-        }
+        Duration::from_secs(self.secs())
     }
 
     pub const fn secs(self) -> u64 {
@@ -616,56 +635,47 @@ impl SlideshowInterval {
     }
 }
 
-/// Output image format for screenshots (`mpv screenshot-to-file`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScreenshotFormat {
-    #[default]
-    Png,
-    Jpg,
-    Webp,
+conf_enum! {
+    /// Output image format for screenshots (`mpv screenshot-to-file`).
+    pub enum ScreenshotFormat {
+        #[default]
+        Png => "png",
+        Jpg => "jpg",
+        Webp => "webp",
+    }
 }
 
 impl ScreenshotFormat {
     pub const fn extension(self) -> &'static str {
-        match self {
-            ScreenshotFormat::Png => "png",
-            ScreenshotFormat::Jpg => "jpg",
-            ScreenshotFormat::Webp => "webp",
-        }
+        self.conf_name()
     }
 }
 
-/// Viewport anchor for transient OSD pills and toasts.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OsdAnchor {
-    #[default]
-    TopCenter,
-    TopLeft,
-    TopRight,
-    BottomCenter,
+conf_enum! {
+    /// Viewport anchor for transient OSD pills and toasts.
+    pub enum OsdAnchor {
+        #[default]
+        TopCenter => "top_center",
+        TopLeft => "top_left",
+        TopRight => "top_right",
+        BottomCenter => "bottom_center",
+    }
 }
 
-/// Controls how mpv applies custom subtitle styling over ASS/SSA subtitles (`sub-ass-override`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssOverride {
-    #[default]
-    No,
-    Scale,
-    Force,
-    Strip,
+conf_enum! {
+    /// Controls how mpv applies custom subtitle styling over ASS/SSA subtitles (`sub-ass-override`).
+    pub enum AssOverride {
+        #[default]
+        No => "no",
+        Scale => "scale",
+        Force => "force",
+        Strip => "strip",
+    }
 }
 
 impl AssOverride {
     pub const fn mpv_value(self) -> &'static str {
-        match self {
-            AssOverride::No => "no",
-            AssOverride::Scale => "scale",
-            AssOverride::Force => "force",
-            AssOverride::Strip => "strip",
-        }
+        self.conf_name()
     }
 
     /// Secondary subtitles are always positioned by `secondary-sub-pos` (either near
@@ -681,36 +691,32 @@ impl AssOverride {
     }
 }
 
-/// Hardware/software video deinterlacing mode (`mpv deinterlace`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeinterlaceMode {
-    #[default]
-    Auto,
-    Yes,
-    No,
+conf_enum! {
+    /// Hardware/software video deinterlacing mode (`mpv deinterlace`).
+    pub enum DeinterlaceMode {
+        #[default]
+        Auto => "auto",
+        Yes => "yes",
+        No => "no",
+    }
 }
 
 impl DeinterlaceMode {
     pub const fn mpv_value(self) -> &'static str {
-        match self {
-            DeinterlaceMode::Auto => "auto",
-            DeinterlaceMode::Yes => "yes",
-            DeinterlaceMode::No => "no",
-        }
+        self.conf_name()
     }
 }
 
-/// Output speaker channel layout / downmix policy (`mpv audio-channels`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioChannelsMode {
-    AutoSafe,
-    #[default]
-    Stereo,
-    Mono,
-    Surround51,
-    Surround71,
+conf_enum! {
+    /// Output speaker channel layout / downmix policy (`mpv audio-channels`).
+    pub enum AudioChannelsMode {
+        AutoSafe => "auto-safe",
+        #[default]
+        Stereo => "stereo",
+        Mono => "mono",
+        Surround51 => "5.1",
+        Surround71 => "7.1",
+    }
 }
 
 impl AudioChannelsMode {
@@ -723,27 +729,21 @@ impl AudioChannelsMode {
     ];
 
     pub const fn mpv_value(self) -> &'static str {
-        match self {
-            AudioChannelsMode::AutoSafe => "auto-safe",
-            AudioChannelsMode::Stereo => "stereo",
-            AudioChannelsMode::Mono => "mono",
-            AudioChannelsMode::Surround51 => "5.1",
-            AudioChannelsMode::Surround71 => "7.1",
-        }
+        self.conf_name()
     }
 }
 
-/// Bitstream passthrough policy for Dolby & DTS codecs (`mpv audio-spdif`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioPassthroughMode {
-    /// Decode all audio tracks to PCM in software (default).
-    #[default]
-    Off,
-    /// Pass through Dolby Digital (AC-3) and DTS bitstreams (S/PDIF & HDMI).
-    Ac3Dts,
-    /// Pass through all Dolby & DTS formats including E-AC-3, DTS-HD, and TrueHD (HDMI).
-    All,
+conf_enum! {
+    /// Bitstream passthrough policy for Dolby & DTS codecs (`mpv audio-spdif`).
+    pub enum AudioPassthroughMode {
+        /// Decode all audio tracks to PCM in software (default).
+        #[default]
+        Off => "off",
+        /// Pass through Dolby Digital (AC-3) and DTS bitstreams (S/PDIF & HDMI).
+        Ac3Dts => "ac3_dts",
+        /// Pass through all Dolby & DTS formats including E-AC-3, DTS-HD, and TrueHD (HDMI).
+        All => "all",
+    }
 }
 
 impl AudioPassthroughMode {
@@ -758,16 +758,16 @@ impl AudioPassthroughMode {
     }
 }
 
-/// Safe static FFmpeg `lavfi` audio processing presets (never interpolates user input).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioEqPreset {
-    #[default]
-    Flat,
-    Voice,
-    BassBoost,
-    Cinema,
-    LateNight,
+conf_enum! {
+    /// Safe static FFmpeg `lavfi` audio processing presets (never interpolates user input).
+    pub enum AudioEqPreset {
+        #[default]
+        Flat => "flat",
+        Voice => "voice",
+        BassBoost => "bass_boost",
+        Cinema => "cinema",
+        LateNight => "late_night",
+    }
 }
 
 impl AudioEqPreset {
@@ -839,30 +839,30 @@ impl VideoEqProfile {
     }
 }
 
-/// Client self-update check and download policy.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AutoUpdateMode {
-    /// Automatically check on startup, download and verify in the background, and offer 1-click restart.
-    #[default]
-    AutoDownload,
-    /// Automatically check on startup and notify when a newer release exists without pre-downloading.
-    NotifyOnly,
-    /// Disable automatic startup/periodic update checks (manual check in Settings still works).
-    Off,
+conf_enum! {
+    /// Client self-update check and download policy.
+    pub enum AutoUpdateMode {
+        /// Automatically check on startup, download and verify in the background, and offer 1-click restart.
+        #[default]
+        AutoDownload => "auto",
+        /// Automatically check on startup and notify when a newer release exists without pre-downloading.
+        NotifyOnly => "notify",
+        /// Disable automatic startup/periodic update checks (manual check in Settings still works).
+        Off => "off",
+    }
 }
 
-/// Policy controlling the native window's topmost state.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlwaysOnTopMode {
-    /// Never place the window above other applications.
-    #[default]
-    Never,
-    /// Keep the window above other applications regardless of playback state.
-    Always,
-    /// Place the window above other applications only while timed media plays.
-    WhilePlaying,
+conf_enum! {
+    /// Policy controlling the native window's topmost state.
+    pub enum AlwaysOnTopMode {
+        /// Never place the window above other applications.
+        #[default]
+        Never => "never",
+        /// Keep the window above other applications regardless of playback state.
+        Always => "always",
+        /// Place the window above other applications only while timed media plays.
+        WhilePlaying => "while_playing",
+    }
 }
 
 impl AlwaysOnTopMode {
@@ -877,15 +877,15 @@ impl AlwaysOnTopMode {
     }
 }
 
-/// Single-tap increment used by `speed_up` / `speed_down` shortcuts.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpeedStep {
-    #[default]
-    Cents1,
-    Cents5,
-    Cents10,
-    Cents25,
+conf_enum! {
+    /// Single-tap increment used by `speed_up` / `speed_down` shortcuts.
+    pub enum SpeedStep {
+        #[default]
+        Cents1 => "0.01",
+        Cents5 => "0.05",
+        Cents10 => "0.1",
+        Cents25 => "0.25",
+    }
 }
 
 impl SpeedStep {
@@ -910,14 +910,14 @@ impl SpeedStep {
     }
 }
 
-/// Temporary playback speed multiplier used by hold-Right and `hold_speed_boost`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HoldSpeedBoostRate {
-    Two,
-    TwoPointFive,
-    #[default]
-    Three,
+conf_enum! {
+    /// Temporary playback speed multiplier used by hold-Right and `hold_speed_boost`.
+    pub enum HoldSpeedBoostRate {
+        Two => "2x",
+        TwoPointFive => "2.5x",
+        #[default]
+        Three => "3x",
+    }
 }
 
 impl HoldSpeedBoostRate {
@@ -940,279 +940,8 @@ impl HoldSpeedBoostRate {
     }
 }
 
-/// Canonical conf-file spelling of an enum setting (one name per variant).
-pub(super) trait ConfEnum: Copy + PartialEq + 'static {
-    const NAMES: &'static [(&'static str, Self)];
-
-    fn from_conf(v: &str) -> Option<Self> {
-        Self::NAMES.iter().find(|(n, _)| *n == v).map(|(_, x)| *x)
-    }
-
-    fn conf_name(self) -> &'static str {
-        Self::NAMES
-            .iter()
-            .find(|(_, x)| *x == self)
-            .map_or("", |(n, _)| *n)
-    }
-}
-
-impl ConfEnum for Side {
-    const NAMES: &'static [(&'static str, Self)] = &[("left", Side::Left), ("right", Side::Right)];
-}
-
-impl ConfEnum for SidebarRowDensity {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("comfortable", SidebarRowDensity::Comfortable),
-        ("compact", SidebarRowDensity::Compact),
-    ];
-}
-
-impl ConfEnum for OnEof {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("pause", OnEof::Pause),
-        ("next", OnEof::Next),
-        ("repeat_all", OnEof::RepeatAll),
-        ("loop", OnEof::Loop),
-        ("shuffle", OnEof::Shuffle),
-    ];
-}
-
-impl ConfEnum for Hwdec {
-    const NAMES: &'static [(&'static str, Self)] =
-        &[("auto-safe", Hwdec::AutoSafe), ("no", Hwdec::Off)];
-}
-
-impl ConfEnum for SubLang {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("zh-hans", SubLang::ZhHans),
-        ("zh-hant", SubLang::ZhHant),
-        ("en", SubLang::En),
-        ("auto", SubLang::Auto),
-    ];
-}
-
-impl ConfEnum for VideoWheel {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("volume", VideoWheel::Volume),
-        ("seek", VideoWheel::Seek),
-        ("speed", VideoWheel::Speed),
-        ("none", VideoWheel::None),
-    ];
-}
-
-impl ConfEnum for WheelAction {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("zoom", WheelAction::Zoom),
-        ("volume", WheelAction::Volume),
-        ("seek", WheelAction::Seek),
-        ("speed", WheelAction::Speed),
-        ("none", WheelAction::None),
-    ];
-}
-
-impl ConfEnum for MouseAction {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("none", MouseAction::None),
-        ("toggle_playback", MouseAction::TogglePlayback),
-        ("toggle_fullscreen", MouseAction::ToggleFullscreen),
-        ("toggle_mute", MouseAction::ToggleMute),
-        ("toggle_always_on_top", MouseAction::ToggleAlwaysOnTop),
-        ("open_palette", MouseAction::OpenPalette),
-        ("open_file", MouseAction::OpenFile),
-    ];
-}
-
-impl ConfEnum for SideButtonsMode {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("media_prev_next", SideButtonsMode::MediaPrevNext),
-        ("seek_step", SideButtonsMode::SeekStep),
-        ("volume_step", SideButtonsMode::VolumeStep),
-        ("none", SideButtonsMode::None),
-    ];
-}
-
-impl ConfEnum for PhotoDefault {
-    const NAMES: &'static [(&'static str, Self)] =
-        &[("fit", PhotoDefault::Fit), ("actual", PhotoDefault::Actual)];
-}
-
-impl ConfEnum for PhotoBackground {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("dark", PhotoBackground::Dark),
-        ("light", PhotoBackground::Light),
-        ("checker", PhotoBackground::Checker),
-    ];
-}
-
-impl ConfEnum for SlideshowInterval {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("3s", SlideshowInterval::Sec3),
-        ("5s", SlideshowInterval::Sec5),
-        ("10s", SlideshowInterval::Sec10),
-    ];
-}
-
-impl ConfEnum for ScreenshotFormat {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("png", ScreenshotFormat::Png),
-        ("jpg", ScreenshotFormat::Jpg),
-        ("webp", ScreenshotFormat::Webp),
-    ];
-}
-
-impl ConfEnum for SortBy {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("name", SortBy::Name),
-        ("modified", SortBy::Modified),
-        ("size", SortBy::Size),
-        ("date_taken", SortBy::DateTaken),
-    ];
-}
-
-impl ConfEnum for SortOrder {
-    const NAMES: &'static [(&'static str, Self)] =
-        &[("asc", SortOrder::Asc), ("desc", SortOrder::Desc)];
-}
-
-impl ConfEnum for WindowFrame {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("standard", WindowFrame::Standard),
-        ("frameless", WindowFrame::Frameless),
-    ];
-}
-
-impl ConfEnum for DockStyle {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("standard", DockStyle::Standard),
-        ("floating", DockStyle::Floating),
-    ];
-}
-
-impl ConfEnum for FullscreenClock {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("off", Self::Off),
-        ("minutes", Self::Minutes),
-        ("seconds", Self::Seconds),
-    ];
-}
-
-impl ConfEnum for TimelineVisibility {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("auto", TimelineVisibility::Auto),
-        ("always", TimelineVisibility::Always),
-        ("never", TimelineVisibility::Never),
-    ];
-}
-
-impl ConfEnum for FitWindowToVideoPreference {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("on", FitWindowToVideoPreference::On),
-        ("off", FitWindowToVideoPreference::Off),
-    ];
-}
-
-impl ConfEnum for OpenWindowSize {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("default", OpenWindowSize::Default),
-        ("50%", OpenWindowSize::Scale50),
-        ("100%", OpenWindowSize::Scale100),
-        ("150%", OpenWindowSize::Scale150),
-        ("200%", OpenWindowSize::Scale200),
-        ("fullscreen", OpenWindowSize::Fullscreen),
-    ];
-}
-
-impl ConfEnum for OsdAnchor {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("top_center", OsdAnchor::TopCenter),
-        ("top_left", OsdAnchor::TopLeft),
-        ("top_right", OsdAnchor::TopRight),
-        ("bottom_center", OsdAnchor::BottomCenter),
-    ];
-}
-
-impl ConfEnum for AutoUpdateMode {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("auto", AutoUpdateMode::AutoDownload),
-        ("notify", AutoUpdateMode::NotifyOnly),
-        ("off", AutoUpdateMode::Off),
-    ];
-}
-
-impl ConfEnum for AlwaysOnTopMode {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("never", AlwaysOnTopMode::Never),
-        ("always", AlwaysOnTopMode::Always),
-        ("while_playing", AlwaysOnTopMode::WhilePlaying),
-    ];
-}
-
-impl ConfEnum for AssOverride {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("no", AssOverride::No),
-        ("scale", AssOverride::Scale),
-        ("force", AssOverride::Force),
-        ("strip", AssOverride::Strip),
-    ];
-}
-
-impl ConfEnum for DeinterlaceMode {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("auto", DeinterlaceMode::Auto),
-        ("yes", DeinterlaceMode::Yes),
-        ("no", DeinterlaceMode::No),
-    ];
-}
-
-impl ConfEnum for AudioChannelsMode {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("auto-safe", AudioChannelsMode::AutoSafe),
-        ("stereo", AudioChannelsMode::Stereo),
-        ("mono", AudioChannelsMode::Mono),
-        ("5.1", AudioChannelsMode::Surround51),
-        ("7.1", AudioChannelsMode::Surround71),
-    ];
-}
-
-impl ConfEnum for AudioPassthroughMode {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("off", AudioPassthroughMode::Off),
-        ("ac3_dts", AudioPassthroughMode::Ac3Dts),
-        ("all", AudioPassthroughMode::All),
-    ];
-}
-
-impl ConfEnum for AudioEqPreset {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("flat", AudioEqPreset::Flat),
-        ("voice", AudioEqPreset::Voice),
-        ("bass_boost", AudioEqPreset::BassBoost),
-        ("cinema", AudioEqPreset::Cinema),
-        ("late_night", AudioEqPreset::LateNight),
-    ];
-}
-
-impl ConfEnum for AppLocale {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("system", AppLocale::System),
-        ("zh-hans", AppLocale::ZhHans),
-        ("en", AppLocale::En),
-    ];
-}
-
-impl ConfEnum for SpeedStep {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("0.01", SpeedStep::Cents1),
-        ("0.05", SpeedStep::Cents5),
-        ("0.1", SpeedStep::Cents10),
-        ("0.25", SpeedStep::Cents25),
-    ];
-}
-
-impl ConfEnum for HoldSpeedBoostRate {
-    const NAMES: &'static [(&'static str, Self)] = &[
-        ("2x", HoldSpeedBoostRate::Two),
-        ("2.5x", HoldSpeedBoostRate::TwoPointFive),
-        ("3x", HoldSpeedBoostRate::Three),
-    ];
-}
+// Types defined by the library, photo and locale modules.
+conf_enum!(impl SortBy { Name => "name", Modified => "modified", Size => "size", DateTaken => "date_taken" });
+conf_enum!(impl SortOrder { Asc => "asc", Desc => "desc" });
+conf_enum!(impl PhotoBackground { Dark => "dark", Light => "light", Checker => "checker" });
+conf_enum!(impl AppLocale { System => "system", ZhHans => "zh-hans", En => "en" });

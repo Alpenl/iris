@@ -4,7 +4,7 @@ use crate::{
     instance::Blob,
     ledger::{Ledger, Resource},
 };
-use iris_api::v2::{Capability, ErrorCode, Generation, Id, NetworkDeclaration, Role, task::Task};
+use iris_api::v2::{Capability, ErrorCode, Id, NetworkDeclaration, Role, task::Task};
 use iris_base::net::http_client::HttpCancel;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -67,15 +67,7 @@ fn setup(url: &str) -> (NetworkGrant, NetworkExecutor, Id, Ledger) {
     (grant, executor, origin, ledger)
 }
 fn context(ledger: &Ledger) -> TaskContext {
-    TaskContext {
-        instance_id: Id(1),
-        window: None,
-        owner: "http-tests".into(),
-        role: Role::Control,
-        generation: Generation::default(),
-        cancel: HttpCancel::default(),
-        ledger: ledger.clone(),
-    }
+    TaskContext::test_control(1, "http-tests", ledger)
 }
 fn start(url: &str, origin: Id, follow_redirects: bool, stream_body: bool) -> Task {
     Task::HttpStart {
@@ -444,15 +436,7 @@ fn keep_alive_pool_isolates_plugins_and_evicts_idle_sockets_on_revoke() {
         let exec = NetworkExecutor::new(grant.clone(), ledger.clone(), BTreeSet::new()).unwrap();
         (grant, exec, origin)
     };
-    let make_ctx = |owner: &str| TaskContext {
-        instance_id: Id(1),
-        window: None,
-        owner: owner.into(),
-        role: Role::Control,
-        generation: Generation::default(),
-        cancel: HttpCancel::default(),
-        ledger: ledger.clone(),
-    };
+    let make_ctx = |owner: &str| TaskContext::test_control(1, owner, &ledger);
     let (grant_a, exec_a, origin_a) = make("plugin-a");
     let (grant_b, exec_b, origin_b) = make("plugin-b");
 
@@ -695,29 +679,13 @@ fn control_http_handle_survives_media_advance_and_closes_on_context_change() {
     let executor =
         NetworkExecutor::new_control(grant.clone(), ledger.clone(), BTreeSet::new()).unwrap();
 
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_context = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(2),
-    };
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_next_media = crate::scope::test_generation(2, 0, 1);
+    let gen_next_context = crate::scope::test_generation(2, 0, 2);
     let ctx_for = |generation| TaskContext {
-        instance_id: Id(1),
         window: Some(Id(1)),
-        owner: "http-tests".into(),
-        role: Role::Control,
         generation,
-        cancel: HttpCancel::default(),
-        ledger: ledger.clone(),
+        ..TaskContext::test_control(1, "http-tests", &ledger)
     };
 
     executor.generation_changed(gen0);
@@ -801,16 +769,8 @@ fn cancelled_control_http_handles_are_reclaimed_on_media_advance_and_next_start(
     let executor =
         NetworkExecutor::new_control(grant.clone(), ledger.clone(), BTreeSet::new()).unwrap();
 
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_next_media = crate::scope::test_generation(2, 0, 1);
     let ctx_with = |generation, cancel| TaskContext {
         instance_id: Id(1),
         window: Some(Id(1)),

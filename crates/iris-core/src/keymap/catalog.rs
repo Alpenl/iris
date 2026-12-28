@@ -2,14 +2,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{SCOPE_AUDIO, SCOPE_DOCUMENT, SCOPE_IMAGE, SCOPE_VIDEO, effective_gpui_context_for_os};
+use super::{
+    SCOPE_ALL, SCOPE_AUDIO, SCOPE_DOCUMENT, SCOPE_IMAGE, SCOPE_VIDEO, effective_gpui_context_for_os,
+};
 
 const AV: u8 = SCOPE_VIDEO | SCOPE_AUDIO;
 const AV_DOCUMENT: u8 = AV | SCOPE_DOCUMENT;
 const VISUAL: u8 = SCOPE_VIDEO | SCOPE_IMAGE;
 
 /// Built-in keyboard shortcut scheme families.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeymapScheme {
     #[default]
@@ -49,6 +51,8 @@ pub struct ActionEntry {
     pub mpv_key: &'static str,
     pub pot_key: &'static str,
     pub iina_key: &'static str,
+    scope: u8,
+    through_modal: bool,
 }
 
 impl ActionEntry {
@@ -69,42 +73,8 @@ impl ActionEntry {
 
     /// Surface bits matching [`Self::gpui_contexts`]. Workspace and general viewport
     /// actions include the idle surface, independently of the four media scopes.
-    pub fn scope_mask(&self) -> u8 {
-        match self.id {
-            "toggle_pause" => AV_DOCUMENT,
-            "seek_back"
-            | "seek_forward"
-            | "seek_back_large"
-            | "seek_forward_large"
-            | "volume_up"
-            | "volume_down"
-            | "toggle_mute"
-            | "speed_down"
-            | "speed_up"
-            | "reset_speed"
-            | "hold_speed_boost"
-            | "toggle_loop"
-            | "cycle_playback_mode"
-            | "cycle_ab_loop"
-            | "clear_ab_loop"
-            | "prev_chapter"
-            | "next_highlight"
-            | "play_highlights"
-            | "note_highlight"
-            | "next_chapter"
-            | "toggle_subs"
-            | "cycle_audio"
-            | "audio_delay_back"
-            | "audio_delay_forward"
-            | "audio_delay_reset"
-            | "jump_to_time"
-            | "add_time_marker"
-            | "prev_time_marker"
-            | "next_time_marker" => AV,
-            "rotate_cw" | "rotate_ccw" | "toggle_hflip" | "toggle_vflip" | "fit_image"
-            | "zoom_in" | "zoom_out" => VISUAL,
-            _ => super::scope_mask_for_context(self.context),
-        }
+    pub const fn scope_mask(&self) -> u8 {
+        self.scope
     }
 
     pub(super) fn gpui_contexts_for_os(
@@ -112,58 +82,71 @@ impl ActionEntry {
         keystroke: &str,
         is_macos: bool,
     ) -> &'static [&'static str] {
-        if keystroke.trim().is_empty() {
+        let Some(context) = effective_gpui_context_for_os(self.context, keystroke, is_macos) else {
             return &[];
-        }
-        // Dispatch and conflict detection must agree about multi-surface actions.
-        match self.scope_mask() {
-            AV_DOCUMENT => {
-                return &[
-                    "Viewport && media == video",
-                    "Viewport && media == audio",
-                    "Viewport && Document",
-                ];
-            }
-            AV => return &["Viewport && media == video", "Viewport && media == audio"],
-            VISUAL => return &["Viewport && media == video", "Viewport && media == image"],
-            _ => {}
-        }
-        match self.id {
-            "quit" | "open_settings" | "ui_size_up" | "ui_size_down" | "ui_size_reset" => {
-                match effective_gpui_context_for_os(self.context, keystroke, is_macos) {
-                    Some("Workspace && !Modal") => &["Workspace"],
-                    Some("Workspace && !TextInput && !Modal") => {
-                        &["Workspace && !TextInput && !Modal"]
-                    }
-                    _ => &[],
-                }
-            }
-            _ => match effective_gpui_context_for_os(self.context, keystroke, is_macos) {
-                Some("Viewport && media == video") => &["Viewport && media == video"],
-                Some("Viewport && media == image") => &["Viewport && media == image"],
-                Some("Viewport && media == audio") => &["Viewport && media == audio"],
-                Some("Viewport") => &["Viewport"],
-                Some("Workspace && !TextInput && !Modal") => &["Workspace && !TextInput && !Modal"],
-                Some("Workspace && !Modal") => &["Workspace && !Modal"],
+        };
+        match self.scope {
+            AV_DOCUMENT => &[VIDEO_CTX, AUDIO_CTX, "Viewport && Document"],
+            AV => &[VIDEO_CTX, AUDIO_CTX],
+            VISUAL => &[VIDEO_CTX, IMAGE_CTX],
+            SCOPE_VIDEO => &[VIDEO_CTX],
+            SCOPE_IMAGE => &[IMAGE_CTX],
+            _ => match context {
+                "Viewport" => &["Viewport"],
+                "Workspace && !TextInput && !Modal" => &["Workspace && !TextInput && !Modal"],
+                "Workspace && !Modal" if self.through_modal => &["Workspace"],
+                "Workspace && !Modal" => &["Workspace && !Modal"],
                 _ => &[],
             },
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct Scope {
+    context: &'static str,
+    mask: u8,
+    through_modal: bool,
+}
+
+const fn scope(context: &'static str, mask: u8) -> Scope {
+    Scope {
+        context,
+        mask,
+        through_modal: false,
+    }
+}
+
+const VIDEO_CTX: &str = "Viewport && media == video";
+const IMAGE_CTX: &str = "Viewport && media == image";
+const AUDIO_CTX: &str = "Viewport && media == audio";
+
+const VIDEO: Scope = scope(VIDEO_CTX, SCOPE_VIDEO);
+const IMAGE: Scope = scope(IMAGE_CTX, SCOPE_IMAGE);
+const PLAYBACK: Scope = scope(VIDEO_CTX, AV);
+const PLAYBACK_DOC: Scope = scope(VIDEO_CTX, AV_DOCUMENT);
+const VIDEO_IMAGE: Scope = scope(VIDEO_CTX, VISUAL);
+const IMAGE_VIDEO: Scope = scope(IMAGE_CTX, VISUAL);
+const VIEWPORT: Scope = scope("Viewport", SCOPE_ALL);
+const WORKSPACE: Scope = scope("Workspace", SCOPE_ALL);
+const OUTSIDE_TEXT: Scope = scope("Workspace && !TextInput", SCOPE_ALL);
+const GLOBAL: Scope = Scope {
+    through_modal: true,
+    ..WORKSPACE
+};
+
 const fn act(
     id: &'static str,
     category: ActionCategory,
-    context: &'static str,
-    default_key: &'static str,
-    mpv_key: &'static str,
-    pot_key: &'static str,
-    iina_key: &'static str,
+    scope: Scope,
+    [default_key, mpv_key, pot_key, iina_key]: [&'static str; 4],
 ) -> ActionEntry {
     ActionEntry {
         id,
         category,
-        context,
+        context: scope.context,
+        scope: scope.mask,
+        through_modal: scope.through_modal,
         default_key,
         mpv_key,
         pot_key,
@@ -177,12 +160,6 @@ const C_VIEW: ActionCategory = ActionCategory::View;
 const C_PHOTO: ActionCategory = ActionCategory::Photo;
 const C_FILE: ActionCategory = ActionCategory::Files;
 const C_WIN: ActionCategory = ActionCategory::Window;
-
-const CTX_VID: &str = "Viewport && media == video";
-const CTX_IMG: &str = "Viewport && media == image";
-const CTX_VP: &str = "Viewport";
-const CTX_WS: &str = "Workspace";
-const CTX_WS_SAFE: &str = "Workspace && !TextInput";
 
 /// Indexed by star count. Zero clears just the rating and leaves any colour label intact.
 pub const PHOTO_RATING_ACTIONS: [&str; 6] = [
@@ -198,387 +175,176 @@ const fn rating(stars: usize, key: &'static str, mpv_key: &'static str) -> Actio
     act(
         PHOTO_RATING_ACTIONS[stars],
         C_PHOTO,
-        CTX_IMG,
-        key,
-        mpv_key,
-        key,
-        key,
+        IMAGE,
+        [key, mpv_key, key, key],
     )
 }
 
-/// Complete catalog of bindable core player actions.
+/// Defaults in Iris, mpv, PotPlayer and IINA order. The same scope drives
+/// conflict detection and dispatch, including shortcuts usable in modals.
 pub const ACTIONS: &[ActionEntry] = &[
     // Playback & timeline
-    act(
-        "toggle_pause",
-        C_PLAY,
-        CTX_VID,
-        "space",
-        "space",
-        "space",
-        "space",
-    ),
-    act("seek_back", C_PLAY, CTX_VID, "left", "left", "left", "left"),
-    act(
-        "seek_forward",
-        C_PLAY,
-        CTX_VID,
-        "right",
-        "right",
-        "right",
-        "right",
-    ),
+    act("toggle_pause", C_PLAY, PLAYBACK_DOC, ["space"; 4]),
+    act("seek_back", C_PLAY, PLAYBACK, ["left"; 4]),
+    act("seek_forward", C_PLAY, PLAYBACK, ["right"; 4]),
     act(
         "seek_back_large",
         C_PLAY,
-        CTX_VID,
-        "shift-left",
-        "down",
-        "alt-left",
-        "shift-left",
+        PLAYBACK,
+        ["shift-left", "down", "alt-left", "shift-left"],
     ),
     act(
         "seek_forward_large",
         C_PLAY,
-        CTX_VID,
-        "shift-right",
-        "up",
-        "alt-right",
-        "shift-right",
+        PLAYBACK,
+        ["shift-right", "up", "alt-right", "shift-right"],
     ),
-    act("frame_back", C_PLAY, CTX_VID, ",", ",", "d", ","),
-    act("frame_forward", C_PLAY, CTX_VID, ".", ".", "f", "."),
-    act("speed_down", C_PLAY, CTX_VID, "[", "[", "x", "["),
-    act("speed_up", C_PLAY, CTX_VID, "]", "]", "c", "]"),
+    act("frame_back", C_PLAY, VIDEO, [",", ",", "d", ","]),
+    act("frame_forward", C_PLAY, VIDEO, [".", ".", "f", "."]),
+    act("speed_down", C_PLAY, PLAYBACK, ["[", "[", "x", "["]),
+    act("speed_up", C_PLAY, PLAYBACK, ["]", "]", "c", "]"]),
     act(
         "reset_speed",
         C_PLAY,
-        CTX_VID,
-        "backspace",
-        "backspace",
-        "z",
-        "backspace",
+        PLAYBACK,
+        ["backspace", "backspace", "z", "backspace"],
     ),
-    act("hold_speed_boost", C_PLAY, CTX_VID, "", "", "", ""),
+    act("hold_speed_boost", C_PLAY, PLAYBACK, [""; 4]),
     act(
         "toggle_loop",
         C_PLAY,
-        CTX_VID,
-        "l",
-        "shift-l",
-        "alt-l",
-        "secondary-l",
+        PLAYBACK,
+        ["l", "shift-l", "alt-l", "secondary-l"],
     ),
     act(
         "cycle_playback_mode",
         C_PLAY,
-        CTX_VID,
-        "shift-l",
-        "alt-shift-l",
-        "shift-l",
-        "shift-l",
+        PLAYBACK,
+        ["shift-l", "alt-shift-l", "shift-l", "shift-l"],
     ),
-    act(
-        "cycle_ab_loop",
-        C_PLAY,
-        CTX_VID,
-        "ctrl-shift-l",
-        "ctrl-shift-l",
-        "ctrl-shift-l",
-        "ctrl-shift-l",
-    ),
-    act(
-        "clear_ab_loop",
-        C_PLAY,
-        CTX_VID,
-        "ctrl-alt-shift-l",
-        "ctrl-alt-shift-l",
-        "ctrl-alt-shift-l",
-        "ctrl-alt-shift-l",
-    ),
+    act("cycle_ab_loop", C_PLAY, PLAYBACK, ["ctrl-shift-l"; 4]),
+    act("clear_ab_loop", C_PLAY, PLAYBACK, ["ctrl-alt-shift-l"; 4]),
     act(
         "prev_chapter",
         C_PLAY,
-        CTX_VID,
-        "shift-[",
-        "pageup",
-        "shift-pageup",
-        "shift-[",
+        PLAYBACK,
+        ["shift-[", "pageup", "shift-pageup", "shift-["],
     ),
     act(
         "next_chapter",
         C_PLAY,
-        CTX_VID,
-        "shift-]",
-        "pagedown",
-        "shift-pagedown",
-        "shift-]",
+        PLAYBACK,
+        ["shift-]", "pagedown", "shift-pagedown", "shift-]"],
     ),
-    act(
-        "next_highlight",
-        C_PLAY,
-        CTX_VID,
-        "ctrl-alt-j",
-        "ctrl-alt-j",
-        "ctrl-alt-j",
-        "ctrl-alt-j",
-    ),
-    act(
-        "play_highlights",
-        C_PLAY,
-        CTX_VID,
-        "ctrl-alt-h",
-        "ctrl-alt-h",
-        "ctrl-alt-h",
-        "ctrl-alt-h",
-    ),
-    act(
-        "note_highlight",
-        C_PLAY,
-        CTX_VID,
-        "ctrl-alt-n",
-        "ctrl-alt-n",
-        "ctrl-alt-n",
-        "ctrl-alt-n",
-    ),
+    act("next_highlight", C_PLAY, PLAYBACK, ["ctrl-alt-j"; 4]),
+    act("play_highlights", C_PLAY, PLAYBACK, ["ctrl-alt-h"; 4]),
+    act("note_highlight", C_PLAY, PLAYBACK, ["ctrl-alt-n"; 4]),
     act(
         "jump_to_time",
         C_PLAY,
-        CTX_VID,
-        "secondary-g",
-        "secondary-g",
-        "g",
-        "secondary-g",
+        PLAYBACK,
+        ["secondary-g", "secondary-g", "g", "secondary-g"],
     ),
-    act(
-        "add_time_marker",
-        C_PLAY,
-        CTX_VID,
-        "shift-m",
-        "shift-m",
-        "shift-m",
-        "shift-m",
-    ),
-    act(
-        "prev_time_marker",
-        C_PLAY,
-        CTX_VID,
-        "alt-[",
-        "alt-[",
-        "alt-[",
-        "alt-[",
-    ),
-    act(
-        "next_time_marker",
-        C_PLAY,
-        CTX_VID,
-        "alt-]",
-        "alt-]",
-        "alt-]",
-        "alt-]",
-    ),
+    act("add_time_marker", C_PLAY, PLAYBACK, ["shift-m"; 4]),
+    act("prev_time_marker", C_PLAY, PLAYBACK, ["alt-["; 4]),
+    act("next_time_marker", C_PLAY, PLAYBACK, ["alt-]"; 4]),
     // Audio & subtitles
-    act("volume_up", C_AV, CTX_VID, "up", "0", "up", "up"),
-    act("volume_down", C_AV, CTX_VID, "down", "9", "down", "down"),
-    act("toggle_mute", C_AV, CTX_VID, "m", "m", "m", "m"),
-    act("toggle_subs", C_AV, CTX_VID, "v", "v", "alt-h", "v"),
-    act("cycle_sub", C_AV, CTX_VID, "j", "j", "l", "shift-s"),
+    act("volume_up", C_AV, PLAYBACK, ["up", "0", "up", "up"]),
+    act("volume_down", C_AV, PLAYBACK, ["down", "9", "down", "down"]),
+    act("toggle_mute", C_AV, PLAYBACK, ["m"; 4]),
+    act("toggle_subs", C_AV, PLAYBACK, ["v", "v", "alt-h", "v"]),
+    act("cycle_sub", C_AV, VIDEO, ["j", "j", "l", "shift-s"]),
     act(
         "sub_seek_prev",
         C_AV,
-        CTX_VID,
-        "shift-,",
-        "ctrl-left",
-        "shift-,",
-        "shift-,",
+        VIDEO,
+        ["shift-,", "ctrl-left", "shift-,", "shift-,"],
     ),
     act(
         "sub_seek_next",
         C_AV,
-        CTX_VID,
-        "shift-.",
-        "ctrl-right",
-        "shift-.",
-        "shift-.",
+        VIDEO,
+        ["shift-.", "ctrl-right", "shift-.", "shift-."],
     ),
-    act("sub_delay_back", C_AV, CTX_VID, "z", "z", ",", "z"),
-    act("sub_delay_forward", C_AV, CTX_VID, "x", "x", ".", "x"),
+    act("sub_delay_back", C_AV, VIDEO, ["z", "z", ",", "z"]),
+    act("sub_delay_forward", C_AV, VIDEO, ["x", "x", ".", "x"]),
     act(
         "sub_delay_reset",
         C_AV,
-        CTX_VID,
-        "shift-z",
-        "ctrl-shift-z",
-        "/",
-        "shift-z",
+        VIDEO,
+        ["shift-z", "ctrl-shift-z", "/", "shift-z"],
     ),
-    act("cycle_audio", C_AV, CTX_VID, "a", "3", "a", "a"),
+    act("cycle_audio", C_AV, PLAYBACK, ["a", "3", "a", "a"]),
     act(
         "audio_delay_back",
         C_AV,
-        CTX_VID,
-        "alt-z",
-        "ctrl--",
-        "alt-,",
-        "alt-z",
+        PLAYBACK,
+        ["alt-z", "ctrl--", "alt-,", "alt-z"],
     ),
     act(
         "audio_delay_forward",
         C_AV,
-        CTX_VID,
-        "alt-x",
-        "ctrl-=",
-        "alt-.",
-        "alt-x",
+        PLAYBACK,
+        ["alt-x", "ctrl-=", "alt-.", "alt-x"],
     ),
     act(
         "audio_delay_reset",
         C_AV,
-        CTX_VID,
-        "alt-shift-z",
-        "ctrl-shift-0",
-        "alt-/",
-        "alt-shift-z",
+        PLAYBACK,
+        ["alt-shift-z", "ctrl-shift-0", "alt-/", "alt-shift-z"],
     ),
-    act(
-        "load_subtitle",
-        C_AV,
-        CTX_VID,
-        "secondary-alt-o",
-        "secondary-alt-o",
-        "secondary-alt-o",
-        "secondary-alt-o",
-    ),
+    act("load_subtitle", C_AV, VIDEO, ["secondary-alt-o"; 4]),
     // Video view & transform
-    act("cycle_aspect", C_VIEW, CTX_VID, "c", "shift-a", "f6", "c"),
-    act("rotate_cw", C_VIEW, CTX_VID, "r", "alt-right", "alt-k", "r"),
+    act("cycle_aspect", C_VIEW, VIDEO, ["c", "shift-a", "f6", "c"]),
+    act(
+        "rotate_cw",
+        C_VIEW,
+        VIDEO_IMAGE,
+        ["r", "alt-right", "alt-k", "r"],
+    ),
     act(
         "rotate_ccw",
         C_VIEW,
-        CTX_VID,
-        "shift-r",
-        "alt-left",
-        "alt-j",
-        "shift-r",
+        VIDEO_IMAGE,
+        ["shift-r", "alt-left", "alt-j", "shift-r"],
     ),
-    act("toggle_hflip", C_VIEW, CTX_VID, "h", "alt-h", "alt-m", "h"),
+    act(
+        "toggle_hflip",
+        C_VIEW,
+        VIDEO_IMAGE,
+        ["h", "alt-h", "alt-m", "h"],
+    ),
     act(
         "toggle_vflip",
         C_VIEW,
-        CTX_VID,
-        "shift-h",
-        "alt-v",
-        "alt-v",
-        "shift-h",
+        VIDEO_IMAGE,
+        ["shift-h", "alt-v", "alt-v", "shift-h"],
     ),
-    act(
-        "video_window_fit",
-        C_WIN,
-        CTX_VID,
-        "alt-shift-0",
-        "alt-shift-0",
-        "alt-shift-0",
-        "alt-shift-0",
-    ),
-    act(
-        "video_window_half",
-        C_WIN,
-        CTX_VID,
-        "alt-shift-1",
-        "alt-shift-1",
-        "alt-shift-1",
-        "alt-shift-1",
-    ),
-    act(
-        "video_window_actual",
-        C_WIN,
-        CTX_VID,
-        "alt-shift-2",
-        "alt-shift-2",
-        "alt-shift-2",
-        "alt-shift-2",
-    ),
-    act(
-        "video_window_one_half",
-        C_WIN,
-        CTX_VID,
-        "alt-shift-3",
-        "alt-shift-3",
-        "alt-shift-3",
-        "alt-shift-3",
-    ),
-    act(
-        "video_window_double",
-        C_WIN,
-        CTX_VID,
-        "alt-shift-4",
-        "alt-shift-4",
-        "alt-shift-4",
-        "alt-shift-4",
-    ),
+    act("video_window_fit", C_WIN, VIDEO, ["alt-shift-0"; 4]),
+    act("video_window_half", C_WIN, VIDEO, ["alt-shift-1"; 4]),
+    act("video_window_actual", C_WIN, VIDEO, ["alt-shift-2"; 4]),
+    act("video_window_one_half", C_WIN, VIDEO, ["alt-shift-3"; 4]),
+    act("video_window_double", C_WIN, VIDEO, ["alt-shift-4"; 4]),
     // Photo viewer
-    act(
-        "photo_advance",
-        C_PHOTO,
-        CTX_IMG,
-        "space",
-        "space",
-        "space",
-        "space",
-    ),
-    act(
-        "photo_prev",
-        C_PHOTO,
-        CTX_IMG,
-        "left",
-        "left",
-        "left",
-        "left",
-    ),
-    act(
-        "photo_next",
-        C_PHOTO,
-        CTX_IMG,
-        "right",
-        "right",
-        "right",
-        "right",
-    ),
+    act("photo_advance", C_PHOTO, IMAGE, ["space"; 4]),
+    act("photo_prev", C_PHOTO, IMAGE, ["left"; 4]),
+    act("photo_next", C_PHOTO, IMAGE, ["right"; 4]),
     act(
         "toggle_image_size",
         C_PHOTO,
-        CTX_IMG,
-        "alt-i",
-        "1",
-        "alt-i",
-        "alt-i",
+        IMAGE,
+        ["alt-i", "1", "alt-i", "alt-i"],
     ),
-    act("fit_image", C_PHOTO, CTX_IMG, "0", "alt-0", "0", "0"),
-    act("zoom_in", C_PHOTO, CTX_IMG, "=", "=", "=", "="),
-    act("zoom_out", C_PHOTO, CTX_IMG, "-", "-", "-", "-"),
-    act("toggle_filmstrip", C_PHOTO, CTX_IMG, "g", "g", "g", "g"),
-    act("toggle_slideshow", C_PHOTO, CTX_IMG, "p", "p", "p", "p"),
-    act(
-        "photo_shuffle",
-        C_PHOTO,
-        CTX_IMG,
-        "shift-p",
-        "shift-p",
-        "shift-p",
-        "shift-p",
-    ),
-    act(
-        "photo_gallery",
-        C_PHOTO,
-        CTX_IMG,
-        "shift-g",
-        "shift-g",
-        "shift-g",
-        "shift-g",
-    ),
-    act("photo_compare", C_PHOTO, CTX_IMG, "c", "c", "c", "c"),
-    act("photo_keep_view", C_PHOTO, CTX_IMG, "k", "k", "k", "k"),
-    act("photo_peek", C_PHOTO, CTX_IMG, "z", "z", "z", "z"),
+    act("fit_image", C_PHOTO, IMAGE_VIDEO, ["0", "alt-0", "0", "0"]),
+    act("zoom_in", C_PHOTO, IMAGE_VIDEO, ["="; 4]),
+    act("zoom_out", C_PHOTO, IMAGE_VIDEO, ["-"; 4]),
+    act("toggle_filmstrip", C_PHOTO, IMAGE, ["g"; 4]),
+    act("toggle_slideshow", C_PHOTO, IMAGE, ["p"; 4]),
+    act("photo_shuffle", C_PHOTO, IMAGE, ["shift-p"; 4]),
+    act("photo_gallery", C_PHOTO, IMAGE, ["shift-g"; 4]),
+    act("photo_compare", C_PHOTO, IMAGE, ["c"; 4]),
+    act("photo_keep_view", C_PHOTO, IMAGE, ["k"; 4]),
+    act("photo_peek", C_PHOTO, IMAGE, ["z"; 4]),
     // mpv Classic already uses 1 for actual size. Keep its five ratings together.
     rating(0, "x", "x"),
     rating(1, "1", "secondary-1"),
@@ -586,270 +352,118 @@ pub const ACTIONS: &[ActionEntry] = &[
     rating(3, "3", "secondary-3"),
     rating(4, "4", "secondary-4"),
     rating(5, "5", "secondary-5"),
-    act(
-        "photo_reject",
-        C_PHOTO,
-        CTX_IMG,
-        "shift-x",
-        "shift-x",
-        "shift-x",
-        "shift-x",
-    ),
-    act(
-        "photo_trash",
-        C_PHOTO,
-        CTX_IMG,
-        "delete",
-        "delete",
-        "delete",
-        "delete",
-    ),
-    act(
-        "photo_undo",
-        C_PHOTO,
-        CTX_IMG,
-        "secondary-z",
-        "secondary-z",
-        "secondary-z",
-        "secondary-z",
-    ),
-    act(
-        "photo_redo",
-        C_PHOTO,
-        CTX_IMG,
-        "secondary-shift-z",
-        "secondary-shift-z",
-        "secondary-shift-z",
-        "secondary-shift-z",
-    ),
+    act("photo_reject", C_PHOTO, IMAGE, ["shift-x"; 4]),
+    act("photo_trash", C_PHOTO, IMAGE, ["delete"; 4]),
+    act("photo_undo", C_PHOTO, IMAGE, ["secondary-z"; 4]),
+    act("photo_redo", C_PHOTO, IMAGE, ["secondary-shift-z"; 4]),
     // Files & list
     act(
         "open_prev",
         C_FILE,
-        CTX_VP,
-        "pageup",
-        "shift-,",
-        "pageup",
-        "secondary-left",
+        VIEWPORT,
+        ["pageup", "shift-,", "pageup", "secondary-left"],
     ),
     act(
         "open_next",
         C_FILE,
-        CTX_VP,
-        "pagedown",
-        "shift-.",
-        "pagedown",
-        "secondary-right",
+        VIEWPORT,
+        ["pagedown", "shift-.", "pagedown", "secondary-right"],
     ),
     act(
         "open_file",
         C_FILE,
-        CTX_WS,
-        "secondary-o",
-        "secondary-o",
-        "f3",
-        "secondary-o",
+        WORKSPACE,
+        ["secondary-o", "secondary-o", "f3", "secondary-o"],
     ),
+    act("open_folder", C_FILE, WORKSPACE, ["secondary-shift-o"; 4]),
+    act("open_url", C_FILE, WORKSPACE, ["secondary-u"; 4]),
+    act("refresh_directory", C_FILE, WORKSPACE, ["secondary-r"; 4]),
+    act("toggle_search", C_FILE, WORKSPACE, ["secondary-f"; 4]),
     act(
-        "open_folder",
+        "toggle_favorite",
         C_FILE,
-        CTX_WS,
-        "secondary-shift-o",
-        "secondary-shift-o",
-        "secondary-shift-o",
-        "secondary-shift-o",
+        VIEWPORT,
+        ["s", "shift-f", "b", "b"],
     ),
-    act(
-        "open_url",
-        C_FILE,
-        CTX_WS,
-        "secondary-u",
-        "secondary-u",
-        "secondary-u",
-        "secondary-u",
-    ),
-    act(
-        "refresh_directory",
-        C_FILE,
-        CTX_WS,
-        "secondary-r",
-        "secondary-r",
-        "secondary-r",
-        "secondary-r",
-    ),
-    act(
-        "toggle_search",
-        C_FILE,
-        CTX_WS,
-        "secondary-f",
-        "secondary-f",
-        "secondary-f",
-        "secondary-f",
-    ),
-    act("toggle_favorite", C_FILE, CTX_VP, "s", "shift-f", "b", "b"),
     act(
         "take_screenshot",
         C_FILE,
-        CTX_WS,
-        "secondary-s",
-        "s",
-        "secondary-e",
-        "secondary-s",
+        WORKSPACE,
+        ["secondary-s", "s", "secondary-e", "secondary-s"],
     ),
     // Window & workspace
-    act(
-        "new_window",
-        C_WIN,
-        CTX_WS,
-        "secondary-n",
-        "secondary-n",
-        "secondary-n",
-        "secondary-n",
-    ),
+    act("new_window", C_WIN, WORKSPACE, ["secondary-n"; 4]),
     act(
         "toggle_directory",
         C_WIN,
-        CTX_WS_SAFE,
-        "tab",
-        "tab",
-        "f7",
-        "tab",
+        OUTSIDE_TEXT,
+        ["tab", "tab", "f7", "tab"],
     ),
     act(
         "toggle_fullscreen",
         C_WIN,
-        CTX_WS_SAFE,
-        "f",
-        "f",
-        "enter",
-        "f",
+        OUTSIDE_TEXT,
+        ["f", "f", "enter", "f"],
     ),
-    act(
-        "fullscreen_display_1",
-        C_WIN,
-        CTX_WS_SAFE,
-        "f11",
-        "f11",
-        "f11",
-        "f11",
-    ),
-    act(
-        "fullscreen_display_2",
-        C_WIN,
-        CTX_WS_SAFE,
-        "f12",
-        "f12",
-        "f12",
-        "f12",
-    ),
+    act("fullscreen_display_1", C_WIN, OUTSIDE_TEXT, ["f11"; 4]),
+    act("fullscreen_display_2", C_WIN, OUTSIDE_TEXT, ["f12"; 4]),
     act(
         "ui_size_up",
         C_WIN,
-        CTX_WS,
-        "secondary-=",
-        "",
-        "secondary-=",
-        "secondary-=",
+        GLOBAL,
+        ["secondary-=", "", "secondary-=", "secondary-="],
     ),
     act(
         "ui_size_down",
         C_WIN,
-        CTX_WS,
-        "secondary--",
-        "",
-        "secondary--",
-        "secondary--",
+        GLOBAL,
+        ["secondary--", "", "secondary--", "secondary--"],
     ),
     act(
         "ui_size_reset",
         C_WIN,
-        CTX_WS,
-        "secondary-0",
-        "",
-        "secondary-0",
-        "secondary-0",
+        GLOBAL,
+        ["secondary-0", "", "secondary-0", "secondary-0"],
     ),
     act(
         "cycle_window_size",
         C_WIN,
-        CTX_WS_SAFE,
-        "enter",
-        "enter",
-        "alt-enter",
-        "enter",
+        OUTSIDE_TEXT,
+        ["enter", "enter", "alt-enter", "enter"],
     ),
     act(
         "toggle_always_on_top",
         C_WIN,
-        CTX_WS_SAFE,
-        "t",
-        "shift-t",
-        "t",
-        "secondary-shift-t",
+        OUTSIDE_TEXT,
+        ["t", "shift-t", "t", "secondary-shift-t"],
     ),
     act(
         "toggle_window_frame",
         C_WIN,
-        CTX_WS,
-        "secondary-shift-b",
-        "secondary-shift-b",
-        "secondary-shift-b",
-        "secondary-shift-b",
+        WORKSPACE,
+        ["secondary-shift-b"; 4],
     ),
-    act("toggle_info", C_WIN, CTX_VP, "i", "i", "tab", "i"),
-    act(
-        "toggle_stats_hud",
-        C_WIN,
-        CTX_VP,
-        "shift-i",
-        "shift-i",
-        "shift-i",
-        "shift-i",
-    ),
-    act(
-        "open_palette",
-        C_WIN,
-        CTX_WS,
-        "secondary-p",
-        "secondary-p",
-        "secondary-p",
-        "secondary-p",
-    ),
+    act("toggle_info", C_WIN, VIEWPORT, ["i", "i", "tab", "i"]),
+    act("toggle_stats_hud", C_WIN, VIEWPORT, ["shift-i"; 4]),
+    act("open_palette", C_WIN, WORKSPACE, ["secondary-p"; 4]),
     act(
         "open_settings",
         C_WIN,
-        CTX_WS,
-        "secondary-,",
-        "secondary-,",
-        "f5",
-        "secondary-,",
+        GLOBAL,
+        ["secondary-,", "secondary-,", "f5", "secondary-,"],
     ),
-    act(
-        "cycle_preset",
-        C_WIN,
-        CTX_WS,
-        "alt-w",
-        "alt-w",
-        "alt-w",
-        "alt-w",
-    ),
+    act("cycle_preset", C_WIN, WORKSPACE, ["alt-w"; 4]),
     act(
         "toggle_privacy_mode",
         C_WIN,
-        CTX_WS,
-        "secondary-shift-n",
-        "secondary-shift-n",
-        "secondary-shift-n",
-        "secondary-shift-n",
+        WORKSPACE,
+        ["secondary-shift-n"; 4],
     ),
     act(
         "quit",
         C_WIN,
-        CTX_WS,
-        "secondary-q",
-        "q",
-        "secondary-q",
-        "secondary-q",
+        GLOBAL,
+        ["secondary-q", "q", "secondary-q", "secondary-q"],
     ),
 ];
 

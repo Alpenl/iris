@@ -8,11 +8,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use iris_core::backup::{
-    BackupError, BackupSelection, BackupSummary, export_profile_bundle, inspect_selected_backup,
-    serialize_profile_bundle,
+    BackupError, BackupSelection, BackupSummary, ValidatedBundle, export_profile_bundle,
+    inspect_selected_backup, serialize_profile_bundle,
 };
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
 use iris_core::fs_util;
+use iris_core::profile_restore::Original;
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
 
@@ -26,13 +27,17 @@ const MAX_RESTORE_BYTES: usize = 16 << 20;
 struct SectionWrite {
     name: &'static str,
     path: PathBuf,
-    original: Option<Vec<u8>>,
+    original: Option<Original>,
     installed: Vec<u8>,
 }
 
 impl SectionWrite {
+    fn original_bytes(&self) -> Option<&[u8]> {
+        self.original.as_ref().map(|(bytes, _)| bytes.as_slice())
+    }
+
     fn changed(&self) -> bool {
-        self.original.as_deref() != Some(self.installed.as_slice())
+        self.original_bytes() != Some(self.installed.as_slice())
     }
 }
 
@@ -54,15 +59,15 @@ fn prepare_section(
     // An unreadable original may still be replaceable by rename. Protect it
     // from later saves, including in siblings, even if the recheck failed.
     let read_original = || {
-        read_section(&path).map_err(|err| {
+        fs_util::read_stamped_file_bounded(&path, MAX_RESTORE_BYTES).map_err(|err| {
             log::warn!("cannot read {name} for backup restore: {:?}", err.kind());
             BackupError::WriteBlocked(vec![name])
         })
     };
     let original = read_original()?;
     let previous = original
-        .as_deref()
-        .map(std::str::from_utf8)
+        .as_ref()
+        .map(|(bytes, _)| std::str::from_utf8(bytes))
         .transpose()
         .map_err(|_| BackupError::WriteBlocked(vec![name]))?;
     // Retain the exact payload sent to atomic_write. Reading it back after
@@ -124,6 +129,15 @@ impl WorkbenchController {
         }
     }
 
+    fn restore_targets(&self, locations: &LocationStore) -> [Option<PathBuf>; 4] {
+        [
+            self.preset_rt.settings_path().map(Path::to_owned),
+            self.keymap.persistence_path(),
+            locations.persistence_path(),
+            self.presets.persistence_path(),
+        ]
+    }
+
     /// Exports selected user configuration sections into a portable UTF-8 JSON backup bundle.
     pub fn export_profile_bundle_json(
         &self,
@@ -160,66 +174,76 @@ impl WorkbenchController {
         if !selection.any() {
             return Err(BackupError::EmptyBundle);
         }
-        let parsed = inspect_selected_backup(bytes, selection)?;
+        let ValidatedBundle {
+            settings: mut next_settings,
+            keymap,
+            bookmarks,
+            presets,
+            summary,
+            ..
+        } = inspect_selected_backup(bytes, selection)?;
 
         // Fail-Closed check across ALL targeted stores BEFORE any mutation.
         let mut blocked = self.blocked_profile_sections(BackupSelection {
-            settings: parsed.settings.is_some(),
-            keymap: parsed.keymap.is_some(),
-            bookmarks: parsed.bookmarks.is_some(),
-            presets: parsed.presets.is_some(),
+            settings: next_settings.is_some(),
+            keymap: keymap.is_some(),
+            bookmarks: bookmarks.is_some(),
+            presets: presets.is_some(),
         });
-        if parsed.bookmarks.is_some() && locations.is_write_blocked() {
+        if bookmarks.is_some() && locations.is_write_blocked() {
             blocked.push("locations.json");
         }
         if !blocked.is_empty() {
             return Err(BackupError::WriteBlocked(blocked));
         }
 
-        // Restoring a profile must never opt this installation into data sharing.
-        let next_settings = parsed.settings.map(|mut incoming| {
-            incoming.telemetry_enabled = self.settings.telemetry_enabled;
-            incoming.telemetry_errors = self.settings.telemetry_errors;
-            incoming
-        });
-        let staged_keymap = parsed.keymap.map(|validated| {
+        let staged_keymap = keymap.map(|validated| {
             let mut candidate = self.keymap.clone();
             candidate.scheme = validated.scheme;
             candidate.overrides = validated.overrides;
             candidate.extra_bindings = validated.extra_bindings;
             candidate
         });
-        let staged_locations = parsed.bookmarks.map(|bookmarks| {
+        let staged_locations = bookmarks.map(|bookmarks| {
             let mut candidate = locations.clone();
             candidate.bookmarks = bookmarks;
             candidate
         });
-        let staged_presets = parsed
-            .presets
-            .map(|items| {
-                let count = items.len();
-                self.presets
-                    .with_custom_presets(items)
-                    .map(|candidate| (candidate, count))
-                    .map_err(BackupError::InvalidPresets)
-            })
-            .transpose()?;
+        let staged_presets = presets
+            .map(|items| self.presets.with_custom_presets(items))
+            .transpose()
+            .map_err(BackupError::InvalidPresets)?;
 
+        // A selected destination can alias an unselected store, even before
+        // that store has created its first file.
+        let paths = self.restore_targets(locations);
+        let [settings_path, keymap_path, locations_path, presets_path] = &paths;
         let mut staged = Vec::new();
         let result = (|| {
-            if let Some(s) = &next_settings {
+            if let Some(s) = &mut next_settings {
+                // Restoring a profile must never opt this installation into sharing.
+                // A pending opt-out may exist only in memory, a newer one only on disk.
+                s.telemetry_enabled = self.settings.telemetry_enabled;
+                s.telemetry_errors = self.settings.telemetry_errors;
                 prepare_section(
                     &mut staged,
                     "settings.conf",
-                    self.preset_rt.settings_path().map(Path::to_owned),
-                    |previous| s.to_conf_text_preserving(previous.unwrap_or_default()),
+                    settings_path.clone(),
+                    |previous| {
+                        let text = previous.unwrap_or_default();
+                        let installed = iris_core::settings::Settings::parse_conf_text(text)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        s.telemetry_enabled &= installed.telemetry_enabled;
+                        s.telemetry_errors &= installed.telemetry_errors;
+                        s.to_conf_text_preserving(text)
+                    },
                 )?;
             }
             if let Some(km) = &staged_keymap {
                 prepare_section(
                     &mut staged,
                     "keymap.json",
-                    km.persistence_path(),
+                    keymap_path.clone(),
                     |previous| km.to_persisted_json(previous),
                 )?;
             }
@@ -227,77 +251,46 @@ impl WorkbenchController {
                 prepare_section(
                     &mut staged,
                     "locations.json",
-                    loc.persistence_path(),
+                    locations_path.clone(),
                     |previous| loc.to_persisted_json(previous),
                 )?;
             }
-            if let Some((mgr, _)) = &staged_presets {
+            if let Some(mgr) = &staged_presets {
                 prepare_section(
                     &mut staged,
                     "presets.json",
-                    mgr.persistence_path(),
+                    presets_path.clone(),
                     |previous| mgr.to_persisted_json(previous),
                 )?;
             }
-            recovery::install(self.preset_rt.settings_path(), &staged)
+            recovery::install(&paths, &staged)
         })();
         result.inspect_err(|cause| self.block_failed_restore(locations, cause))?;
 
-        let prev_locale = self.settings.locale;
-        let prev_on_top = self.settings.always_on_top_mode;
-        let mut changes = WorkbenchDomainChanges::empty();
-        let mut summary = BackupSummary::default();
-        let mut settings_changed = false;
-        let mut bookmarks_changed = false;
-        let mut presets_changed = false;
-
-        if let Some(s) = next_settings {
-            self.settings = s;
+        let mut changes = if let Some(settings) = next_settings {
+            let changes = self.adopt_imported_settings(settings);
             self.preset_rt.reset_baseline_from_import(&self.settings);
-            self.pending_startup_preset = None;
-            self.startup_preset_transition = None;
-            self.pending_startup_open_source = None;
-            summary.has_settings = true;
-            settings_changed = true;
-            changes.changed = true;
-            changes.theme_changed = true;
-            changes.layout_changed = true;
-            if self.settings.locale != prev_locale {
-                changes.locale_changed = true;
-            }
-            if self.settings.always_on_top_mode != prev_on_top {
-                changes.always_on_top_changed =
-                    Some(self.settings.always_on_top_mode.should_pin(false));
-            }
-        }
-
+            changes
+        } else {
+            WorkbenchDomainChanges::changed()
+        };
         if let Some(km) = staged_keymap {
-            summary.keymap_override_count = Some(km.custom_target_count());
             self.keymap = km;
-            changes.changed = true;
             changes.keymap_changed = true;
         }
-
         if let Some(loc) = staged_locations {
-            summary.bookmark_count = Some(loc.bookmarks.len());
             *locations = loc;
-            bookmarks_changed = true;
-            changes.changed = true;
         }
-
-        if let Some((mgr, count)) = staged_presets {
-            self.presets = mgr;
-            summary.preset_count = Some(count);
-            presets_changed = true;
-            changes.changed = true;
+        if let Some(mgr) = staged_presets {
+            self.replace_presets(mgr);
         }
 
         Ok(BackupImportOutcome {
+            settings_changed: summary.has_settings,
+            bookmarks_changed: summary.bookmark_count.is_some(),
+            presets_changed: summary.preset_count.is_some(),
             summary,
             workbench: changes,
-            settings_changed,
-            bookmarks_changed,
-            presets_changed,
         })
     }
 }
@@ -328,6 +321,236 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    const RESTORE_ALL: &[u8] = br#"{
+        "schema_version":1, "app_version":"1", "sections":{
+            "settings_conf":"seek_step = 18\n",
+            "keymap_json":"{\"scheme\":\"iina\",\"overrides\":{}}",
+            "bookmarks":[], "presets":[]
+        }
+    }"#;
+
+    #[test]
+    fn partial_restore_cannot_claim_a_sibling_store_or_a_control_file() {
+        let dir = unique_dir("restore-alias");
+        let settings = dir.join("settings.conf");
+        std::fs::create_dir(dir.join("keys")).unwrap();
+        for name in [
+            "locations.json",
+            "keys/../locations.json",
+            "queue.json",
+            "portable-import.json",
+            ".iris-portable-import",
+            ".iris-profile-restore",
+            #[cfg(any(target_os = "macos", windows))]
+            "LOCATIONS.JSON",
+        ] {
+            let keymap = dir.join(name);
+            let open =
+                || StartupWorkbench::from_paths(settings.clone(), keymap.clone()).into_parts();
+            let (mut wb, mut loc) = open();
+            assert!(wb.write_blocked_configs().is_empty());
+            let result =
+                wb.import_profile_bundle_bytes(RESTORE_ALL, BackupSelection::default(), &mut loc);
+            assert!(
+                matches!(result, Err(BackupError::WriteBlocked(_))),
+                "{name}"
+            );
+            assert!(wb.keymap().is_write_blocked());
+            assert!(!wb.is_settings_write_blocked());
+            assert!(!settings.exists() && !keymap.exists());
+            let (reopened, bookmarks) = open();
+            assert!(reopened.write_blocked_configs().is_empty());
+            assert!(!bookmarks.is_write_blocked());
+        }
+        // An unselected collision must not block an independent settings restore.
+        let selection = BackupSelection {
+            keymap: false,
+            presets: false,
+            ..Default::default()
+        };
+        for omitted in ["locations.json", "keys/.."] {
+            let (mut wb, mut loc) =
+                StartupWorkbench::from_paths(settings.clone(), dir.join(omitted)).into_parts();
+            let blocked = wb.keymap().is_write_blocked();
+            let restored = wb
+                .import_profile_bundle_bytes(RESTORE_ALL, selection, &mut loc)
+                .unwrap();
+            assert!(restored.settings_changed);
+            assert_eq!(restored.summary.keymap_override_count, None);
+            assert_eq!(wb.settings().seek_step, 18.);
+            assert_eq!(wb.keymap().is_write_blocked(), blocked);
+            assert!(!dir.join("locations.json").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_restore_leaves_unselected_file_slots_and_their_locks_free() {
+        let dir = unique_dir("restore-parents");
+        let open = |keys: &str, sets: &str| {
+            StartupWorkbench::from_paths_with_presets(
+                dir.join("settings.conf"),
+                dir.join(keys),
+                dir.join(sets),
+            )
+            .into_parts()
+        };
+        let selection = BackupSelection {
+            settings: false,
+            presets: false,
+            ..Default::default()
+        };
+        for (keys, sets) in [
+            ("queue.json/keys", "sets"),
+            ("nested/sets/keys", "nested/sets"),
+            ("nested/keys", "nested/keys/sets"),
+            ("nested/.iris-profile-restore.lock/keys", "nested/sets"),
+        ] {
+            let (mut wb, mut loc) = open(keys, sets);
+            let result = wb.import_profile_bundle_bytes(RESTORE_ALL, selection, &mut loc);
+            assert!(
+                matches!(result, Err(BackupError::WriteBlocked(_))),
+                "{keys}"
+            );
+            assert!(!dir.join("queue.json").exists() && !dir.join("nested").exists());
+            assert!(open(keys, sets).0.write_blocked_configs().is_empty());
+        }
+        let keys = "nested/queue.json/keys";
+        let sets = "other/keys";
+        let (mut wb, mut loc) = open(keys, sets);
+        wb.import_profile_bundle_bytes(RESTORE_ALL, selection, &mut loc)
+            .unwrap();
+        assert_eq!(open(keys, sets).0.keymap().scheme, KeymapScheme::Iina);
+        assert!(!dir.join("other").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn override_locks_and_unfinished_restores_protect_install_and_restart() {
+        use iris_core::profile_restore::{Entry, encode_journal, journal_path, lock};
+        use std::fs;
+
+        let dir = unique_dir("override-recovery");
+        let settings = dir.join("settings.conf");
+        let nested = dir.join("overrides");
+        fs::create_dir_all(nested.join("inner")).unwrap();
+        let keymap = nested.join("keymap.json");
+        let presets = nested.join("inner/../presets.json");
+        let original = br#"{"scheme":"iina","overrides":{"toggle_pause":"ctrl-alt-k"}}"#;
+        let staged = br#"{"scheme":"iina","overrides":{"toggle_pause":"ctrl-alt-v"}}"#;
+        fs::write(&keymap, original).unwrap();
+        let open = || {
+            StartupWorkbench::from_paths_with_presets(
+                settings.clone(),
+                keymap.clone(),
+                presets.clone(),
+            )
+            .into_parts()
+        };
+        let (mut wb, mut loc) = open();
+        let held = lock(&keymap).unwrap();
+        let result = wb.import_profile_bundle_bytes(RESTORE_ALL, BackupSelection::all(), &mut loc);
+        assert!(matches!(result, Err(BackupError::Io(_))));
+        assert!(wb.write_blocked_configs().is_empty());
+        assert_eq!(fs::read(&keymap).unwrap(), original);
+        assert!(!settings.exists() && !presets.exists());
+        drop(held);
+
+        // Both a nested restore and the outer one can legitimately target this file.
+        let entry = Entry::capture(&keymap, Some(original), staged).unwrap();
+        let bytes =
+            encode_journal([None, Some(entry), None, None], super::MAX_RESTORE_BYTES).unwrap();
+        let foreign = journal_path(&keymap);
+        let own = journal_path(&settings);
+        fs::write(&foreign, &bytes).unwrap();
+        fs::write(&keymap, staged).unwrap();
+        let result = wb.import_profile_bundle_bytes(RESTORE_ALL, BackupSelection::all(), &mut loc);
+        assert_eq!(
+            result,
+            Err(BackupError::WriteBlocked(vec![
+                "keymap.json",
+                "presets.json"
+            ]))
+        );
+        assert!(wb.keymap().is_write_blocked());
+        assert!(wb.is_presets_write_blocked());
+        assert_eq!(fs::read(&foreign).unwrap(), bytes);
+        assert_eq!(fs::read(&keymap).unwrap(), staged);
+        assert!(!settings.exists() && !own.exists());
+
+        // Recovery must also stop before undoing a still-owned external edit.
+        fs::write(&own, &bytes).unwrap();
+        assert!(open().0.is_settings_write_blocked());
+        assert_eq!(fs::read(&keymap).unwrap(), staged);
+        assert_eq!(fs::read(&own).unwrap(), bytes);
+        let nested_wb =
+            StartupWorkbench::from_paths(nested.join("settings.conf"), keymap.clone()).workbench;
+        assert!(!nested_wb.keymap().is_write_blocked());
+        assert_eq!(fs::read(&keymap).unwrap(), original);
+        assert!(!foreign.exists());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&own, &foreign).unwrap();
+            assert!(open().0.is_settings_write_blocked());
+            assert_eq!(fs::read(&own).unwrap(), bytes);
+            fs::remove_file(&foreign).unwrap();
+        }
+        let (mut wb, mut loc) = open();
+        assert!(wb.write_blocked_configs().is_empty());
+        assert!(!own.exists());
+        let restored = wb
+            .import_profile_bundle_bytes(RESTORE_ALL, BackupSelection::all(), &mut loc)
+            .unwrap();
+        assert_eq!(restored.summary.bookmark_count, Some(0));
+        assert_eq!(restored.summary.preset_count, Some(0));
+        assert_eq!(restored.summary.keymap_override_count, Some(0));
+        assert!(restored.presets_changed && restored.bookmarks_changed);
+        assert_eq!(open().0.settings().seek_step, 18.);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_unicode_overrides_cannot_claim_the_same_apfs_filename() {
+        let dir = unique_dir("restore-unicode");
+        let settings = dir.join("settings.conf");
+        let keys = dir.join("café.json");
+        let open = |preset_name: &str| {
+            StartupWorkbench::from_paths_with_presets(
+                settings.clone(),
+                keys.clone(),
+                dir.join(preset_name),
+            )
+            .into_parts()
+        };
+
+        // APFS aliases the composed and decomposed é before either file exists.
+        let (mut wb, mut loc) = open("cafe\u{301}.json");
+        let selection = BackupSelection {
+            presets: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            wb.import_profile_bundle_bytes(RESTORE_ALL, selection, &mut loc),
+            Err(BackupError::WriteBlocked(vec![
+                "keymap.json",
+                "presets.json"
+            ]))
+        );
+        assert!(!keys.exists() && !settings.exists());
+
+        // An unaccented e identifies a different file. Both sections must survive reopening.
+        let (mut wb, mut loc) = open("cafe.json");
+        wb.import_profile_bundle_bytes(RESTORE_ALL, BackupSelection::default(), &mut loc)
+            .unwrap();
+        assert!(keys.is_file() && dir.join("cafe.json").is_file());
+        let (reopened, _) = open("cafe.json");
+        assert!(reopened.write_blocked_configs().is_empty());
+        assert_eq!(reopened.keymap().scheme, KeymapScheme::Iina);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -697,8 +920,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        super::recovery::install(Some(&path), &written).unwrap();
-        assert_eq!(written[0].original.as_deref(), Some(original.as_bytes()));
+        super::recovery::install(&[Some(path.clone()), None, None, None], &written).unwrap();
+        assert_eq!(written[0].original_bytes(), Some(original.as_bytes()));
         assert_eq!(written[0].installed, installed.as_bytes());
         assert_eq!(std::fs::read(&path).unwrap(), written[0].installed);
         super::prepare_section(&mut written, "settings.conf", Some(path.clone()), |_| {
@@ -707,6 +930,30 @@ mod tests {
         .unwrap();
         let unchanged = written.pop().unwrap();
         assert!(!unchanged.changed(), "an unchanged file needs no rollback");
+
+        // Both preparation and publication must reject a replacement with equal bytes.
+        for during_prepare in [true, false] {
+            let mut staged = Vec::new();
+            let result =
+                super::prepare_section(&mut staged, "settings.conf", Some(path.clone()), |_| {
+                    if during_prepare {
+                        iris_core::fs_util::atomic_write(&path, installed)?;
+                    }
+                    Ok(original.to_owned())
+                });
+            let result = if during_prepare {
+                result
+            } else {
+                result.unwrap();
+                iris_core::fs_util::atomic_write(&path, installed).unwrap();
+                super::recovery::install(&[Some(path.clone()), None, None, None], &staged)
+            };
+            assert_eq!(
+                result,
+                Err(BackupError::WriteBlocked(vec!["settings.conf"]))
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), installed);
+        }
 
         let other = "privacy_mode = false\nfuture_key = independent\n";
         let result =
@@ -795,13 +1042,74 @@ mod tests {
             let file = super::SectionWrite {
                 name: "settings.conf",
                 path: path.clone(),
-                original: original.clone(),
+                original: iris_core::fs_util::read_stamped_file_bounded(
+                    &path,
+                    super::MAX_RESTORE_BYTES,
+                )
+                .unwrap(),
                 installed: b"privacy_mode = false\n".to_vec(),
             };
-            assert!(super::recovery::rollback(&[file]).is_empty());
+            assert!(super::recovery::rollback([(&file, None)].into_iter()).is_empty());
             assert!(!wb.is_settings_write_blocked());
             assert_eq!(std::fs::read(&path).ok(), original);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_respects_newer_disk_and_unsaved_local_telemetry_opt_outs() {
+        use iris_core::settings::Settings;
+
+        let dir = unique_dir("restore-telemetry");
+        let path = dir.join("settings.conf");
+        let mut locations = LocationStore::default();
+        let mut wb = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+        let mut stale = wb.clone_for_secondary_window().workbench;
+        let mut peer = wb.clone_for_secondary_window().workbench;
+        std::fs::create_dir(&path).unwrap();
+        wb.set_telemetry_errors(false);
+        assert!(wb.settings_save_pending());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(
+            &path,
+            "privacy_mode = true\ntelemetry_enabled = false\ntelemetry_errors = true\nfuture = kept\n",
+        )
+        .unwrap();
+        let incoming = br#"{"schema_version":1,"app_version":"1","sections":{"settings_conf":"privacy_mode = false\ntelemetry_enabled = true\ntelemetry_errors = true\nseek_step = 9\n"}}"#;
+        let result = wb
+            .import_profile_bundle_bytes(incoming, BackupSelection::all(), &mut locations)
+            .unwrap();
+        assert!(result.settings_changed);
+        assert!(!wb.settings_save_pending());
+        peer.apply_sync_snapshot(&wb.export_sync_snapshot());
+        let expected = Settings {
+            telemetry_enabled: false,
+            telemetry_errors: false,
+            seek_step: 9.,
+            ..Settings::default()
+        };
+        for window in [&wb, &peer] {
+            assert_eq!(window.settings(), &expected);
+            assert_eq!(window.baseline_settings(), &expected);
+        }
+        assert_eq!(Settings::load_from(&path), expected);
+        stale.persist_shutdown_baseline(Some(crate::workbench::WindowStateSnapshot {
+            normal_size: Some((1024., 680.)),
+            ..Default::default()
+        }));
+        assert_eq!(
+            Settings::load_from(&path),
+            Settings {
+                window_width: Some(1024.),
+                window_height: Some(680.),
+                ..expected
+            }
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("future = kept\n")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -883,14 +1191,14 @@ mod tests {
             })
             .unwrap();
         }
-        super::recovery::install(wb.preset_rt.settings_path(), &written).unwrap();
+        super::recovery::install(&wb.restore_targets(&store), &written).unwrap();
         // The last section failed. While prior writes were visible, another
         // writer changed keymap and made locations impossible to replace.
         let locations = dir.join("locations.json");
         std::fs::remove_file(&locations).unwrap();
         std::fs::create_dir(&locations).unwrap();
         std::fs::write(dir.join("keymap.json"), "independent edit").unwrap();
-        let failed = super::recovery::rollback(&written);
+        let failed = super::recovery::rollback(written.iter().map(|file| (file, None)));
         let err = BackupError::RollbackIncomplete(failed);
         wb.block_failed_restore(&mut store, &err);
         assert_eq!(

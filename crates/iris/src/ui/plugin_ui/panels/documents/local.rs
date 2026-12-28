@@ -101,17 +101,34 @@ impl NoteFile {
         if text.len() > iris_api::TEXT_DOCUMENT_BYTES {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        fs_util::create_parent(&self.path)?;
         let _lock = fs_util::lock_file_with_timeout(
             &self.path.with_extension("lock"),
             Duration::from_millis(50),
         )?;
-        if fs_util::read_regular_utf8_bounded(&self.path, iris_api::TEXT_DOCUMENT_BYTES)?
-            != self.saved
-        {
-            return Err(io::ErrorKind::AlreadyExists.into());
+        let verify = || {
+            if fs_util::read_regular_utf8_bounded(&self.path, iris_api::TEXT_DOCUMENT_BYTES)?
+                != self.saved
+            {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(())
+        };
+        if self.saved.as_deref() == Some(text) {
+            verify()?;
+            // A save still needs to make a shared or world-readable note private.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::symlink_metadata(&self.path)?;
+                if meta.mode() & 0o7777 == 0o600 && meta.nlink() == 1 {
+                    return Ok(());
+                }
+            }
+            #[cfg(not(unix))]
+            return Ok(());
         }
-        fs_util::atomic_write_private(&self.path, text)?;
+        // Other editors need not take our lock. Verify after syncing the staged file.
+        fs_util::atomic_write_private_checked(&self.path, text, verify)?;
         self.saved = Some(text.to_owned());
         Ok(())
     }
@@ -315,10 +332,33 @@ mod tests {
         let mut first = open().unwrap();
         let mut second = open().unwrap();
         first.save("中文\n# Heading").unwrap();
+        let mark = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mark)
+            .unwrap();
+        first.save("中文\n# Heading").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mark);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            first.save("中文\n# Heading").unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert!(second.save("overwritten").is_err());
         assert_eq!(open().unwrap().saved.as_deref(), Some("中文\n# Heading"));
         let draft = TextInputState::document("修改后的草稿".into(), false, 128);
         std::fs::write(&path, "外部修改").unwrap();
+        assert_eq!(
+            first.save("中文\n# Heading").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert_eq!(
             first.save(draft.text()).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists

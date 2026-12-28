@@ -1,6 +1,6 @@
 //! The note document editor: Markdown styling, pictures and folding.
 //! All selection, IME geometry and hit testing use the same wrapped glyph positions.
-use super::super::text_buffer::markdown::{Align, Crop, Frame, read_jpeg};
+use super::super::text_buffer::markdown::{Align, Crop, Frame, Projection, Style, read_jpeg};
 use super::*;
 use gpui::WrappedLine;
 use std::{path::PathBuf, sync::Arc};
@@ -21,19 +21,16 @@ struct RichLayoutKey {
     colors: [Rgba; 3],
 }
 
-struct RichLayout {
+/// The glyphs and the source mapping that produced them always travel together.
+pub(super) struct Paragraphs {
     key: RichLayoutKey,
-    projection: Option<Rc<super::super::text_buffer::markdown::Projection>>,
-    rows: Rc<Vec<Paragraph>>,
+    projection: Option<Rc<Projection>>,
+    rows: Vec<Paragraph>,
     height: Pixels,
 }
 
-impl RichLayout {
-    fn matches(
-        &self,
-        key: &RichLayoutKey,
-        view: &Option<Rc<super::super::text_buffer::markdown::Projection>>,
-    ) -> bool {
+impl Paragraphs {
+    fn matches(&self, key: &RichLayoutKey, view: &Option<Rc<Projection>>) -> bool {
         &self.key == key
             && match (&self.projection, view) {
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),
@@ -42,6 +39,234 @@ impl RichLayout {
             }
     }
 }
+
+// Callers walk forward through rows or blocks. Keep a crossing inline code
+// span for the next row and return coordinates relative to this slice.
+fn styles_in<'a>(
+    styles: &mut &'a [(Range<usize>, Style)],
+    span: Range<usize>,
+) -> impl Iterator<Item = (Range<usize>, Style)> + 'a {
+    while styles.first().is_some_and(|(r, _)| r.end <= span.start) {
+        *styles = &styles[1..];
+    }
+    styles
+        .iter()
+        .take_while(move |(r, _)| r.start < span.end)
+        .map(move |(r, style)| {
+            let mut s = *style;
+            if r.start < span.start {
+                s.heading = 0;
+            }
+            (
+                r.start.saturating_sub(span.start)..r.end.min(span.end) - span.start,
+                s,
+            )
+        })
+}
+
+impl RichLayoutKey {
+    fn runs(&self, styles: &mut &[(Range<usize>, Style)], span: Range<usize>) -> Vec<TextRun> {
+        let [text, dim, accent] = self.colors;
+        let len = span.len();
+        if styles.is_empty() || self.marked.is_some() {
+            return build_text_runs(len, self.marked.clone(), self.font.clone(), text, accent);
+        }
+        let base = build_text_runs(len, None, self.font.clone(), text, accent).remove(0);
+        let mut runs = Vec::new();
+        let mut last = 0;
+        for (r, style) in styles_in(styles, span) {
+            if r.start < last {
+                continue;
+            }
+            if last < r.start {
+                runs.push(TextRun {
+                    len: r.start - last,
+                    ..base.clone()
+                });
+            }
+            let mut run = TextRun {
+                len: r.len(),
+                ..base.clone()
+            };
+            if style.bold {
+                run.font.weight = gpui::FontWeight::BOLD;
+            }
+            if style.italic {
+                run.font.style = gpui::FontStyle::Italic;
+            }
+            if style.strike {
+                run.strikethrough = Some(gpui::StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                });
+            }
+            if style.code {
+                run.font.family = "monospace".into();
+            }
+            if style.accent || (style.code && !style.muted) {
+                run.color = accent.into();
+            } else if style.muted {
+                run.color = dim.into();
+            }
+            runs.push(run);
+            last = r.end;
+        }
+        if last < len {
+            runs.push(TextRun {
+                len: len - last,
+                ..base
+            });
+        }
+        runs
+    }
+
+    fn lines(
+        &self,
+        system: &gpui::WindowTextSystem,
+        shown: &str,
+        view: Option<&Projection>,
+        previous: Option<&Paragraphs>,
+    ) -> gpui::Result<Vec<Paragraph>> {
+        let frames = view.map_or(&[][..], |v| v.frames.as_slice());
+        let lh = self.lh;
+        let frame_height = (self.width - px(5.)).max(px(1.)) * 0.5625;
+        let push = |rows: &mut Vec<Paragraph>, line: Rc<WrappedLine>| {
+            let (offset, top) = rows.last().map_or((0, px(0.)), |r| {
+                (r.offset + r.line.len() + 1, r.top + r.height)
+            });
+            let frame = frames
+                .binary_search_by_key(&offset, |f| f.offset)
+                .ok()
+                .map(|i| {
+                    let mut f = frames[i].clone();
+                    if let Some((_, pct)) = self.resize.filter(|(at, _)| *at == offset) {
+                        f.picture.percent = pct
+                    }
+                    if self.cropping == Some(offset) {
+                        f.picture.crop = Crop::default()
+                    }
+                    Box::new(f)
+                });
+            let height = if let Some(image) = &frame {
+                let caption = if image.caption.is_empty() {
+                    px(0.)
+                } else {
+                    line.size(lh).height
+                };
+                let h = (frame_height * image.picture.crop.ratio()).min(px(480.))
+                    * (image.picture.percent as f32 / 100.);
+                ((h + px(8.)) / lh).ceil().max(1.) * lh + caption
+            } else {
+                line.size(lh).height
+            };
+            rows.push(Paragraph {
+                top,
+                offset,
+                line,
+                frame,
+                image_rect: Default::default(),
+                height,
+            });
+        };
+
+        let styles = view.map_or(&[][..], |v| v.styles.as_slice());
+        let headings = styles.iter().any(|(_, s)| s.heading > 0);
+        let mut remaining = styles;
+        let mut shape = |span: Range<usize>, out: &mut Vec<Paragraph>| -> gpui::Result<()> {
+            let mut at = span.start;
+            let runs = self.runs(&mut remaining, span.clone());
+            let block = system.shape_text(
+                SharedString::new(&shown[span]),
+                self.size,
+                &runs,
+                Some(self.width),
+                None,
+            )?;
+            out.reserve(block.len());
+            for mut line in block {
+                if headings
+                    && let Ok(i) = styles.binary_search_by_key(&at, |(r, _)| r.start)
+                    && let level @ 1.. = styles[i].1.heading
+                {
+                    let mut font = self.font.clone();
+                    font.weight = gpui::FontWeight::BOLD;
+                    let size = self.size
+                        * match level {
+                            1 => 1.36,
+                            2 => 1.23,
+                            _ => 1.1,
+                        };
+                    let runs =
+                        build_text_runs(line.len(), None, font, self.colors[0], self.colors[2]);
+                    if let Ok(mut shaped) =
+                        system.shape_text(line.text.clone(), size, &runs, Some(self.width), None)
+                        && let Some(heading) = shaped.pop()
+                    {
+                        line = heading;
+                    }
+                }
+                at += line.len() + 1;
+                push(out, Rc::new(line));
+            }
+            Ok(())
+        };
+
+        // Revealing Markdown delimiters can shift byte offsets far beyond
+        // the edited line. Only reuse glyphs, never a previous row's geometry.
+        let mut start = 0;
+        let mut out = Vec::new();
+        if self.marked.is_none()
+            && view.is_some()
+            && let Some(old) = previous.filter(|p| p.key == *self)
+            && let Some(prior) = &old.projection
+        {
+            out.reserve(old.rows.len());
+            let mut at = 0;
+            let mut current = styles;
+            let mut original = prior.styles.as_slice();
+            for (text, row) in shown.split('\n').zip(&old.rows) {
+                let end = at + text.len();
+                if row.line.text.as_ref() == text
+                    && styles_in(&mut current, at..end).eq(styles_in(
+                        &mut original,
+                        row.offset..row.offset + text.len(),
+                    ))
+                {
+                    if start < at {
+                        shape(start..at - 1, &mut out)?;
+                    }
+                    push(&mut out, row.line.clone());
+                    start = end + 1;
+                }
+                at = end + 1;
+            }
+        }
+        if start <= shown.len() {
+            shape(start..shown.len(), &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn layout(
+        self,
+        system: &gpui::WindowTextSystem,
+        fallback: &str,
+        view: Option<Rc<Projection>>,
+        previous: Option<&Paragraphs>,
+    ) -> Paragraphs {
+        let text = view.as_ref().map_or(fallback, |v| v.shown.as_str());
+        let rows = self
+            .lines(system, text, view.as_deref(), previous)
+            .unwrap_or_default();
+        Paragraphs {
+            key: self,
+            projection: view,
+            height: rows.last().map_or(px(0.), |r| r.top + r.height),
+            rows,
+        }
+    }
+}
+
 pub(in crate::ui) struct NoteFrame;
 impl gpui::Asset for NoteFrame {
     type Source = (PathBuf, String, Crop);
@@ -66,27 +291,25 @@ impl gpui::Asset for NoteFrame {
     }
 }
 
-pub(super) struct Paragraph {
+struct Paragraph {
     offset: usize,
     top: Pixels,
-    line: WrappedLine,
-    frame: Option<Frame>,
+    line: Rc<WrappedLine>,
+    frame: Option<Box<Frame>>,
     image_rect: std::cell::Cell<Option<Bounds<Pixels>>>,
     height: Pixels,
 }
-/// The laid-out paragraphs of a note document, scrolled by its own `AreaScroll`.
-#[derive(Clone)]
-pub(super) struct Paragraphs(Rc<Vec<Paragraph>>);
-
 impl Paragraphs {
     pub(super) fn index_at(&self, painted: &PaintedTextLayout, p: Point<Pixels>) -> usize {
         let local = p - painted.origin;
         let line_height = painted.line_height;
         let i = self
-            .0
+            .rows
             .partition_point(|row| row.top <= local.y)
             .saturating_sub(1);
-        let Some(row) = self.0.get(i) else { return 0 };
+        let Some(row) = self.rows.get(i) else {
+            return 0;
+        };
         if local.y < px(0.) {
             return 0;
         }
@@ -111,10 +334,10 @@ impl Paragraphs {
     }
     pub(super) fn position(&self, painted: &PaintedTextLayout, index: usize) -> Point<Pixels> {
         let i = self
-            .0
+            .rows
             .partition_point(|row| row.offset <= index)
             .saturating_sub(1);
-        let Some(row) = self.0.get(i) else {
+        let Some(row) = self.rows.get(i) else {
             return painted.origin;
         };
         let local = row
@@ -129,10 +352,41 @@ impl Paragraphs {
 }
 
 impl PaintedTextLayout {
-    pub(in crate::ui) fn frame_at(&self, p: Point<Pixels>) -> Option<usize> {
-        let FieldLines::Document(Paragraphs(rows)) = &self.lines else {
+    fn document_for(&self, input: &TextInputState) -> Option<&Paragraphs> {
+        let FieldLines::Document(doc) = &self.lines else {
             return None;
         };
+        let area = input.area.as_ref()?;
+        if area.instance_id != doc.key.instance_id
+            || input.marked_range.is_some() != doc.key.marked.is_some()
+            || !input.is_markdown()
+            || area.source_mode
+        {
+            return None;
+        }
+        Some(doc)
+    }
+
+    pub(in crate::ui) fn projection(&self, input: &TextInputState) -> Option<&Projection> {
+        // A matching label may hide a different timestamp or attachment.
+        let revision = input.area.as_ref()?.revision;
+        self.document_for(input)
+            .filter(|doc| doc.key.revision == revision)?
+            .projection
+            .as_deref()
+    }
+
+    pub(in crate::ui) fn toggle_task(&self, input: &mut TextInputState, display: usize) -> bool {
+        self.document_for(input)
+            .and_then(|doc| doc.projection.as_deref())
+            .is_some_and(|view| input.toggle_task(display, view))
+    }
+
+    pub(in crate::ui) fn frame_at(&self, p: Point<Pixels>) -> Option<usize> {
+        let FieldLines::Document(doc) = &self.lines else {
+            return None;
+        };
+        let rows = &doc.rows;
         let y = p.y - self.origin.y;
         let row = rows.get(rows.partition_point(|r| r.top <= y).checked_sub(1)?)?;
         row.image_rect.get()?.contains(&p).then_some(row.offset)
@@ -142,7 +396,7 @@ impl PaintedTextLayout {
         let FieldLines::Document(paragraphs) = &self.lines else {
             return from;
         };
-        let rows = &paragraphs.0;
+        let rows = &paragraphs.rows;
         let mut p = paragraphs.position(self, from);
         let i = rows.partition_point(|r| r.offset <= from).saturating_sub(1);
         if let Some(row) = rows.get(i) {
@@ -193,7 +447,7 @@ pub(super) fn render(
     } else {
         snap.shown.clone()
     };
-    let view = snap.projection.clone();
+    let view = if empty { None } else { snap.projection.clone() };
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let stats = scroll.clone();
     let instance_id = area.instance_id;
@@ -215,7 +469,9 @@ pub(super) fn render(
         .as_ref()
         .filter(|drag| drag.form_key == snap.form_key_for_layout)
         .and_then(|drag| drag.picture)
-        .filter(|drag| drag.crop.is_none())
+        .filter(|drag| {
+            drag.crop.is_none() && drag.matches(area) && !sel.is_empty() && drag.offset == sel.start
+        })
         .map(|drag| (drag.offset, drag.percent));
     let crop = area
         .crop
@@ -233,12 +489,16 @@ pub(super) fn render(
             let width = (bounds.size.width - px(5.)).max(px(1.));
             let font = w.text_style().font();
             let scale = w.scale_factor();
-            let colors = [t.text, t.text_dim, t.accent];
+            let colors = [
+                if empty { t.text_dim } else { t.text },
+                t.text_dim,
+                t.accent,
+            ];
             #[cfg(any(debug_assertions, feature = "devtools"))]
             stats.paints.update(|v| v.saturating_add(1));
             let cache = cache_id
                 .filter(|_| !empty)
-                .map(|id| w.use_keyed_state(id, cx, |_, _| RefCell::new(None::<RichLayout>)));
+                .map(|id| w.use_keyed_state(id, cx, |_, _| RefCell::new(None::<Rc<Paragraphs>>)));
             let cache_key = RichLayoutKey {
                 instance_id,
                 revision,
@@ -253,180 +513,36 @@ pub(super) fn render(
                 lh,
                 colors,
             };
-            if let Some(cache) = &cache
-                && let Some(layout) = cache.read(cx).borrow().as_ref()
+            let previous = cache.as_ref().and_then(|c| c.read(cx).borrow().clone());
+            if let Some(layout) = &previous
                 && layout.matches(&cache_key, &view)
             {
-                return (layout.rows.clone(), layout.height);
+                return layout.clone();
             }
             #[cfg(any(debug_assertions, feature = "devtools"))]
             stats.layouts.update(|v| v.saturating_add(1));
-            let shown = if empty {
-                shown
-            } else if let Some(v) = &view {
-                SharedString::from(v.shown.clone())
-            } else if shown.is_empty()
+            let fallback;
+            let text: &str = if !empty
+                && view.is_none()
+                && shown.is_empty()
                 && let Some(k) = layout_key.as_deref()
                 && let Some(st) = layout_model.read(cx).text_inputs.form_fields.get(k)
             {
-                SharedString::from(st.display_text())
+                fallback = st.display_text();
+                &fallback
             } else {
-                shown
+                shown.as_ref()
             };
-            let styles = view.as_ref().map_or(&[][..], |v| v.styles.as_slice());
-            let headings = styles
-                .iter()
-                .filter(|(_, s)| s.heading > 0)
-                .map(|(r, s)| (r.start, s.heading))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let frames = view.as_ref().map_or(&[][..], |v| v.frames.as_slice());
-            let runs = if styles.is_empty() || cache_key.marked.is_some() || empty {
-                build_text_runs(
-                    shown.len(),
-                    cache_key.marked.clone(),
-                    w.text_style().font(),
-                    if empty { t.text_dim } else { t.text },
-                    t.accent,
-                )
-            } else {
-                let base =
-                    build_text_runs(shown.len(), None, w.text_style().font(), t.text, t.accent)
-                        .remove(0);
-                let mut runs = Vec::new();
-                let mut last = 0;
-                for (r, style) in styles {
-                    if r.start < last || r.end > shown.len() {
-                        continue;
-                    }
-                    if last < r.start {
-                        runs.push(TextRun {
-                            len: r.start - last,
-                            ..base.clone()
-                        });
-                    }
-                    let mut run = TextRun {
-                        len: r.len(),
-                        ..base.clone()
-                    };
-                    if style.bold {
-                        run.font.weight = gpui::FontWeight::BOLD;
-                    }
-                    if style.italic {
-                        run.font.style = gpui::FontStyle::Italic;
-                    }
-                    if style.strike {
-                        run.strikethrough = Some(gpui::StrikethroughStyle {
-                            thickness: px(1.),
-                            color: None,
-                        });
-                    }
-                    if style.code {
-                        run.font.family = "monospace".into();
-                        run.color = t.accent.into();
-                    }
-                    if style.accent {
-                        run.color = t.accent.into();
-                    } else if style.muted {
-                        run.color = t.text_dim.into();
-                    }
-                    runs.push(run);
-                    last = r.end;
-                }
-                if last < shown.len() {
-                    runs.push(TextRun {
-                        len: shown.len() - last,
-                        ..base
-                    });
-                }
-                runs
-            };
-            let frame_height = (width - px(5.)).max(px(1.)) * 0.5625;
-            let mut top = px(0.);
-            let mut offset = 0;
-            let lines = w
-                .text_system()
-                .shape_text(
-                    shown,
-                    font_size,
-                    &runs,
-                    Some((bounds.size.width - px(5.)).max(px(1.))),
-                    None,
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .map(|mut line| {
-                    if let Some(level) = headings.get(&offset) {
-                        let mut font = w.text_style().font();
-                        font.weight = gpui::FontWeight::BOLD;
-                        let size = font_size
-                            * match level {
-                                1 => 1.36,
-                                2 => 1.23,
-                                _ => 1.1,
-                            };
-                        let runs = build_text_runs(line.len(), None, font, t.text, t.accent);
-                        if let Ok(mut shaped) = w.text_system().shape_text(
-                            line.text.clone(),
-                            size,
-                            &runs,
-                            Some(width),
-                            None,
-                        ) && let Some(heading) = shaped.pop()
-                        {
-                            line = heading;
-                        }
-                    }
-                    let frame = frames
-                        .binary_search_by_key(&offset, |f| f.offset)
-                        .ok()
-                        .map(|i| {
-                            let mut f = frames[i].clone();
-                            if let Some((_, pct)) = resize.filter(|(at, _)| *at == offset) {
-                                f.picture.percent = pct
-                            }
-                            if cropping == Some(offset) {
-                                f.picture.crop = Crop::default()
-                            }
-                            f
-                        });
-                    let height = if let Some(image) = &frame {
-                        let caption = if image.caption.is_empty() {
-                            px(0.)
-                        } else {
-                            line.size(lh).height
-                        };
-                        let h = (frame_height * image.picture.crop.ratio()).min(px(480.))
-                            * (image.picture.percent as f32 / 100.);
-                        ((h + px(8.)) / lh).ceil().max(1.) * lh + caption
-                    } else {
-                        line.size(lh).height
-                    };
-                    let row = Paragraph {
-                        top,
-                        offset,
-                        line,
-                        frame,
-                        image_rect: Default::default(),
-                        height,
-                    };
-                    top += height;
-                    offset += row.line.len() + 1;
-                    row
-                })
-                .collect::<Vec<_>>();
-            let rows = Rc::new(lines);
+            let paragraphs =
+                Rc::new(cache_key.layout(w.text_system(), text, view, previous.as_deref()));
             if let Some(cache) = cache {
-                *cache.read(cx).borrow_mut() = Some(RichLayout {
-                    key: cache_key,
-                    projection: view,
-                    rows: rows.clone(),
-                    height: top,
-                });
+                *cache.read(cx).borrow_mut() = Some(paragraphs.clone());
             }
-            (rows, top)
+            paragraphs
         },
-        move |bounds, (rows, height), w, cx| {
-            let paragraphs = Paragraphs(rows.clone());
+        move |bounds, paragraphs, w, cx| {
+            let rows = &paragraphs.rows;
+            let height = paragraphs.height;
             let mut painted = PaintedTextLayout {
                 bounds,
                 origin: bounds.origin,
@@ -717,10 +833,9 @@ mod tests {
         assert!(centered >= origin && centered <= origin + (full - narrower));
     }
 
-    #[test]
-    fn rich_layout_cache_invalidates_on_line_height_or_buffer_instance_change() {
-        let base_key = RichLayoutKey {
-            instance_id: 7,
+    fn key(field: &TextInputState) -> RichLayoutKey {
+        RichLayoutKey {
+            instance_id: field.area.as_ref().unwrap().instance_id,
             revision: 0,
             marked: None,
             marked_text: None,
@@ -732,11 +847,55 @@ mod tests {
             size: px(14.),
             lh: px(21.),
             colors: [gpui::rgb(0xffffff); 3],
+        }
+    }
+
+    #[test]
+    fn moving_between_bold_rows_only_reshapes_changed_lines() {
+        let system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(Arc::new(
+            gpui::NoopTextSystem::new(),
+        ))));
+        let mut field = TextInputState::document(
+            "**旧**\n\n[link](https://example.org/)\n**新**".into(),
+            false,
+            256,
+        );
+        field.area.as_mut().unwrap().markdown = true;
+        let key = key(&field);
+        let old = key
+            .clone()
+            .layout(&system, "", field.projection().cloned(), None);
+        field.set_cursor_from_display(0, old.projection.as_deref(), false);
+        let view = field.projection().cloned();
+        let current = key.clone().layout(&system, "", view.clone(), Some(&old));
+        let fresh = key.clone().layout(&system, "", view.clone(), None);
+        assert_eq!(current.rows.len(), 4);
+        assert_ne!(current.rows[2].offset, old.rows[2].offset);
+        for (i, row) in current.rows.iter().enumerate() {
+            let actual = &fresh.rows[i];
+            assert_eq!(
+                (row.offset, row.top, row.height, &row.line.text),
+                (actual.offset, actual.top, actual.height, &actual.line.text)
+            );
+            assert_eq!(Rc::ptr_eq(&row.line, &old.rows[i].line), i == 1 || i == 2);
+        }
+        let narrow = RichLayoutKey {
+            width: px(40.),
+            ..key
         };
-        let cached = RichLayout {
+        let resized = narrow.layout(&system, "", view, Some(&current));
+        assert!(!Rc::ptr_eq(&resized.rows[2].line, &current.rows[2].line));
+    }
+
+    #[test]
+    fn rich_layout_cache_invalidates_on_line_height_or_buffer_instance_change() {
+        let mut field = TextInputState::document("- [ ] tas".into(), false, 64);
+        field.area.as_mut().unwrap().markdown = true;
+        let base_key = key(&field);
+        let cached = Paragraphs {
             key: base_key.clone(),
             projection: None,
-            rows: Rc::new(Vec::new()),
+            rows: Vec::new(),
             height: px(42.),
         };
         assert!(cached.matches(&base_key, &None));
@@ -751,9 +910,30 @@ mod tests {
         // Replacing a plain-text / source_mode `TextInputState` under the same `form_key` keeps
         // `revision == 0` and `view == None`, so `instance_id` must invalidate stale rows.
         let replaced_instance_key = RichLayoutKey {
-            instance_id: 8,
+            instance_id: base_key.instance_id + 1,
             ..base_key
         };
         assert!(!cached.matches(&replaced_instance_key, &None));
+
+        let painted = PaintedTextLayout {
+            bounds: Default::default(),
+            origin: Default::default(),
+            line_height: px(21.),
+            lines: FieldLines::Document(Rc::new(Paragraphs {
+                projection: field.projection().cloned(),
+                ..cached
+            })),
+            scroll: None,
+        };
+        assert!(painted.projection(&field).unwrap().token_at(0).is_some());
+        field.insert_paste("k");
+        assert!(painted.projection(&field).is_none());
+        let mut reopened = TextInputState::document(field.text().into(), false, 64);
+        reopened.area.as_mut().unwrap().markdown = true;
+        assert!(painted.projection(&reopened).is_none());
+        assert!(!painted.toggle_task(&mut reopened, 0));
+        assert!(painted.toggle_task(&mut field, 0));
+        assert_eq!(field.text(), "- [x] task");
+        assert!(!painted.toggle_task(&mut field, 0));
     }
 }

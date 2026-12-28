@@ -73,9 +73,7 @@ impl Pump {
         let mut previous = None;
         loop {
             grant.check_live()?;
-            if inner.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&inner.cancel)?;
             let queued = {
                 let mut queue = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut queue.requests)

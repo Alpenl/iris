@@ -14,7 +14,6 @@ use super::{MoreAction, MoreActionRow, MoreStatic};
 use crate::assets::Icon;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
 use crate::ui::WindowShell;
-use crate::ui::actions::ToggleMute;
 use crate::ui::controls::{DockOverflowControl, playback_mode_icon};
 use crate::ui::kit::form::{StepAvailability, chip_button, stepper_for};
 use crate::ui::kit::list_row::with_kb_focus_ring;
@@ -221,13 +220,10 @@ pub(super) fn build_overflow_nodes(
                         &mut nodes,
                         SharedString::from(format!("ov-plugin-tb:{pid}:{}", btn.id)),
                         glyph,
-                        btn.label.clone().into(),
+                        SharedString::from(&btn.label),
                         None,
                         btn.active || btn.accent,
-                        PopoverAction::PluginToolbar {
-                            plugin_id: pid.to_string(),
-                            action_id: btn.action_id.clone(),
-                        },
+                        PopoverAction::plugin_toolbar(pid, btn),
                     );
                 }
             }
@@ -375,9 +371,7 @@ pub(super) fn render_overflow_volume_row(
                 model_listener(model, |this, _, _, cx| {
                     this.adjust_volume_by(5., cx);
                 }),
-                model_listener(model, |this, _, w, cx| {
-                    this.toggle_mute(&ToggleMute, w, cx);
-                }),
+                model_listener(model, |this, _, _, cx| this.toggle_mute(cx)),
             )),
         kb_focused,
         t,

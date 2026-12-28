@@ -103,18 +103,18 @@ pub trait SessionPort {
     fn display_flips(&self) -> (bool, bool) {
         (false, false)
     }
-    fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
+    fn tracks_of(&self, kind: TrackKind) -> impl Iterator<Item = &Track> {
         self.state()
             .tracks
             .iter()
-            .filter(|track| track.kind == kind)
-            .collect()
+            .filter(move |track| track.kind == kind)
+    }
+    /// Native choices can extend past the bounded menu and subtitle export list.
+    fn available_tracks(&self, kind: TrackKind) -> impl Iterator<Item = &Track> {
+        self.tracks_of(kind)
     }
     fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
-        self.state()
-            .tracks
-            .iter()
-            .find(|track| track.kind == kind && track.selected)
+        self.available_tracks(kind).find(|track| track.selected)
     }
     fn media_stats(&self) -> MediaStats {
         MediaStats::default()
@@ -275,12 +275,8 @@ impl SessionPort for Session {
         Session::display_flips(self)
     }
 
-    fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
-        Session::tracks_of(self, kind)
-    }
-
-    fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
-        Session::selected_track(self, kind)
+    fn available_tracks(&self, kind: TrackKind) -> impl Iterator<Item = &Track> {
+        Session::available_tracks(self, kind)
     }
 
     fn media_stats(&self) -> MediaStats {

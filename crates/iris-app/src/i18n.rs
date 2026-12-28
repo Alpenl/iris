@@ -76,8 +76,8 @@ pub fn player_action_error_label(locale: UiLocale, err: &anyhow::Error) -> &'sta
     if let Some(action_err) = err.downcast_ref::<PlayerActionError>() {
         return match action_err {
             PlayerActionError::NotSeekable => locale.pick(
-                "当前媒体不支持设置 A-B 循环",
-                "Current media does not support A-B loop",
+                "当前媒体不支持定位",
+                "Current media does not support seeking",
             ),
             PlayerActionError::InvalidAbRange => locale.pick(
                 "A-B 循环区间无效或超出时长范围",

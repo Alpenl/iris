@@ -1,25 +1,16 @@
 use super::*;
 use crate::actor::Status;
-use crate::installation::Approval;
-use crate::package::{Package, Provenance};
+use crate::tests::{ControlFixture, esc_wat_bytes};
 use iris_api::v2::{Capability, NetworkDeclaration, source::PlaybackSnapshot};
-use iris_core::vault::CredentialVault;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Cursor, Write},
-    path::PathBuf,
     time::{Duration, Instant},
 };
-use zip::{ZipWriter, write::SimpleFileOptions};
 
-fn package(reply: &str, permissions: Vec<Capability>, fields: &[&str]) -> Vec<u8> {
-    let data = reply
-        .as_bytes()
-        .iter()
-        .map(|b| format!("\\{b:02x}"))
-        .collect::<String>();
+fn reply_wasm(reply: &str) -> Vec<u8> {
+    let data = esc_wat_bytes(reply);
     let output = (2048_u64 << 32) | reply.len() as u64;
-    let wasm = wat::parse_str(format!(
+    wat::parse_str(format!(
         r#"(module
         (memory (export "memory") 4 8)
         (data (i32.const 2048) "{data}")
@@ -28,28 +19,10 @@ fn package(reply: &str, permissions: Vec<Capability>, fields: &[&str]) -> Vec<u8
         (func (export "iris_dealloc") (param i32 i32))
         (func (export "iris_on_event") (param i32 i32) (result i64) i64.const {output}))"#
     ))
-    .unwrap();
-    let mut manifest = serde_json::json!({"id":"fixture.runtime","name":"Runtime","version":"1","api_version":iris_api::PLUGIN_API_VERSION,"protocol":2,"abi":2,"entry":"plugin.wasm","permissions":permissions});
-    if !fields.is_empty() {
-        manifest["sensitive_keys"] = serde_json::json!(fields);
-    }
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, bytes) in [
-        ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
-        ("plugin.wasm", wasm),
-    ] {
-        zip.start_file(name, SimpleFileOptions::default()).unwrap();
-        zip.write_all(&bytes).unwrap();
-    }
-    zip.finish().unwrap().into_inner()
+    .unwrap()
 }
-struct Fixture {
-    root: PathBuf,
-    installer: Installer,
-    installed: Installed,
-    setup: Setup,
-}
-impl Fixture {
+
+impl ControlFixture {
     fn new(reply: &str, grants: Vec<Capability>) -> Self {
         Self::with_fields(reply, grants, &[])
     }
@@ -59,52 +32,20 @@ impl Fixture {
             std::process::id(),
             next_id().unwrap()
         ));
-        let resources = Resources::new().unwrap();
-        let setup = Setup {
-            resources: resources.clone(),
-            state_directory: root.join("state"),
-            temporary_directory: root.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        };
-        let mut installer = Installer::for_test_dir(&root, resources.ledger.clone());
-        let bytes = package(reply, grants.clone(), fields);
-        let digest = Package::from_zip(&bytes, Provenance::User).unwrap().digest;
-        let installed = installer
-            .install(
-                &bytes,
-                Approval {
-                    digest,
-                    grants: grants.into_iter().collect(),
-                    network: NetworkDeclaration::default(),
-                    local_files: vec![],
-                    subtitle_transfer: None,
-                    previous: None,
-                },
-            )
-            .unwrap();
-        Self {
-            root,
-            installer,
-            installed,
-            setup,
+        let mut manifest = serde_json::json!({"id":"fixture.runtime","name":"Runtime","version":"1","api_version":iris_api::PLUGIN_API_VERSION,"protocol":2,"abi":2,"entry":"plugin.wasm","permissions":grants});
+        if !fields.is_empty() {
+            manifest["sensitive_keys"] = serde_json::json!(fields);
         }
-    }
-    fn load(&self) -> Control {
-        Control::load(
-            &self.installer,
-            self.installed.clone(),
-            self.setup.clone(),
-            &CancelToken::new(),
+        Self::install(
+            root,
+            &manifest,
+            &reply_wasm(reply),
+            grants,
+            Installer::for_test_dir,
         )
-        .unwrap()
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
+
 fn wait(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(4);
     while !ready() {
@@ -115,18 +56,10 @@ fn wait(mut ready: impl FnMut() -> bool) {
 
 #[test]
 fn controls_share_global_budget_and_multi_window_media_lifetime_tracks_concurrent_windows() {
-    let f = Fixture::new(r#"{"ok":[]}"#, vec![Capability::MediaSource]);
+    let f = ControlFixture::new(r#"{"ok":[]}"#, vec![Capability::MediaSource]);
     let mut control = f.load();
     wait(|| control.status() == Status::Ready);
-    assert!(
-        Control::load(
-            &f.installer,
-            f.installed.clone(),
-            f.setup.clone(),
-            &CancelToken::new()
-        )
-        .is_err()
-    );
+    assert!(f.try_load().is_err());
     let a = Control::new_window_id().unwrap();
     let b = Control::new_window_id().unwrap();
     let c = Control::new_window_id().unwrap();
@@ -219,7 +152,7 @@ fn controls_share_global_budget_and_multi_window_media_lifetime_tracks_concurren
 
 #[test]
 fn global_callback_cannot_issue_window_playback_commands() {
-    let f = Fixture::new(
+    let f = ControlFixture::new(
         r#"{"ok":[{"command":"seek_absolute","seconds":5.0}]}"#,
         vec![Capability::ControlPlayback],
     );
@@ -244,6 +177,63 @@ fn global_callback_cannot_issue_window_playback_commands() {
         last_err.message
     );
     wait(|| control.is_quiescent());
+}
+
+#[test]
+fn replay_sizes_the_merged_chapter_list_after_capability_filtering() {
+    use iris_api::v2::{MESSAGE_LIMIT, WireU64, enhance::Chapter};
+
+    let snapshot = PlaybackSnapshot {
+        uri: Some("file:///private.mov".into()),
+        title: Some("x".repeat(4096)),
+        duration: 60.,
+        chapter: Some(59),
+        chapters: (0..60)
+            .map(|n| Chapter {
+                start_ms: WireU64(n * 1000),
+                title: "a".repeat(1024),
+            })
+            .collect(),
+        ..PlaybackSnapshot::default()
+    };
+    // The workbench array fits independently; merging it with existing media
+    // metadata creates an oversize StateChanged event for a dual-grant guest.
+    crate::json_fits(&snapshot.chapters, MESSAGE_LIMIT - 2048).unwrap();
+    let event = HostEvent::StateChanged {
+        generation: Generation::default(),
+        snapshot: snapshot.clone(),
+    };
+    assert_eq!(
+        crate::json_fits(&event, MESSAGE_LIMIT - 512),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    for grants in [
+        BTreeSet::from([Capability::ReadChapters]),
+        BTreeSet::from([Capability::ReadState]),
+        BTreeSet::from([Capability::ReadState, Capability::ReadChapters]),
+    ] {
+        let projected = events::filter(event.clone(), &grants, &[], &[])
+            .unwrap()
+            .unwrap();
+        let bytes = crate::encode_window_event(projected).unwrap();
+        assert!(bytes.len() <= MESSAGE_LIMIT - 512);
+        let HostEvent::StateChanged {
+            snapshot: actual, ..
+        } = serde_json::from_slice::<HostEvent<serde_json::Value>>(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        let mut expected = events::project_snapshot(snapshot.clone(), &grants).unwrap();
+        if grants.len() == 2 {
+            assert!((1..snapshot.chapters.len()).contains(&actual.chapters.len()));
+            expected.chapters.truncate(actual.chapters.len());
+        } else if grants.contains(&Capability::ReadChapters) {
+            assert_eq!(actual.chapters, snapshot.chapters);
+            assert_eq!(actual.uri, None);
+            assert_eq!(actual.title, None);
+        }
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]
@@ -358,26 +348,34 @@ fn opt_in_events_require_manifest_subscription_and_source_entry_action_checks_so
     ];
 
     for (name, ev) in opt_in_cases {
-        // Pre-existing v2 plugins with empty subscribe_events never receive additive events.
-        assert!(
-            events::filter(ev.clone(), &read_caps, &[], &[])
-                .unwrap()
-                .is_none(),
-            "{name} must stay suppressed without opt-in"
-        );
-        // Opted-in without ReadState still suppressed.
-        let sub = vec![name.to_owned()];
-        assert!(
-            events::filter(ev.clone(), &BTreeSet::new(), &[], &sub)
-                .unwrap()
-                .is_none(),
-            "{name} requires ReadState"
-        );
-        // Opted-in with ReadState delivered.
-        assert!(
-            events::filter(ev, &read_caps, &[], &sub).unwrap().is_some(),
-            "{name} should deliver when opted in"
-        );
+        for (grants, eligible) in [
+            (BTreeSet::new(), false),
+            (
+                BTreeSet::from([Capability::ReadChapters]),
+                name == "media_closed",
+            ),
+            (read_caps.clone(), true),
+        ] {
+            for subscribed in [false, true] {
+                let sub = subscribed
+                    .then(|| name.to_owned())
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let expected = subscribed && eligible;
+                assert_eq!(
+                    events::accepts_broadcast(&ev, &grants, &sub),
+                    expected,
+                    "{name}"
+                );
+                assert_eq!(
+                    events::filter(ev.clone(), &grants, &[], &sub)
+                        .unwrap()
+                        .is_some(),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
     }
 
     let own_sources = vec![SourceDescriptor {
@@ -409,7 +407,7 @@ fn opt_in_events_require_manifest_subscription_and_source_entry_action_checks_so
 
 #[test]
 fn altered_approval_cannot_be_loaded_against_an_existing_record() {
-    let f = Fixture::new(r#"{"ok":[]}"#, vec![Capability::MediaSource]);
+    let f = ControlFixture::new(r#"{"ok":[]}"#, vec![Capability::MediaSource]);
     let mut changed = f.installed.clone();
     changed.grants.insert(Capability::Secrets);
     assert!(matches!(
@@ -452,7 +450,7 @@ fn origin_granted_filter_accepts_net_transport_without_ui_modal() {
 
 #[test]
 fn attach_window_rollback_on_saturated_actor_allows_clean_retry_with_same_window_id() {
-    let f = Fixture::new(r#"{"ok":[]}"#, vec![Capability::Notifications]);
+    let f = ControlFixture::new(r#"{"ok":[]}"#, vec![Capability::Notifications]);
     let mut control = f.load();
     wait(|| control.status() == Status::Ready);
 
@@ -500,7 +498,7 @@ fn attach_window_rollback_on_saturated_actor_allows_clean_retry_with_same_window
 fn only_control_load_registers_package_redaction() {
     let sample = "RuntimeMaple85=plainvalue";
     assert_eq!(iris_core::logging::redact_text(sample), sample);
-    let f = Fixture::with_fields(r#"{"ok":[]}"#, vec![], &["RuntimeMaple85"]);
+    let f = ControlFixture::with_fields(r#"{"ok":[]}"#, vec![], &["RuntimeMaple85"]);
     assert_eq!(iris_core::logging::redact_text(sample), sample);
     drop(f.installer.load(&f.installed).unwrap());
     assert_eq!(iris_core::logging::redact_text(sample), sample);
@@ -546,15 +544,6 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
             std::process::id(),
             next_id().unwrap()
         ));
-        let resources = Resources::new().unwrap();
-        let setup = Setup {
-            resources: resources.clone(),
-            state_directory: root.join("state"),
-            temporary_directory: root.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        };
-        let mut installer = Installer::for_test_dir(&root, resources.ledger.clone());
         let mut manifest = serde_json::json!({
             "id": format!("fixture.api_{suffix}"),
             "name": "ApiGate",
@@ -567,37 +556,13 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         if let Some(ver) = api_ver {
             manifest["api_version"] = serde_json::json!(ver);
         }
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, bytes) in [
-            ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
-            ("plugin.wasm", module.to_vec()),
-        ] {
-            zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(&bytes).unwrap();
-        }
-        let bytes = zip.finish().unwrap().into_inner();
-        let digest = Package::from_zip(&bytes, Provenance::User).unwrap().digest;
-        let installed = installer
-            .install(
-                &bytes,
-                Approval {
-                    digest,
-                    grants: BTreeSet::new(),
-                    network: NetworkDeclaration::default(),
-                    local_files: vec![],
-                    subtitle_transfer: None,
-                    previous: None,
-                },
-            )
-            .unwrap();
+        let fixture =
+            ControlFixture::install(root, &manifest, module, vec![], Installer::for_test_dir);
+        let installed = &fixture.installed;
+        let resources = &fixture.setup.resources;
 
-        assert!(installer.read_manifest(&installed).is_some());
-        let err = match Control::load(
-            &installer,
-            installed.clone(),
-            setup.clone(),
-            &CancelToken::new(),
-        ) {
+        assert!(fixture.installer.read_manifest(installed).is_some());
+        let err = match fixture.try_load() {
             Ok(_) => panic!("expected Control::load to fail for api_version={api_ver:?}"),
             Err(err) => err,
         };
@@ -621,7 +586,6 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
             "expected diagnostic `{}` to include host PLUGIN_API_VERSION",
             last_err.message
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     // Simulate a pre-0.0.1 installed archive containing retired `"presets": [...]` and no `api_version`.
@@ -630,15 +594,8 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         std::process::id(),
         next_id().unwrap()
     ));
-    let resources = Resources::new().unwrap();
-    let setup = Setup {
-        resources: resources.clone(),
-        state_directory: root.join("state"),
-        temporary_directory: root.join("temp"),
-        vault: CredentialVault::in_memory(),
-        wake: Arc::new(|| {}),
-    };
-    let installer = Installer::for_test_dir(&root, resources.ledger.clone());
+    let setup = Setup::for_test_dir(&root);
+    let installer = Installer::for_test_dir(&root, setup.resources.ledger.clone());
     let legacy_manifest = serde_json::json!({
         "id": "fixture.legacy_presets",
         "name": "Legacy Preset Plugin",
@@ -650,15 +607,7 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         "presets": [{"id": "cinema", "name": "Cinema"}]
     });
     let manifest_bytes = serde_json::to_vec(&legacy_manifest).unwrap();
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, bytes) in [
-        ("plugin.json", manifest_bytes.as_slice()),
-        ("plugin.wasm", wasm.as_slice()),
-    ] {
-        zip.start_file(name, SimpleFileOptions::default()).unwrap();
-        zip.write_all(bytes).unwrap();
-    }
-    let archive_bytes = zip.finish().unwrap().into_inner();
+    let archive_bytes = ControlFixture::archive(&manifest_bytes, &wasm);
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     for (path, bytes) in [
         ("plugin.json", manifest_bytes.as_slice()),
@@ -781,15 +730,6 @@ fn log_rate_limiter_deduplicates_identical_repeats_within_cooldown_and_enforces_
 fn active_streams_count_includes_websocket_tcp_and_http_ledger_handles() {
     let root = std::env::temp_dir().join(format!("iris-v2-active-handles-{}", next_id().unwrap()));
     std::fs::create_dir_all(&root).unwrap();
-    let resources = Resources::new().unwrap();
-    let installer = Installer::for_test_dir(&root, resources.ledger.clone());
-    let setup = Setup {
-        resources: resources.clone(),
-        state_directory: root.join("state"),
-        temporary_directory: root.join("temp"),
-        vault: CredentialVault::in_memory(),
-        wake: Arc::new(|| {}),
-    };
     let wat = r#"(module
         (memory (export "memory") 1 4)
         (func (export "iris_abi_version") (result i32) i32.const 2)
@@ -808,30 +748,11 @@ fn active_streams_count_includes_websocket_tcp_and_http_ledger_handles() {
         "entry": "plugin.wasm",
         "permissions": []
     });
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, bytes) in [
-        ("plugin.json", serde_json::to_vec(&manifest).unwrap()),
-        ("plugin.wasm", wasm),
-    ] {
-        zip.start_file(name, SimpleFileOptions::default()).unwrap();
-        zip.write_all(&bytes).unwrap();
-    }
-    let bytes = zip.finish().unwrap().into_inner();
-    let pkg = crate::package::Package::from_zip(&bytes, crate::package::Provenance::User).unwrap();
+    let setup = Setup::for_test_dir(&root);
+    let resources = setup.resources.clone();
+    let installer = Installer::for_test_dir(&root, resources.ledger.clone());
     let mut installer_mut = installer.clone();
-    let installed = installer_mut
-        .install(
-            &bytes,
-            Approval {
-                digest: pkg.digest,
-                grants: BTreeSet::new(),
-                network: NetworkDeclaration::default(),
-                local_files: vec![],
-                subtitle_transfer: None,
-                previous: None,
-            },
-        )
-        .unwrap();
+    let installed = ControlFixture::install_module(&mut installer_mut, &manifest, &wasm, vec![]);
     let control = Control::load(&installer, installed.clone(), setup, &CancelToken::new()).unwrap();
     let owner = &installed.installation_id;
     assert_eq!(control.active_streams_count(), 0);

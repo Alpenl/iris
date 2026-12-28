@@ -6,7 +6,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::UiLocale;
-use iris_app::playback::audio_eq_preset_label;
+use iris_app::playback::{audio_eq_preset_label, format_audio_delay, format_sub_delay};
 use iris_core::player::{AudioDevice, SubtitleSlot, Track, TrackKind};
 use iris_core::settings::{
     AudioEqPreset, DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_POS,
@@ -17,7 +17,7 @@ use iris_core::settings::{
 use super::super::WindowShell;
 use super::super::kit::form::{StepAvailability, chip_button, segmented, stepper_for, toggle};
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
-use super::super::kit::tip;
+use super::super::kit::{hbetween, text_label, tip, vstack};
 use super::super::strings::settings::media as settings_media;
 use super::super::views::model_listener;
 use super::{
@@ -32,24 +32,17 @@ const SUB_LIST_MAX_H: f32 = 320.;
 const AUDIO_GROUP_GAP: f32 = 5.;
 
 fn track_adjustment_row(label: &'static str, t: ThemeTokens) -> gpui::Div {
-    div()
+    hbetween(TRACK_ADJ_GAP)
         .py(px(TRACK_ADJ_PAD_Y))
         .flex_none()
         .px(px(POPOVER_ROW_PAD_X))
-        .flex()
         .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(TRACK_ADJ_GAP))
         .border_b_1()
         .border_color(t.line)
         .child(
-            div()
+            text_label(label, t.text_sm, t.text_dim)
                 .flex_none()
-                .whitespace_nowrap()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(label),
+                .whitespace_nowrap(),
         )
 }
 
@@ -364,9 +357,9 @@ fn render_sub_adjustments(
             model,
             loc.pick("时间偏移", "Delay"),
             "sub-delay",
-            format!("{delay:+.1}s"),
+            format_sub_delay(delay),
             (delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
-            delay.abs() > 0.001,
+            delay != 0.,
             loc,
             t,
             cx,
@@ -404,7 +397,7 @@ fn render_sub_adjustments(
             "sub-scale",
             format!("{sub_scale:.2}×"),
             (sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
-            (sub_scale - DEFAULT_SUB_SCALE).abs() > 0.01,
+            sub_scale != DEFAULT_SUB_SCALE,
             loc,
             t,
             cx,
@@ -433,7 +426,7 @@ pub(super) fn render_sub_popover(
     let sub_pos = m.settings().sub_pos;
     let sub_scale = m.settings().sub_scale;
     let (_, subtitle_geometry_hint) = settings_media::sub_scale_copy(loc);
-    let focused_ix = m.overlays.popover_index;
+    let focused_ix = sub_model.focused_index(m);
     let scroll_handle = m.overlays.menu_scroll.clone();
     let sub_hint = m
         .key_hint("cycle_sub")
@@ -578,7 +571,7 @@ pub(super) fn render_audio_popover(
     let audio_delay = m.playback_view().state().audio_delay;
     let audio_channels = m.settings().audio_channels;
     let audio_eq = m.settings().audio_eq_preset;
-    let focused_ix = m.overlays.popover_index;
+    let focused_ix = audio_model.focused_index(m);
     let scroll_handle = m.overlays.menu_scroll.clone();
     let audio_hint = m
         .key_hint("cycle_audio")
@@ -592,11 +585,9 @@ pub(super) fn render_audio_popover(
         let AudioAction::VolumeBoost { enabled } = item.row else {
             return None;
         };
-        let action = item.action;
-        let row_action = action.clone();
         Some(with_kb_focus_ring(
             div()
-                .id("audio-vol-boost-row")
+                .id(("audio-vol-boost-row", usize::from(enabled)))
                 .py(px(TRACK_ADJ_PAD_Y))
                 .flex_none()
                 .px(px(POPOVER_ROW_PAD_X))
@@ -611,24 +602,25 @@ pub(super) fn render_audio_popover(
                 .hover(|s| s.bg(t.hover))
                 .tooltip(tip(boost_hint, None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.execute_popover_action(row_action.clone(), w, cx);
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.set_volume_boost(!enabled, cx);
                 }))
                 .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(t.text_sm)
-                        .text_color(if enabled { t.text } else { t.text_dim })
-                        .child(item.label),
+                    text_label(
+                        item.label,
+                        t.text_sm,
+                        if enabled { t.text } else { t.text_dim },
+                    )
+                    .flex_none()
+                    .whitespace_nowrap(),
                 )
                 .child(toggle(
                     "pop-vol-boost",
                     enabled,
                     t,
                     None,
-                    model_listener(model, move |this, _, w, cx| {
-                        this.execute_popover_action(action.clone(), w, cx);
+                    model_listener(model, |this, &next, _, cx| {
+                        this.set_volume_boost(next, cx);
                     }),
                 )),
             item.kb_focused,
@@ -727,17 +719,13 @@ pub(super) fn render_audio_popover(
                         .flex_col()
                         .gap(px(SPACE_SM))
                         .child(
-                            div()
+                            vstack(AUDIO_GROUP_GAP)
                                 .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(AUDIO_GROUP_GAP))
-                                .child(
-                                    div()
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_dim)
-                                        .child(loc.pick("声道输出", "Channels")),
-                                )
+                                .child(text_label(
+                                    loc.pick("声道输出", "Channels"),
+                                    t.text_xs,
+                                    t.text_dim,
+                                ))
                                 .child(segmented(
                                     "pop-audio-channels",
                                     &channel_opts,
@@ -752,16 +740,12 @@ pub(super) fn render_audio_popover(
                                 )),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(AUDIO_GROUP_GAP))
-                                .child(
-                                    div()
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_dim)
-                                        .child(loc.pick("音效预设", "Audio EQ")),
-                                )
+                            vstack(AUDIO_GROUP_GAP)
+                                .child(text_label(
+                                    loc.pick("音效预设", "Audio EQ"),
+                                    t.text_xs,
+                                    t.text_dim,
+                                ))
                                 .child(
                                     div()
                                         .flex()
@@ -808,9 +792,9 @@ pub(super) fn render_audio_popover(
             model,
             loc.pick("音画同步", "A/V Sync"),
             "audio-delay",
-            format!("{audio_delay:+.2}s"),
+            format_audio_delay(audio_delay),
             (audio_delay, -MAX_AUDIO_DELAY, MAX_AUDIO_DELAY),
-            audio_delay.abs() > 0.001,
+            audio_delay != 0.,
             loc,
             t,
             cx,

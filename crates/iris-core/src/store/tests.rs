@@ -76,6 +76,104 @@ fn recent_validates_public_rows_before_deduplication_and_truncation() {
 }
 
 #[test]
+fn recent_alias_promotion_keeps_the_original_row_and_sibling_title() {
+    let dir = TestDir::new("recent-alias-promote");
+    let path = dir.join("recent.tsv");
+    let original = MediaUri::parse("folder/./clip.mp4");
+    let alias = MediaUri::parse("folder/clip.mp4");
+    assert_eq!(original, alias);
+    assert_ne!(original.to_uri_string(), alias.to_uri_string());
+    let front = format!("{}\n", hex_str("front.mp4"));
+    let row = |title: &str| {
+        format!(
+            "{}\t{}\tfuture\t42\n",
+            hex_str("folder/./clip.mp4"),
+            hex_str(title)
+        )
+    };
+    let duplicate = format!(
+        "{}\t{}\tother\n",
+        hex_str("folder/clip.mp4"),
+        hex_str("Unused")
+    );
+    std::fs::write(&path, format!("{front}{}{duplicate}", row("Old"))).unwrap();
+    let mut stale = Store::load_from_dir(dir.path());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{front}{}", row("Old"))
+    );
+
+    let mut sibling = Store::load_from_dir(dir.path());
+    sibling.push_recent_with_title(&original, Some("Sibling"));
+    sibling.push_recent(&MediaUri::parse("front.mp4"));
+    stale.push_recent(&alias);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{}{front}", row("Sibling"))
+    );
+    assert_eq!(stale.recent_title(&original), Some("Sibling"));
+    assert_eq!(stale.recent_title(&alias), Some("Sibling"));
+    assert!(stale.remove_recent(&alias));
+    stale.push_recent(&alias);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{}\n{front}", hex_str("folder/clip.mp4"))
+    );
+}
+
+#[test]
+fn recent_alias_retry_preserves_a_tail_row_promoted_within_the_same_batch() {
+    let dir = TestDir::new("recent-alias-retry");
+    let path = dir.join("recent.tsv");
+    let tail = format!(
+        "{}\t{}\tmeta\t42\n",
+        hex_str("folder/./clip.mp4"),
+        hex_str("Label")
+    );
+    let head = (0..MAX_RECENT - 1)
+        .map(|i| format!("{}\n", hex_str(&format!("{i}.mp4"))))
+        .collect::<Vec<_>>();
+    let before = format!("{}{tail}", head.concat());
+    std::fs::write(&path, &before).unwrap();
+    let mut store = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    store.push_recent(&MediaUri::parse("new.mp4"));
+    store.push_recent(&MediaUri::parse("folder/clip.mp4"));
+    assert_eq!(store.recent().len(), MAX_RECENT);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    drop(lock);
+    store.save();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!(
+            "{tail}{}\n{}",
+            hex_str("new.mp4"),
+            head[..MAX_RECENT - 2].concat()
+        )
+    );
+}
+
+#[test]
+fn recent_alias_updates_the_front_title_and_protects_corrupt_duplicate_columns() {
+    let dir = TestDir::new("recent-alias-update");
+    let path = dir.join("recent.tsv");
+    let key = hex_str("folder//clip.mp4");
+    let alias = MediaUri::parse("folder/clip.mp4");
+    std::fs::write(&path, format!("{key}\t\tmeta\t42\n")).unwrap();
+    let mut store = Store::load_from_dir(dir.path());
+    store.push_recent_with_title(&alias, Some("New"));
+    let updated = format!("{key}\t{}\tmeta\t42\n", hex_str("New"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+    assert_eq!(store.recent_title(&alias), Some("New"));
+
+    let damaged = format!("{updated}{}\t\tbad\0column\n", hex_str("folder/clip.mp4"));
+    std::fs::write(&path, &damaged).unwrap();
+    store.push_recent_with_title(&alias, Some("Blocked"));
+    assert!(store.is_recent_write_blocked());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+}
+
+#[test]
 fn session_only_links_never_become_records_or_history() {
     let dir = TestDir::new("store-privacy");
     let mut store = Store::load_from_dir(dir.path());
@@ -103,6 +201,24 @@ fn session_only_links_never_become_records_or_history() {
     assert_eq!(reopened.recent(), std::slice::from_ref(&public));
     assert_eq!(reopened.resume(&public), 40.);
     assert!(reopened.is_favorite(&public));
+}
+
+#[test]
+fn nul_paths_never_enter_recent_or_playback_records() {
+    let dir = TestDir::new("store-nul-path");
+    let mut store = Store::load_from_dir(dir.path());
+    for uri in [
+        MediaUri::archive(dir.join("a\0b.zip"), "clip.mp4"),
+        MediaUri::Local(dir.join("a\0b.mp4")),
+    ] {
+        store.push_recent(&uri);
+        assert!(!store.remember(&uri, 40., 120., false));
+        assert!(!store.toggle_favorite(&uri));
+    }
+    assert!(store.recent().is_empty());
+    assert!(store.records().is_empty());
+    assert!(!dir.join("records.tsv").exists());
+    assert!(!dir.join("recent.tsv").exists());
 }
 
 #[test]
@@ -307,6 +423,107 @@ fn progress_pending_before_another_instances_reset_does_not_undo_it() {
 }
 
 #[test]
+fn repeated_pause_cannot_overwrite_a_sibling_resume_point_or_coverage() {
+    for (peer_position, peer_duration, background) in [
+        (55., 100., false),
+        (10., 100., false),
+        (55., 200., false),
+        (55., 100., true),
+    ] {
+        let dir = TestDir::new("store-sibling-pause");
+        let clip = MediaUri::parse("episode.mp4");
+        let mut player = Store::load_from_dir(dir.path());
+        player.bind_playback_record(Some(&clip));
+        assert!(player.remember(&clip, 30., 100., false));
+        let pending = background.then(|| player.prepare_progress_flush().unwrap());
+        if !background {
+            player.save();
+        }
+        let mut peer = Store::load_from_dir(dir.path());
+        peer.bind_playback_record(Some(&clip));
+        peer.watch_interval(peer_position - 1., peer_position, peer_duration);
+        assert!(peer.remember(&clip, peer_position, peer_duration, false));
+        peer.save();
+        if let Some(flush) = pending {
+            player.finish_progress_flush(flush.run());
+        } else {
+            player.refresh_from_disk();
+        }
+        assert_eq!(player.resume(&clip), peer_position);
+        assert!(!player.remember(&clip, 30., 100., false));
+        player.refresh_from_disk();
+        assert!(!player.remember(&clip, 30.1, 100., false));
+        player.save_on_shutdown();
+        assert_eq!(Store::load_from_dir(dir.path()).records(), peer.records());
+
+        // Seeking back to this exact position is a new user action.
+        player.playback_advanced();
+        assert!(player.remember(&clip, 30., 100., false));
+        player.save();
+        assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 30.);
+    }
+}
+
+#[test]
+fn a_different_exit_sample_still_persists_after_a_sibling_update() {
+    for (position, duration) in [(7., 100.), (41., 100.), (30., 200.)] {
+        let dir = TestDir::new("store-active-exit");
+        let clip = MediaUri::parse("episode.mp4");
+        let mut player = Store::load_from_dir(dir.path());
+        player.bind_playback_record(Some(&clip));
+        assert!(player.remember(&clip, 30., 100., false));
+        player.save();
+        let mut peer = Store::load_from_dir(dir.path());
+        assert!(peer.remember(&clip, 55., 100., false));
+        peer.save();
+        player.refresh_from_disk();
+        assert!(player.remember(&clip, position, duration, false));
+        player.save_on_shutdown();
+        let row = Store::load_from_dir(dir.path()).records()[&clip.to_uri_string()];
+        assert_eq!((row.position, row.duration), (position, duration));
+    }
+}
+
+#[test]
+fn private_movement_cannot_rearm_cleared_progress_on_exit() {
+    for favorite in [false, true] {
+        let dir = TestDir::new("store-private-clear");
+        let clip = MediaUri::parse("episode.mp4");
+        let mut player = Store::load_from_dir(dir.path());
+        player.bind_playback_record(Some(&clip));
+        if favorite {
+            assert!(player.toggle_favorite(&clip));
+        }
+        assert!(player.remember(&clip, 30., 100., false));
+        player.save();
+        assert!(
+            Store::load_from_dir(dir.path())
+                .reset_progress(&clip)
+                .unwrap()
+        );
+        player.refresh_from_disk();
+        player.suppress_playback_progress(true);
+        player.playback_advanced();
+        player.watch_interval(79., 80., 100.);
+        player.suppress_playback_progress(false);
+        assert!(!player.remember(&clip, 80., 100., false));
+        player.save_on_shutdown();
+        let disk = Store::load_from_dir(dir.path());
+        assert_eq!(disk.is_favorite(&clip), favorite);
+        assert_eq!(disk.watched_ratio(&clip), None);
+
+        player.playback_advanced();
+        player.watch_interval(80., 81., 100.);
+        assert!(player.remember(&clip, 81., 100., false));
+        player.save();
+        let mut expected = super::Watched::default();
+        expected.mark(80., 81., 100.);
+        let row = Store::load_from_dir(dir.path()).records()[&clip.to_uri_string()];
+        assert_eq!((row.position, row.watched), (81., expected));
+    }
+}
+
+#[test]
 fn a_paused_sample_stays_retired_across_import_and_later_sibling_progress() {
     let dir = TestDir::new("store-playback-import");
     let episode = MediaUri::parse("iris-plugin://iris.webdav/home/episode");
@@ -391,6 +608,43 @@ fn unified_store_roundtrips_local_and_plugin_tsvs() {
 }
 
 #[test]
+fn oversized_history_drops_evicted_columns_but_keeps_the_last_duplicate_row() {
+    let dir = TestDir::new("store-prune-future-columns");
+    let path = dir.join("records.tsv");
+    let id = |i| format!("clip-{i:05}.mp4");
+    let key = |i| hex_str(&id(i));
+    let mut player = Store::load_from_dir(dir.path());
+    let reopened = MediaUri::parse(&id(0));
+    assert!(player.remember(&reopened, 54., 120., false));
+
+    let mut rows = String::new();
+    let last = 2 * MAX_RECORDS;
+    for i in 0..=last {
+        rows.push_str(&format!("{}\t0\t12\t120\tfuture\t{i}\n", key(i)));
+    }
+    rows.push_str(&format!("{}\t0\t15\t120\tupdated\tvalue\n", key(last)));
+    rows.push_str(&format!("{}\t0\t16\t120\n", key(last - 1)));
+    std::fs::write(&path, rows).unwrap();
+
+    let read = || {
+        let mut records = Records::new();
+        let mut extras = super::ExtraColumns::new();
+        let result =
+            Store::read_records(&path, &mut records, &mut extras, super::RecordSync::Save).unwrap();
+        assert!(!result.corrupt);
+        assert_eq!(records.len(), MAX_RECORDS);
+        assert!(extras.keys().all(|k| records.contains_key(k)));
+        assert_eq!(extras[&id(last)], "updated\tvalue");
+        assert!(!extras.contains_key(&id(last - 1)));
+        assert!(!extras.contains_key(&id(0)));
+        records
+    };
+    assert!(!read().contains_key(&id(0)));
+    player.save();
+    assert_eq!(read()[&id(0)].position, 54.);
+}
+
+#[test]
 fn record_pruning_retains_favorites_and_just_edited_progress() {
     let mut records = Records::new();
     let progress = Record {
@@ -410,13 +664,130 @@ fn record_pruning_retains_favorites_and_just_edited_progress() {
     );
     records.insert("a-new.mp4".into(), progress);
     let edits = BTreeMap::from([("a-new.mp4".into(), RecordEdit::default())]);
-    assert!(prune_records(&mut records, &edits));
+    assert_eq!(
+        prune_records(&mut records, &edits),
+        ["clip-0000.mp4", "clip-0001.mp4"]
+    );
     assert_eq!(records.len(), MAX_RECORDS);
     assert!(records.contains_key("a-favorite.mp4"));
     assert!(records.contains_key("a-new.mp4"));
     assert!(!records.contains_key("clip-0000.mp4"));
     assert!(!records.contains_key("clip-0001.mp4"));
     assert!(records.contains_key("clip-0002.mp4"));
+}
+
+fn full_record_store(dir: &TestDir, first: &str) -> Store {
+    let mut rows = hex_str("a-old.mp4");
+    rows.push_str(first);
+    for i in 1..MAX_RECORDS {
+        let key = hex_str(&format!("favorite-{i}.mp4"));
+        rows.push_str(&format!("{key}\t1\t0.000\t0.000\tfuture\n"));
+    }
+    std::fs::write(dir.path().join("records.tsv"), rows).unwrap();
+    Store::load_from_dir(dir.path())
+}
+
+#[test]
+fn progress_flush_reports_capacity_evictions_and_rebases_fresh_edits() {
+    for old_progress in [false, true] {
+        for during_flush in [false, true] {
+            let dir = TestDir::new("store-flush-capacity");
+            let old = MediaUri::parse("a-old.mp4");
+            let new = MediaUri::parse("z-new.mp4");
+            let evicted = if old_progress { &old } else { &new };
+            let mut player = full_record_store(
+                &dir,
+                if old_progress {
+                    "\t0\t14.000\t120.000\n"
+                } else {
+                    "\t1\t0.000\t0.000\n"
+                },
+            );
+            player.bind_playback_record(Some(evicted));
+            assert!(player.remember(&new, 45., 120., false));
+            let flush = player.prepare_progress_flush().unwrap();
+            if during_flush {
+                assert!(player.remember(evicted, 54., 120., false));
+            }
+            let receipt = flush.run();
+            assert!(receipt.is_committed());
+            player.finish_progress_flush(receipt);
+            let mut sibling = Store::load_from_dir(dir.path());
+            assert_eq!(sibling.records().len(), MAX_RECORDS);
+            assert_eq!(sibling.resume(evicted), 0.);
+            assert_eq!(
+                sibling.favorites().len(),
+                MAX_RECORDS - usize::from(old_progress)
+            );
+            assert_eq!(player.is_dirty(), during_flush);
+            if during_flush {
+                assert_eq!(player.resume(evicted), 54.);
+            } else {
+                assert_eq!(player.records().len(), MAX_RECORDS);
+                assert!(player.records() == sibling.records());
+                let paused = if old_progress { 14. } else { 45. };
+                assert!(!player.remember(evicted, paused, 120., false));
+            }
+            assert!(sibling.remove_favorite(&MediaUri::parse("favorite-1.mp4")));
+            if !during_flush {
+                player.playback_advanced();
+                assert!(player.remember(evicted, 54., 120., false));
+            }
+            let receipt = player.prepare_progress_flush().unwrap().run();
+            player.finish_progress_flush(receipt);
+            let saved = Store::load_from_dir(dir.path());
+            assert_eq!(saved.records().len(), MAX_RECORDS);
+            assert_eq!(saved.resume(evicted), 54.);
+            assert_eq!(player.resume(evicted), 54.);
+            assert!(!player.is_dirty());
+        }
+    }
+}
+
+#[test]
+fn capacity_eviction_does_not_hide_a_sibling_reset_or_retry_forever() {
+    let dir = TestDir::new("store-flush-capacity-reset");
+    let mut player = full_record_store(&dir, "\t1\t14.000\t120.000\tfuture\n");
+    let reset = MediaUri::parse("a-old.mp4");
+    let new = MediaUri::parse("z-new.mp4");
+    assert!(player.remember(&reset, 26., 120., false));
+    assert!(player.remember(&new, 45., 120., false));
+    let flush = player.prepare_progress_flush().unwrap();
+    let mut sibling = Store::load_from_dir(dir.path());
+    assert!(sibling.reset_progress(&reset).unwrap());
+    assert!(player.remember(&reset, 28., 120., false));
+    assert!(player.remember(&new, 54., 120., false));
+    player.finish_progress_flush(flush.run());
+    assert!(player.is_favorite(&reset));
+    assert_eq!(player.resume(&reset), 0.);
+    assert_eq!(player.resume(&new), 54.);
+    let retry = player.prepare_progress_flush().unwrap();
+    player.finish_progress_flush(retry.run());
+    assert!(player.prepare_progress_flush().is_none());
+    assert!(!player.is_dirty());
+    assert!(player.records() == sibling.records());
+    assert!(
+        std::fs::read_to_string(dir.join("records.tsv"))
+            .unwrap()
+            .lines()
+            .all(|line| line.ends_with("\tfuture"))
+    );
+}
+
+#[test]
+fn favoriting_before_the_eviction_receipt_preserves_the_pending_position() {
+    let dir = TestDir::new("store-favorite-during-eviction");
+    let mut player = full_record_store(&dir, "\t1\t0.000\t0.000\n");
+    let item = MediaUri::parse("z-new.mp4");
+    assert!(player.remember(&item, 45., 120., false));
+    let receipt = player.prepare_progress_flush().unwrap().run();
+    assert!(receipt.is_committed());
+    assert!(player.toggle_favorite(&item));
+    player.finish_progress_flush(receipt);
+    let saved = Store::load_from_dir(dir.path());
+    assert_eq!(saved.records().len(), MAX_RECORDS);
+    assert!(saved.is_favorite(&item));
+    assert_eq!(saved.resume(&item), 45.);
 }
 
 #[test]
@@ -444,6 +815,46 @@ fn favorite_snapshot_tracks_membership_and_preserves_canonical_disk_order() {
     );
     assert!(store.remove_favorite(&last));
     assert!(store.favorites().is_empty());
+}
+
+#[test]
+fn favorite_snapshot_tracks_rows_across_same_size_same_time_replacements() {
+    use std::fs::{self, File};
+    use std::sync::Arc;
+
+    let dir = TestDir::new("store-favorite-reload");
+    let path = dir.join("records.tsv");
+    let row = |key: &str, pos| format!("{}\t1\t{pos}.000\t100.000\n", hex_str(key));
+    fs::write(&path, row("a.mp4", 20)).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let replace = |key: &str, pos| {
+        fs_util::atomic_write(&path, row(key, pos)).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    let mut store = Store::load_from_dir(&dir);
+    let prior = Arc::clone(store.favorites());
+    // The second edit retires the first at TSV precision, but its in-memory
+    // sample is still different from the last complete read.
+    let clip = MediaUri::parse("a.mp4");
+    assert!(store.remember(&clip, 45., 100., false));
+    assert!(store.remember(&clip, 20.0001, 100., false));
+    assert!(!store.is_dirty());
+    store.refresh_from_disk();
+    assert_eq!(store.resume(&clip), 20.);
+    replace("a.mp4", 30);
+    store.refresh_from_disk();
+    assert_eq!(store.resume(&MediaUri::parse("a.mp4")), 30.);
+    assert!(Arc::ptr_eq(store.favorites(), &prior));
+
+    replace("b.mp4", 30);
+    store.refresh_from_disk();
+    assert_eq!(&**store.favorites(), &[MediaUri::parse("b.mp4")]);
+    assert_eq!(&*prior, &[MediaUri::parse("a.mp4")]);
 }
 
 #[test]
@@ -536,6 +947,36 @@ fn push_recent_path_strips_windows_verbatim_prefix_for_in_memory_dedup() {
 }
 
 #[test]
+fn recent_title_revisions_survive_reordering_and_detect_eviction_and_replacement() {
+    let dir = TestDir::new("store-title-revisions");
+    let mut store = Store::load_from_dir(dir.path());
+    let movie = MediaUri::parse("https://cdn.test/episode.mp4");
+    store.push_recent_with_title(&movie, Some("Episode"));
+    let original = store.recent_titles_revision();
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    let other = Store::load_from_dir(dir.path());
+    assert_eq!(other.recent_title(&movie), Some("Episode"));
+    assert_ne!(original, other.recent_titles_revision());
+
+    store.push_recent(&MediaUri::parse("first.mp4"));
+    store.push_recent_with_title(&movie, Some("  Episode  "));
+    assert_eq!(store.recent()[0], movie);
+    for i in 1..MAX_RECENT {
+        store.push_recent(&MediaUri::parse(&format!("{i}.mp4")));
+    }
+    assert_eq!(store.recent_titles_revision(), original);
+    store.push_recent(&MediaUri::parse("last.mp4"));
+    assert_eq!(store.recent_title(&movie), None);
+    assert_ne!(store.recent_titles_revision(), original);
+    let evicted = store.recent_titles_revision();
+    drop(lock);
+    store.save();
+    assert!(!store.is_dirty());
+    assert_eq!(store.recent_titles_revision(), evicted);
+    assert_eq!(Store::load_from_dir(dir.path()).recent_title(&movie), None);
+}
+
+#[test]
 fn recent_titles_persist_sanitize_preserve_and_backfill_exact_source() {
     let dir = TestDir::new("store-recent-titles");
     let bv1 = MediaUri::Plugin {
@@ -581,8 +1022,27 @@ fn recent_titles_persist_sanitize_preserve_and_backfill_exact_source() {
     assert_eq!(store.recent(), &[bv1.clone(), bv2.clone()]);
     assert_eq!(store.recent_display_name(&bv2), "【4K】实拍 演示 视频");
 
-    // Opening BV1 records its title even when it is already at index 0.
+    // Keep the first nonempty name, even if it is unchanged or sanitizes away.
+    for first in ["【4K】实拍 演示 视频", "\u{202E}"] {
+        assert!(!store.backfill_plugin_recent_titles(
+            "community.bilibili",
+            "popular",
+            [("BV1EmykzjEU3", first), ("BV1EmykzjEU3", "Later duplicate")],
+        ));
+    }
+    assert_eq!(store.recent_display_name(&bv2), "【4K】实拍 演示 视频");
+
+    // A failed backfill must not overwrite a newer explicit title on retry.
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert!(store.backfill_plugin_recent_titles(
+        "community.bilibili",
+        "recommend",
+        [("BV1nqyBzqEgd", "older title")],
+    ));
+    assert!(store.is_dirty());
+    drop(lock);
     store.push_recent_with_title(&bv1, Some("第一个测试标题"));
+    assert!(!store.is_dirty());
     assert_eq!(store.recent_display_name(&bv1), "第一个测试标题");
 
     // Re-pushing without a title preserves the previously known title.
@@ -1055,6 +1515,40 @@ fn prune_missing_local_records_prunes_missing_and_preserves_existing_and_network
 }
 
 #[test]
+fn prune_matches_missing_aliases_without_removing_unseen_archive_entries() {
+    let dir = TestDir::new("prune-aliases");
+    let base = dir.join("series");
+    std::fs::create_dir(&base).unwrap();
+    // Parent components retain the native spelling in persistent keys.
+    let original = base.join("../missing.zip");
+    let alias = base.join(".././missing.zip");
+    let local = MediaUri::from(original.clone());
+    let entry = MediaUri::archive(&original, "clip.mp4");
+    let peer_item = MediaUri::archive(&alias, "other.mp4");
+    let mut peer = Store::load_from_dir(&dir);
+    peer.push_recent(&local);
+    peer.push_recent(&entry);
+    let mut stale = Store::load_from_dir(&dir);
+    assert!(stale.remember(&local, 15., 120., false));
+    for (recent, alternate) in [
+        (local, MediaUri::from(alias.clone())),
+        (entry, MediaUri::archive(&alias, "clip.mp4")),
+    ] {
+        assert_eq!(recent, alternate);
+        assert_ne!(recent.to_uri_string(), alternate.to_uri_string());
+        assert!(peer.toggle_favorite(&alternate));
+    }
+    assert!(peer.toggle_favorite(&peer_item));
+    assert_eq!(stale.prune_missing_local_records().unwrap(), 2);
+    let reopened = Store::load_from_dir(&dir);
+    for store in [&stale, &reopened] {
+        assert!(store.recent().is_empty());
+        assert_eq!(store.records().len(), 1);
+        assert!(store.is_favorite(&peer_item));
+    }
+}
+
+#[test]
 fn pruning_a_missing_recent_item_removes_progress_saved_by_a_sibling() {
     let dir = TestDir::new("store-prune-sibling-progress");
     let path = dir.join("movie.mp4");
@@ -1262,18 +1756,29 @@ fn prune_rejects_corrupt_recent_without_queuing_a_later_removal() {
     let path = dir.join("movie.mp4");
     let clip = MediaUri::from(path.as_path());
     let mut stale = Store::load_from_dir(dir.path());
+    assert!(stale.toggle_favorite(&clip));
+    assert!(stale.remember(&clip, 20., 100., false));
     stale.push_recent(&clip);
+    let records = dir.join("records.tsv");
+    let before = std::fs::read(&records).unwrap();
     let recent = dir.join("recent.tsv");
     let saved = std::fs::read(&recent).unwrap();
     std::fs::write(&recent, b"not-hex\n").unwrap();
     assert!(stale.prune_missing_local_records().is_err());
+    assert!(stale.is_recent_write_blocked());
+    assert_eq!(std::fs::read(&records).unwrap(), before);
     assert_eq!(std::fs::read(&recent).unwrap(), b"not-hex\n");
+    stale.refresh_from_disk();
+    assert!(stale.recent().contains(&clip));
 
     std::fs::write(path, b"restored").unwrap();
     std::fs::write(&recent, saved).unwrap();
     stale.refresh_from_disk();
     stale.save_on_shutdown();
-    assert!(Store::load_from_dir(dir.path()).recent().contains(&clip));
+    let disk = Store::load_from_dir(dir.path());
+    assert!(disk.recent().contains(&clip));
+    assert!(disk.is_favorite(&clip));
+    assert_eq!(disk.resume(&clip), 20.);
 }
 
 #[test]
@@ -1787,6 +2292,96 @@ fn watched_intervals_survive_flush_skip_gaps_and_reset_with_progress() {
 }
 
 #[test]
+fn concurrent_coverage_survives_refresh_save_and_late_receipts() {
+    enum At {
+        BeforeSample,
+        Save,
+        Receipt,
+        NewerSample,
+    }
+    for at in [At::BeforeSample, At::Save, At::Receipt, At::NewerSample] {
+        let dir = TestDir::new("watched-concurrent");
+        let clip = MediaUri::parse("episode.mp4");
+        let mut a = Store::load_from_dir(dir.path());
+        let mut b = Store::load_from_dir(dir.path());
+        a.bind_playback_record(Some(&clip));
+        b.bind_playback_record(Some(&clip));
+        a.watch_interval(10., 11., 100.);
+        if !matches!(at, At::BeforeSample) {
+            assert!(a.remember(&clip, 11., 100., false));
+        }
+        let flush = matches!(at, At::Receipt | At::NewerSample)
+            .then(|| a.prepare_progress_flush().unwrap());
+        b.watch_interval(60., 61., 100.);
+        assert!(b.remember(&clip, 61., 100., false));
+        b.save();
+        let mut expected = *b.watched().unwrap();
+        expected.mark(10., 11., 100.);
+        let position = match at {
+            At::BeforeSample => {
+                a.refresh_from_disk();
+                assert!(a.remember(&clip, 11., 100., false));
+                11.
+            }
+            At::Save | At::Receipt => 61.,
+            At::NewerSample => {
+                a.watch_interval(11., 12., 100.);
+                assert!(a.remember(&clip, 12., 100., false));
+                expected.mark(11., 12., 100.);
+                12.
+            }
+        };
+        if let Some(flush) = flush {
+            a.finish_progress_flush(flush.run());
+            assert_eq!(a.watched(), Some(&expected));
+        }
+        a.save();
+        assert!(!a.is_dirty());
+        let disk = Store::load_from_dir(dir.path());
+        assert_eq!(disk.resume(&clip), position);
+        assert_eq!(disk.records()[&clip.to_uri_string()].watched, expected);
+    }
+}
+
+#[test]
+fn pending_coverage_cannot_restore_a_reset_or_cross_a_duration_change() {
+    for replacement in [None, Some(100.), Some(200.)] {
+        let dir = TestDir::new("watched-reset");
+        let clip = MediaUri::parse("episode.mp4");
+        let mut a = Store::load_from_dir(dir.path());
+        a.bind_playback_record(Some(&clip));
+        a.watch_interval(10., 11., 100.);
+        assert!(a.remember(&clip, 11., 100., false));
+        a.save();
+        let mut b = Store::load_from_dir(dir.path());
+        a.watch_interval(30., 31., 100.);
+        assert!(a.remember(&clip, 31., 100., false));
+        let flush = a.prepare_progress_flush().unwrap();
+        assert!(b.reset_progress(&clip).unwrap());
+        let mut expected = super::Watched::default();
+        if let Some(duration) = replacement {
+            b.bind_playback_record(Some(&clip));
+            b.watch_interval(60., 61., duration);
+            assert!(b.remember(&clip, 61., duration, false));
+            b.save();
+            expected.mark(60., 61., duration);
+            if duration == 100. {
+                expected.mark(30., 31., 100.);
+            }
+        }
+        a.finish_progress_flush(flush.run());
+        a.save_on_shutdown();
+        let disk = Store::load_from_dir(dir.path());
+        if replacement.is_some() {
+            assert_eq!(disk.records()[&clip.to_uri_string()].watched, expected);
+        } else {
+            assert!(disk.records().is_empty());
+            assert!(a.watched().is_none());
+        }
+    }
+}
+
+#[test]
 fn watched_tail_is_strict_and_preserves_unknown_columns() {
     let dir = TestDir::new("watched-extension");
     let uri = MediaUri::from(Path::new("/videos/demo.mp4"));
@@ -1800,10 +2395,40 @@ fn watched_tail_is_strict_and_preserves_unknown_columns() {
     store.save();
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.contains("\twatched=") && saved.ends_with("\textra\tvalue\n"));
-    let corrupt = saved.replace("watched=", "watched=!");
-    std::fs::write(&path, &corrupt).unwrap();
-    let mut store = Store::load_from_dir(dir.path());
-    assert!(store.is_records_write_blocked());
-    store.save();
-    assert_eq!(std::fs::read_to_string(path).unwrap(), corrupt);
+    assert!(!store.remember(&uri, 0.0001, 0.0001, true));
+
+    let mixed = "ABcD0123456789ef".repeat(16);
+    let upper = format!(
+        "{}\t0\t15\t100\twatched={mixed}\textra\tvalue\n",
+        key.to_ascii_uppercase()
+    );
+    std::fs::write(&path, upper).unwrap();
+    let mut store = Store::load_from_dir(&dir);
+    assert_eq!(
+        store.records()[&uri.to_uri_string()].watched.0,
+        [0xabcd_0123_4567_89ef; 16]
+    );
+    assert!(store.toggle_favorite(&uri));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!(
+            "{key}\t1\t15.000\t100.000\twatched={}\textra\tvalue\n",
+            mixed.to_ascii_lowercase()
+        )
+    );
+    for corrupt in [
+        saved.replace("watched=", "watched=!"),
+        format!("{key}\t0\t15\t100\twatched={}!\n", &mixed[..255]),
+        saved.replace("extra", "watched=future"),
+        saved.replace("100.000", "0.0001"),
+        saved.replace('\n', "\r\r\n"),
+    ] {
+        std::fs::write(&path, &corrupt).unwrap();
+        let mut store = Store::load_from_dir(dir.path());
+        assert!(store.is_records_write_blocked());
+        assert!(super::validate_records_tsv_bytes(corrupt.as_bytes()).is_err());
+        assert!(store.clear_progress().is_err());
+        store.save();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+    }
 }

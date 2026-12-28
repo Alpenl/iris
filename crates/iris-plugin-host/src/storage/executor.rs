@@ -1,4 +1,4 @@
-use super::{Storage, VALUE_BYTES, check, validate_entry, validate_prefix};
+use super::{Storage, VALUE_BYTES, validate_entry, validate_prefix};
 use crate::{
     actor::{Executor, IoOutcome, Operation, TaskContext},
     instance::Blob,
@@ -54,7 +54,7 @@ impl StorageExecutor {
         Ok(format!("{prefix}.{key}"))
     }
     fn execute(&self, task: Task, context: &TaskContext) -> Result<IoOutcome, ErrorCode> {
-        check(&context.cancel)?;
+        crate::check_cancelled(&context.cancel)?;
         let store = &self.0.store;
         let value = match task {
             Task::StateRead { key } => {
@@ -79,7 +79,7 @@ impl StorageExecutor {
                 if let CredentialBucket::Origin { origin_grant } = &bucket {
                     self.0.network.confirmed_origin(*origin_grant)?;
                 }
-                check(&context.cancel)?;
+                crate::check_cancelled(&context.cancel)?;
                 if value.as_ref().is_some_and(|v| v.len() > 2048) {
                     return Err(ErrorCode::QuotaExceeded);
                 }
@@ -90,7 +90,7 @@ impl StorageExecutor {
                     return Err(ErrorCode::BadState);
                 }
                 let key = self.credential_key(&bucket, &key)?;
-                check(&context.cancel)?;
+                crate::check_cancelled(&context.cancel)?;
                 store
                     .vault
                     .set_secret(&store.scope(), &key, value.as_deref())
@@ -154,7 +154,7 @@ impl Executor for StorageExecutor {
             }
             _ => return Err(ErrorCode::Unsupported),
         }
-        check(&context.cancel)?;
+        crate::check_cancelled(&context.cancel)?;
         {
             let mut scopes = self.0.scopes.lock().unwrap_or_else(|e| e.into_inner());
             scopes.bind_instance_and_scope(

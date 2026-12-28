@@ -415,6 +415,7 @@ fn save_installation(
         }
         Ok(())
     })
+    .map(drop)
 }
 
 fn report(

@@ -3,10 +3,11 @@ use crate::actor::{Executor, Operation, TaskContext};
 use crate::instance::next_id;
 use crate::network::{NetworkGrant, TransportKind};
 use iris_api::v2::{
-    Capability, Generation, NetworkDeclaration, Role,
+    Capability, NetworkDeclaration, Role,
     task::{CredentialBucket, Task},
 };
 use std::{collections::BTreeSet, sync::Arc};
+const DIGEST: [u8; 32] = [7; 32];
 const OWNER: &str = "0123456789abcdef0123456789abcdef";
 struct Fixture {
     root: PathBuf,
@@ -45,15 +46,21 @@ impl Fixture {
             vault,
         }
     }
+    fn staged(&self) -> Storage {
+        Storage::new_with_staging(
+            self.root.clone(),
+            OWNER.into(),
+            DIGEST,
+            self.vault.clone(),
+            self.ledger.clone(),
+            true,
+        )
+        .unwrap()
+    }
     fn context(&self) -> TaskContext {
         TaskContext {
-            instance_id: Id(1),
             window: Some(Id(1)),
-            owner: OWNER.into(),
-            role: Role::Control,
-            generation: Generation::default(),
-            cancel: HttpCancel::default(),
-            ledger: self.ledger.clone(),
+            ..TaskContext::test_control(1, OWNER, &self.ledger)
         }
     }
     fn run(&self, task: Task) -> Result<serde_json::Value, ErrorCode> {
@@ -108,23 +115,23 @@ fn state_updates_merge_latest_revision_and_reject_corruption_without_overwrite()
             .as_deref(),
         Some("right")
     );
-    let bytes = std::fs::read(&f.storage.path).unwrap();
+    let bytes = std::fs::read(&f.storage.files.path).unwrap();
     let cancel = HttpCancel::default();
     cancel.cancel();
     assert_eq!(
         peer.write_state("right", None, &cancel),
         Err(ErrorCode::Cancelled)
     );
-    assert_eq!(std::fs::read(&f.storage.path).unwrap(), bytes);
-    std::fs::write(&f.storage.path, b"corrupt").unwrap();
+    assert_eq!(std::fs::read(&f.storage.files.path).unwrap(), bytes);
+    std::fs::write(&f.storage.files.path, b"corrupt").unwrap();
     assert!(
         peer.write_state("left", Some("lost"), &HttpCancel::default())
             .is_err()
     );
-    assert_eq!(std::fs::read(&f.storage.path).unwrap(), b"corrupt");
+    assert_eq!(std::fs::read(&f.storage.files.path).unwrap(), b"corrupt");
     let mut wrong: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     wrong["installation"] = serde_json::json!("ffffffffffffffffffffffffffffffff");
-    std::fs::write(&f.storage.path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+    std::fs::write(&f.storage.files.path, serde_json::to_vec(&wrong).unwrap()).unwrap();
     assert!(peer.read_state("left", &HttpCancel::default()).is_err());
     assert_eq!(f.ledger.used(None, Resource::HostBytes), baseline);
 }
@@ -139,13 +146,13 @@ fn state_limit_failures_preserve_prior_record_and_serialized_values_are_readable
             .write_state(&format!("key.{i}"), Some(&text), &HttpCancel::default())
             .unwrap();
     }
-    let bytes = std::fs::read(&f.storage.path).unwrap();
+    let bytes = std::fs::read(&f.storage.files.path).unwrap();
     assert_eq!(
         f.storage
             .write_state("overflow", Some(&text), &HttpCancel::default()),
         Err(ErrorCode::QuotaExceeded)
     );
-    assert_eq!(std::fs::read(&f.storage.path).unwrap(), bytes);
+    assert_eq!(std::fs::read(&f.storage.files.path).unwrap(), bytes);
     assert_eq!(
         f.storage.write_state(
             "escaped",
@@ -161,6 +168,209 @@ fn state_limit_failures_preserve_prior_record_and_serialized_values_are_readable
         .unwrap();
     assert_eq!(result["store_value"], text);
     assert!(iris_core::bounded_json::encode(&result, iris_api::v2::MESSAGE_LIMIT - 1024).is_ok());
+}
+
+#[test]
+fn staged_edits_and_recovery_require_the_same_confirmed_contents() {
+    let f = Fixture::new(BTreeSet::new());
+    let cancel = HttpCancel::default();
+    f.storage
+        .write_state("mode", Some("before"), &cancel)
+        .unwrap();
+    let candidate = f.staged();
+    let path = &candidate.files.path;
+    let original = std::fs::read_to_string(path).unwrap();
+    let changed = original.replace("before", "edited");
+    assert_ne!(original, changed);
+    let replace = |contents: &str| {
+        let other = f.root.join("other.json");
+        std::fs::write(&other, contents).unwrap();
+        std::fs::rename(&other, path).unwrap();
+    };
+
+    replace(&changed);
+    assert_eq!(
+        candidate.write_state("init", Some("first"), &cancel),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert!(!candidate.files.staged.exists());
+    replace(&original);
+    candidate
+        .write_state("init", Some("first"), &cancel)
+        .unwrap();
+    candidate.verify_staged().unwrap();
+    let staged = std::fs::read(&candidate.files.staged).unwrap();
+    replace(&changed);
+    assert_eq!(
+        candidate.write_state("init", None, &cancel),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert_eq!(candidate.verify_staged(), Err(ErrorCode::StaleHandle));
+    assert_eq!(candidate.commit_staged(), Err(ErrorCode::StaleHandle));
+    assert!(candidate.is_staged());
+    let recover = || Storage::recover_staged_file(&f.root, OWNER, DIGEST, true);
+    assert_eq!(recover(), Err(ErrorCode::StaleHandle));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), changed);
+    assert_eq!(std::fs::read(&candidate.files.staged).unwrap(), staged);
+
+    replace(&original);
+    recover().unwrap();
+    assert!(!candidate.files.staged.exists());
+    assert_eq!(
+        f.storage.read_state("init", &cancel).unwrap(),
+        (Some("first".into()), Id(2))
+    );
+}
+
+#[test]
+fn a_missing_file_proof_can_only_create_state() {
+    for existing in [false, true] {
+        let f = Fixture::new(BTreeSet::new());
+        let cancel = HttpCancel::default();
+        if existing {
+            f.storage
+                .write_state("mode", Some("original"), &cancel)
+                .unwrap();
+        }
+        let candidate = f.staged();
+        candidate
+            .write_state("mode", Some("updated"), &cancel)
+            .unwrap();
+        let path = &candidate.files.staged;
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("base_file");
+        let raw = serde_json::to_vec(&value).unwrap();
+        std::fs::write(path, &raw).unwrap();
+
+        let result = Storage::recover_staged_file(&f.root, OWNER, DIGEST, true);
+        if existing {
+            assert_eq!(result, Err(ErrorCode::StaleHandle));
+            assert_eq!(std::fs::read(path).unwrap(), raw);
+            assert_eq!(
+                f.storage.read_state("mode", &cancel).unwrap(),
+                (Some("original".into()), Id(1))
+            );
+        } else {
+            result.unwrap();
+            assert!(!path.exists());
+            assert_eq!(
+                f.storage.read_state("mode", &cancel).unwrap(),
+                (Some("updated".into()), Id(1))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_previous_init_cannot_adopt_another_base_for_the_same_digest() {
+    let f = Fixture::new(BTreeSet::new());
+    let cancel = HttpCancel::default();
+    let previous = f.staged();
+    f.storage
+        .write_state("mode", Some("original"), &cancel)
+        .unwrap();
+    let current = f.staged();
+    current
+        .write_state("mode", Some("current"), &cancel)
+        .unwrap();
+    assert_eq!(
+        previous.write_state("mode", None, &cancel),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert_eq!(previous.verify_staged(), Err(ErrorCode::StaleHandle));
+    assert_eq!(previous.commit_staged(), Err(ErrorCode::StaleHandle));
+    current.commit_staged().unwrap();
+    assert_eq!(
+        f.storage.read_state("mode", &cancel).unwrap(),
+        (Some("current".into()), Id(2))
+    );
+}
+
+#[test]
+fn staged_state_enforces_inner_limit_independently_of_its_envelope() {
+    let f = Fixture::new(BTreeSet::new());
+    let mut record = Record {
+        schema: 1,
+        installation: OWNER.into(),
+        revision: Id(1),
+        entries: (0..STATE_BYTES / VALUE_BYTES)
+            .map(|i| (format!("key.{i}"), "x".repeat(VALUE_BYTES)))
+            .collect(),
+    };
+    let original = serde_json::to_vec(&record).unwrap();
+    std::fs::create_dir_all(&f.root).unwrap();
+    std::fs::write(&f.storage.files.path, &original).unwrap();
+    let candidate = f.staged();
+    let cancel = HttpCancel::default();
+    record.revision = Id(2);
+    record.entries.insert("pad".into(), String::new());
+    let mut pad = "y".repeat(STATE_BYTES - serde_json::to_vec(&record).unwrap().len());
+    assert_eq!(candidate.write_state("pad", Some(&pad), &cancel), Ok(Id(2)));
+    let full = std::fs::read(&candidate.files.staged).unwrap();
+    assert!(full.len() > STATE_BYTES && full.len() < STAGED_STATE_BYTES);
+    candidate.verify_staged().unwrap();
+    pad.push('z');
+    assert_eq!(
+        candidate.write_state("pad", Some(&pad), &cancel),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    assert_eq!(std::fs::read(&candidate.files.staged).unwrap(), full);
+    assert_eq!(std::fs::read(&f.storage.files.path).unwrap(), original);
+
+    let mut invalid: StagedRecord = serde_json::from_slice(&full).unwrap();
+    invalid.record.entries.insert("pad".into(), pad);
+    let oversized = serde_json::to_vec(&invalid).unwrap();
+    assert_eq!(oversized.len(), full.len() + 1);
+    std::fs::write(&candidate.files.staged, &oversized).unwrap();
+    assert_eq!(
+        candidate.read_state("pad", &cancel),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    assert_eq!(
+        candidate.list_state(None, &cancel),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    assert_eq!(
+        candidate.write_state("pad", None, &cancel),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    assert_eq!(candidate.verify_staged(), Err(ErrorCode::QuotaExceeded));
+    assert_eq!(candidate.commit_staged(), Err(ErrorCode::QuotaExceeded));
+    assert_eq!(
+        Storage::recover_staged_file(&f.root, OWNER, DIGEST, true),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    assert_eq!(std::fs::read(&candidate.files.staged).unwrap(), oversized);
+    assert_eq!(std::fs::read(&f.storage.files.path).unwrap(), original);
+
+    std::fs::write(&candidate.files.staged, &full).unwrap();
+    candidate.commit_staged().unwrap();
+    assert_eq!(
+        std::fs::read(&f.storage.files.path).unwrap().len(),
+        STATE_BYTES
+    );
+}
+
+#[test]
+fn staged_commit_includes_writes_after_verification_and_switches_destination() {
+    let f = Fixture::new(BTreeSet::new());
+    let candidate = f.staged();
+    let cancel = HttpCancel::default();
+    candidate
+        .write_state("key", Some("first"), &cancel)
+        .unwrap();
+    candidate.verify_staged().unwrap();
+    candidate.write_state("key", Some("last"), &cancel).unwrap();
+    assert!(!f.storage.files.path.exists());
+    candidate.commit_staged().unwrap();
+    assert_eq!(
+        f.storage.read_state("key", &cancel).unwrap(),
+        (Some("last".into()), Id(2))
+    );
+    assert_eq!(candidate.write_state("key", None, &cancel), Ok(Id(3)));
+    assert_eq!(f.storage.read_state("key", &cancel).unwrap(), (None, Id(3)));
+    assert!(!candidate.files.staged.exists());
 }
 
 #[test]
@@ -202,21 +412,9 @@ fn state_list_filters_by_prefix_truncates_at_wire_budget_and_survives_media_swit
     );
 
     // Media-only generation advance keeps in-flight storage tasks alive; context change cancels.
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_media = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_ctx = Generation {
-        media: Id(2),
-        seek: Id(0),
-        context: Id(2),
-    };
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_next_media = crate::scope::test_generation(2, 0, 1);
+    let gen_next_ctx = crate::scope::test_generation(2, 0, 2);
     f.executor.window_changed(Id(1), Some(gen0));
     let mut ctx = f.context();
     ctx.generation = gen0;
@@ -309,7 +507,7 @@ fn credential_buckets_and_installation_identity_never_alias() {
     })
     .unwrap();
     assert!(
-        !f.storage.path.exists(),
+        !f.storage.files.path.exists(),
         "secrets must never enter the state database"
     );
     for empty in [
@@ -450,7 +648,7 @@ fn queued_storage_work_holds_capacity_and_cancel_does_not_write() {
         };
         assert!(matches!(work(), Err(ErrorCode::Cancelled)));
     }
-    assert!(!f.storage.path.exists());
+    assert!(!f.storage.files.path.exists());
     assert!(f.executor.is_quiescent());
     assert_eq!(f.ledger.used(None, Resource::HostBytes), baseline);
     let mut context = f.context();
@@ -462,12 +660,12 @@ fn queued_storage_work_holds_capacity_and_cancel_does_not_write() {
 }
 
 #[test]
-fn json_string_encoded_len_matches_serde_json_exactly() {
+fn state_value_wire_budget_matches_serde_json_exactly() {
     for b in 0u8..=0x7F {
         let bytes = [b];
         let s = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(
-            json_string_encoded_len(s),
+            crate::json_len(s, usize::MAX).unwrap(),
             serde_json::to_vec(s).unwrap().len(),
             "mismatch for ASCII byte 0x{b:02x}"
         );
@@ -481,11 +679,21 @@ fn json_string_encoded_len_matches_serde_json_exactly() {
         "mixed \"中文\"\t\u{000b}\\end",
     ] {
         assert_eq!(
-            json_string_encoded_len(sample),
+            crate::json_len(sample, usize::MAX).unwrap(),
             serde_json::to_vec(sample).unwrap().len(),
             "mismatch for sample {sample:?}"
         );
     }
+    let limit = iris_api::v2::MESSAGE_LIMIT - 4096;
+    let mut value = "\u{0001}".repeat((limit - 2) / 6);
+    value.push_str(&"x".repeat((limit - 2) % 6));
+    assert_eq!(serde_json::to_vec(&value).unwrap().len(), limit);
+    assert_eq!(validate_entry("a", Some(&value), VALUE_BYTES), Ok(()));
+    value.push('x');
+    assert_eq!(
+        validate_entry("a", Some(&value), VALUE_BYTES),
+        Err(ErrorCode::QuotaExceeded)
+    );
 }
 
 #[cfg(unix)]
@@ -499,8 +707,8 @@ fn linked_state_is_never_read_or_replaced_as_missing() {
         .write_state("key", Some("value"), &cancel)
         .unwrap();
     let original = f.root.join("original");
-    std::fs::rename(&f.storage.path, &original).unwrap();
-    symlink(&original, &f.storage.path).unwrap();
+    std::fs::rename(&f.storage.files.path, &original).unwrap();
+    symlink(&original, &f.storage.files.path).unwrap();
     assert_eq!(
         f.storage.read_state("key", &cancel),
         Err(ErrorCode::IoError)
@@ -510,27 +718,19 @@ fn linked_state_is_never_read_or_replaced_as_missing() {
         f.storage.write_state("key", None, &cancel),
         Err(ErrorCode::IoError)
     );
-    assert!(f.storage.path.is_symlink());
-    std::fs::remove_file(&f.storage.path).unwrap();
+    assert!(f.storage.files.path.is_symlink());
+    std::fs::remove_file(&f.storage.files.path).unwrap();
 
-    let candidate = Storage::new_with_staging(
-        f.root.clone(),
-        OWNER.into(),
-        [7; 32],
-        f.vault.clone(),
-        f.ledger.clone(),
-        true,
-    )
-    .unwrap();
-    symlink(&original, &candidate.staged_path).unwrap();
+    let candidate = f.staged();
+    symlink(&original, &candidate.files.staged).unwrap();
     assert_eq!(candidate.verify_staged(), Err(ErrorCode::IoError));
     assert_eq!(candidate.commit_staged(), Err(ErrorCode::IoError));
     assert_eq!(
         candidate.write_state("key", None, &cancel),
         Err(ErrorCode::IoError)
     );
-    assert!(candidate.staged_path.is_symlink());
-    assert!(!candidate.path.exists());
+    assert!(candidate.files.staged.is_symlink());
+    assert!(!candidate.files.path.exists());
 }
 
 #[test]
@@ -543,16 +743,8 @@ fn storage_executor_enforces_window_cap_stopped_and_global_context_cancel() {
     .unwrap();
 
     // Global task cancels on global context advance.
-    let gen0 = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(1),
-    };
-    let gen_next_ctx = Generation {
-        media: Id(1),
-        seek: Id(0),
-        context: Id(2),
-    };
+    let gen0 = crate::scope::test_generation(1, 0, 1);
+    let gen_next_ctx = crate::scope::test_generation(1, 0, 2);
     f.executor.generation_changed(gen0);
     let mut global_ctx = f.context();
     global_ctx.window = None;

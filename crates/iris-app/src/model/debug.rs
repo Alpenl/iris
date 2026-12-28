@@ -260,11 +260,11 @@ impl<S: SessionPort> AppModel<S> {
         let s = &self.workbench.settings;
         DebugUiSnapshot {
             seek_step: s.seek_step,
-            always_on_top: s.always_on_top_mode.should_pin(false),
+            always_on_top: self.always_on_top_target(),
             photo_filmstrip: s.photo_filmstrip,
             directory_open: s.directory_open,
             sidebar_mode: self.catalog.sidebar_mode(),
-            rows_len: self.catalog.rows().len(),
+            rows_len: self.catalog.row_count(),
             queue_len: self.catalog.queue().len(),
             keymap_scheme: self.workbench.keymap.scheme,
             theme_id: &s.theme_id,
@@ -353,6 +353,7 @@ mod tests {
     fn sorted_installed_plugin_ids_filters_corrupt_entries_and_sorts_uniquely() {
         let infos = vec![
             PluginInfo {
+                activation: Default::default(),
                 id: "z.theme".into(),
                 enabled: true,
                 status: PluginStatus::Ready,
@@ -366,6 +367,7 @@ mod tests {
                 source_summaries: Default::default(),
             },
             PluginInfo {
+                activation: Default::default(),
                 id: "broken.record".into(),
                 enabled: true,
                 status: PluginStatus::Failed(iris_api::v2::ErrorCode::InvalidArgument),
@@ -381,6 +383,7 @@ mod tests {
                 source_summaries: Default::default(),
             },
             PluginInfo {
+                activation: Default::default(),
                 id: "a.theme".into(),
                 enabled: false,
                 status: PluginStatus::Disabled,
@@ -394,6 +397,7 @@ mod tests {
                 source_summaries: Default::default(),
             },
             PluginInfo {
+                activation: Default::default(),
                 id: "z.theme".into(),
                 enabled: true,
                 status: PluginStatus::Ready,

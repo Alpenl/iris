@@ -298,9 +298,7 @@ impl Mailbox {
         context_scoped: bool,
     ) -> Result<IoContext, ErrorCode> {
         let state = self.lock();
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         if let Some(window) = window {
             if read.is_some() || self.role != Role::Control {
                 return Err(ErrorCode::Denied);
@@ -360,9 +358,7 @@ impl Mailbox {
             &[(Resource::HostBytes, (bytes.len() + 1024) as u64)],
         )?;
         let mut state = self.lock();
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         if state.events.len() >= 32 {
             return Err(ErrorCode::Backpressure);
         }
@@ -409,9 +405,7 @@ impl Mailbox {
             &[(Resource::HostBytes, (bytes.len() + 1024) as u64)],
         )?;
         let mut state = self.lock();
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         if state.generation.media != expected.media
             || expected.media != generation.media
             || generation.context.0 <= expected.context.0
@@ -488,9 +482,7 @@ impl Mailbox {
     pub(crate) fn advance(&self, generation: Generation) -> Result<(), ErrorCode> {
         let (cancel, context_cancel, reads) = {
             let mut state = self.lock();
-            if self.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&self.cancel)?;
             let old = state.generation;
             if !old.can_advance_to(generation) {
                 return Err(ErrorCode::StaleHandle);
@@ -601,9 +593,7 @@ impl Mailbox {
             &[(Resource::HostBytes, (resource.len() + 2048) as u64)],
         )?;
         let mut state = self.lock();
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         if state.reads.len() >= 4 || state.events.len() >= 32 {
             return Err(ErrorCode::Backpressure);
         }

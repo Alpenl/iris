@@ -19,7 +19,7 @@ mod window_ops;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::ClientToScreen,
+    Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, HMONITOR, MONITORINFO},
     System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
     UI::WindowsAndMessaging::GetClientRect,
 };
@@ -132,6 +132,30 @@ pub(super) fn client_screen_rect(hwnd: HWND) -> Option<RECT> {
             bottom: br.y,
         })
     }
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mi` is stack-allocated and initialized with `cbSize`.
+    unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() }.then_some(mi)
+}
+
+/// Computes the centered physical outer rect for moving a windowed frame onto `work`,
+/// clamping width and height so a larger-monitor window stays unambiguously on the target display.
+fn centered_window_rect_on_work_area(current: RECT, work: RECT) -> (i32, i32, i32, i32) {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let w = (current.right - current.left).max(1).min(work_w);
+    let h = (current.bottom - current.top).max(1).min(work_h);
+    let x = work.left + ((work_w - w) / 2).max(0);
+    let y = work.top + ((work_h - h) / 2).max(0);
+    (x, y, w, h)
 }
 
 pub(crate) fn next_traffic_light_slot(

@@ -1,21 +1,16 @@
 //! Window, sidebar, overlay, screenshot, and photo-view action handlers.
 
+use crate::ui::strings::feedback;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Window};
-use iris_app::{ActiveSource, OpenOrigin};
+use iris_app::OpenOrigin;
 use iris_core::library::Kind;
 use iris_core::settings::WindowFrame;
 
 use super::WindowShell;
-use super::actions::{
-    ActivatePreset, CycleAspect, CyclePreset, FitImage, FullscreenDisplay1, FullscreenDisplay2,
-    JumpToTime, NewWindow, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, OpenStreamUrl,
-    RefreshDirectory, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite,
-    ToggleFilmstrip, ToggleFullscreen, ToggleInfo, TogglePrivacyMode, ToggleSearch, ToggleStatsHud,
-    ToggleWindowFrame, TriggerPluginCommand,
-};
+use super::actions::{ActivatePreset, TriggerPluginCommand};
 use super::chrome::DirectoryPopup;
 use super::state::{
     ActiveOverlayLayer, BrowsePage, BuiltinDialog, EscapeStep, PluginFormLayer,
@@ -52,24 +47,6 @@ fn format_screenshot_stamp() -> String {
 }
 
 impl WindowShell {
-    pub(super) fn fullscreen_display_1(
-        &mut self,
-        _: &FullscreenDisplay1,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.fullscreen_on_display(0, window, cx);
-    }
-
-    pub(super) fn fullscreen_display_2(
-        &mut self,
-        _: &FullscreenDisplay2,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.fullscreen_on_display(1, window, cx);
-    }
-
     pub(in crate::ui) fn fullscreen_on_display(
         &mut self,
         display_index: usize,
@@ -100,13 +77,7 @@ impl WindowShell {
         );
         let Some(display_id) = ordered.get(display_index).copied() else {
             let loc = self.ui_locale();
-            self.show_toast(
-                loc.pick(
-                    "没有可用的目标显示器",
-                    "The requested display is unavailable",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::display_unavailable(loc), cx);
             return;
         };
         let origin_display = window.display(cx).map(|display| display.id());
@@ -131,13 +102,7 @@ impl WindowShell {
                 self.always_on_top_target(),
             ) {
                 let loc = self.ui_locale();
-                self.show_toast(
-                    loc.pick(
-                        "无法移动到目标显示器",
-                        "Could not move to the requested display",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::display_move_failed(loc), cx);
                 return;
             }
             self.chrome.geometry.prepare_manual_fullscreen_toggle(false);
@@ -169,13 +134,7 @@ impl WindowShell {
             self.always_on_top_target(),
         ) else {
             let loc = self.ui_locale();
-            self.show_toast(
-                loc.pick(
-                    "无法移动到目标显示器",
-                    "Could not move to the requested display",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::display_move_failed(loc), cx);
             return;
         };
         // Execute `SetWindowPos` outside GPUI's `App`/`Window` borrow so synchronous
@@ -187,13 +146,7 @@ impl WindowShell {
                 this.chrome.display_move_task = None;
                 if !moved {
                     let loc = this.ui_locale();
-                    this.show_toast(
-                        loc.pick(
-                            "无法移动到目标显示器",
-                            "Could not move to the requested display",
-                        ),
-                        cx,
-                    );
+                    this.show_toast(feedback::display_move_failed(loc), cx);
                     return;
                 }
                 match presenter_plan {
@@ -321,25 +274,13 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn toggle_favorite(
-        &mut self,
-        _: &ToggleFavorite,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
         if self.app.current_favorite_target().is_none() {
             return;
         }
         let loc = self.ui_locale();
         if !self.playback_view().may_share_current_identity() {
-            self.show_media_toast(
-                loc.pick(
-                    "此链接仅用于本次播放，无法收藏",
-                    "This session-only link cannot be favorited",
-                ),
-                false,
-                cx,
-            );
+            self.show_media_toast(feedback::session_link_favorite_unavailable(loc), false, cx);
             return;
         }
         let Some((_, added)) = self.app.toggle_current_favorite() else {
@@ -363,24 +304,14 @@ impl WindowShell {
         );
     }
 
-    pub(super) fn open_stream_url_action(
-        &mut self,
-        _: &OpenStreamUrl,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_stream_url_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
         }
         self.open_builtin_dialog(BuiltinDialog::OpenUrl, window, cx);
     }
 
-    pub(super) fn jump_to_time(
-        &mut self,
-        _: &JumpToTime,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn jump_to_time(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
         }
@@ -392,20 +323,11 @@ impl WindowShell {
         };
         let loc = self.ui_locale();
         if !matches!(kind, Some(Kind::Video | Kind::Audio)) || !loaded {
-            self.show_toast(
-                loc.pick("请先打开视频或音频", "Open a video or audio file first"),
-                cx,
-            );
+            self.show_toast(feedback::open_media_first(loc), cx);
             return;
         }
         if is_live || !duration.is_finite() || duration <= 0. {
-            self.show_toast(
-                loc.pick(
-                    "当前媒体不支持按时间跳转",
-                    "Current media does not support seeking to time",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::cannot_seek(loc), cx);
             return;
         }
         self.open_builtin_dialog(BuiltinDialog::JumpToTime, window, cx);
@@ -428,12 +350,7 @@ impl WindowShell {
         self.invoke_plugin_command(&act.plugin_id, &act.command_id, window, cx);
     }
 
-    pub(super) fn cycle_preset_action(
-        &mut self,
-        _: &CyclePreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn cycle_preset_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
         }
@@ -455,12 +372,7 @@ impl WindowShell {
         self.activate_preset(&act.id, Some(window), cx);
     }
 
-    pub(super) fn toggle_always_on_top(
-        &mut self,
-        _: &ToggleAlwaysOnTop,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlays.close_app_menu();
         let (pinned, wb) = self.app.workbench_mut().toggle_always_on_top();
         self.apply_workbench_changes(wb, Some(window), cx);
@@ -477,7 +389,6 @@ impl WindowShell {
 
     pub(super) fn toggle_window_frame_action(
         &mut self,
-        _: &ToggleWindowFrame,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -495,17 +406,12 @@ impl WindowShell {
         );
     }
 
-    pub(super) fn toggle_privacy_mode(
-        &mut self,
-        _: &TogglePrivacyMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_privacy_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.settings().privacy_mode;
         self.set_privacy_mode(next, Some(window), cx);
     }
 
-    pub(super) fn toggle_info(&mut self, _: &ToggleInfo, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
         if self.overlays.toggle_info_card() {
             self.overlays.info_scroll.set_offset(Default::default());
             self.app
@@ -518,12 +424,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(super) fn toggle_stats_hud(
-        &mut self,
-        _: &ToggleStatsHud,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_stats_hud(&mut self, cx: &mut Context<Self>) {
         let can_show = self.playback_view().current_media_uri().is_some()
             && !self.gallery_open()
             && !self.photo_open_failed();
@@ -559,15 +460,6 @@ impl WindowShell {
             }
             _ => false,
         }
-    }
-
-    pub(super) fn take_screenshot(
-        &mut self,
-        _: &TakeScreenshot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.capture_screenshot(true, window, cx);
     }
 
     pub(super) fn capture_screenshot(
@@ -652,28 +544,16 @@ impl WindowShell {
             Ok(receipt) => receipt,
             Err(e) => {
                 log::warn!("screenshot failed: {e:#}");
-                self.show_error_toast(
-                    loc.pick("截图失败，请稍后重试", "Screenshot failed; please retry"),
-                    cx,
-                );
+                self.show_error_toast(feedback::screenshot_failed(loc), cx);
                 return;
             }
         };
         self.register_video_screenshot(receipt, clipboard);
     }
 
-    pub(super) fn cycle_aspect(&mut self, _: &CycleAspect, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cycle_aspect(&mut self, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().cycle_aspect();
         self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn toggle_directory(
-        &mut self,
-        _: &ToggleDirectory,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_directory_with_kb(true, window, cx);
     }
 
     pub(in crate::ui) fn toggle_directory_with_kb(
@@ -731,12 +611,7 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn toggle_search(
-        &mut self,
-        _: &ToggleSearch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_active_modal() || self.app.active_custom_workbench().is_some() {
             return;
         }
@@ -774,16 +649,20 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(super) fn refresh_directory(
-        &mut self,
-        _: &RefreshDirectory,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn refresh_directory(&mut self, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
         }
-        if let ActiveSource::Plugin(ps) = self.catalog().active_source() {
+        if self.catalog().visible_source().is_none() {
+            if !self.app.refresh_shared_stores() {
+                self.app.catalog_mut().invalidate_favorite_items();
+            }
+            self.sync_favorite_scan_handle();
+            self.scan_visible_favorites(cx);
+            self.notify_ui(cx);
+            return;
+        }
+        if let Some(ps) = self.catalog().visible_plugin_source() {
             let (pid, sid) = (ps.plugin_id.clone(), ps.source_id.clone());
             self.refresh_plugin_source(&pid, &sid, cx);
             return;
@@ -800,12 +679,6 @@ impl WindowShell {
         self.catalog_ui.directory_refresh = Some(cx.spawn(async move |this, cx| {
             let scan = task.await;
             let _ = this.update(cx, |this, cx| {
-                let focused = this.catalog_ui.dir_focus_index.and_then(|i| {
-                    match this.catalog().rows().get(i)? {
-                        iris_app::DirRow::Item(item) => Some(item.uri.clone()),
-                        _ => None,
-                    }
-                });
                 let archive_err = match &scan {
                     iris_app::LocalRefreshOutcome::Archive(Err(err)) => {
                         Some(err.localized_message(this.ui_locale()))
@@ -829,9 +702,7 @@ impl WindowShell {
                     }
                     return;
                 }
-                this.catalog_ui.dir_focus_index = focused
-                    .as_ref()
-                    .and_then(|uri| this.catalog().current_row_index(Some(uri)));
+                this.restore_directory_focus();
                 // A directory refresh can replace a file at the same path.
                 // Path-only thumbnail caches must not keep presenting pixels
                 // decoded from the previous file contents.
@@ -841,7 +712,6 @@ impl WindowShell {
                 if this.catalog_ui.sidebar_kb_active {
                     this.request_playlist_preview_for_focus(cx);
                 }
-                this.scroll_directory_to_current();
                 this.ensure_filmstrip_thumbnails(cx);
                 this.notify_ui(cx);
                 let loc = this.ui_locale();
@@ -857,12 +727,7 @@ impl WindowShell {
         }));
     }
 
-    pub(super) fn open_settings(
-        &mut self,
-        _: &OpenSettings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_host_modal() {
             return;
         }
@@ -872,12 +737,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(super) fn open_command_palette(
-        &mut self,
-        _: &OpenCommandPalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_host_modal() {
             return;
         }
@@ -897,12 +757,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(super) fn toggle_fullscreen(
-        &mut self,
-        _: &ToggleFullscreen,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlays.close_menus();
         self.cancel_panel_drag();
         let currently_fs = window.is_fullscreen();
@@ -1056,7 +911,7 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn fit_image(&mut self, _: &FitImage, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn fit_image(&mut self, cx: &mut Context<Self>) {
         self.app.playback_mut().take_pending_photo_actual();
         let previous = self.active().image;
         self.active_mut().image.reset();
@@ -1079,32 +934,21 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn toggle_filmstrip(
-        &mut self,
-        _: &ToggleFilmstrip,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_filmstrip(&mut self, cx: &mut Context<Self>) {
         if !self.photo_filmstrip_available() {
-            self.show_toast(
-                self.ui_locale().pick(
-                    "请在含多张照片的本地列表中打开照片",
-                    "Open a photo in a local list with multiple photos",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::open_photo_list(self.ui_locale()), cx);
             return;
         }
-        self.toggle_filmstrip_preference(cx);
+        self.set_filmstrip_preference(!self.settings().photo_filmstrip, cx);
     }
 
-    pub(super) fn toggle_filmstrip_preference(&mut self, cx: &mut Context<Self>) {
-        let (_, wb) = self.app.workbench_mut().toggle_photo_filmstrip();
+    pub(super) fn set_filmstrip_preference(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let wb = self.app.workbench_mut().set_photo_filmstrip(enabled);
         self.ensure_filmstrip_thumbnails(cx);
         self.apply_workbench_changes(wb, None, cx);
     }
 
-    pub(super) fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn new_window(&mut self, cx: &mut Context<Self>) {
         if self.has_active_modal() {
             return;
         }
@@ -1154,18 +998,13 @@ impl WindowShell {
         .detach();
     }
 
-    pub(super) fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.ui_locale().pick("打开", "Open");
         let mixed = cx.can_select_mixed_files_and_dirs();
         self.prompt_open_paths(true, mixed, true, prompt, window, cx);
     }
 
-    pub(super) fn open_folder(
-        &mut self,
-        _: &OpenFolder,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.ui_locale().pick("打开文件夹", "Open Folder");
         self.prompt_open_paths(false, true, false, prompt, window, cx);
     }
@@ -1191,13 +1030,7 @@ impl WindowShell {
             let Some(utf8) = dir.to_str().map(str::to_owned) else {
                 let _ = this.update(cx, |this, cx| {
                     let loc = this.ui_locale();
-                    this.show_error_toast(
-                        loc.pick(
-                            "所选目录路径包含无法识别的字符",
-                            "Selected folder path contains invalid characters",
-                        ),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::invalid_folder_path(loc), cx);
                 });
                 return;
             };
@@ -1211,10 +1044,7 @@ impl WindowShell {
                 };
                 this.apply_workbench_changes(wb, None, cx);
                 let loc = this.ui_locale();
-                this.show_toast(
-                    loc.pick("已更新截图保存目录", "Screenshot folder updated"),
-                    cx,
-                );
+                this.show_toast(feedback::screenshot_folder_updated(loc), cx);
             });
         })
         .detach();

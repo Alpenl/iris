@@ -5,6 +5,7 @@ use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 use crate::ui::kit::{Button, icon_px, tip};
 use crate::ui::sidebar;
+use crate::ui::strings::feedback;
 use crate::ui::{
     WindowShell,
     kit::{dock_panel::*, ellipsis_text, form::chip_button, hstack, vstack},
@@ -450,13 +451,7 @@ impl WindowShell {
                     .map(|(key, layout)| (self.layout_file(key), layout)),
             );
             if change == PanelChange::Reset && batch.is_err() {
-                self.show_error_toast(
-                    self.ui_locale().pick(
-                        "无法安全恢复默认布局，已保留原文件",
-                        "Could not reset the layout safely. The original files were kept.",
-                    ),
-                    cx,
-                );
+                self.show_error_toast(feedback::layout_reset_failed(self.ui_locale()), cx);
                 return;
             }
             self.panels.deck = next;
@@ -480,13 +475,7 @@ impl WindowShell {
         }
         self.schedule_sync_window_fit(cx);
         if !saved {
-            self.show_error_toast(
-                self.ui_locale().pick(
-                    "面板布局已在当前窗口生效，未全部保存",
-                    "The layout is active in this window. Some changes could not be saved.",
-                ),
-                cx,
-            );
+            self.show_error_toast(feedback::layout_partly_saved(self.ui_locale()), cx);
         }
         self.drop_hidden_field();
         self.reconcile_note_jobs(cx);
@@ -501,6 +490,14 @@ impl WindowShell {
             self.text_inputs.clear_active_form();
             self.chrome.pending_focus_reconcile = true;
         }
+    }
+    pub(super) fn panel_widget_current(&self, id: Id, revision: iris_api::v2::WireU64) -> bool {
+        self.panel_visible(id)
+            && self
+                .panels
+                .mounts
+                .get(&id)
+                .is_some_and(|m| m.revision == revision)
     }
     fn panel_visible(&self, id: Id) -> bool {
         self.visible_deck().active(Mounted(id))
@@ -1284,7 +1281,7 @@ fn drop_target<E: InteractiveElement>(target: E, model: &Entity<WindowShell>, id
         move |s, paths: &gpui::ExternalPaths, w, cx| {
             cx.stop_propagation();
             if playlist {
-                s.queue_dropped_paths(paths, None, cx);
+                s.queue_dropped_paths(paths, iris_app::sidebar_pages::QueueDrop::Append, cx);
             } else {
                 s.open_dropped_paths(paths, w, cx);
             }

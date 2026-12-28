@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
-use iris_api::v2::{Capability, ErrorCode, HostCommand, Id, Reply, source::PlaylistEntry};
-use iris_api::{CommandSpec, PluginModal, SidebarPanel, StreamVariant, UiThemeSpec, Widget};
+use iris_api::v2::{Capability, ErrorCode, HostCommand, Id, source::PlaylistEntry};
+use iris_api::{SidebarPanel, StreamVariant, UiThemeSpec};
 use iris_core::bookmarks::LocationStore;
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::{Kind, SortBy, SortOrder};
@@ -39,6 +39,7 @@ use crate::plugins::{
     find_plugin_playlist_index, remote_search_query, resolve_playlist_current,
     should_record_progress, should_suppress_playback_error_toast,
 };
+use crate::test_support::{build_routed_wat, command_reply, command_spec, package_zip, wait_until};
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
 mod archive;
@@ -106,7 +107,7 @@ impl MockAppSession {
         });
     }
 
-    fn new(local_path: PathBuf, trace: Rc<RefCell<Vec<&'static str>>>) -> Self {
+    fn new(local_path: PathBuf) -> Self {
         Self {
             analysis: Default::default(),
             state: PlaybackState {
@@ -130,7 +131,7 @@ impl MockAppSession {
             photo_background: iris_core::photo::PhotoBackground::default(),
             commands: Vec::new(),
             applied_secondary_sub_pos: None,
-            trace,
+            trace: Rc::default(),
             shutdown_count: Cell::new(0),
         }
     }
@@ -191,21 +192,6 @@ impl SessionPort for MockAppSession {
 
     fn display_flips(&self) -> (bool, bool) {
         (false, false)
-    }
-
-    fn tracks_of(&self, kind: TrackKind) -> Vec<&Track> {
-        self.state
-            .tracks
-            .iter()
-            .filter(|t| t.kind == kind)
-            .collect()
-    }
-
-    fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
-        self.state
-            .tracks
-            .iter()
-            .find(|t| t.kind == kind && t.selected)
     }
 
     fn media_stats(&self) -> MediaStats {
@@ -340,6 +326,11 @@ impl SessionPort for MockAppSession {
             }
             Command::SeekAbsolute(s) => format!("SeekAbsolute({s:.1})"),
             Command::SetAudioDevice(dev) => format!("SetAudioDevice({dev})"),
+            Command::SetAudioPitchCorrection(on) => format!("SetAudioPitchCorrection({on})"),
+            Command::SetAudioNormalizeDownmix(on) => format!("SetAudioNormalizeDownmix({on})"),
+            Command::SetAudioDownmixLevels { lfe_downmix, .. } => {
+                format!("SetAudioDownmixLevels({lfe_downmix})")
+            }
             Command::SetAudioEqPreset(preset) => {
                 self.state.audio_eq_preset = *preset;
                 format!("SetAudioEqPreset({preset:?})")
@@ -478,10 +469,17 @@ impl SessionPort for MockAppSession {
     }
 }
 
-fn build_test_app_model(
-    dir: &TempAppDir,
-    trace: Rc<RefCell<Vec<&'static str>>>,
-) -> (AppModel<MockAppSession>, PathBuf, PathBuf, PathBuf) {
+fn test_catalog(locations: LocationStore, store: Store) -> CatalogController {
+    CatalogController::with_stores(
+        locations,
+        store,
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+    )
+}
+
+fn build_test_app_model(dir: &TempAppDir) -> (AppModel<MockAppSession>, PathBuf, PathBuf, PathBuf) {
     let now = Instant::now();
     let media_file = dir.join("episode-01.mp4");
     std::fs::write(&media_file, b"stub").unwrap();
@@ -508,14 +506,8 @@ fn build_test_app_model(
     );
     let store = Store::load_from_dir(&store_dir);
     let locations = LocationStore::load_from(&locations_file);
-    let catalog = CatalogController::with_stores(
-        locations,
-        store,
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
-    );
-    let playback = PlaybackOrchestrator::new(MockAppSession::new(media_file.clone(), trace), now);
+    let catalog = test_catalog(locations, store);
+    let playback = PlaybackOrchestrator::new(MockAppSession::new(media_file.clone()), now);
     let mut app = AppModel::from_parts(playback, catalog, plugins, startup.workbench);
     app.apply_startup_session_settings();
     (app, settings_file, store_dir, media_file)
@@ -530,7 +522,7 @@ const PNG_16X10: &[u8] = &[
 ];
 
 fn build_headless_app(dir: &TempAppDir) -> AppModel<Session> {
-    let (parts, _, _, _) = build_test_app_model(dir, Rc::default());
+    let (parts, _, _, _) = build_test_app_model(dir);
     let (player, _rx) =
         PlaybackOrchestrator::open_window(Session::new_headless(true).unwrap(), Instant::now())
             .unwrap();
@@ -553,12 +545,9 @@ fn shared_test_window<S: SessionPort>(
         &wb.settings().theme_id,
         Instant::now(),
     );
-    let catalog = CatalogController::with_stores(
+    let catalog = test_catalog(
         LocationStore::load_from(&dir.join("locations.json")),
         Store::load_from_dir(&dir.join("store")),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
     );
     AppModel::from_parts(playback, catalog, plugins, wb)
 }
@@ -580,7 +569,7 @@ fn updater_policy_from_settings_backup_or_portable_import_cancels_the_same_live_
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let source = TempAppDir::new("updater-source");
-    let (mut template, _, _, _) = build_test_app_model(&source, Rc::default());
+    let (mut template, _, _, _) = build_test_app_model(&source);
     template.workbench_mut().set_auto_update_mode(Off).unwrap();
     let selection = BackupSelection {
         settings: true,
@@ -599,9 +588,9 @@ fn updater_policy_from_settings_backup_or_portable_import_cancels_the_same_live_
 
     for entry in ["settings", "backup", "portable"] {
         let target = TempAppDir::new(entry);
-        let (mut app, settings, _, _) = build_test_app_model(&target, Rc::default());
+        let (mut app, settings, _, _) = build_test_app_model(&target);
         let peer_dir = TempAppDir::new("updater-peer");
-        let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+        let (mut peer, _, _, _) = build_test_app_model(&peer_dir);
         peer.workbench = app.clone_workbench_for_secondary_window().workbench;
         let now = Instant::now();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -613,7 +602,7 @@ fn updater_policy_from_settings_backup_or_portable_import_cancels_the_same_live_
         assert!(updater.check_for_updates(None, now));
         assert!(!updater.check_for_updates(Some(1), now));
         let mut connection = None;
-        wait_until_app("one local update check", || {
+        wait_until("one local update check", || {
             connection = listener.accept().ok().map(|(stream, _)| stream);
             connection.is_some()
         });
@@ -730,9 +719,9 @@ fn telemetry_gates_follow_the_profile_and_restores_cannot_reenable_uploads() {
     use iris_core::backup::BackupSelection;
 
     let dir = TempAppDir::new("telemetry");
-    let (mut app, path, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, path, _, _) = build_test_app_model(&dir);
     let peer_dir = TempAppDir::new("telemetry-peer");
-    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir);
     peer.workbench = app.clone_workbench_for_secondary_window().workbench;
     let backup = app
         .export_profile_bundle_json("1.0.0", BackupSelection::default())
@@ -785,9 +774,9 @@ fn telemetry_follows_save_failure_retry_and_write_protection_across_windows() {
     use iris_core::portable_import::{PortableImportError, probe_portable_import_in};
 
     let dir = TempAppDir::new("telemetry-retry");
-    let (mut first, path, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut first, path, _, _) = build_test_app_model(&dir);
     let peer_dir = TempAppDir::new("telemetry-retry-peer");
-    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir);
     peer.workbench = first.clone_workbench_for_secondary_window().workbench;
     first.playback.session_mut().commands.clear();
     peer.playback.session_mut().commands.clear();
@@ -834,7 +823,7 @@ fn photo_selection_tracks_an_in_flight_turn_without_retargeting_the_player() {
     use iris_core::library::entry_from_path;
 
     let dir = TempAppDir::new("photo-selection");
-    let (mut app, _, _, video) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, video) = build_test_app_model(&dir);
     let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
     let current = MediaUri::Local(a.clone());
     app.playback.session_mut().kind = Some(Kind::Photo);
@@ -911,7 +900,7 @@ fn photo_comparison_cannot_leave_the_local_album_in_a_mixed_queue() {
         ),
     ] {
         let profile = TempAppDir::new("photo-compare-profile");
-        let (mut app, _, _, _) = build_test_app_model(&profile, Rc::default());
+        let (mut app, _, _, _) = build_test_app_model(&profile);
         app.playback.session_mut().kind = Some(Kind::Photo);
         app.playback.session_mut().local_path = Some(path.clone());
         assert!(app.push_queue_item(QueueItem::new(current.clone(), "a", Kind::Photo)));
@@ -926,7 +915,7 @@ fn photo_comparison_cannot_leave_the_local_album_in_a_mixed_queue() {
 #[test]
 fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
     let dir = TempAppDir::new("photo-annotations");
-    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir);
     let a = dir.join("A.jpg");
     let b = dir.join("B.jpg");
     std::fs::write(&a, b"original").unwrap();
@@ -974,7 +963,7 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
 #[test]
 fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
     let dir = TempAppDir::new("photo-not-ready");
-    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir);
     app.playback.session_mut().kind = Some(Kind::Photo);
     let rate = Some(AnnotationEdit::Rating { rating: 4 });
     app.playback.session_mut().loaded = false;
@@ -997,7 +986,7 @@ fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
 #[test]
 fn photo_annotation_visibility_and_access_follow_privacy_and_session_identity() {
     let dir = TempAppDir::new("photo-private");
-    let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir);
     app.playback.session_mut().kind = Some(Kind::Photo);
     assert!(app.can_access_photo_annotations());
     for (privacy, private_identity) in [(true, false), (true, true), (false, true)] {
@@ -1019,7 +1008,7 @@ fn photo_annotation_visibility_and_access_follow_privacy_and_session_identity() 
 fn photo_navigation_cancels_reads_and_privacy_and_shutdown_still_cancel_writes() {
     for boundary in ["refresh", "privacy", "shutdown", "video"] {
         let dir = TempAppDir::new("photo-cancel");
-        let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
+        let (mut app, _, store_dir, _) = build_test_app_model(&dir);
         if boundary != "video" {
             app.playback.session_mut().kind = Some(Kind::Photo);
         }
@@ -1048,7 +1037,7 @@ fn photo_navigation_cancels_reads_and_privacy_and_shutdown_still_cancel_writes()
 #[test]
 fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows() {
     let dir = TempAppDir::new("restore-source");
-    let (mut source, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut source, settings, _, _) = build_test_app_model(&dir);
     let locations = dir.join("locations.json");
     let old = source.export_workbench_sync_snapshot();
     source.catalog.locations_mut().block_writes();
@@ -1059,7 +1048,7 @@ fn failed_restore_guards_survive_sibling_refresh_pending_edits_and_new_windows()
     let independent = r#"{ "bookmarks" : [] }"#;
     for pending in [false, true] {
         let peer_dir = TempAppDir::new("restore-peer");
-        let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+        let (mut peer, _, _, _) = build_test_app_model(&peer_dir);
         assert!(
             !peer.inherit_workbench_write_blocks(&guarded),
             "other profiles are independent"
@@ -1101,9 +1090,9 @@ fn failed_portable_import_protects_repaired_settings_from_both_windows() {
 
     let target = TempAppDir::new("portable-target");
     let source = TempAppDir::new("portable-source");
-    let (mut app, settings, _, _) = build_test_app_model(&target, Rc::default());
+    let (mut app, settings, _, _) = build_test_app_model(&target);
     let peer_dir = TempAppDir::new("portable-peer");
-    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir);
     peer.workbench = app.clone_workbench_for_secondary_window().workbench;
 
     let import = |app: &mut AppModel<MockAppSession>| {
@@ -1149,9 +1138,9 @@ fn failed_restore_protects_a_new_keymap_symlink_from_edits_in_both_windows() {
     use iris_core::keymap::KeymapScheme;
 
     let dir = TempAppDir::new("restore-link");
-    let (mut source, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut source, _, _, _) = build_test_app_model(&dir);
     let peer_dir = TempAppDir::new("restore-link-peer");
-    let (mut peer, _, _, _) = build_test_app_model(&peer_dir, Rc::default());
+    let (mut peer, _, _, _) = build_test_app_model(&peer_dir);
     peer.workbench = source.clone_workbench_for_secondary_window().workbench;
     let selection = BackupSelection {
         settings: false,
@@ -1186,7 +1175,7 @@ fn failed_restore_protects_a_new_keymap_symlink_from_edits_in_both_windows() {
 #[test]
 fn screenshot_directory_is_saved_exactly_or_left_unchanged() {
     let dir = TempAppDir::new("screenshot-directory");
-    let (mut app, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, settings, _, _) = build_test_app_model(&dir);
     let shots = dir.join("中文 Shots");
     std::fs::create_dir(&shots).unwrap();
     let path = shots.to_str().unwrap();
@@ -1222,7 +1211,7 @@ fn screenshot_directory_is_saved_exactly_or_left_unchanged() {
 #[test]
 fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
     let dir = TempAppDir::new("sync-save-status");
-    let (mut peer, settings, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut peer, settings, _, _) = build_test_app_model(&dir);
     let mut source = peer.clone_workbench_for_secondary_window().workbench;
     peer.workbench.settings.window_width = Some(937.);
     peer.playback.session_mut().commands.clear();
@@ -1260,9 +1249,8 @@ fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
 #[test]
 fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_shutdown() {
     let dir = TempAppDir::new("e2e");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, settings_file, records_file, media_file) =
-        build_test_app_model(&dir, Rc::clone(&trace));
+    let (mut app, settings_file, records_file, media_file) = build_test_app_model(&dir);
+    let trace = Rc::clone(&app.playback.session().trace);
     let now = Instant::now();
 
     // 1. Fresh defaults: sidebar starts closed, standard frame + dock, OSD TopCenter.
@@ -1526,8 +1514,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
 #[test]
 fn shutdown_persists_fullscreen_and_respects_disabled_remember_window_size() {
     let dir = TempAppDir::new("window-mode-shutdown");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::clone(&trace));
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir);
 
     // Fullscreen takes precedence over maximized on shutdown persistence.
     app.persist_shutdown_state(Some(WindowStateSnapshot {
@@ -1560,82 +1547,34 @@ fn shutdown_persists_fullscreen_and_respects_disabled_remember_window_size() {
     assert!(after_disabled.window_fullscreen);
 }
 
-fn sample_plugin_modal() -> PluginModal {
-    PluginModal {
-        id: "webdav-auth".into(),
-        title: "连接 WebDAV".into(),
-        subtitle: None,
-        submit_label: Some("保存".into()),
-        cancel_label: Some("取消".into()),
-        secondary_actions: Vec::new(),
-        status: None,
-        timer: None,
-        widgets: vec![
-            Widget::Input {
-                id: "url".into(),
-                label: Some("服务器地址".into()),
-                value: "https://example.com/dav".into(),
-                placeholder: String::new(),
-                secret: false,
-                action_id: None,
-                visible_when: None,
-            },
-            Widget::Input {
-                id: "pass".into(),
-                label: Some("密码".into()),
-                value: String::new(),
-                placeholder: String::new(),
-                secret: true,
-                action_id: None,
-                visible_when: None,
-            },
-            Widget::Toggle {
-                id: "ro".into(),
-                label: "只读".into(),
-                checked: true,
-                action_id: None,
-                visible_when: None,
-            },
-        ],
-        width: None,
-        max_height: None,
-        hide_footer: false,
-    }
-}
-
 #[test]
 fn plugin_modal_async_submit_debounces_and_clears_on_error_or_cancel() {
     let mut modal_state = PluginModalState::default();
-    let modal = sample_plugin_modal();
     let mut raw = BTreeMap::new();
     raw.insert("url".into(), "https://nas.local:5006".into());
     raw.insert("pass".into(), "bad-pass".into());
     raw.insert("ro".into(), "true".into());
 
     let vals = modal_state
-        .begin_submit("iris.webdav", &modal, raw.clone())
+        .begin_submit(1, raw.clone())
         .expect("first submit proceeds");
     assert_eq!(
         vals.get("url").map(String::as_str),
         Some("https://nas.local:5006")
     );
     assert!(
-        modal_state
-            .begin_submit("iris.webdav", &modal, raw.clone())
-            .is_none(),
+        modal_state.begin_submit(1, raw.clone()).is_none(),
         "duplicate submit while in-flight must be debounced"
     );
 
-    modal_state.fail_submission_for("iris.webdav", None);
+    modal_state.fail_submission_for(1, None);
     assert!(
-        modal_state
-            .begin_submit("iris.webdav", &modal, raw)
-            .is_some(),
+        modal_state.begin_submit(1, raw).is_some(),
         "retry proceeds after validation error clears in-flight state"
     );
-    modal_state.fail_submission_for("iris.webdav", Some("验证失败"));
+    modal_state.fail_submission_for(1, Some("验证失败"));
     modal_state.on_edit();
-    assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
+    assert!(!modal_state.is_submitting(1));
     assert!(modal_state.error().is_none());
 
     modal_state.on_cancel();
@@ -1772,16 +1711,11 @@ fn stream_meta_playlist_search_scoped_guards_and_consent_isolation_contracts() {
     assert!(consent_busy.contains(&Id(2)));
 
     let mut modal_state = PluginModalState::default();
-    let modal = sample_plugin_modal();
-    assert!(
-        modal_state
-            .begin_submit("iris.webdav", &modal, BTreeMap::new())
-            .is_some()
-    );
-    assert!(!modal_state.fail_submission_for("other.plugin", None));
-    assert!(modal_state.is_submitting("iris.webdav", "webdav-auth"));
-    assert!(modal_state.fail_submission_for("iris.webdav", None));
-    assert!(!modal_state.is_submitting("iris.webdav", "webdav-auth"));
+    assert!(modal_state.begin_submit(1, BTreeMap::new()).is_some());
+    assert!(!modal_state.fail_submission_for(2, None));
+    assert!(modal_state.is_submitting(1));
+    assert!(modal_state.fail_submission_for(1, None));
+    assert!(!modal_state.is_submitting(1));
 
     // 5. GPU reset recovery generation fencing & restored-vid skip
     assert!(crate::should_recover_after_gpu_reset(
@@ -1826,7 +1760,7 @@ fn untitled_plugin_media_uses_display_locale_without_inventing_source_metadata()
     use iris_core::locale::UiLocale;
 
     let dir = TempAppDir::new("plugin-display-title");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let session = app.playback.session_mut();
     session.local_path = None;
     session.has_scoped = true;
@@ -1852,12 +1786,48 @@ fn untitled_plugin_media_uses_display_locale_without_inventing_source_metadata()
 }
 
 #[test]
+fn while_playing_pin_tracks_the_target_in_snapshots_and_workspace_changes() {
+    use iris_core::settings::AlwaysOnTopMode;
+
+    let dir = TempAppDir::new("playback-pin");
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    let now = Instant::now();
+    app.workbench
+        .set_always_on_top_mode(AlwaysOnTopMode::WhilePlaying);
+    app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+    app.broadcast_plugin_workspace_changed(now);
+
+    for (event, pinned, changed) in [
+        (SessionEvent::Paused(false), true, true),
+        (SessionEvent::Paused(false), true, false),
+        (SessionEvent::Paused(true), false, true),
+        (SessionEvent::Paused(false), true, true),
+        (SessionEvent::Ended(true), false, true),
+    ] {
+        let report = app.process_session_updates(vec![event], false, now);
+        if changed {
+            assert!(report.changes.affects_plugin_state());
+        }
+        app.broadcast_plugin_state_changed(now);
+        let snapshot = app
+            .plugins
+            .playback_snapshot(app.playback.session(), app.catalog.store());
+        assert_eq!(app.always_on_top_target(), pinned);
+        assert_eq!(snapshot.always_on_top, pinned);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        assert_eq!(app.debug_ui_snapshot().always_on_top, pinned);
+        assert_eq!(app.plugins.is_workspace_event_dirty(), changed);
+        app.broadcast_plugin_workspace_changed(now);
+        assert!(!app.plugins.is_workspace_event_dirty());
+    }
+}
+
+#[test]
 fn locale_preference_resolves_and_propagates_across_controllers() {
     use iris_core::locale::{AppLocale, UiLocale};
 
     let dir = TempAppDir::new("locale");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
 
     assert_eq!(app.settings().locale, AppLocale::System);
     assert_eq!(app.ui_locale(Some("zh-Hans-CN")), UiLocale::ZhHans);
@@ -1893,91 +1863,10 @@ fn locale_preference_resolves_and_propagates_across_controllers() {
     assert!(app.set_locale(AppLocale::ZhHans).is_none());
 }
 
-fn wait_until_app(label: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + std::time::Duration::from_secs(10);
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {label}");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-fn build_simple_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) -> String {
-    let encode = |s: &str| s.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
-    let mut data_defs = String::new();
-    let mut match_arms = String::new();
-    let mut offset = 2048_u32;
-    let mut add_lit = |s: &str| -> (u32, u32) {
-        let cur = offset;
-        let encoded = encode(s);
-        data_defs.push_str(&format!("(data (i32.const {cur}) \"{encoded}\")\n"));
-        offset += (s.len() as u32 + 16) & !7;
-        (cur, s.len() as u32)
-    };
-    for (needle, reply) in rules {
-        let (off, len) = add_lit(reply);
-        let pat = u64::from_le_bytes(**needle);
-        let ptr_len = (u64::from(off) << 32) | u64::from(len);
-        match_arms.push_str(&format!(
-            "local.get $ptr local.get $len i64.const {pat} call $has8 i32.const 0 i32.ge_s\n\
-             if i64.const {ptr_len} return end\n"
-        ));
-    }
-    let (fb_off, fb_len) = add_lit(fallback_json);
-    let fb_ptr_len = (u64::from(fb_off) << 32) | u64::from(fb_len);
-    format!(
-        r#"(module
-            (memory (export "memory") 2 4)
-            {data_defs}
-            (func (export "iris_abi_version") (result i32) i32.const 2)
-            (func (export "iris_alloc") (param i32) (result i32) i32.const 32768)
-            (func (export "iris_dealloc") (param i32 i32))
-            (func $has8 (param $ptr i32) (param $len i32) (param $pat i64) (result i32)
-                (local $i i32)
-                (block $out (loop $lp
-                    local.get $i i32.const 8 i32.add local.get $len i32.gt_u br_if $out
-                    local.get $ptr local.get $i i32.add i64.load align=1 local.get $pat i64.eq
-                    if local.get $i i32.const 8 i32.add return end
-                    local.get $i i32.const 1 i32.add local.set $i br $lp))
-                i32.const -1)
-            (func (export "iris_on_event") (param $ptr i32) (param $len i32) (result i64)
-                {match_arms}
-                i64.const {fb_ptr_len})
-        )"#
-    )
-}
-
-fn package_model_plugin_zip(
-    id: &str,
-    perms: &[Capability],
-    commands: &[CommandSpec],
-    theme: Option<UiThemeSpec>,
-    wat_src: &str,
-) -> Vec<u8> {
-    use std::io::{Cursor, Write};
-
-    let wasm = wat::parse_str(wat_src).expect("valid WAT");
-    let mut manifest = serde_json::json!({
-        "id": id,
-        "name": format!("Plugin {id}"),
-        "version": "0.1.0",
-        "protocol": 2,
-        "abi": 2,
-        "api_version": iris_api::PLUGIN_API_VERSION,
-        "entry": "plugin.wasm",
-        "permissions": perms,
-        "commands": commands,
-    });
-    if let Some(t) = theme {
-        manifest["theme"] = serde_json::to_value(t).unwrap();
-    }
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let opts = zip::write::SimpleFileOptions::default();
-    zip.start_file("plugin.json", opts).unwrap();
-    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
-        .unwrap();
-    zip.start_file("plugin.wasm", opts).unwrap();
-    zip.write_all(&wasm).unwrap();
-    zip.finish().unwrap().into_inner()
+fn review_and_approve(app: &mut AppModel<MockAppSession>, path: PathBuf, label: &str) {
+    let _ = app.review_plugin_package(path);
+    app.poll_plugins_until(label, |app| app.plugins().review_summary().is_some());
+    let _ = app.approve_host_consent();
 }
 
 fn install_plugin_with_grants(
@@ -1990,8 +1879,7 @@ fn install_plugin_with_grants(
     let pkg = dir.join(&format!("{plugin_id}.irisplugin"));
     std::fs::write(&pkg, zip_bytes).unwrap();
     let _ = app.review_plugin_package(pkg);
-    wait_until_app("review summary ready", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("review summary ready", |app| {
         app.plugins()
             .review_summary()
             .is_some_and(|r| r.manifest.id == plugin_id)
@@ -2001,8 +1889,7 @@ fn install_plugin_with_grants(
         .window()
         .approve_review(review_id, grants, false)
         .expect("approve review");
-    wait_until_app("plugin installed", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("plugin installed", |app| {
         !app.plugins().has_host_consent()
             && app.plugins().list().iter().any(|p| {
                 p.id == plugin_id && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
@@ -2011,8 +1898,7 @@ fn install_plugin_with_grants(
     if !app.plugins().window().is_ready(plugin_id) {
         let _ = app.activate_plugin(plugin_id);
     }
-    wait_until_app("plugin ready", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("plugin ready", |app| {
         !app.plugins().has_host_consent()
             && app.plugins().window().is_ready(plugin_id)
             && app
@@ -2026,8 +1912,8 @@ fn install_plugin_with_grants(
 fn install_slow_source(app: &mut AppModel<MockAppSession>, dir: &TempAppDir) -> &'static str {
     let pid = "demo.slow-source";
     // Acknowledge requests without completing them, as a remote resolver would.
-    let wat = build_simple_routed_wat(&[], r#"{"ok":[]}"#);
-    let zip = package_model_plugin_zip(pid, &[Capability::MediaSource], &[], None, &wat);
+    let wat = build_routed_wat(&[], r#"{"ok":[]}"#);
+    let zip = package_zip(pid, &[Capability::MediaSource], &[], &[], None, &wat);
     install_plugin_with_grants(
         app,
         dir,
@@ -2043,7 +1929,7 @@ fn pending_directory_play_suppresses_only_the_same_row_and_start() {
     use crate::plugins::PluginSideEffect;
     use iris_api::v2::source::PlaybackStart::{Beginning, Resume};
     let dir = TempAppDir::new("slow-source");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let pid = install_slow_source(&mut app, &dir);
     let installation = app.plugins().plugin_identity(pid).unwrap().0.to_owned();
     let visits = &mut app.plugins_mut().catalog_visits;
@@ -2092,15 +1978,15 @@ fn pending_directory_play_suppresses_only_the_same_row_and_start() {
 #[test]
 fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance() {
     let dir = TempAppDir::new("theme-chrome");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, settings_file, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
-    let noop_wat = build_simple_routed_wat(&[], &empty_reply);
+    let empty_reply = command_reply(Vec::new());
+    let noop_wat = build_routed_wat(&[], &empty_reply);
 
-    let floating_zip = package_model_plugin_zip(
+    let floating_zip = package_zip(
         "demo.floating-theme",
         &[Capability::UiTheme],
+        &[],
         &[],
         Some(UiThemeSpec {
             name: Some("Floating Amber".into()),
@@ -2109,9 +1995,10 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         }),
         &noop_wat,
     );
-    let plain_zip = package_model_plugin_zip(
+    let plain_zip = package_zip(
         "demo.plain-theme",
         &[Capability::UiTheme],
+        &[],
         &[],
         Some(UiThemeSpec {
             name: Some("Plain Studio".into()),
@@ -2120,9 +2007,10 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
         }),
         &noop_wat,
     );
-    let denied_zip = package_model_plugin_zip(
+    let denied_zip = package_zip(
         "demo.denied-theme",
         &[Capability::UiTheme],
+        &[],
         &[],
         Some(UiThemeSpec {
             name: Some("Ungranted Theme".into()),
@@ -2238,8 +2126,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
 #[test]
 fn sidebar_has_two_pages_and_cycling_toggles_between_them() {
     let dir = TempAppDir::new("sidebar-tabs");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
 
     assert_eq!(app.catalog().sidebar_mode(), SidebarMode::Browse);
     assert_eq!(
@@ -2254,9 +2141,8 @@ fn sidebar_has_two_pages_and_cycling_toggles_between_them() {
 #[test]
 fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
     let dir = TempAppDir::new("sidebar-exclusive");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    let empty_reply = command_reply(Vec::new());
     let panel = |title: &str| {
         Some(Box::new(SidebarPanel {
             title: title.into(),
@@ -2264,13 +2150,7 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
             timer: None,
         }))
     };
-    let show = |id: &str| CommandSpec {
-        id: id.into(),
-        title: "Show".into(),
-        subtitle: None,
-        shortcut_hint: None,
-        context_menu: false,
-    };
+    let show = |id: &str| command_spec(id, "Show");
 
     // The owner publishes its panel plus an exclusive preset; a second plugin shows its own panel + plain preset.
     let exclusive = |on: bool| iris_api::PresetSpec {
@@ -2285,34 +2165,29 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
         playback: None,
         open_source_id: None,
     };
-    let owner_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::SetSidebar {
-                panel: panel("Owner"),
-            },
-            HostCommand::SetPreset {
-                preset: Some(Box::new(exclusive(true))),
-            },
-        ],
-    })
-    .unwrap();
-    let other_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::SetSidebar {
-                panel: panel("Other"),
-            },
-            HostCommand::SetPreset {
-                preset: Some(Box::new(exclusive(false))),
-            },
-        ],
-    })
-    .unwrap();
+    let owner_reply = command_reply(vec![
+        HostCommand::SetSidebar {
+            panel: panel("Owner"),
+        },
+        HostCommand::SetPreset {
+            preset: Some(Box::new(exclusive(true))),
+        },
+    ]);
+    let other_reply = command_reply(vec![
+        HostCommand::SetSidebar {
+            panel: panel("Other"),
+        },
+        HostCommand::SetPreset {
+            preset: Some(Box::new(exclusive(false))),
+        },
+    ]);
     for (id, reply) in [("demo.owner", &owner_reply), ("demo.other", &other_reply)] {
-        let wat = build_simple_routed_wat(&[(b"show_pnl", reply)], &empty_reply);
-        let zip = package_model_plugin_zip(
+        let wat = build_routed_wat(&[(b"show_pnl", reply)], &empty_reply);
+        let zip = package_zip(
             id,
             &[Capability::UiSidebar],
             &[show("show_pnl")],
+            &[],
             None,
             &wat,
         );
@@ -2327,8 +2202,7 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
     }
     let binge = iris_core::preset::plugin_preset_id("demo.owner");
     let plain = iris_core::preset::plugin_preset_id("demo.other");
-    wait_until_app("both panels and the presets published", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("both panels and the presets published", |app| {
         app.plugins().window().sidebar_panels().len() == 2
             && app.find_preset(&binge).is_some()
             && app.find_preset(&plain).is_some()
@@ -2361,9 +2235,21 @@ fn exclusive_plugin_preset_owns_the_sidebar_until_left() {
 
 #[test]
 fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_single_file_policy() {
+    let sequential = EofOutcome::SaveAndStepNext {
+        wrap: false,
+        shuffle: false,
+    };
+    let repeat_all = EofOutcome::SaveAndStepNext {
+        wrap: true,
+        shuffle: false,
+    };
+    let shuffled_step = EofOutcome::SaveAndStepNext {
+        wrap: true,
+        shuffle: true,
+    };
+
     let dir = TempAppDir::new("queue-eof");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     let t1 = dir.join("track-01.mp4");
@@ -2407,35 +2293,17 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     // auto-advance instead of halting on Track 1.
     assert_eq!(app.settings().on_eof, OnEof::Pause);
     assert_eq!(app.catalog().queue_order(), QueueOrder::Sequential);
-    assert_eq!(
-        fire_eof(&mut app, &t1, false),
-        EofOutcome::SaveAndStepNext {
-            wrap: false,
-            shuffle: false,
-        }
-    );
+    assert_eq!(fire_eof(&mut app, &t1, false), sequential);
     assert!(matches!(
         app.step_media_with_mode(1, false, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == u2
     ));
-    assert_eq!(
-        fire_eof(&mut app, &t2, false),
-        EofOutcome::SaveAndStepNext {
-            wrap: false,
-            shuffle: false,
-        }
-    );
+    assert_eq!(fire_eof(&mut app, &t2, false), sequential);
     assert!(matches!(
         app.step_media_with_mode(1, false, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == u3
     ));
-    assert_eq!(
-        fire_eof(&mut app, &t3, false),
-        EofOutcome::SaveAndStepNext {
-            wrap: false,
-            shuffle: false,
-        }
-    );
+    assert_eq!(fire_eof(&mut app, &t3, false), sequential);
     assert!(matches!(
         app.step_media_with_mode(1, false, false, now),
         StepAction::EndOfQueue
@@ -2443,13 +2311,7 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
 
     // `RepeatAll` wraps from the last queued item back to Track 1 on EOF.
     app.set_queue_order(QueueOrder::RepeatAll);
-    assert_eq!(
-        fire_eof(&mut app, &t3, false),
-        EofOutcome::SaveAndStepNext {
-            wrap: true,
-            shuffle: false,
-        }
-    );
+    assert_eq!(fire_eof(&mut app, &t3, false), repeat_all);
     assert!(matches!(
         app.step_media_with_mode(1, true, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == u1
@@ -2471,13 +2333,7 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
         .expect("local queue item")
         .to_path_buf();
     for _ in 0..2 {
-        assert_eq!(
-            fire_eof(&mut app, &cur_path, false),
-            EofOutcome::SaveAndStepNext {
-                wrap: true,
-                shuffle: true,
-            }
-        );
+        assert_eq!(fire_eof(&mut app, &cur_path, false), shuffled_step);
         match app.step_media_with_mode(1, true, true, now) {
             StepAction::OpenMediaUri { uri, .. } => {
                 cur_path = uri.as_local_path().expect("local queue item").to_path_buf();
@@ -2492,13 +2348,7 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     // Crossing the round boundary re-seeds and visits a full round 2 with no immediate repeat.
     let mut round2 = Vec::new();
     for _ in 0..3 {
-        assert_eq!(
-            fire_eof(&mut app, &cur_path, false),
-            EofOutcome::SaveAndStepNext {
-                wrap: true,
-                shuffle: true,
-            }
-        );
+        assert_eq!(fire_eof(&mut app, &cur_path, false), shuffled_step);
         match app.step_media_with_mode(1, true, true, now) {
             StepAction::OpenMediaUri { uri, .. } => {
                 assert_ne!(
@@ -2531,13 +2381,7 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     // Removing the currently playing item from the queue preserves queue EOF stepping via gap anchor.
     app.set_queue_order(QueueOrder::Sequential);
     assert!(app.remove_queue_uri(&u2));
-    assert_eq!(
-        fire_eof(&mut app, &t2, false),
-        EofOutcome::SaveAndStepNext {
-            wrap: false,
-            shuffle: false,
-        }
-    );
+    assert_eq!(fire_eof(&mut app, &t2, false), sequential);
     assert!(matches!(
         app.step_media_with_mode(1, false, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == u3
@@ -2547,29 +2391,11 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     app.clear_queue();
     assert_eq!(fire_eof(&mut app, &t1, false), EofOutcome::SaveAndSettle);
     app.set_on_eof(OnEof::Next);
-    assert_eq!(
-        fire_eof(&mut app, &t1, false),
-        EofOutcome::SaveAndStepNext {
-            wrap: false,
-            shuffle: false,
-        }
-    );
+    assert_eq!(fire_eof(&mut app, &t1, false), sequential);
     app.set_on_eof(OnEof::RepeatAll);
-    assert_eq!(
-        fire_eof(&mut app, &t1, false),
-        EofOutcome::SaveAndStepNext {
-            wrap: true,
-            shuffle: false,
-        }
-    );
+    assert_eq!(fire_eof(&mut app, &t1, false), repeat_all);
     app.set_on_eof(OnEof::Shuffle);
-    assert_eq!(
-        fire_eof(&mut app, &t1, false),
-        EofOutcome::SaveAndStepNext {
-            wrap: true,
-            shuffle: true,
-        }
-    );
+    assert_eq!(fire_eof(&mut app, &t1, false), shuffled_step);
 
     app.shutdown_plugins();
 }
@@ -2676,8 +2502,7 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
 #[test]
 fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_playing() {
     let dir = TempAppDir::new("scoped-resolve-stop");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     app.playback_mut().session_mut().has_scoped = true;
@@ -2723,14 +2548,121 @@ fn save_test_preset(
     saved.active_preset_id
 }
 
+fn write_manifest_package(dir: &TempAppDir, manifest: &serde_json::Value, name: &str) -> PathBuf {
+    use std::io::Write;
+
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(manifest.to_string().as_bytes()).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+    path
+}
+
+fn poll_plugins_while(
+    app: &mut AppModel<MockAppSession>,
+    deadline: Instant,
+    pending: impl Fn(&AppModel<MockAppSession>) -> bool,
+) {
+    while pending(app) && Instant::now() < deadline {
+        let _ = app.poll_plugins(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn updating_an_active_preset_preserves_personal_playback_and_unapplied_layout() {
+    use iris_core::player::AspectMode;
+    use iris_core::preset::PresetCaptureScope;
+
+    let dir = TempAppDir::new("recapture-layout");
+    let path = dir.join("settings.conf");
+    std::fs::write(&path, "speed = 1.25\nseek_step = 5\n").unwrap();
+    std::fs::write(
+        dir.join("presets.json"),
+        r#"[{"id":"desk","name":"Desk","layout":{"directory_open":true},
+              "playback":{"speed":1.5,"seek_step":17}},
+            {"id":"fast","name":"Fast","playback":{"speed":2.5}}]"#,
+    )
+    .unwrap();
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    let now = Instant::now();
+    app.switch_preset("desk", None, now).unwrap();
+    assert_eq!(app.playback.session().state().speed, 1.5);
+    assert!(app.set_speed(2.).0.error.is_none());
+    app.catalog_mut().set_sidebar_mode(SidebarMode::Playlist);
+    assert!(
+        app.playback_mut()
+            .set_aspect(AspectMode::Ratio4x3)
+            .error
+            .is_none()
+    );
+    let edited = app.capture_current_layout_snap(None);
+    app.update_preset_from_current("desk", PresetCaptureScope::default(), None)
+        .unwrap()
+        .unwrap();
+    assert!(!app.workbench().is_preset_modified());
+
+    app.switch_preset("fast", None, now).unwrap();
+    assert_eq!(app.playback.session().state().speed, 2.5);
+    app.reset_appearance(now);
+    assert_eq!(app.capture_current_layout_snap(None), edited);
+    let saved = Settings::load_from(&path);
+    assert_eq!(saved.active_preset, "default");
+    assert_eq!(saved.speed, Some(2.));
+    assert_eq!(saved.seek_step, 5.);
+}
+
+#[test]
+fn peer_capture_does_not_claim_local_bounds_or_restore_a_released_speed() {
+    use iris_core::preset::PresetCaptureScope;
+
+    let dir = TempAppDir::new("peer-capture");
+    std::fs::write(
+        dir.join("settings.conf"),
+        "speed = 1.25\nwindow_width = 1280\nwindow_height = 800\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("presets.json"),
+        r#"[{"id":"desk","name":"Desk","layout":{"window_size":[680,420]},"playback":{"speed":1.5}}]"#,
+    )
+    .unwrap();
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    let (mut peer, _, _, _) = build_test_app_model(&dir);
+    let now = Instant::now();
+    let original = Some((1280., 800.));
+    let local = Some((1000., 610.));
+    app.switch_preset("desk", original, now).unwrap();
+    assert!(app.set_speed(2.).0.error.is_none());
+    peer.apply_workbench_sync_snapshot(&app.workbench().export_sync_snapshot());
+    let scope = PresetCaptureScope {
+        window_size: true,
+        ..PresetCaptureScope::default()
+    };
+    peer.update_preset_from_current("desk", scope, local)
+        .unwrap()
+        .unwrap();
+    app.apply_workbench_sync_snapshot(&peer.workbench().export_sync_snapshot());
+
+    let exit = app
+        .switch_preset("default", Some((680., 420.)), now)
+        .unwrap();
+    assert_eq!(exit.workbench.window_resize, original);
+    assert_eq!(app.playback.session().state().speed, 2.);
+    assert!(!peer.workbench().preset_owns_window_size());
+    let exit = peer.switch_preset("default", local, now).unwrap();
+    assert_eq!(exit.workbench.window_resize, None);
+}
+
 #[test]
 fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_baseline_revert() {
     use iris_core::preset::{PresetCaptureScope, plugin_preset_id};
     use iris_core::settings::Side;
-    use std::io::Write;
 
     let dir = TempAppDir::new("presets-e2e");
-    let trace = Rc::new(RefCell::new(Vec::new()));
 
     // Build a declarative + theme Bilibili-style preset package installed into the host.
     let bili_manifest = serde_json::json!({
@@ -2763,19 +2695,9 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
             }
         }
     });
-    let mut pkg_bytes = Vec::new();
-    {
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut pkg_bytes));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        zip.start_file("plugin.json", opts).unwrap();
-        zip.write_all(bili_manifest.to_string().as_bytes()).unwrap();
-        zip.finish().unwrap();
-    }
-    let pkg_path = dir.join("bilibili.irisplugin");
-    std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+    let pkg_path = write_manifest_package(&dir, &bili_manifest, "bilibili.irisplugin");
 
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     // Establish personal baseline settings.
@@ -2787,17 +2709,13 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
     // Install & approve the Bilibili preset plugin.
     let _ = app.review_plugin_package(pkg_path);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while !app.plugins().has_host_consent() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| !app.plugins().has_host_consent());
     assert!(app.plugins().has_host_consent());
     let _ = app.approve_host_consent();
     let bili_preset_id = plugin_preset_id("community.bilibili");
-    while app.find_preset(&bili_preset_id).is_none() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| {
+        app.find_preset(&bili_preset_id).is_none()
+    });
     assert!(
         app.all_presets().iter().any(|p| p.id == bili_preset_id),
         "plugin preset must appear in unified catalog"
@@ -2822,10 +2740,9 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
 
     // Disabling the plugin auto-falls back active plugin preset cleanly to `"default"`.
     let _ = app.toggle_plugin_enabled("community.bilibili", false, now);
-    while app.find_preset(&bili_preset_id).is_some() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| {
+        app.find_preset(&bili_preset_id).is_some()
+    });
     let fallback = app
         .reconcile_plugin_presets(Some((1280., 800.)), now)
         .expect("orphaned plugin preset must fallback");
@@ -2888,8 +2805,6 @@ fn workspace_presets_support_custom_crud_and_plugin_preset_lifecycle_with_clean_
 
 #[test]
 fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_startup() {
-    use std::io::Write;
-
     use iris_core::backup::BackupSelection;
     use iris_core::preset::{PresetCaptureScope, plugin_preset_id};
     use iris_core::settings::Side;
@@ -2897,8 +2812,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     use crate::workbench::{StartupWorkbench, WindowStateSnapshot};
 
     let dir = TempAppDir::new("presets-audit-regressions");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     // 1. P0-3: `reset_appearance` while `study` is active must NOT bake `study`'s non-appearance
@@ -2928,22 +2842,9 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     // 2. P0-2 & P0-4: Zero-permission plugin cannot bypass ControlPlayback/UiTheme/UiSidebar via
     //    `SetPresets` + `ActivatePreset`; uninstalling a theme-preset plugin preserves non-graphite
     //    baseline theme (`"nord"`).
-    let make_zip = |manifest: &serde_json::Value, name: &str| {
-        let mut bytes = Vec::new();
-        {
-            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            zip.start_file("plugin.json", opts).unwrap();
-            zip.write_all(manifest.to_string().as_bytes()).unwrap();
-            zip.finish().unwrap();
-        }
-        let path = dir.join(name);
-        std::fs::write(&path, &bytes).unwrap();
-        path
-    };
 
-    let zero_perm_pkg = make_zip(
+    let zero_perm_pkg = write_manifest_package(
+        &dir,
         &serde_json::json!({
             "id": "vendor.zero-perm",
             "name": "Zero Perm",
@@ -2971,16 +2872,12 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     );
     let _ = app.review_plugin_package(zero_perm_pkg);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while !app.plugins().has_host_consent() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| !app.plugins().has_host_consent());
     let _ = app.approve_host_consent();
     let sneaky_id = plugin_preset_id("vendor.zero-perm");
-    while app.find_preset(&sneaky_id).is_none() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| {
+        app.find_preset(&sneaky_id).is_none()
+    });
     let sneaky = app.find_preset(&sneaky_id).expect("converted preset");
     // Privileged mpv/window controls stripped without ControlPlayback.
     assert_eq!(sneaky.layout.as_ref().unwrap().always_on_top, None);
@@ -3005,7 +2902,8 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     // Install a UiTheme plugin preset while user baseline theme is `"nord"`, activate it, then
     // uninstall the plugin -> baseline `"nord"` must be restored (NOT clobbered to `"graphite"`).
     let _ = app.set_theme_id("nord").unwrap();
-    let theme_pkg = make_zip(
+    let theme_pkg = write_manifest_package(
+        &dir,
         &serde_json::json!({
             "id": "vendor.nord-test",
             "name": "Nord Test",
@@ -3025,16 +2923,12 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     );
     let _ = app.review_plugin_package(theme_pkg);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while !app.plugins().has_host_consent() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| !app.plugins().has_host_consent());
     let _ = app.approve_host_consent();
     let themed_id = plugin_preset_id("vendor.nord-test");
-    while app.find_preset(&themed_id).is_none() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| {
+        app.find_preset(&themed_id).is_none()
+    });
     // Even a plugin authorized to activate its own theme cannot borrow a
     // user's pending decision to turn off a peer's temporarily enabled source.
     assert!(
@@ -3249,11 +3143,8 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
 
 #[test]
 fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
-    use std::io::Write as _;
-
     let dir = TempAppDir::new("preset-regression-fixes");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     // 1. Built-in & default workspace names respect English locale.
@@ -3286,21 +3177,8 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
 
     // 3. Rejecting an unavailable preset theme falls back to a valid plugin baseline theme AND
     //    `select_active_theme()` returns `Some(UiThemeSpec)` (preserving cached shell config too).
-    let make_zip = |manifest: &serde_json::Value, name: &str| {
-        let mut bytes = Vec::new();
-        {
-            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            zip.start_file("plugin.json", opts).unwrap();
-            zip.write_all(manifest.to_string().as_bytes()).unwrap();
-            zip.finish().unwrap();
-        }
-        let path = dir.join(name);
-        std::fs::write(&path, &bytes).unwrap();
-        path
-    };
-    let base_theme_pkg = make_zip(
+    let base_theme_pkg = write_manifest_package(
+        &dir,
         &serde_json::json!({
             "id": "vendor.base-theme",
             "name": "Base Theme",
@@ -3319,21 +3197,13 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
     );
     let _ = app.review_plugin_package(base_theme_pkg);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while !app.plugins().has_host_consent() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| !app.plugins().has_host_consent());
     let _ = app.approve_host_consent();
-    while !app
-        .plugins()
-        .list()
-        .iter()
-        .any(|p| p.id == "vendor.base-theme" && p.status == iris_plugin_host::PluginStatus::Ready)
-        && Instant::now() < deadline
-    {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| {
+        !app.plugins().list().iter().any(|p| {
+            p.id == "vendor.base-theme" && p.status == iris_plugin_host::PluginStatus::Ready
+        })
+    });
 
     let _ = app
         .switch_preset("default", Some((1280., 800.)), now)
@@ -3346,7 +3216,8 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
     // Install a plugin WITHOUT `ui_theme` permission so `select_theme` rejects it with
     // `PermissionDenied`; switching to a preset referencing it and calling `select_active_theme()`
     // must fall back to baseline `"plugin:vendor.base-theme"` AND return `Some(UiThemeSpec)`.
-    let denied_theme_pkg = make_zip(
+    let denied_theme_pkg = write_manifest_package(
+        &dir,
         &serde_json::json!({
             "id": "vendor.no-theme-perm",
             "name": "No Theme Perm",
@@ -3361,18 +3232,13 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         "no-theme-perm.irisplugin",
     );
     let _ = app.review_plugin_package(denied_theme_pkg);
-    while !app.plugins().has_host_consent() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| !app.plugins().has_host_consent());
     let _ = app.approve_host_consent();
-    while !app.plugins().list().iter().any(|p| {
-        p.id == "vendor.no-theme-perm" && p.status == iris_plugin_host::PluginStatus::Ready
-    }) && Instant::now() < deadline
-    {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| {
+        !app.plugins().list().iter().any(|p| {
+            p.id == "vendor.no-theme-perm" && p.status == iris_plugin_host::PluginStatus::Ready
+        })
+    });
 
     let bad_preset = iris_core::preset::WorkspacePreset {
         id: "custom-denied-theme".into(),
@@ -3401,7 +3267,8 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
 
     // 4. Switching to a preset with `enable_plugins` + `open_source` targeting a disabled plugin
     //    defers cleanly into `pending_startup_open_source` instead of failing immediately.
-    let disabled_src_pkg = make_zip(
+    let disabled_src_pkg = write_manifest_package(
+        &dir,
         &serde_json::json!({
             "id": "vendor.deferred-src",
             "name": "Deferred Source",
@@ -3416,21 +3283,13 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         "deferred-src.irisplugin",
     );
     let _ = app.review_plugin_package(disabled_src_pkg);
-    while !app.plugins().has_host_consent() && Instant::now() < deadline {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| !app.plugins().has_host_consent());
     let _ = app.approve_host_consent();
-    while !app
-        .plugins()
-        .list()
-        .iter()
-        .any(|p| p.id == "vendor.deferred-src" && p.status == iris_plugin_host::PluginStatus::Ready)
-        && Instant::now() < deadline
-    {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| {
+        !app.plugins().list().iter().any(|p| {
+            p.id == "vendor.deferred-src" && p.status == iris_plugin_host::PluginStatus::Ready
+        })
+    });
     assert!(
         app.plugins()
             .list()
@@ -3440,16 +3299,12 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
         "vendor.deferred-src must install cleanly"
     );
     let _ = app.toggle_plugin_enabled("vendor.deferred-src", false, now);
-    while app
-        .plugins()
-        .list()
-        .iter()
-        .any(|p| p.id == "vendor.deferred-src" && p.enabled)
-        && Instant::now() < deadline
-    {
-        let _ = app.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut app, deadline, |app| {
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.deferred-src" && p.enabled)
+    });
     let deferred_preset = iris_core::preset::WorkspacePreset {
         id: "custom-deferred-src".into(),
         name: "Deferred Source Preset".into(),
@@ -3520,15 +3375,12 @@ fn serial_locale_and_shortcut_edits_reach_both_windows_and_a_new_sibling_in_eith
     // dispatch belongs to the window manager and is tested separately there.
     for locale_first in [true, false] {
         let dir = TempAppDir::new("locale-and-keymap");
-        let (mut a, settings, _, media) = build_test_app_model(&dir, Rc::default());
+        let (mut a, settings, _, media) = build_test_app_model(&dir);
         let sibling = |parent: &AppModel<MockAppSession>| {
             let mut model = shared_test_window(
                 &dir,
                 parent.clone_workbench_for_secondary_window().workbench,
-                PlaybackOrchestrator::new(
-                    MockAppSession::new(media.clone(), Rc::default()),
-                    Instant::now(),
-                ),
+                PlaybackOrchestrator::new(MockAppSession::new(media.clone()), Instant::now()),
                 &parent.plugins().shared_host(),
                 parent.plugins().github_updater_handle().unwrap(),
             );
@@ -3618,21 +3470,21 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     );
     let gh_updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
 
-    let build_shared_model = |wb, media, trace| {
+    let build_shared_model = |wb, media| {
         shared_test_window(
             &dir,
             wb,
-            PlaybackOrchestrator::new(MockAppSession::new(media, trace), now),
+            PlaybackOrchestrator::new(MockAppSession::new(media), now),
             &host,
             &gh_updater,
         )
     };
 
     let startup_b = startup_a.workbench.clone_for_secondary_window();
-    let trace_a = Rc::new(RefCell::<Vec<&'static str>>::default());
-    let trace_b = Rc::new(RefCell::<Vec<&'static str>>::default());
-    let mut win_a = build_shared_model(startup_a.workbench, video_a.clone(), trace_a.clone());
-    let mut win_b = build_shared_model(startup_b.workbench, video_b.clone(), trace_b.clone());
+    let mut win_a = build_shared_model(startup_a.workbench, video_a.clone());
+    let trace_a = Rc::clone(&win_a.playback.session().trace);
+    let mut win_b = build_shared_model(startup_b.workbench, video_b.clone());
+    let trace_b = Rc::clone(&win_b.playback.session().trace);
 
     // 1. Occupancy classification matches the approved multi-window policy.
     assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Video);
@@ -3742,8 +3594,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
 
 #[test]
 fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows() {
-    use std::io::Write as _;
-
     let dir = TempAppDir::new("multi-window-preset-guard");
     let settings_file = dir.join("settings.conf");
     let keymap_file = dir.join("keymap.json");
@@ -3774,56 +3624,40 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             &wb.settings().theme_id,
             now,
         );
-        let catalog = CatalogController::with_stores(
+        let catalog = test_catalog(
             LocationStore::load_from(&locations_file),
             Store::load_from_dir(&store_dir),
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
         );
-        let trace = Rc::new(RefCell::<Vec<&'static str>>::default());
-        let playback = PlaybackOrchestrator::new(MockAppSession::new(media.clone(), trace), now);
+        let playback = PlaybackOrchestrator::new(MockAppSession::new(media.clone()), now);
         AppModel::from_parts(playback, catalog, plugins, wb)
     };
 
     // 1. Install a declarative plugin on Window 1 and wait until it is synced + Ready.
     let mut win1 = build_win(startup_1.workbench);
-    let mut bytes = Vec::new();
-    {
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        zip.start_file("plugin.json", opts).unwrap();
-        let manifest = serde_json::json!({
-            "id": "vendor.dyn-preset",
-            "name": "Dynamic Preset Plugin",
-            "version": "1.0.0",
-            "api_version": iris_api::PLUGIN_API_VERSION,
-            "protocol": 2,
-            "abi": 2,
-            "entry": null,
-            "permissions": ["ui_theme"],
-            "theme": {
-                "mode": "dark",
-                "window_bg": "#111317"
-            }
-        });
-        zip.write_all(manifest.to_string().as_bytes()).unwrap();
-        zip.finish().unwrap();
-    }
-    let pkg_path = dir.join("dyn-preset.irisplugin");
-    std::fs::write(&pkg_path, &bytes).unwrap();
+    let manifest = serde_json::json!({
+        "id": "vendor.dyn-preset",
+        "name": "Dynamic Preset Plugin",
+        "version": "1.0.0",
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "protocol": 2,
+        "abi": 2,
+        "entry": null,
+        "permissions": ["ui_theme"],
+        "theme": {
+            "mode": "dark",
+            "window_bg": "#111317"
+        }
+    });
+    let pkg_path = write_manifest_package(&dir, &manifest, "dyn-preset.irisplugin");
     let _ = win1.review_plugin_package(pkg_path);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while !win1.plugins().has_host_consent() && Instant::now() < deadline {
-        let _ = win1.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut win1, deadline, |win1| {
+        !win1.plugins().has_host_consent()
+    });
     let _ = win1.approve_host_consent();
-    while !win1.plugins().window().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
-        let _ = win1.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut win1, deadline, |win1| {
+        !win1.plugins().window().is_synced("vendor.dyn-preset")
+    });
     assert!(
         win1.plugins().window().is_synced("vendor.dyn-preset"),
         "Window 1 must sync vendor.dyn-preset"
@@ -3882,10 +3716,9 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
 
     // 4. Once Window 2 finishes syncing `vendor.dyn-preset` (and the dynamic preset genuinely
     //    does not exist in its replayed slots), `reconcile_plugin_presets` DOES fall back to default.
-    while !win2.plugins().window().is_synced("vendor.dyn-preset") && Instant::now() < deadline {
-        let _ = win2.poll_plugins(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    poll_plugins_while(&mut win2, deadline, |win2| {
+        !win2.plugins().window().is_synced("vendor.dyn-preset")
+    });
     assert!(win2.plugins().window().is_synced("vendor.dyn-preset"));
     assert!(
         !win2
@@ -3905,11 +3738,139 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
     host.shutdown();
 }
 
+fn show_titled_favorite(app: &mut AppModel<MockAppSession>, uri: &MediaUri) {
+    app.catalog
+        .record_media_opened(Some(uri.clone()), true, Some("History only"));
+    assert!(app.toggle_favorite(uri));
+    app.set_filter(iris_core::catalog::MediaFilter::FavoritesOnly);
+    let scan = app.catalog.begin_favorite_scan().unwrap().run();
+    assert!(app.finish_favorite_scan(scan));
+    assert_eq!(app.catalog.items()[0].name, "History only");
+}
+
+#[test]
+fn favorite_titles_follow_opens_plugin_backfills_and_sibling_removals() {
+    let dir = TempAppDir::new("favorite-titles");
+    let (mut app, _, store_dir, _) = build_test_app_model(&dir);
+    let uri = MediaUri::Plugin {
+        plugin_id: "org.test.demo".into(),
+        source_id: "source".into(),
+        entry_id: "episode.mp4".into(),
+    };
+    show_titled_favorite(&mut app, &uri);
+    app.catalog
+        .record_media_opened(Some(uri.clone()), true, Some("New title"));
+    assert_eq!(app.catalog.items()[0].name, "New title");
+    app.catalog.with_plugin_parts(|store, _| {
+        assert!(store.backfill_plugin_recent_titles(
+            "org.test.demo",
+            "source",
+            [("episode.mp4", "Page title")],
+        ));
+    });
+    assert_eq!(app.catalog.items()[0].name, "Page title");
+
+    let path = store_dir.join("recent.tsv");
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"invalid\n").unwrap();
+    app.refresh_shared_stores();
+    assert!(app.catalog.store().is_recent_write_blocked());
+    assert_eq!(app.catalog.items()[0].name, "Page title");
+    assert_eq!(std::fs::read(&path).unwrap(), b"invalid\n");
+    std::fs::write(&path, saved).unwrap();
+    app.refresh_shared_stores();
+    assert!(!app.catalog.store().is_recent_write_blocked());
+    assert!(Store::load_from_dir(&store_dir).remove_recent(&uri));
+    app.catalog
+        .record_media_opened(Some(MediaUri::Local(dir.join("other.mp4"))), true, None);
+    assert_eq!(app.catalog.items()[0].name, "episode.mp4");
+}
+
+#[test]
+fn a_deferred_history_refresh_updates_favorite_titles_on_the_first_successful_save() {
+    for retry in ["blur", "save", "plugin"] {
+        let dir = TempAppDir::new("sibling-history-lock");
+        let (mut app, _, store_dir, _) = build_test_app_model(&dir);
+        let uri = MediaUri::HttpUrl("https://example.invalid/title.mp4".into());
+        show_titled_favorite(&mut app, &uri);
+        let mut peer = Store::load_from_dir(&store_dir);
+        assert!(peer.remove_recent(&uri));
+        let lock = iris_base::fs_util::lock_file(&store_dir.join("records.lock")).unwrap();
+        let titles = app.catalog.store().recent_titles_revision();
+        app.refresh_shared_stores();
+        assert!(app.catalog.store().is_dirty());
+        assert_eq!(app.catalog.store().recent_titles_revision(), titles);
+        assert_eq!(app.catalog.items()[0].name, "History only");
+        drop(lock);
+
+        match retry {
+            "blur" => assert!(app.flush_current_progress().is_none()),
+            "save" => app.save_current_progress_sync(),
+            _ => app.catalog.with_plugin_parts(|store, _| store.save()),
+        }
+        assert_ne!(app.catalog.store().recent_titles_revision(), titles);
+        assert_eq!(app.catalog.store().recent_title(&uri), None);
+        assert_eq!(app.catalog.items()[0].name, "title.mp4", "{retry}");
+    }
+}
+
+fn start_cut_in(app: &mut AppModel<MockAppSession>, file: &Path) {
+    let uri = MediaUri::Local(file.to_owned());
+    assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Cut-in", Kind::Video)));
+    let action = app.step_media(1, false, Instant::now());
+    assert!(matches!(action, StepAction::OpenMediaUri { uri: target, .. } if target == uri));
+}
+
+fn play_cut_in(app: &mut AppModel<MockAppSession>, file: PathBuf) {
+    start_cut_in(app, &file);
+    app.playback.session_mut().local_path = Some(file);
+    app.finish_media_open();
+    assert!(app.catalog.queue_return_anchor().is_some());
+    assert!(app.is_queue_active_for_current());
+}
+
+#[test]
+fn toggling_single_loop_restores_the_source_and_queue_modes_independently() {
+    let dir = TempAppDir::new("cut-in-loop");
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    app.set_playback_mode(OnEof::Shuffle);
+    play_cut_in(&mut app, dir.join("cut-in.mp4"));
+    let check = |app: &mut AppModel<MockAppSession>, mode| {
+        assert_eq!(app.effective_playback_mode(), mode);
+        assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+        assert_eq!(app.toggle_single_loop().0, mode);
+        assert_eq!(app.effective_playback_mode(), mode);
+        assert_eq!(app.settings().on_eof, OnEof::Shuffle);
+    };
+    check(&mut app, OnEof::Next);
+    app.set_queue_order(QueueOrder::RepeatAll);
+    check(&mut app, OnEof::RepeatAll);
+    app.set_playback_mode(OnEof::Pause);
+    check(&mut app, OnEof::Pause);
+}
+
+#[test]
+fn consuming_the_last_cut_in_clears_stop_before_the_next_queue() {
+    let dir = TempAppDir::new("cut-in-stop");
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    play_cut_in(&mut app, dir.join("cut-in.mp4"));
+    app.set_playback_mode(OnEof::Pause);
+    let _ = app.step_media(1, false, Instant::now());
+    assert!(app.catalog.queue().is_empty());
+    assert!(app.catalog.queue_return_anchor().is_none());
+    let new = dir.join("new.mp4");
+    let uri = MediaUri::Local(new.clone());
+    assert!(app.push_queue_item(QueueItem::new(uri, "New", Kind::Video)));
+    app.playback.session_mut().local_path = Some(new);
+    app.finish_media_open();
+    assert!(app.is_queue_active_for_current());
+    assert_eq!(app.effective_playback_mode(), OnEof::Next);
+}
+
 #[test]
 fn unified_playback_modes_cycle_toggle_loop_queue_pause_after_each_and_snapshot() {
     let dir = TempAppDir::new("unified-loop-modes");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     let a = dir.join("a.mp4");
@@ -4037,7 +3998,7 @@ fn unified_playback_modes_cycle_toggle_loop_queue_pause_after_each_and_snapshot(
 #[test]
 fn missing_source_suggests_install_without_interrupting_playback() {
     let dir = TempAppDir::new("recent-source");
-    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, _, media) = build_test_app_model(&dir);
     let pid = "example.uninstalled";
     let action = app.plugins().source_setup_action(pid).unwrap();
     assert!(matches!(action, "安装插件" | "Install plugin"));
@@ -4054,9 +4015,83 @@ fn missing_source_suggests_install_without_interrupting_playback() {
 }
 
 #[test]
+fn importing_a_queue_retires_stop_only_for_a_replaced_playback_queue() {
+    use iris_core::portable_import::probe_portable_import_in;
+    use iris_core::store::QueueStore;
+
+    for private in [false, true] {
+        let source = TempAppDir::new("queue-import-source");
+        let target = TempAppDir::new("queue-import-target");
+        let (mut app, _, store, media) = build_test_app_model(&target);
+        let current = MediaUri::Local(media);
+        assert!(app.push_queue_item(QueueItem::new(current, "A", Kind::Video)));
+        app.set_privacy_mode(private);
+        app.set_playback_mode(OnEof::Pause);
+        assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+
+        let path = source.join("queue.json");
+        std::fs::write(&path, b"invalid").unwrap();
+        let candidate = probe_portable_import_in(&source.path, &store).unwrap();
+        assert!(
+            app.import_portable_profile_from(&candidate, Instant::now(), |_| {})
+                .is_err()
+        );
+        assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+
+        std::fs::remove_file(&path).unwrap();
+        let new = target.join("replacement.mp4");
+        let mut queue = iris_core::catalog::PlayQueue::new();
+        queue.set_order(QueueOrder::RepeatAll);
+        queue.push(QueueItem::new(
+            MediaUri::Local(new.clone()),
+            "B",
+            Kind::Video,
+        ));
+        QueueStore::load_from(&path)
+            .sync_from_queue(&queue)
+            .unwrap();
+        let candidate = probe_portable_import_in(&source.path, &store).unwrap();
+        let (report, _) = app
+            .import_portable_profile_from(&candidate, Instant::now(), |_| {})
+            .unwrap();
+        assert!(report.queue_changed);
+        if private {
+            assert_eq!(app.effective_playback_mode(), OnEof::Pause);
+            app.set_privacy_mode(false);
+        }
+        app.playback.session_mut().local_path = Some(new);
+        app.finish_media_open();
+        assert!(app.is_queue_active_for_current());
+        assert_eq!(app.effective_playback_mode(), OnEof::RepeatAll);
+    }
+}
+
+#[test]
+fn replacing_a_local_batch_clears_stop_and_order_changes_fence_old_rows() {
+    let dir = TempAppDir::new("queue-local-replacement");
+    let (mut app, _, _, media) = build_test_app_model(&dir);
+    assert!(app.push_queue_item(QueueItem::new(MediaUri::Local(media), "A", Kind::Video)));
+    app.set_playback_mode(OnEof::Pause);
+    let before = app.playlist_view().queue_key_at_slot(0).unwrap();
+    app.set_queue_order(QueueOrder::Sequential);
+    assert_eq!(app.effective_playback_mode(), OnEof::Next);
+    assert!(!app.playlist_view().matches_row(&before));
+
+    app.set_playback_mode(OnEof::Pause);
+    let new = dir.join("other.mp4");
+    std::fs::write(&new, b"stub").unwrap();
+    let entries = [iris_core::library::entry_from_path(new.clone()).unwrap()];
+    app.replace_queue_from_entries(&entries);
+    app.playback.session_mut().local_path = Some(new);
+    app.finish_media_open();
+    assert!(app.is_queue_active_for_current());
+    assert_eq!(app.effective_playback_mode(), OnEof::Next);
+}
+
+#[test]
 fn queue_bulk_removal_rejects_invalid_sets_and_persists_only_survivors() {
     let dir = TempAppDir::new("queue-bulk");
-    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, store, _) = build_test_app_model(&dir);
     let paths = ["a", "b", "c", "d"].map(|name| dir.join(&format!("{name}.mp4")));
     let items = paths
         .iter()
@@ -4080,9 +4115,96 @@ fn queue_bulk_removal_rejects_invalid_sets_and_persists_only_survivors() {
 }
 
 #[test]
+fn bulk_removal_detaches_an_already_playing_file_beyond_the_recent_gaps() {
+    let dir = TempAppDir::new("queue-live-removal");
+    let (mut app, _, _, media) = build_test_app_model(&dir);
+    let current = |title| QueueItem::new(MediaUri::Local(media.clone()), title, Kind::Video);
+    let next = QueueItem::new(MediaUri::Local(dir.join("next.mp4")), "Next", Kind::Video);
+    let mut items = (0..20)
+        .map(|i| {
+            QueueItem::new(
+                MediaUri::Local(dir.join(&format!("{i}.mp4"))),
+                "Intro",
+                Kind::Video,
+            )
+        })
+        .collect::<Vec<_>>();
+    items.extend([current("Old"), next.clone()]);
+    app.insert_queue_items(items, None, false);
+    assert_eq!(app.playlist_view().current_queue_index(), Some(20));
+    assert!(!app.remove_queue_indices(&[20, 22].into()));
+    assert!(app.catalog.queue().cursor().is_none());
+
+    assert!(app.remove_queue_indices(&(0..=20).collect()));
+    assert!(app.push_queue_item(current("New")));
+    assert_eq!(app.playlist_view().current_queue_index(), None);
+    assert!(matches!(app.step_media(1, false, Instant::now()),
+        StepAction::OpenMediaUri { uri, .. } if uri == next.uri));
+
+    // Manually opening the newly added occurrence reattaches the row.
+    app.select_manual_queue();
+    let job = app.begin_local_open(Some(media));
+    assert!(app.playback.accept_prepared_local_load(job).is_some());
+    app.finish_media_open();
+    assert_eq!(app.playlist_view().current_queue_index(), Some(1));
+}
+
+#[test]
+fn clearing_a_cut_in_before_or_after_admission_preserves_its_old_occurrence() {
+    for admitted in [false, true] {
+        let dir = TempAppDir::new("queue-pending-clear");
+        let (mut app, _, _, _) = build_test_app_model(&dir);
+        let file = dir.join("opening.mp4");
+        let next = QueueItem::new(MediaUri::Local(dir.join("next.mp4")), "Next", Kind::Video);
+        start_cut_in(&mut app, &file);
+        let job = app.begin_local_open(Some(file.clone()));
+        let admit = |app: &mut AppModel<MockAppSession>| {
+            assert!(app.playback.accept_prepared_local_load(job).is_some());
+            app.playback.session_mut().local_path = Some(file.clone());
+            app.playback.session_mut().loaded = false;
+            app.finish_media_open();
+        };
+        if admitted {
+            admit(&mut app);
+        }
+        app.clear_queue();
+        let alias = QueueItem::new(MediaUri::Local(file.clone()), "New", Kind::Video);
+        app.insert_queue_items(vec![next.clone(), alias], None, false);
+        if !admitted {
+            admit(&mut app);
+        }
+        app.playback.session_mut().loaded = true;
+        app.process_session_updates(vec![SessionEvent::Loaded], false, Instant::now());
+        assert_eq!(app.playlist_view().current_queue_index(), None);
+        assert!(app.catalog.queue_return_anchor().is_none());
+        assert!(matches!(app.step_media(1, false, Instant::now()),
+            StepAction::OpenMediaUri { uri, .. } if uri == next.uri));
+    }
+}
+
+#[test]
+fn removing_the_last_unadmitted_cut_in_does_not_reserve_a_cancelled_target() {
+    let dir = TempAppDir::new("queue-cancelled-cut-in");
+    let (mut app, _, _, media) = build_test_app_model(&dir);
+    let file = dir.join("cancelled.mp4");
+    start_cut_in(&mut app, &file);
+    let job = app.begin_local_open(Some(file));
+    assert!(app.remove_queue_at(0).is_some());
+    assert!(app.cancel_in_flight_media_loads());
+    assert!(app.playback.accept_prepared_local_load(job).is_none());
+    app.push_queue_item(QueueItem::new(
+        MediaUri::Local(media),
+        "Playing",
+        Kind::Video,
+    ));
+    assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+}
+
+#[test]
 fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
+    use crate::sidebar_pages::QueueDrop::{After, Append, Before};
     let dir = TempAppDir::new("queue-drop");
-    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, store, _) = build_test_app_model(&dir);
     let item = |name: &str| {
         let file = dir.join(&format!("{name}.mp4"));
         std::fs::write(&file, b"stub").unwrap();
@@ -4095,6 +4217,10 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
         (2, None)
     );
     let expected = [a, b, c, d];
+    assert_eq!(
+        app.insert_queue_items(expected.to_vec(), None, true),
+        (0, None)
+    );
     assert_eq!(app.catalog().queue_items_snapshot(), expected);
     assert_eq!(
         iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
@@ -4108,29 +4234,34 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
     let key =
         |app: &AppModel<MockAppSession>, slot| app.playlist_view().queue_key_at_slot(slot).unwrap();
     let first = key(&app, 0);
-    let last = key(&app, 3);
-    assert!(!app.move_queue_before(&first, Some(&key(&app, 1))));
-    assert!(app.move_queue_before(&first, None));
-    assert!(!app.move_queue_before(&first, None)); // stale source
-    assert!(!app.move_queue_before(&key(&app, 3), Some(&last))); // stale destination
+    let last = std::rc::Rc::new(key(&app, 3));
+    let tail = After(last.clone());
+    assert_eq!(app.playlist_view().queue_drop_slot(&tail), Some(4));
+    assert!(!app.move_queue_to(&first, &Before(key(&app, 1).into())));
+    assert!(app.move_queue_to(&first, &Append));
+    assert!(!app.move_queue_to(&first, &Append)); // stale source
+    assert!(!app.move_queue_to(&key(&app, 3), &Before(last))); // stale destination
+    let view = app.playlist_view();
+    assert_eq!(view.queue_drop_slot(&tail), None);
+    assert_eq!(view.queue_drop_slot(&Append), Some(4));
     let mut reordered = expected.clone();
     reordered.rotate_left(1);
     assert_eq!(
         iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
         &reordered
     );
-    assert!(app.move_queue_before(&key(&app, 3), Some(&key(&app, 0))));
+    assert!(app.move_queue_to(&key(&app, 3), &Before(key(&app, 0).into())));
     assert_eq!(app.catalog().queue_items_snapshot(), expected);
     app.set_queue_order(QueueOrder::Shuffle);
     let anchor_slot = app.playlist_view().queue_slot(1).unwrap();
     let [e, f] = ["e", "f"].map(item);
     assert_eq!(
         app.insert_queue_items(
-            vec![e.clone(), expected[0].clone(), f.clone()],
+            vec![expected[0].clone(), e.clone(), f.clone()],
             Some(&expected[1].uri),
-            false
+            true
         ),
-        (2, None)
+        (2, Some(e.clone()))
     );
     let view = app.playlist_view();
     for (offset, expected_row) in [&e, &f, &expected[1]].into_iter().enumerate() {
@@ -4140,7 +4271,8 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
     assert_eq!(app.catalog().queue_items_snapshot()[1..=2], [e, f]);
     let base = app.catalog().queue_items_snapshot();
     let shuffled_first = key(&app, 0);
-    assert!(app.move_queue_before(&shuffled_first, None));
+    let shuffled_tail = After(key(&app, 5).into());
+    assert!(app.move_queue_to(&shuffled_first, &shuffled_tail));
     assert_eq!(key(&app, 5).uri(), shuffled_first.uri());
     assert_eq!(app.catalog().queue_items_snapshot(), base);
 }
@@ -4148,7 +4280,7 @@ fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
 #[test]
 fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     let dir = TempAppDir::new("privacy-round-trip");
-    let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, store, media) = build_test_app_model(&dir);
     let path = store.join("queue.json");
     let item = |name: &str| {
         let file = dir.join(&format!("{name}.mp4"));
@@ -4178,7 +4310,7 @@ fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     assert!(Store::load_from_dir(&store).resume_path(&media) > 60.);
     app.shutdown_plugins();
     drop(app);
-    let (reopened, _, _, _) = build_test_app_model(&dir, Default::default());
+    let (reopened, _, _, _) = build_test_app_model(&dir);
     assert_eq!(reopened.catalog().queue_items_snapshot().len(), 2);
     reopened.shutdown_plugins();
 }
@@ -4186,7 +4318,7 @@ fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
 #[test]
 fn privacy_toggle_preserves_stop_after_current_on_the_same_queue_item() {
     let dir = TempAppDir::new("privacy-queue-stop");
-    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, _, media) = build_test_app_model(&dir);
     app.push_queue_item(QueueItem::new(
         MediaUri::Local(media),
         "Current",
@@ -4204,7 +4336,7 @@ fn privacy_toggle_preserves_stop_after_current_on_the_same_queue_item() {
 fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target() {
     use iris_core::backup::BackupSelection;
     let dir = TempAppDir::new("privacy-backup");
-    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, store, _) = build_test_app_model(&dir);
     let public = QueueItem::new(
         MediaUri::HttpUrl("https://example.com/public.mp4".into()),
         "Public",
@@ -4406,7 +4538,7 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
 #[test]
 fn privacy_startup_and_sibling_sync_restore_the_public_queue() {
     let dir = TempAppDir::new("privacy-startup");
-    let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, store, media) = build_test_app_model(&dir);
     app.push_queue_item(QueueItem::new(
         MediaUri::Local(media),
         "before",
@@ -4417,7 +4549,7 @@ fn privacy_startup_and_sibling_sync_restore_the_public_queue() {
     let private = app.export_workbench_sync_snapshot();
     app.shutdown_plugins();
     drop(app);
-    let (mut app, _, _, _) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     assert!(app.settings().privacy_mode);
     for _ in 0..2 {
         app.apply_workbench_sync_snapshot(&private);
@@ -4437,8 +4569,7 @@ fn privacy_startup_and_sibling_sync_restore_the_public_queue() {
 #[test]
 fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     let dir = TempAppDir::new("privacy-queue");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, store_dir, media) = build_test_app_model(&dir, trace);
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir);
     let queue_file = store_dir.join("queue.json");
 
     let clip_a = dir.join("secret-a.mp4");
@@ -4506,8 +4637,7 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
 
     // Disabling privacy mode restores normal queue.json persistence.
     let dir2 = TempAppDir::new("non-privacy-queue");
-    let trace2 = Rc::new(RefCell::new(Vec::new()));
-    let (mut app2, _, store_dir2, _) = build_test_app_model(&dir2, trace2);
+    let (mut app2, _, store_dir2, _) = build_test_app_model(&dir2);
     let queue_file2 = store_dir2.join("queue.json");
     assert!(app2.push_queue_item(QueueItem::new(
         MediaUri::Local(clip_a),
@@ -4550,15 +4680,11 @@ fn write_blocked_configs_reports_corrupt_queue_records_recent_and_import_guards_
     let gh_updater = Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled());
     let (plugins, _wake) =
         PluginController::open_shared_window(Arc::clone(&host), gh_updater, &[], "graphite", now);
-    let catalog = CatalogController::with_stores(
+    let catalog = test_catalog(
         LocationStore::load_from(&locations_file),
         Store::load_from_dir(&store_dir),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
     );
-    let trace = Rc::new(RefCell::<Vec<&'static str>>::default());
-    let playback = PlaybackOrchestrator::new(MockAppSession::new(media, trace), now);
+    let playback = PlaybackOrchestrator::new(MockAppSession::new(media), now);
     let mut app = AppModel::from_parts(playback, catalog, plugins, wb);
 
     let blocked = app.write_blocked_configs();
@@ -4598,7 +4724,7 @@ fn write_blocked_configs_reports_corrupt_queue_records_recent_and_import_guards_
 fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
     use iris_core::store::FolderSkip;
     let dir = TempAppDir::new("folder-skip-private");
-    let (mut app, _, profile, media) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, profile, media) = build_test_app_model(&dir);
     let folder = media.parent().unwrap();
     let zero = FolderSkip::default();
     let skip = FolderSkip {
@@ -4645,7 +4771,7 @@ fn folder_skip_sibling_edits_are_scoped_and_private_opens_leave_no_trace() {
 fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
     use iris_core::store::FolderSkip;
     let dir = TempAppDir::new("folder-skip-resume");
-    let (mut app, _, profile, media) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, profile, media) = build_test_app_model(&dir);
     let folder = media.parent().unwrap();
     let rule = FolderSkip {
         intro_seconds: 35,
@@ -4719,7 +4845,7 @@ fn apply_plugin_playback_stopped_clears_playback_orchestrator_and_rebuilds_rows(
     use iris_core::store::FolderSkip;
 
     let dir = TempAppDir::new("plugin-stop-model-reset");
-    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, _, media) = build_test_app_model(&dir);
     let now = Instant::now();
     let folder = media.parent().unwrap().to_path_buf();
     let scan = iris_core::library::scan_local_or_share(&folder);
@@ -4783,14 +4909,11 @@ fn safe_mode_profile_import_preserves_plugin_theme_and_skips_plugin_preset_repla
             .workbench;
     let safe_host = Arc::new(PluginHost::open_safe_mode(Some(dir.path.clone())));
     let (plugins, _wake) = PluginController::open_safe_mode_window(Arc::clone(&safe_host), now);
-    let catalog = CatalogController::with_stores(
+    let catalog = test_catalog(
         LocationStore::load_from(&locations_file),
         Store::load_from_dir(&store_dir),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
     );
-    let playback = PlaybackOrchestrator::new(MockAppSession::new(media, Default::default()), now);
+    let playback = PlaybackOrchestrator::new(MockAppSession::new(media), now);
     let mut app = AppModel::from_parts(playback, catalog, plugins, wb);
     assert!(app.is_safe_mode());
 
@@ -4831,7 +4954,7 @@ fn safe_mode_profile_import_preserves_plugin_theme_and_skips_plugin_preset_repla
 #[test]
 fn toggle_single_loop_never_clobbers_saved_on_eof_when_live_loop_desyncs() {
     let dir = TempAppDir::new("toggle-single-loop-desync");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
 
     let _ = app.set_playback_mode(OnEof::RepeatAll);
     assert_eq!(app.settings().on_eof, OnEof::RepeatAll);
@@ -4864,8 +4987,8 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     let now = Instant::now();
     let dir1 = TempAppDir::new("exclusive-w1");
     let dir2 = TempAppDir::new("exclusive-w2");
-    let (mut w1, _, _, media1) = build_test_app_model(&dir1, Rc::default());
-    let (mut w2, _, _, _) = build_test_app_model(&dir2, Rc::default());
+    let (mut w1, _, _, media1) = build_test_app_model(&dir1);
+    let (mut w2, _, _, _) = build_test_app_model(&dir2);
     w1.playback.session_mut().async_pause = true;
     w2.playback.session_mut().async_pause = true;
     w1.playback.session_mut().commands.clear();
@@ -4964,54 +5087,30 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
 #[test]
 fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     let dir = TempAppDir::new("exclusive-plugin");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     app.playback.session_mut().async_pause = true;
     app.playback.session_mut().state.paused = true;
 
-    let cmd_spec = |id: &str| CommandSpec {
-        id: id.into(),
-        title: id.into(),
-        subtitle: None,
-        shortcut_hint: None,
-        context_menu: false,
-    };
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: vec![] }).unwrap();
-    let resume_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetPaused { paused: false }],
-    })
-    .unwrap();
-    let pause_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetPaused { paused: true }],
-    })
-    .unwrap();
-    let toggle_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::TogglePlayback],
-    })
-    .unwrap();
-    let resume_then_pause_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::SetPaused { paused: false },
-            HostCommand::SetPaused { paused: true },
-        ],
-    })
-    .unwrap();
-    let double_toggle = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::TogglePlayback, HostCommand::TogglePlayback],
-    })
-    .unwrap();
-    let pause_then_toggle = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::SetPaused { paused: true },
-            HostCommand::TogglePlayback,
-        ],
-    })
-    .unwrap();
-    let stop_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::StopPlayback],
-    })
-    .unwrap();
+    let cmd_spec = |id: &str| command_spec(id, id);
+    let empty_reply = command_reply(vec![]);
+    let resume_reply = command_reply(vec![HostCommand::SetPaused { paused: false }]);
+    let pause_reply = command_reply(vec![HostCommand::SetPaused { paused: true }]);
+    let toggle_reply = command_reply(vec![HostCommand::TogglePlayback]);
+    let resume_then_pause_reply = command_reply(vec![
+        HostCommand::SetPaused { paused: false },
+        HostCommand::SetPaused { paused: true },
+    ]);
+    let double_toggle = command_reply(vec![
+        HostCommand::TogglePlayback,
+        HostCommand::TogglePlayback,
+    ]);
+    let pause_then_toggle = command_reply(vec![
+        HostCommand::SetPaused { paused: true },
+        HostCommand::TogglePlayback,
+    ]);
+    let stop_reply = command_reply(vec![HostCommand::StopPlayback]);
 
-    let wat = build_simple_routed_wat(
+    let wat = build_routed_wat(
         &[
             (b"cmd_resm", &resume_reply),
             (b"cmd_paus", &pause_reply),
@@ -5023,7 +5122,7 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
         ],
         &empty_reply,
     );
-    let zip = package_model_plugin_zip(
+    let zip = package_zip(
         "demo.ctrl",
         &[Capability::ControlPlayback],
         &[
@@ -5035,6 +5134,7 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
             cmd_spec("cmd_ptog"),
             cmd_spec("cmd_stop"),
         ],
+        &[],
         None,
         &wat,
     );
@@ -5049,7 +5149,7 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     let run_cmd = |app: &mut AppModel<MockAppSession>, cmd: &str| -> crate::PluginBatchOutcome {
         app.playback.session_mut().commands.clear();
         let mut combined = app.invoke_plugin_command("demo.ctrl", cmd, Instant::now());
-        wait_until_app(cmd, || {
+        wait_until(cmd, || {
             let (out, _) = app.poll_plugins(Instant::now());
             let changed = out.domain.playback_changed || !out.effects.is_empty();
             combined.merge(out);
@@ -5159,7 +5259,7 @@ fn app_model_syncs_last_non_loop_on_eof_and_stashes_workbench_exits() {
     use iris_core::backup::BackupSelection;
 
     let dir = TempAppDir::new("app-model-regressions");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     // 1. `last_non_loop_on_eof` stays synced across `apply_workbench_sync_snapshot`,
@@ -5205,14 +5305,8 @@ fn app_model_syncs_last_non_loop_on_eof_and_stashes_workbench_exits() {
     );
     let pkg = dir.join("vendor.stash-wb.irisplugin");
     std::fs::write(&pkg, wb_zip).unwrap();
-    let _ = app.review_plugin_package(pkg);
-    wait_until_app("stash-wb review arrives", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().review_summary().is_some()
-    });
-    let _ = app.approve_host_consent();
-    wait_until_app("stash-wb installed", || {
-        let _ = app.poll_plugins(Instant::now());
+    review_and_approve(&mut app, pkg, "stash-wb review arrives");
+    app.poll_plugins_until("stash-wb installed", |app| {
         app.plugins()
             .list()
             .iter()
@@ -5248,8 +5342,7 @@ fn app_model_syncs_last_non_loop_on_eof_and_stashes_workbench_exits() {
 
     // Uninstalling prunes `approved_custom_workbenches`.
     let _ = app.uninstall_plugin("vendor.stash-wb", false, now);
-    wait_until_app("stash-wb uninstalled", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("stash-wb uninstalled", |app| {
         !app.plugins()
             .list()
             .iter()
@@ -5266,7 +5359,7 @@ fn app_model_syncs_last_non_loop_on_eof_and_stashes_workbench_exits() {
 #[test]
 fn sibling_clear_before_pause_receipt_survives_blur_and_window_shutdown() {
     let dir = TempAppDir::new("sibling-clear-paused");
-    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir);
     let uri = MediaUri::from(media);
     let now = Instant::now();
     // A removed favorite alone must not suppress this window's first progress sample.
@@ -5304,7 +5397,7 @@ fn sibling_clear_before_pause_receipt_survives_blur_and_window_shutdown() {
 fn a_deferred_sibling_clear_retires_the_paused_sample_when_the_store_retries() {
     for retry in ["blur", "save", "favorite", "plugin"] {
         let dir = TempAppDir::new("sibling-clear-lock");
-        let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+        let (mut app, _, store_dir, media) = build_test_app_model(&dir);
         let uri = MediaUri::from(media);
         app.process_session_updates(vec![SessionEvent::Paused(true)], false, Instant::now());
         app.save_current_progress_sync();
@@ -5338,7 +5431,7 @@ fn replaying_a_plugin_queue_item_observes_a_deferred_clear_before_resolve_finish
     use crate::sidebar_pages::PlaylistVirtualRow;
 
     let dir = TempAppDir::new("sibling-clear-queue");
-    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir);
     let pid = install_slow_source(&mut app, &dir);
 
     // A plugin item played first in a cut-in queue. A local video follows it.
@@ -5403,9 +5496,36 @@ fn replaying_a_plugin_queue_item_observes_a_deferred_clear_before_resolve_finish
 }
 
 #[test]
+fn clearing_an_unflushed_first_play_retires_the_live_sample() {
+    for saved_by_sibling in [false, true] {
+        let dir = TempAppDir::new("clear-live-first-play");
+        let (mut app, _, store_dir, media) = build_test_app_model(&dir);
+        let uri = MediaUri::from(media);
+        let now = Instant::now();
+        app.process_session_updates(vec![SessionEvent::Paused(false)], false, now);
+        app.process_session_updates(vec![SessionEvent::Position(65.5)], false, now);
+        assert!(app.catalog().store().watched().is_some());
+        if saved_by_sibling {
+            let mut sibling = Store::load_from_dir(&store_dir);
+            assert!(sibling.remember(&uri, 34., 240., false));
+            sibling.save();
+        }
+        assert_eq!(
+            app.catalog_mut().clear_progress().unwrap(),
+            usize::from(saved_by_sibling)
+        );
+        assert!(app.catalog().store().watched().is_none());
+        app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
+        assert!(app.flush_current_progress().is_none());
+        app.persist_shutdown_state(None);
+        assert_eq!(Store::load_from_dir(&store_dir).watched_ratio(&uri), None);
+    }
+}
+
+#[test]
 fn cleared_progress_accepts_a_settled_seek_resume_playback_tick_or_new_media() {
     let dir = TempAppDir::new("cleared-progress");
-    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir);
     let uri = MediaUri::from(media);
     let now = Instant::now();
     app.process_session_updates(vec![SessionEvent::Paused(true)], false, now);
@@ -5437,7 +5557,7 @@ fn cleared_progress_accepts_a_settled_seek_resume_playback_tick_or_new_media() {
 #[test]
 fn a_resume_and_pause_in_one_batch_restore_cleared_progress_only_after_movement() {
     let dir = TempAppDir::new("progress-brief-resume");
-    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir);
     let uri = MediaUri::from(media);
     let now = Instant::now();
     app.playback.session_mut().async_pause = true;
@@ -5473,7 +5593,7 @@ fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_bound
     use std::time::Duration;
 
     let dir = TempAppDir::new("event-driven-progress");
-    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir);
     let records_file = store_dir.join("records.tsv");
     let now = Instant::now();
     app.playback.session_mut().state.duration = 240.0;
@@ -5643,7 +5763,7 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
     use iris_core::settings::{HoldSpeedBoostRate, Settings};
 
     let dir = TempAppDir::new("temp-speed-boost-baseline");
-    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     // 1. Default playback settings leave hold-right boost disabled and rate at 3x.
@@ -5654,7 +5774,7 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
     );
 
     // Toggling and selecting rate persist cleanly to `settings.conf`.
-    assert!(app.workbench_mut().toggle_hold_right_speed_boost().changed);
+    assert!(app.workbench_mut().set_hold_right_speed_boost(true).changed);
     assert!(
         app.workbench_mut()
             .set_hold_speed_boost_rate(HoldSpeedBoostRate::TwoPointFive)
@@ -5736,19 +5856,75 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
 }
 
 #[test]
+fn audio_checks_keep_the_requested_values_after_a_sibling_commits_first() {
+    let dir = TempAppDir::new("audio-checks");
+    let (mut a, path, _, media) = build_test_app_model(&dir);
+    let mut b = shared_test_window(
+        &dir,
+        a.clone_workbench_for_secondary_window().workbench,
+        PlaybackOrchestrator::new(MockAppSession::new(media), Instant::now()),
+        &a.plugins().shared_host(),
+        a.plugins().github_updater_handle().unwrap(),
+    );
+    let values = |s: &Settings| {
+        [
+            s.volume_boost,
+            s.audio_pitch_correction,
+            s.audio_normalize_downmix,
+            s.audio_lfe_downmix,
+        ]
+    };
+    let defaults = values(a.settings());
+    for requested in [defaults.map(|v| !v), defaults] {
+        let [boost, pitch, normalize, lfe] = requested;
+        let apply = |app: &mut AppModel<MockAppSession>| {
+            [
+                app.set_volume_boost(boost),
+                app.set_audio_pitch_correction(pitch),
+                app.set_audio_normalize_downmix(normalize),
+                app.set_audio_lfe_downmix(lfe),
+            ]
+        };
+        let start = a.playback.session().commands.len();
+        for (out, change) in apply(&mut a) {
+            assert!(out.error.is_none() && change.changed);
+        }
+        assert_eq!(
+            &a.playback.session().commands[start..],
+            [
+                format!("SetVolumeBoost({boost})"),
+                format!("SetAudioPitchCorrection({pitch})"),
+                format!("SetAudioNormalizeDownmix({normalize})"),
+                format!("SetAudioDownmixLevels({lfe})"),
+            ]
+        );
+        assert!(
+            b.apply_workbench_sync_snapshot(&a.export_workbench_sync_snapshot())
+                .changed
+        );
+        for (out, change) in apply(&mut b) {
+            assert!(out.error.is_none() && !change.changed);
+        }
+        for state in [a.settings(), b.settings(), &Settings::load_from(&path)] {
+            assert_eq!(values(state), requested);
+        }
+    }
+}
+
+#[test]
 fn toggle_volume_boost_persists_setting_raises_ceiling_to_200_and_clamps_on_disable() {
     use iris_core::settings::{BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, Settings};
 
     assert_eq!(BOOST_MAX_VOLUME, 200.0);
     let dir = TempAppDir::new("volume-boost-toggle");
-    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     assert!(!app.settings().volume_boost);
     assert_eq!(app.settings().max_volume(), DEFAULT_MAX_VOLUME);
 
     // 1. Toggling on persists `volume_boost = true` and expands mpv ceiling to 200%.
-    let (on_out, on_wb) = app.toggle_volume_boost();
+    let (on_out, on_wb) = app.set_volume_boost(true);
     assert!(on_out.error.is_none());
     assert!(on_wb.changed);
     assert!(app.settings().volume_boost);
@@ -5766,7 +5942,7 @@ fn toggle_volume_boost_persists_setting_raises_ceiling_to_200_and_clamps_on_disa
     assert_eq!(app.playback().session().state().volume, BOOST_MAX_VOLUME);
 
     // 3. Toggling off persists `volume_boost = false` and clamps volume back to 100%.
-    let (off_out, off_wb) = app.toggle_volume_boost();
+    let (off_out, off_wb) = app.set_volume_boost(false);
     assert!(off_out.error.is_none());
     assert!(off_wb.changed);
     assert!(!app.settings().volume_boost);
@@ -5778,13 +5954,13 @@ fn toggle_volume_boost_persists_setting_raises_ceiling_to_200_and_clamps_on_disa
 #[test]
 fn toggle_volume_boost_clamps_the_remembered_pair_independently_of_live_playback() {
     let dir = TempAppDir::new("volume-boost-live");
-    let (mut app, path, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, path, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
-    assert!(app.toggle_volume_boost().0.error.is_none());
+    assert!(app.set_volume_boost(true).0.error.is_none());
     assert!(app.set_volume(180.0, now).0.error.is_none());
     assert!(app.toggle_mute().0.error.is_none());
     assert!(app.playback_mut().set_volume(20.0, now).error.is_none());
-    assert!(app.toggle_volume_boost().0.error.is_none());
+    assert!(app.set_volume_boost(false).0.error.is_none());
 
     let saved = Settings::load_from(&path);
     assert_eq!((saved.volume, saved.muted), (Some(100.0), true));
@@ -5798,7 +5974,7 @@ fn global_memory_persists_playback_subtitles_and_photo_prefs_across_restart() {
     use iris_core::settings::SlideshowInterval;
 
     let dir = TempAppDir::new("global-memory-roundtrip");
-    let (mut app, settings_file, _, media_file) = build_test_app_model(&dir, Rc::default());
+    let (mut app, settings_file, _, media_file) = build_test_app_model(&dir);
     let now = Instant::now();
 
     // Seed subtitle tracks: 1 = English, 2 = Japanese, 3 = Traditional Chinese.
@@ -5924,19 +6100,16 @@ fn global_memory_persists_playback_subtitles_and_photo_prefs_across_restart() {
         &startup.settings().theme_id,
         now,
     );
-    let mut fresh_session = MockAppSession::new(media_file, Rc::default());
+    let mut fresh_session = MockAppSession::new(media_file);
     fresh_session.state.volume = 100.0;
     fresh_session.state.muted = false;
     fresh_session.state.speed = 1.0;
     fresh_session.state.subs_visible = true;
     let mut relaunched = AppModel::from_parts(
         PlaybackOrchestrator::new(fresh_session, now),
-        CatalogController::with_stores(
+        test_catalog(
             LocationStore::default(),
             Store::load_from_dir(&dir.join("store-relaunch")),
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
         ),
         plugins,
         startup.workbench,
@@ -6003,7 +6176,7 @@ fn check_global_memory_and_shutdown(close_a_first: bool) {
         let mut window = shared_test_window(
             &dir,
             wb,
-            PlaybackOrchestrator::new(MockAppSession::new(media, Rc::default()), now),
+            PlaybackOrchestrator::new(MockAppSession::new(media), now),
             &host,
             &updater,
         );
@@ -6240,19 +6413,13 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
         &wb.settings().theme_id,
         now,
     );
-    let mut sess = MockAppSession::new(media_dir.join("idle.mp4"), Rc::default());
+    let mut sess = MockAppSession::new(media_dir.join("idle.mp4"));
     sess.loaded = false;
     sess.local_path = None;
     sess.kind = None;
     let mut app = AppModel::from_parts(
         PlaybackOrchestrator::new(sess, now),
-        CatalogController::with_stores(
-            locations,
-            Store::load_from_dir(&portable_dir),
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
-        ),
+        test_catalog(locations, Store::load_from_dir(&portable_dir)),
         plugins,
         wb,
     );
@@ -6368,17 +6535,8 @@ fn portable_profile_import_copies_and_reloads_all_stores_in_memory_without_touch
         now,
     );
     let mut blocked_app = AppModel::from_parts(
-        PlaybackOrchestrator::new(
-            MockAppSession::new(media_dir.join("b.mp4"), Rc::default()),
-            now,
-        ),
-        CatalogController::with_stores(
-            blocked_loc,
-            Store::load_from_dir(&blocked_portable),
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
-        ),
+        PlaybackOrchestrator::new(MockAppSession::new(media_dir.join("b.mp4")), now),
+        test_catalog(blocked_loc, Store::load_from_dir(&blocked_portable)),
         blocked_plugins,
         blocked_wb,
     );
@@ -6408,7 +6566,7 @@ fn imported_profile_bundle_reconciles_session_baselines_and_clears_automation_sp
     use iris_core::photo::PhotoBackground;
 
     let dir = TempAppDir::new("import-session-baseline");
-    let (mut source, _, _, _) = build_test_app_model(&dir, Default::default());
+    let (mut source, _, _, _) = build_test_app_model(&dir);
     source
         .workbench
         .commit_settings_edit(crate::workbench::PersistMode::Immediate, |s| {
@@ -6439,7 +6597,7 @@ fn imported_profile_bundle_reconciles_session_baselines_and_clears_automation_sp
     source.shutdown_plugins();
 
     let target_dir = TempAppDir::new("import-session-baseline-target");
-    let (mut app, _, _, media) = build_test_app_model(&target_dir, Default::default());
+    let (mut app, _, _, media) = build_test_app_model(&target_dir);
     app.playback.session_mut().state.speed = 1.0;
 
     // Simulate a plugin automation speed override (`1.0 -> 1.25`), stashing `speed_before_automation = Some(1.0)`.
@@ -6514,7 +6672,7 @@ fn plugin_control_playback_seek_interrupts_folder_intro_skip() {
     use iris_core::store::FolderSkip;
 
     let dir = TempAppDir::new("plugin-seek-interrupts-intro-skip");
-    let (mut app, _, _, media) = build_test_app_model(&dir, Default::default());
+    let (mut app, _, _, media) = build_test_app_model(&dir);
     let folder = media.parent().unwrap();
     app.catalog
         .store()
@@ -6528,22 +6686,14 @@ fn plugin_control_playback_seek_interrupts_folder_intro_skip() {
         )
         .unwrap();
 
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
-    let seek_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SeekAbsolute { seconds: 5.0 }],
-    })
-    .unwrap();
-    let wat = build_simple_routed_wat(&[(b"cmd_seek", &seek_reply)], &empty_reply);
-    let zip = package_model_plugin_zip(
+    let empty_reply = command_reply(Vec::new());
+    let seek_reply = command_reply(vec![HostCommand::SeekAbsolute { seconds: 5.0 }]);
+    let wat = build_routed_wat(&[(b"cmd_seek", &seek_reply)], &empty_reply);
+    let zip = package_zip(
         "demo.seeker",
         &[Capability::ControlPlayback],
-        &[CommandSpec {
-            id: "cmd_seek".into(),
-            title: "Seek 5s".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("cmd_seek", "Seek 5s")],
+        &[],
         None,
         &wat,
     );
@@ -6563,7 +6713,7 @@ fn plugin_control_playback_seek_interrupts_folder_intro_skip() {
 
     // Dispatch an explicit plugin seek (`SeekAbsolute(5.0)`) before the first `Position` tick.
     let _ = app.invoke_plugin_command("demo.seeker", "cmd_seek", Instant::now());
-    wait_until_app("cmd_seek", || {
+    wait_until("cmd_seek", || {
         let (out, _) = app.poll_plugins(Instant::now());
         out.domain.playback_changed
     });
@@ -6586,7 +6736,7 @@ fn plugin_control_playback_seek_interrupts_folder_intro_skip() {
 fn timeline_levels_do_not_require_or_authorize_a_workbench() {
     use iris_core::player::AudioAnalysisMode::{Levels, Off, Spectrum};
     let dir = TempAppDir::new("timeline-levels");
-    let (mut app, ..) = build_test_app_model(&dir, Rc::default());
+    let (mut app, ..) = build_test_app_model(&dir);
     app.workbench.settings.timeline_curve = true;
     app.set_audio_analysis_mode(Off, true);
     assert_eq!(app.playback.session().analysis, Levels);

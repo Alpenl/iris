@@ -130,7 +130,7 @@ pub struct Binding {
     pub installed: Installed,
     pub manifest: Arc<Manifest>,
     pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
-    revoked: CancelToken,
+    pub(crate) activation: Activation,
     _lease: Reservation,
 }
 impl Binding {
@@ -144,21 +144,38 @@ impl Binding {
     }
 
     pub fn is_live(&self) -> bool {
-        !self.revoked.is_cancelled()
+        !self.activation.0.is_cancelled()
     }
 
     /// A restart can preserve the installation and package digest while
     /// invalidating every in-flight request of the previous control instance.
     /// Links are weak and expired children are pruned on each new link.
     pub(crate) fn link_request(&self, cancel: &CancelToken) -> Result<(), ErrorCode> {
-        self.revoked
+        self.activation
+            .0
             .link(cancel)
             .map_err(|_| ErrorCode::StaleHandle)
     }
 }
+/// A read-only handle to one controller lifetime, including its first wake.
+/// The package ID and digest can both survive a disable / enable cycle.
+#[derive(Clone, Debug, Default)]
+pub struct Activation(CancelToken);
+
+impl Activation {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.0.same_token(&other.0) && !self.0.is_cancelled()
+    }
+
+    fn retire(&mut self) {
+        std::mem::take(&mut self.0).cancel();
+    }
+}
+
 #[derive(Clone)]
 pub struct PluginInfo {
     pub id: String,
+    pub activation: Activation,
     pub enabled: bool,
     pub status: PluginStatus,
     pub runtime_state: RuntimeState,
@@ -171,6 +188,17 @@ pub struct PluginInfo {
     pub source_summaries: BTreeMap<String, Vec<SourceEntrySummary>>,
 }
 impl PluginInfo {
+    pub(crate) fn same_activation(&self, current: &Self) -> bool {
+        self.enabled
+            && current.enabled
+            && self.activation.matches(&current.activation)
+            && self.effective_installed().is_some_and(|seen| {
+                current
+                    .effective_installed()
+                    .is_some_and(|live| live.same_security_binding(seen))
+            })
+    }
+
     /// Static discovery can expose a source before its control actor is loaded.
     pub fn api_compatibility(&self) -> iris_api::ApiCompatibility {
         self.binding
@@ -240,6 +268,8 @@ pub struct ReviewSummary {
 pub struct Commands {
     pub(crate) binding: Arc<Binding>,
     pub(crate) update: Arc<Update>,
+    // A newly attached window is synced only after consuming its full replay.
+    replay: bool,
     /// Source results are consumed by the coordinator; only these indices may
     /// be applied by the UI. The Arc retains all decoded-message reservations.
     pub(crate) indices: Vec<usize>,
@@ -329,17 +359,11 @@ pub enum Notice {
 /// notices (`Installed`, `Uninstalled`, `Review`, `Origin*`, `Github*`, `Error`).
 const INBOX_NORMAL_LIMIT: usize = 24;
 const INBOX_TOTAL_LIMIT: usize = 32;
+const GLOBAL_REPLAY_LIMIT: usize = 8;
 
 impl Notice {
-    /// A window may poll after revocation but before the coordinator cleans
-    /// up this installation. Whichever sees the unread reply first must finish
-    /// it under the inbox lock. Closed views and cancelled requests stay silent.
-    fn check_source_reply(
-        &mut self,
-        requests: &mut SourceRequests,
-        failure: impl FnOnce(&Binding) -> Option<ErrorCode>,
-    ) -> bool {
-        let (binding, request) = match self {
+    fn source_reply(&self, requests: &SourceRequests) -> Option<(&Binding, Id)> {
+        match self {
             Self::Page {
                 binding,
                 request,
@@ -349,12 +373,25 @@ impl Notice {
                 .target(&binding.installed.installation_id, page.view)
                 .is_ok() =>
             {
-                (binding, *request)
+                Some((binding, *request))
             }
             Self::Playback {
                 binding, ticket, ..
-            } if !ticket.cancel.is_cancelled() => (binding, ticket.id),
-            _ => return false,
+            } if !ticket.cancel.is_cancelled() => Some((binding, ticket.id)),
+            _ => None,
+        }
+    }
+
+    /// A window may poll after revocation but before the coordinator cleans
+    /// up this installation. Whichever sees the unread reply first must finish
+    /// it under the inbox lock. Closed views and cancelled requests stay silent.
+    fn check_source_reply(
+        &mut self,
+        requests: &mut SourceRequests,
+        failure: impl FnOnce(&Binding) -> Option<ErrorCode>,
+    ) -> bool {
+        let Some((binding, request)) = self.source_reply(requests) else {
+            return false;
         };
         if let Some(code) = failure(binding) {
             // Accepted pages normally no longer hold a ticket. A playback
@@ -392,13 +429,6 @@ impl Notice {
     }
 }
 
-/// Consistent single-lock snapshot of [`InboxState`].
-pub(super) struct InboxSnapshot {
-    pub generation: Generation,
-    pub closed: bool,
-    pub access: BTreeMap<String, super::runtime::WindowAccess>,
-}
-
 #[derive(Clone, PartialEq, Eq)]
 struct MediaTrigger {
     installation: String,
@@ -434,12 +464,19 @@ pub(super) struct InboxState {
     pub cancelled: BTreeMap<String, BTreeSet<Id>>,
     pub faults: BTreeMap<String, ErrorCode>,
     pub notices: VecDeque<Notice>,
+    // The coordinator releases the inbox lock while attaching to the actor.
+    // Concurrent replies must leave room for the entire global replay.
+    reserved_replay: usize,
     pub lifecycle_overflow: bool,
     pub closed: bool,
     pub wake_pending: bool,
 }
 
 impl InboxState {
+    fn occupied(&self) -> usize {
+        self.notices.len() + self.reserved_replay
+    }
+
     pub(super) fn pending_notices_for(&self, installation_id: &str) -> usize {
         self.notices
             .iter()
@@ -469,15 +506,6 @@ struct Inbox {
 impl Inbox {
     fn lock(&self) -> MutexGuard<'_, InboxState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn snapshot(&self) -> InboxSnapshot {
-        let state = self.lock();
-        InboxSnapshot {
-            generation: state.generation,
-            closed: state.closed,
-            access: state.access.clone(),
-        }
     }
 
     fn is_closed(&self) -> bool {
@@ -518,7 +546,7 @@ impl Inbox {
         }
         let (code, overflow) = match result {
             _ if !binding.is_live() => (ErrorCode::Cancelled, false),
-            Ok(notice) if state.notices.len() < INBOX_NORMAL_LIMIT => {
+            Ok(notice) if state.occupied() < INBOX_NORMAL_LIMIT => {
                 return self.push_locked(state, notice);
             }
             // The prepared relay cannot fit. Use a reserved lifecycle slot for
@@ -553,7 +581,7 @@ impl Inbox {
         } else {
             INBOX_NORMAL_LIMIT
         };
-        if state.notices.len() >= limit {
+        if state.occupied() >= limit {
             if lifecycle {
                 state.lifecycle_overflow = true;
             }
@@ -576,17 +604,16 @@ impl Inbox {
 enum Command {
     Snapshot {
         window: Id,
-        snapshot: PlaybackSnapshot,
+        generation: Generation,
+        snapshot: Box<PlaybackSnapshot>,
     },
     SyncChapters {
         window: Id,
+        generation: Generation,
         duration: f64,
         chapters: Vec<Chapter>,
     },
-    Open {
-        inbox: Arc<Inbox>,
-        snapshot: Option<PlaybackSnapshot>,
-    },
+    Open(Arc<Inbox>),
     Advance {
         window: Id,
         generation: Generation,
@@ -595,7 +622,7 @@ enum Command {
         queue_revision: u64,
         window: Id,
         plugin: String,
-        event: Box<HostEvent<serde_json::Value>>,
+        event: Arc<HostEvent<serde_json::Value>>,
         generation: Generation,
         request: Option<Arc<RequestTicket>>,
         origin: crate::hub::EventOrigin,
@@ -775,14 +802,8 @@ impl Hub {
         Ok(Self(Arc::new(Connection(shared, state_directory))))
     }
 
-    pub(crate) fn open_window(
-        &self,
-        generation: Generation,
-        snapshot: Option<PlaybackSnapshot>,
-    ) -> Result<(Client, UnboundedReceiver<()>), ErrorCode> {
-        if let Some(snapshot) = &snapshot {
-            super::json_fits(snapshot, iris_api::v2::MESSAGE_LIMIT - 1024)?;
-        }
+    pub(crate) fn open_window(&self) -> Result<(Client, UnboundedReceiver<()>), ErrorCode> {
+        let generation = Generation::default();
         let shared = &self.0.0;
         let id = Control::new_window_id()?;
         let lease = shared
@@ -809,6 +830,7 @@ impl Hub {
                 cancelled: BTreeMap::new(),
                 faults: BTreeMap::new(),
                 notices: VecDeque::new(),
+                reserved_replay: 0,
                 lifecycle_overflow: false,
                 closed: false,
                 wake_pending: false,
@@ -829,10 +851,7 @@ impl Hub {
             return Err(ErrorCode::Backpressure);
         }
         gate.windows.insert(id, Arc::downgrade(&inbox));
-        gate.commands.push_back(Command::Open {
-            inbox: inbox.clone(),
-            snapshot,
-        });
+        gate.commands.push_back(Command::Open(inbox.clone()));
         gate.wake = true;
         shared.changed.notify_one();
         Ok((Client::connected(self.clone(), inbox), rx))
@@ -935,15 +954,16 @@ mod tests;
 
 /// Host-only origin survives a wake and a deferred window attachment.
 pub(crate) enum EventOrigin {
-    Modal {
+    Interaction {
         binding: std::sync::Weak<Binding>,
-        submission: std::sync::Weak<()>,
+        submission: Option<std::sync::Weak<()>>,
         user_initiated: bool,
     },
-    Panel {
+    Installed {
         installation: String,
         digest: [u8; 32],
-        binding: Option<std::sync::Weak<Binding>>,
+        activation: Activation,
+        user_initiated: bool,
     },
     Component(crate::actor::component::Turn),
     Ordinary {
@@ -958,9 +978,35 @@ pub(crate) enum EventOrigin {
 }
 
 impl EventOrigin {
+    fn accepts_installation(&self, current: Option<&Installed>) -> bool {
+        match self {
+            Self::Installed {
+                installation,
+                digest,
+                ..
+            } => current.is_some_and(|live| {
+                live.installation_id == *installation && live.digest == *digest
+            }),
+            _ => true,
+        }
+    }
+
+    fn accepts_binding(&self, current: Option<&Arc<Binding>>) -> bool {
+        match self {
+            Self::Interaction { binding, .. } => {
+                current.is_some_and(|live| live.is_live() && binding.ptr_eq(&Arc::downgrade(live)))
+            }
+            Self::Installed { activation, .. } => {
+                !activation.0.is_cancelled()
+                    && current.is_none_or(|binding| activation.matches(&binding.activation))
+            }
+            _ => true,
+        }
+    }
+
     fn modal_submission(&self) -> Option<std::sync::Weak<()>> {
         match self {
-            Self::Modal { submission, .. } => Some(submission.clone()),
+            Self::Interaction { submission, .. } => submission.clone(),
             Self::Bound { request_scope, .. } => request_scope.modal_submission().cloned(),
             _ => None,
         }

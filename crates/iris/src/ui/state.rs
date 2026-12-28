@@ -2,18 +2,19 @@
 //! handles, scrub/pointer tracking, escape-dismissal priority, and bounded LRU thumbnail cache.
 
 use std::borrow::Borrow;
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{Pixels, Point, RenderImage, ScrollHandle, SharedString, Task};
+use gpui::{Bounds, Pixels, Point, RenderImage, Task, Window};
 use iris_app::{FitWindowRect, ShortcutRecordMode};
-use iris_core::keymap::{ActionCategory, ShortcutConflict};
+use iris_core::keymap::ActionCategory;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
+use iris_core::photo::FileVersion;
 use iris_core::player::{
     MAX_FIRST_FRAME_CACHE, MAX_HOVER_CACHE, MAX_THUMB_CACHE as MAX_VIDEO_THUMB_CACHE, PreviewEvent,
     VideoPreviewService,
@@ -22,7 +23,27 @@ use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
 
 use super::kit::text_buffer::TextInputBuffers;
-use crate::platform::FileAssociationStatus;
+
+pub(in crate::ui) fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> FitWindowRect {
+    FitWindowRect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        w: f32::from(bounds.size.width),
+        h: f32::from(bounds.size.height),
+    }
+}
+
+#[inline]
+pub(in crate::ui) fn is_normal_window(window: &Window) -> bool {
+    !window.is_fullscreen() && !is_window_maximized(window)
+}
+
+#[inline]
+pub(in crate::ui) fn is_window_maximized(window: &Window) -> bool {
+    !window.is_fullscreen()
+        && (window.is_maximized()
+            || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)))
+}
 
 /// Clamps a desired window size inside a display work area leaving `(24, 48)` margin.
 pub(in crate::ui) fn clamp_centered_size_in_display(
@@ -90,7 +111,7 @@ impl DirectoryPopup {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum ContextTarget {
     Viewport,
-    Queue(iris_app::sidebar_pages::PlaylistRowKey),
+    Playlist(iris_app::sidebar_pages::PlaylistRowKey),
     SidebarFolder,
     PluginSource {
         plugin_id: String,
@@ -424,7 +445,10 @@ impl OverlayFocus {
 
 /// Centralized form-field keys for Settings text inputs (`TextInputBuffers::form_fields`).
 pub(in crate::ui) mod settings_keys {
+    use iris_core::settings::Settings;
+
     use super::TextInputBuffers;
+    use crate::ui::kit::text_buffer::TextInputState;
 
     pub(in crate::ui) const PREFIX: &str = "settings:";
     pub(in crate::ui) const GLOBAL_SEARCH: &str = "settings:global-search";
@@ -438,7 +462,7 @@ pub(in crate::ui) mod settings_keys {
     pub(in crate::ui) const TRANSIENT: &[&str] =
         &[GLOBAL_SEARCH, SHORTCUT_FILTER, PLUGIN_DIR_SEARCH];
 
-    /// Font draft inputs cleared on backup restore or `ResetAppearance`.
+    /// Font drafts are discarded on explicit settings restore or `ResetAppearance`.
     pub(in crate::ui) const FONT_DRAFTS: &[&str] = &[UI_FONT, MONO_FONT, SUB_FONT];
 
     pub(in crate::ui) fn is_transient(key: &str) -> bool {
@@ -458,6 +482,43 @@ pub(in crate::ui) mod settings_keys {
             .is_some_and(|k| k.starts_with(PREFIX))
         {
             buffers.clear_active_form();
+        }
+    }
+
+    fn font_fields(s: &Settings) -> [(&'static str, &str); 3] {
+        [
+            (UI_FONT, &s.ui_font),
+            (MONO_FONT, &s.mono_font),
+            (SUB_FONT, &s.sub_font),
+        ]
+    }
+
+    // A preset, import or sibling may change just one font. Only follow it
+    // when the input still represents the last applied value, never an IME draft.
+    pub(in crate::ui) fn clean_font_fields(buffers: &TextInputBuffers, s: &Settings) -> [bool; 3] {
+        font_fields(s).map(|(key, value)| {
+            buffers
+                .form_fields
+                .get(key)
+                .is_some_and(|field| field.marked_range.is_none() && field.text() == value)
+        })
+    }
+
+    pub(in crate::ui) fn sync_font_fields(
+        buffers: &mut TextInputBuffers,
+        s: &Settings,
+        clean: [bool; 3],
+    ) {
+        for ((key, value), clean) in font_fields(s).into_iter().zip(clean) {
+            if clean
+                && let Some(field) = buffers.form_fields.get_mut(key)
+                && field.text() != value
+            {
+                *field = TextInputState::with_text(value);
+                if buffers.active_form_key() == Some(key) {
+                    buffers.reset_text_interaction();
+                }
+            }
         }
     }
 
@@ -569,14 +630,30 @@ pub(crate) enum ShortcutFilter {
     Plugins,
 }
 
-/// Optional sub-view target paired with a [`SettingsTab`] for direct settings-search navigation.
+/// A search result identifies exactly one page, including tabs without sub-pages.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SettingsSubView {
+pub(crate) enum SettingsTarget {
     General(GeneralView),
     Appearance(AppearanceView),
     Playback(PlaybackView),
     Tracks(TracksView),
+    Shortcuts,
     Plugins(PluginsView),
+    About,
+}
+
+impl SettingsTarget {
+    pub(super) const fn tab(self) -> SettingsTab {
+        match self {
+            Self::General(_) => SettingsTab::General,
+            Self::Appearance(_) => SettingsTab::Appearance,
+            Self::Playback(_) => SettingsTab::Playback,
+            Self::Tracks(_) => SettingsTab::Tracks,
+            Self::Shortcuts => SettingsTab::Shortcuts,
+            Self::Plugins(_) => SettingsTab::Plugins,
+            Self::About => SettingsTab::About,
+        }
+    }
 }
 
 /// Entry context for [`BuiltinDialog::PortableConfigImport`].
@@ -588,6 +665,49 @@ pub(crate) enum PortableImportPromptMode {
     /// Explicit manual trigger from Settings -> General -> Data & Backup.
     /// Cancelling closes the confirmation dialog without modifying disk state.
     SettingsManual,
+}
+
+/// Identity of the package displayed in Settings. The same plugin ID can
+/// refer to a different installation after a sibling refreshes the catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PluginInstallTarget {
+    pub(super) plugin_id: String,
+    package: Option<(String, [u8; 32])>,
+}
+
+impl PluginInstallTarget {
+    pub(super) fn capture(info: &iris_plugin_host::PluginInfo) -> Self {
+        Self {
+            plugin_id: info.id.clone(),
+            package: info
+                .installed
+                .as_ref()
+                .map(|p| (p.installation_id.clone(), p.digest)),
+        }
+    }
+
+    fn matches(&self, id: &str, record: Option<(&str, &[u8; 32])>) -> bool {
+        self.plugin_id == id
+            && self
+                .package
+                .as_ref()
+                .map(|(id, digest)| (id.as_str(), digest))
+                == record
+    }
+
+    pub(super) fn current<'a>(
+        &self,
+        list: &'a [iris_plugin_host::PluginInfo],
+    ) -> Option<&'a iris_plugin_host::PluginInfo> {
+        list.iter().find(|info| {
+            self.matches(
+                &info.id,
+                info.installed
+                    .as_ref()
+                    .map(|p| (p.installation_id.as_str(), &p.digest)),
+            )
+        })
+    }
 }
 
 /// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `ConfirmUninstallPlugin`, `PortableConfigImport`).
@@ -603,7 +723,7 @@ pub(crate) enum BuiltinDialog {
     },
     InstallGithubPlugin,
     ConfirmUninstallPlugin {
-        plugin_id: String,
+        target: PluginInstallTarget,
         plugin_name: String,
         keep_data: bool,
     },
@@ -656,18 +776,6 @@ pub(super) enum EscapeStep {
     Noop,
 }
 
-/// Identifies a remote-source pagination request already auto-triggered for a
-/// specific catalog view generation, preventing duplicate per-frame requests
-/// and infinite retry loops while resetting automatically on new views/filters.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::ui) struct AutoLoadMoreKey {
-    pub(in crate::ui) dir_generation: u64,
-    pub(in crate::ui) plugin_id: String,
-    pub(in crate::ui) source_id: String,
-    pub(in crate::ui) folder_id: Option<String>,
-    pub(in crate::ui) next_page: String,
-}
-
 /// Context for a plugin form modal rendered inline inside the 浏览 sidebar
 /// (e.g. `首页 / 添加位置 / WebDAV` or editing a configured WebDAV server).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -704,103 +812,34 @@ pub(super) struct RecordingShortcut {
     pub(super) mode: ShortcutRecordMode,
 }
 
-/// Cursor ownership follows a menu row, never the slot a removed row occupied.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MenuSelection {
-    pub(super) id: SharedString,
-    pub(super) generation: Option<u64>,
+/// A plugin can replace a chapter timeline without changing the current media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ChapterTarget {
+    generation: u64,
+    index: usize,
+    time: u64,
 }
 
-/// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
-pub(super) struct OverlayState {
-    pub(super) focus: OverlayFocus,
-    pub(super) settings_focus: OverlayFocus,
-    pub(super) dir_popup: DirectoryPopup,
-    pub(super) settings_open: bool,
-    pub(super) settings_tab: SettingsTab,
-    pub(super) settings_search_index: Option<usize>,
-    pub(super) settings_tab_kb_focused: bool,
-    pub(super) settings_scroll: ScrollHandle,
-    pub(super) general_view: GeneralView,
-    pub(super) appearance_view: AppearanceView,
-    pub(super) playback_view: PlaybackView,
-    pub(super) tracks_view: TracksView,
-    pub(super) plugins_view: PluginsView,
-    pub(super) plugin_detail: Option<String>,
-    pub(super) shortcut_filter: ShortcutFilter,
-    pub(super) info_open: bool,
-    pub(super) info_pinned: bool,
-    pub(super) info_pos: Option<(f32, f32)>,
-    pub(super) info_drag: Option<(f32, f32, f32, f32)>,
-    pub(super) stats_hud_open: bool,
-    pub(super) info_scroll: ScrollHandle,
-    pub(super) popover: Option<PopoverKind>,
-    pub(super) popover_index: Option<usize>,
-    pub(super) context_menu: Option<ContextMenu>,
-    pub(super) context_menu_selection: Option<MenuSelection>,
-    pub(in crate::ui) app_menu: Option<AppMenuState>,
-    pub(super) palette_open: bool,
-    pub(super) palette_selection: OnceCell<MenuSelection>,
-    pub(super) palette_scroll: ScrollHandle,
-    pub(super) menu_scroll: ScrollHandle,
-    pub(super) dialog: Option<BuiltinDialog>,
-    pub(super) dialog_in_settings: bool,
-    pub(super) dialog_error: Option<SharedString>,
-    pub(super) recording_shortcut: Option<RecordingShortcut>,
-    pub(super) shortcut_conflict: Option<ShortcutConflict>,
-    pub(super) pending_confirm: Option<(String, Instant)>,
-    pub(super) pending_confirm_task: Option<Task<()>>,
-    pub(super) thumbnail_status: Option<crate::platform::thumbnails::Status>,
-    pub(super) file_association_status: Option<FileAssociationStatus>,
-    pub(super) portable_import_probe: Option<iris_core::portable_import::PortableImportCandidate>,
-    pub(super) backup_selection: iris_core::backup::BackupSelection,
-}
-
-impl Default for OverlayState {
-    fn default() -> Self {
+impl ChapterTarget {
+    pub(super) fn new(generation: u64, index: usize, time: f64) -> Self {
         Self {
-            focus: Default::default(),
-            settings_focus: Default::default(),
-            dir_popup: DirectoryPopup::Hidden,
-            settings_open: false,
-            settings_tab: SettingsTab::General,
-            settings_search_index: None,
-            settings_tab_kb_focused: false,
-            settings_scroll: ScrollHandle::new(),
-            general_view: GeneralView::Basic,
-            appearance_view: AppearanceView::ThemeFonts,
-            playback_view: PlaybackView::Video,
-            tracks_view: TracksView::Subtitles,
-            plugins_view: PluginsView::Installed,
-            plugin_detail: None,
-            shortcut_filter: ShortcutFilter::All,
-            info_open: false,
-            info_pinned: false,
-            info_pos: None,
-            info_drag: None,
-            stats_hud_open: false,
-            info_scroll: ScrollHandle::new(),
-            popover: None,
-            popover_index: None,
-            context_menu: None,
-            context_menu_selection: None,
-            app_menu: None,
-            palette_open: false,
-            palette_selection: OnceCell::new(),
-            palette_scroll: ScrollHandle::new(),
-            menu_scroll: ScrollHandle::new(),
-            dialog: None,
-            dialog_in_settings: false,
-            dialog_error: None,
-            recording_shortcut: None,
-            shortcut_conflict: None,
-            pending_confirm: None,
-            pending_confirm_task: None,
-            thumbnail_status: None,
-            file_association_status: None,
-            portable_import_probe: None,
-            backup_selection: Default::default(),
+            generation,
+            index,
+            time: time.to_bits(),
         }
+    }
+
+    pub(super) fn time(self) -> f64 {
+        f64::from_bits(self.time)
+    }
+
+    pub(super) fn resolve(
+        self,
+        generation: u64,
+        chapters: &[iris_core::player::Chapter],
+    ) -> Option<usize> {
+        let chapter = chapters.get(self.index)?;
+        (self == Self::new(generation, self.index, chapter.time)).then_some(self.index)
     }
 }
 
@@ -826,572 +865,6 @@ impl PluginFormLayer {
             Self::Sidebar
         } else {
             Self::None
-        }
-    }
-}
-
-impl OverlayState {
-    /// Returns whether any media stats surface (Media Info card or Stats HUD) is active.
-    pub(super) fn stats_overlay_open(&self) -> bool {
-        self.info_open || self.stats_hud_open
-    }
-
-    /// Closes both the Media Info card and the Stats HUD overlay.
-    pub(super) fn close_stats_overlays(&mut self) {
-        self.info_open = false;
-        self.info_drag = None;
-        self.stats_hud_open = false;
-    }
-
-    /// Toggles the floating Media Info card, closing the Stats HUD when opening so
-    /// the two stats surfaces remain mutually exclusive.
-    pub(super) fn toggle_info_card(&mut self) -> bool {
-        self.info_open = !self.info_open;
-        if self.info_open {
-            self.stats_hud_open = false;
-        } else {
-            self.info_drag = None;
-        }
-        self.info_open
-    }
-
-    /// Toggles the transparent on-screen Stats HUD, closing the Media Info card when
-    /// opening so the two stats surfaces never overlap.
-    pub(super) fn toggle_stats_hud(&mut self) -> bool {
-        self.stats_hud_open = !self.stats_hud_open;
-        if self.stats_hud_open {
-            self.info_open = false;
-            self.info_drag = None;
-        }
-        self.stats_hud_open
-    }
-
-    pub(super) fn focus_for(&mut self, settings: bool) -> &mut OverlayFocus {
-        if settings {
-            &mut self.settings_focus
-        } else {
-            &mut self.focus
-        }
-    }
-
-    pub(super) fn has_menu_or_modal(&self) -> bool {
-        self.popover.is_some()
-            || self.palette_open
-            || self.context_menu.is_some()
-            || self.app_menu.is_some()
-            || (self.dialog.is_some() && !self.dialog_in_settings)
-    }
-
-    /// Deleting an unbound preset or removing a plugin can invalidate the
-    /// recording target without changing the keymap. A conflict may outlive
-    /// its recorder after "Locate". Return whether focus needs repair.
-    pub(super) fn reconcile_shortcut_edits(
-        &mut self,
-        keymap_changed: bool,
-        target_exists: impl FnOnce(&str) -> bool,
-    ) -> bool {
-        if !keymap_changed {
-            let target = self
-                .recording_shortcut
-                .as_ref()
-                .map(|rec| rec.target_id.as_str())
-                .or_else(|| {
-                    self.shortcut_conflict
-                        .as_ref()
-                        .map(ShortcutConflict::target_id)
-                });
-            if target.is_none_or(target_exists) {
-                return false;
-            }
-        } else if self
-            .pending_confirm
-            .as_ref()
-            .is_some_and(|(key, _)| key == RESET_ALL_SHORTCUTS)
-        {
-            self.clear_pending_confirm();
-        }
-        self.shortcut_conflict = None;
-        self.recording_shortcut.take().is_some()
-    }
-
-    pub(super) fn is_recording(&self, focused: bool) -> bool {
-        self.settings_open && self.recording_shortcut.is_some() && focused
-    }
-
-    pub(in crate::ui) fn close_app_menu(&mut self) -> bool {
-        self.app_menu.take().is_some()
-    }
-
-    #[cfg(test)]
-    pub(in crate::ui) fn open_app_menu(&mut self) {
-        self.close_blocking_overlays();
-        self.reset_menu_scroll();
-        self.app_menu = Some(AppMenuState::default());
-    }
-
-    pub(in crate::ui) fn open_app_menu_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
-        self.close_blocking_overlays_with_inputs(buffers);
-        self.reset_menu_scroll();
-        self.app_menu = Some(AppMenuState::default());
-    }
-
-    fn close_dialog_state(&mut self) {
-        self.dialog = None;
-        self.dialog_in_settings = false;
-        self.dialog_error = None;
-    }
-
-    pub(super) fn clear_pending_confirm(&mut self) {
-        self.pending_confirm = None;
-        self.pending_confirm_task = None;
-    }
-
-    fn close_palette_state(&mut self) {
-        self.palette_open = false;
-        self.palette_selection.take();
-    }
-
-    pub(in crate::ui) fn close_palette_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
-        self.close_palette_state();
-        buffers.palette_input.clear();
-    }
-
-    /// Clears transient Settings / Palette / closed-dialog input state whenever those
-    /// overlay surfaces are no longer open (keeping buffer-free callers symmetric).
-    pub(in crate::ui) fn sync_closed_overlay_inputs(&mut self, buffers: &mut TextInputBuffers) {
-        if !self.settings_open {
-            let has_transient = settings_keys::TRANSIENT
-                .iter()
-                .any(|key| buffers.form_fields.contains_key(*key))
-                || buffers
-                    .active_form_key()
-                    .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::Settings(_)));
-            if has_transient {
-                settings_keys::clear_transient(buffers);
-            }
-        }
-        if !self.palette_open {
-            self.palette_selection.take();
-            if !buffers.palette_input.is_empty() {
-                buffers.palette_input.clear();
-            }
-        }
-        if self.dialog.is_none()
-            && buffers
-                .active_form_key()
-                .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::BuiltinDialog(_)))
-        {
-            buffers.clear_active_form();
-        }
-    }
-
-    fn close_blocking_overlays(&mut self) {
-        self.close_menus();
-        self.close_palette_state();
-        if !self.dialog_in_settings {
-            self.close_dialog_state();
-        }
-    }
-
-    fn close_blocking_overlays_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
-        self.close_blocking_overlays();
-        self.sync_closed_overlay_inputs(buffers);
-    }
-
-    pub(super) fn close_menus(&mut self) {
-        self.popover = None;
-        self.popover_index = None;
-        self.context_menu = None;
-        self.context_menu_selection = None;
-        self.app_menu = None;
-    }
-
-    pub(super) fn close_variants_popover(&mut self) {
-        if self.popover == Some(PopoverKind::Variants) {
-            self.popover = None;
-            self.popover_index = None;
-        }
-    }
-
-    pub(super) fn is_confirming(&self, key: &str, now: Instant) -> bool {
-        self.pending_confirm
-            .as_ref()
-            .is_some_and(|(k, until)| k == key && now < *until)
-    }
-
-    pub(super) fn is_confirming_parts(&self, parts: &[&str], now: Instant) -> bool {
-        self.pending_confirm.as_ref().is_some_and(|(k, until)| {
-            if now >= *until {
-                return false;
-            }
-            let mut rest = k.as_str();
-            for &part in parts {
-                let Some(tail) = rest.strip_prefix(part) else {
-                    return false;
-                };
-                rest = tail;
-            }
-            rest.is_empty()
-        })
-    }
-
-    pub(super) fn confirm_or_arm(
-        &mut self,
-        key: impl Into<String>,
-        now: Instant,
-        ttl: std::time::Duration,
-    ) -> bool {
-        let key = key.into();
-        if self.is_confirming(&key, now) {
-            self.clear_pending_confirm();
-            true
-        } else {
-            self.pending_confirm_task = None;
-            self.pending_confirm = Some((key, now + ttl));
-            false
-        }
-    }
-
-    pub(super) fn reset_settings_scroll(&self) {
-        self.settings_scroll
-            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
-    }
-
-    pub(in crate::ui) fn is_settings_form_key_visible(
-        &self,
-        key: &str,
-        global_search_active: bool,
-    ) -> bool {
-        if key == settings_keys::GLOBAL_SEARCH {
-            return true;
-        }
-        if global_search_active {
-            return false;
-        }
-        match key {
-            settings_keys::UI_FONT | settings_keys::MONO_FONT => {
-                self.settings_tab == SettingsTab::Appearance
-                    && self.appearance_view == AppearanceView::ThemeFonts
-            }
-            settings_keys::SUB_FONT => {
-                self.settings_tab == SettingsTab::Tracks
-                    && self.tracks_view == TracksView::Subtitles
-            }
-            settings_keys::SHORTCUT_FILTER => self.settings_tab == SettingsTab::Shortcuts,
-            settings_keys::PLUGIN_DIR_SEARCH => {
-                self.settings_tab == SettingsTab::Plugins
-                    && self.plugins_view == PluginsView::Discover
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn close_settings(&mut self) {
-        self.settings_open = false;
-        self.settings_focus = OverlayFocus::default();
-        self.settings_search_index = None;
-        self.settings_tab_kb_focused = false;
-        self.plugin_detail = None;
-        self.recording_shortcut = None;
-        self.shortcut_conflict = None;
-        self.shortcut_filter = ShortcutFilter::All;
-        self.file_association_status = None;
-        self.portable_import_probe = None;
-        self.clear_pending_confirm();
-        self.reset_settings_scroll();
-    }
-
-    /// Closes menus, command palette, built-in dialogs, and pending
-    /// confirmations while preserving an open floating directory popup (e.g., for
-    /// inline sidebar plugin forms).
-    pub(in crate::ui) fn close_overlays_keep_dir_popup(&mut self) {
-        self.close_blocking_overlays();
-        self.clear_pending_confirm();
-    }
-
-    pub(super) fn close_all(&mut self) -> bool {
-        let was_dir_open = self.dir_popup.is_open();
-        self.dir_popup = DirectoryPopup::Hidden;
-        self.close_overlays_keep_dir_popup();
-        was_dir_open
-    }
-
-    pub(super) fn close_all_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
-        let was_dir_open = self.close_all();
-        self.sync_closed_overlay_inputs(buffers);
-        was_dir_open
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_settings(&mut self, tab: Option<SettingsTab>) {
-        self.close_all();
-        if let Some(t) = tab {
-            self.settings_tab = t;
-        }
-        self.file_association_status = Some(crate::platform::file_association_status());
-        self.settings_open = true;
-    }
-
-    pub(super) fn open_settings_with_inputs(
-        &mut self,
-        tab: Option<SettingsTab>,
-        buffers: &mut TextInputBuffers,
-    ) {
-        self.close_all_with_inputs(buffers);
-        if let Some(t) = tab {
-            self.settings_tab = t;
-        }
-        self.file_association_status = Some(crate::platform::file_association_status());
-        self.settings_open = true;
-    }
-
-    pub(super) fn reset_menu_scroll(&self) {
-        self.menu_scroll
-            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
-    }
-
-    #[cfg(test)]
-    pub(super) fn toggle_palette(&mut self) -> bool {
-        if self.palette_open {
-            self.close_palette_state();
-        } else {
-            self.close_all();
-            self.palette_scroll
-                .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
-            self.palette_open = true;
-        }
-        self.palette_open
-    }
-
-    pub(super) fn toggle_palette_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
-        if self.palette_open {
-            self.close_palette_with_inputs(buffers);
-        } else {
-            self.close_all_with_inputs(buffers);
-            self.palette_scroll
-                .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
-            self.palette_open = true;
-        }
-        self.palette_open
-    }
-
-    pub(super) fn toggle_popover(&mut self, kind: PopoverKind) {
-        let closing = self.popover == Some(kind);
-        self.close_menus();
-        self.close_palette_state();
-        if !self.dialog_in_settings {
-            self.close_dialog_state();
-        }
-        if !closing {
-            self.popover = Some(kind);
-            self.reset_menu_scroll();
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_context_menu(&mut self, menu: ContextMenu) {
-        self.close_blocking_overlays();
-        self.reset_menu_scroll();
-        self.context_menu = Some(menu);
-    }
-
-    pub(super) fn open_context_menu_with_inputs(
-        &mut self,
-        menu: ContextMenu,
-        buffers: &mut TextInputBuffers,
-    ) {
-        self.close_blocking_overlays_with_inputs(buffers);
-        self.reset_menu_scroll();
-        self.context_menu = Some(menu);
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_dialog(&mut self, dialog: BuiltinDialog) {
-        self.close_all();
-        self.dialog = Some(dialog);
-    }
-
-    pub(super) fn open_dialog_with_inputs(
-        &mut self,
-        dialog: BuiltinDialog,
-        buffers: &mut TextInputBuffers,
-    ) {
-        self.close_all_with_inputs(buffers);
-        self.dialog = Some(dialog);
-    }
-
-    pub(super) fn open_dialog_over_settings(&mut self, dialog: BuiltinDialog) {
-        self.close_menus();
-        self.close_palette_state();
-        self.recording_shortcut = None;
-        self.shortcut_conflict = None;
-        self.close_dialog_state();
-        self.dialog_in_settings = true;
-        self.dialog = Some(dialog);
-    }
-
-    pub(super) fn open_dialog_over_settings_with_inputs(
-        &mut self,
-        dialog: BuiltinDialog,
-        buffers: &mut TextInputBuffers,
-    ) {
-        self.open_dialog_over_settings(dialog);
-        if !buffers.palette_input.is_empty() {
-            buffers.palette_input.clear();
-        }
-    }
-
-    pub(super) fn close_dialog(&mut self, buffers: &mut TextInputBuffers) -> bool {
-        let Some(dialog) = self.dialog.take() else {
-            return false;
-        };
-        self.dialog_error = None;
-        self.dialog_in_settings = false;
-        if buffers
-            .active_form_key()
-            .is_some_and(|key| dialog.has_input(key))
-        {
-            buffers.clear_active_form();
-        }
-        true
-    }
-
-    pub(super) fn dismiss_settings_escape(&mut self, buffers: &mut TextInputBuffers) -> EscapeStep {
-        if self.recording_shortcut.take().is_some() {
-            self.shortcut_conflict = None;
-            return EscapeStep::CancelRecording;
-        }
-        if self.dialog_in_settings && self.close_dialog(buffers) {
-            return EscapeStep::CloseBuiltinDialog;
-        }
-
-        if let Some(key) = buffers
-            .active_form_key()
-            .map(str::to_owned)
-            .filter(|k| matches!(classify_form_key(k), FormKeyScope::Settings(_)))
-        {
-            if settings_keys::is_transient(&key)
-                && let Some(st) = buffers.form_fields.get_mut(&key)
-                && !st.is_empty()
-            {
-                st.clear();
-                if key == settings_keys::GLOBAL_SEARCH {
-                    self.settings_search_index = None;
-                    self.reset_settings_scroll();
-                }
-            }
-            buffers.clear_active_form();
-            EscapeStep::BlurSidebarForm
-        } else if buffers
-            .form_fields
-            .get(settings_keys::GLOBAL_SEARCH)
-            .is_some_and(|st| !st.text().trim().is_empty())
-        {
-            buffers.form_fields.remove(settings_keys::GLOBAL_SEARCH);
-            self.settings_search_index = None;
-            self.reset_settings_scroll();
-            EscapeStep::BlurSidebarForm
-        } else if self.settings_tab == SettingsTab::Plugins
-            && self.plugins_view == PluginsView::Installed
-            && self.plugin_detail.take().is_some()
-        {
-            self.reset_settings_scroll();
-            EscapeStep::LeavePluginDetail
-        } else {
-            self.close_settings();
-            settings_keys::clear_transient(buffers);
-            EscapeStep::CloseSettings
-        }
-    }
-
-    /// Peels exactly one top-most non-trusted UI layer on `Esc` without skipping levels,
-    /// deriving modal/menu priority from [`OverlayStackSnapshot::top_layer`].
-    pub(super) fn dismiss_next_escape(
-        &mut self,
-        buffers: &mut TextInputBuffers,
-        plugin_form: PluginFormLayer,
-        source_tab_dropdown_open: bool,
-        is_fullscreen: bool,
-    ) -> EscapeStep {
-        let snapshot = OverlayStackSnapshot {
-            has_floating_plugin_modal: plugin_form == PluginFormLayer::Floating,
-            has_builtin_dialog: self.dialog.is_some() && !self.dialog_in_settings,
-            palette_open: self.palette_open,
-            settings_open: false,
-            has_context_menu: self.context_menu.is_some(),
-            has_app_menu: self.app_menu.is_some(),
-            has_popover: self.popover.is_some(),
-            ..Default::default()
-        };
-        match snapshot.top_layer() {
-            Some(ActiveOverlayLayer::FloatingPluginModal) => {
-                buffers.clear_modal_fields();
-                EscapeStep::CancelPluginModal
-            }
-            Some(ActiveOverlayLayer::BuiltinDialog) => {
-                self.close_dialog(buffers);
-                EscapeStep::CloseBuiltinDialog
-            }
-            Some(ActiveOverlayLayer::Palette) => {
-                self.close_palette_with_inputs(buffers);
-                EscapeStep::ClosePalette
-            }
-            Some(ActiveOverlayLayer::Settings) => unreachable!("settings owns its Escape path"),
-            Some(ActiveOverlayLayer::DocumentConfirmation) => {
-                unreachable!("the draft has its own Escape path")
-            }
-            Some(ActiveOverlayLayer::ContextMenu) => {
-                self.context_menu = None;
-                self.context_menu_selection = None;
-                EscapeStep::CloseContextMenu
-            }
-            Some(ActiveOverlayLayer::AppMenu) => {
-                self.app_menu = None;
-                EscapeStep::CloseAppMenu
-            }
-            Some(ActiveOverlayLayer::Popover) => {
-                self.popover = None;
-                self.popover_index = None;
-                EscapeStep::ClosePopover
-            }
-            Some(
-                ActiveOverlayLayer::HostConsent
-                | ActiveOverlayLayer::TrustedWorkbenchModal
-                | ActiveOverlayLayer::WorkbenchEntryMenu,
-            ) => unreachable!("trusted security layers are dispatched before dismiss_next_escape"),
-            None => {
-                if plugin_form == PluginFormLayer::Inline {
-                    buffers.clear_modal_fields();
-                    EscapeStep::CancelPluginModal
-                } else if plugin_form == PluginFormLayer::Sidebar {
-                    buffers.clear_active_form();
-                    EscapeStep::BlurSidebarForm
-                } else if buffers.search_open && !buffers.search_input.is_empty() {
-                    buffers.search_input.clear();
-                    EscapeStep::ClearSearchText
-                } else if buffers.search_open {
-                    buffers.search_open = false;
-                    EscapeStep::CloseSearch
-                } else if source_tab_dropdown_open {
-                    EscapeStep::CloseSourceTabDropdown
-                } else if self.dir_popup.is_open() {
-                    self.dir_popup = DirectoryPopup::Hidden;
-                    EscapeStep::CloseDirPopup
-                } else if is_fullscreen {
-                    // Fullscreen `Esc` exits fullscreen directly and keeps Media Info /
-                    // Stats HUD open across the transition (#319).
-                    EscapeStep::ExitFullscreen
-                } else if (self.info_open && !self.info_pinned) || self.stats_hud_open {
-                    if !self.info_pinned {
-                        self.info_open = false;
-                        self.info_drag = None;
-                    }
-                    self.stats_hud_open = false;
-                    EscapeStep::CloseInfo
-                } else {
-                    EscapeStep::Noop
-                }
-            }
         }
     }
 }
@@ -1766,7 +1239,7 @@ impl<K> LiveImageSet for BoundedImageCache<K, Arc<RenderImage>> {
 /// Bounded LRU thumbnail cache with priority decode queue and concurrency cap.
 #[derive(Default)]
 pub(in crate::ui) struct ThumbCache {
-    cache: BoundedImageCache<MediaUri>,
+    cache: BoundedImageCache<MediaUri, (Arc<RenderImage>, Option<FileVersion>)>,
     /// Missing URIs in the latest window, including those already decoding.
     needed: Vec<MediaUri>,
     inflight: HashMap<MediaUri, ThumbDecode>,
@@ -1777,6 +1250,7 @@ pub(in crate::ui) struct ThumbCache {
 
 struct ThumbDecode {
     id: u64,
+    expected: Option<FileVersion>,
     invalidated: bool,
 }
 
@@ -1796,7 +1270,33 @@ impl ThumbCache {
     }
 
     pub(super) fn get(&self, uri: &MediaUri) -> Option<Arc<RenderImage>> {
-        self.cache.get(uri).cloned()
+        self.cache.get(uri).map(|(image, _)| image.clone())
+    }
+
+    /// A committed photo identifies the file behind all pages of the same archive.
+    /// Compare only versions already obtained by workers, never stat paths on the UI thread.
+    pub(super) fn photo_opened(&mut self, uri: &MediaUri, version: &FileVersion) {
+        let same_file = |other: &MediaUri| {
+            if uri.is_archive() {
+                uri.same_photo_album(other)
+            } else {
+                uri == other
+            }
+        };
+        let stale: Vec<_> = self
+            .cache
+            .iter()
+            .filter(|(key, (_, v))| v.as_ref() != Some(version) && same_file(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            self.cache.remove(&key, true);
+        }
+        for (key, job) in &mut self.inflight {
+            if same_file(key) {
+                job.expected = Some(version.clone());
+            }
+        }
     }
 
     pub(super) fn enqueue_window(&mut self, prioritized: Vec<MediaUri>) {
@@ -1847,6 +1347,7 @@ impl ThumbCache {
                 uri.clone(),
                 ThumbDecode {
                     id,
+                    expected: None,
                     invalidated: false,
                 },
             );
@@ -1859,12 +1360,13 @@ impl ThumbCache {
         &mut self,
         job_id: u64,
         uri: MediaUri,
+        version: Option<FileVersion>,
         decoded: Option<Arc<RenderImage>>,
     ) -> bool {
         let Some(job) = self.inflight.get(&uri).filter(|job| job.id == job_id) else {
             return false;
         };
-        let invalidated = job.invalidated;
+        let invalidated = job.invalidated || job.expected.is_some() && job.expected != version;
         self.inflight.remove(&uri);
         if invalidated {
             return false;
@@ -1878,7 +1380,8 @@ impl ThumbCache {
             return false;
         };
         self.cache.trim_to(self.visible_capacity.saturating_sub(1));
-        self.cache.insert_bounded(uri, img, self.visible_capacity);
+        self.cache
+            .insert_bounded(uri, (img, version), self.visible_capacity);
         true
     }
 }
@@ -1889,7 +1392,9 @@ impl LiveImageSet for ThumbCache {
     }
 
     fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
-        self.cache.for_each_live_image(f);
+        for (image, _) in self.cache.values() {
+            f(image);
+        }
     }
 }
 
@@ -2344,12 +1849,26 @@ pub(in crate::ui) fn preview_frame_to_render_image(
 #[cfg(test)]
 mod tests {
     use super::{
-        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, ScrollbarDrag, ScrollbarTarget,
-        ScrubState, TextInputBuffers, ThumbCache, VideoPreviewUiState,
+        BuiltinDialog, MAX_THUMB_CONCURRENT, ScrollbarDrag, ScrollbarTarget, ScrubState,
+        TextInputBuffers, ThumbCache, VideoPreviewUiState,
     };
+    use crate::ui::overlays::OverlayState;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn plugin_controls_and_uninstall_follow_the_displayed_installation() {
+        let target = super::PluginInstallTarget {
+            plugin_id: "vendor.a".into(),
+            package: Some(("first".into(), [1; 32])),
+        };
+        assert!(target.matches("vendor.a", Some(("first", &[1; 32]))));
+        assert!(!target.matches("vendor.b", Some(("first", &[1; 32]))));
+        assert!(!target.matches("vendor.a", None));
+        assert!(!target.matches("vendor.a", Some(("second", &[1; 32]))));
+        assert!(!target.matches("vendor.a", Some(("first", &[2; 32]))));
+    }
 
     #[test]
     fn wheel_remainders_stay_with_one_action_and_one_gesture() {
@@ -2554,7 +2073,7 @@ mod tests {
         video.insert_thumb_image(path.clone(), Arc::clone(&image));
         photos.enqueue_window(vec![super::MediaUri::Local(path)]);
         let (job_id, uri) = photos.pop_next_batch().pop().unwrap();
-        photos.finish(job_id, uri, Some(image));
+        photos.finish(job_id, uri, None, Some(image));
         assert!(
             first
                 .take_retired(
@@ -2725,7 +2244,7 @@ mod tests {
         while let Some((id, uri)) = active.pop_front() {
             dispatched.push(uri.clone());
             let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
-            cache.finish(id, uri, Some(image));
+            cache.finish(id, uri, None, Some(image));
             active.extend(cache.pop_next_batch());
             assert!(active.len() <= MAX_THUMB_CONCURRENT);
         }
@@ -2745,7 +2264,7 @@ mod tests {
         let (failed, b) = active.pop().unwrap();
         let (first, a) = active.pop().unwrap();
         cache.enqueue_window(photo_uris(&["b", "b"]));
-        assert!(!cache.finish(failed, b.clone(), None));
+        assert!(!cache.finish(failed, b.clone(), None, None));
         assert!(cache.pop_next_batch().is_empty());
 
         cache.enqueue_window(photo_uris(&["b", "a"]));
@@ -2754,11 +2273,11 @@ mod tests {
         let (fresh, uri) = retry.pop().unwrap();
         assert_eq!(uri, b);
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]);
-        assert!(!cache.finish(failed, b.clone(), make()));
+        assert!(!cache.finish(failed, b.clone(), None, make()));
         assert!(cache.get(&b).is_none());
         assert!(cache.pop_next_batch().is_empty());
-        assert!(cache.finish(fresh, b, make()));
-        assert!(cache.finish(first, a, make()));
+        assert!(cache.finish(fresh, b, None, make()));
+        assert!(cache.finish(first, a, None, make()));
         assert!(cache.pop_next_batch().is_empty());
     }
 
@@ -2772,13 +2291,13 @@ mod tests {
         assert!(cache.pop_next_batch().is_empty());
         let (old, uri) = active.pop().unwrap();
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
-        assert!(!cache.finish(old, uri.clone(), Some(make())));
+        assert!(!cache.finish(old, uri.clone(), None, Some(make())));
         assert!(cache.get(&uri).is_none());
         let mut next = cache.pop_next_batch();
         assert_eq!(next.len(), 1);
         let (fresh, retry) = next.pop().unwrap();
         assert_eq!(retry, uri);
-        assert!(cache.finish(fresh, retry, Some(make())));
+        assert!(cache.finish(fresh, retry, None, Some(make())));
         assert_eq!(
             cache.pop_next_batch().pop().unwrap().1,
             super::MediaUri::Local(PathBuf::from("d"))
@@ -2795,7 +2314,7 @@ mod tests {
         let decode = |cache: &mut ThumbCache| {
             let (id, uri) = cache.pop_next_batch().pop().unwrap();
             let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
-            assert!(cache.finish(id, uri, Some(image)));
+            assert!(cache.finish(id, uri, None, Some(image)));
         };
         for i in 0..super::MAX_THUMB_CACHE {
             cache.enqueue_window(vec![super::MediaUri::Local(PathBuf::from(i.to_string()))]);
@@ -2840,26 +2359,26 @@ mod tests {
         let (job_id, cached) = batch.pop().unwrap();
         let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
         let old = Arc::downgrade(&image);
-        assert!(cache.finish(job_id, cached.clone(), Some(image)));
+        assert!(cache.finish(job_id, cached.clone(), None, Some(image)));
         assert!(cache.get(&cached).is_some());
         cache.clear();
         assert!(old.upgrade().is_none());
         assert!(cache.pop_next_batch().is_empty());
         let (job_id, uri) = batch.pop().unwrap();
         let stale = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
-        assert!(!cache.finish(job_id, uri, Some(stale)));
+        assert!(!cache.finish(job_id, uri, None, Some(stale)));
         let retry = batch[0].1.clone();
         cache.enqueue_window(vec![retry.clone()]);
         assert!(cache.pop_next_batch().is_empty());
         for (job_id, uri) in batch {
             let stale = crate::platform::render_image_from_bgra(1, 1, vec![1; 4]).unwrap();
-            assert!(!cache.finish(job_id, uri, Some(stale)));
+            assert!(!cache.finish(job_id, uri, None, Some(stale)));
         }
         assert!(cache.get(&retry).is_none());
         let (job_id, uri) = cache.pop_next_batch().pop().unwrap();
         assert_eq!(uri, retry);
         let fresh = crate::platform::render_image_from_bgra(1, 1, vec![2; 4]).unwrap();
-        assert!(cache.finish(job_id, uri, Some(Arc::clone(&fresh))));
+        assert!(cache.finish(job_id, uri, None, Some(Arc::clone(&fresh))));
         assert!(Arc::ptr_eq(&cache.get(&retry).unwrap(), &fresh));
     }
 
@@ -2934,7 +2453,7 @@ mod tests {
         let (job_id, job_uri) = photos.pop_next_batch().pop().unwrap();
         let photo_img =
             crate::platform::render_image_from_bgra(1, 1, vec![10, 20, 30, 255]).unwrap();
-        assert!(photos.finish(job_id, job_uri, Some(Arc::clone(&photo_img))));
+        assert!(photos.finish(job_id, job_uri, None, Some(Arc::clone(&photo_img))));
 
         let video_path = PathBuf::from("clip.mp4");
         assert!(video.prepare_hover_request(&video_path, 2).is_none());
@@ -3240,7 +2759,7 @@ mod tests {
         assert_eq!(classify_form_key("unknown"), FormKeyScope::Other("unknown"));
     }
 
-    fn pending_shortcut(target: &str) -> super::ShortcutConflict {
+    fn pending_shortcut(target: &str) -> iris_core::keymap::ShortcutConflict {
         use iris_core::keymap::{BindingResult, Keymap, ShortcutRecordMode};
         let result = Keymap::default().record_binding(
             target,
@@ -3313,10 +2832,8 @@ mod tests {
         ov.open_settings_with_inputs(Some(super::SettingsTab::Shortcuts), &mut buf);
         ov.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
         ov.shortcut_conflict = Some(pending_shortcut("seek_back"));
-        ov.palette_selection = std::cell::OnceCell::from(super::MenuSelection {
-            id: "selected".into(),
-            generation: Some(4),
-        });
+        ov.palette_selection = std::cell::OnceCell::from((0, gpui::ElementId::from("selected")));
+        ov.palette_scroll.reset(12);
         buf.palette_input = TextInputState::with_text("old");
         buf.form_fields.insert(
             settings_keys::GLOBAL_SEARCH.into(),
@@ -3327,6 +2844,7 @@ mod tests {
         ov.open_dialog_over_settings_with_inputs(BuiltinDialog::InstallGithubPlugin, &mut buf);
         assert!(ov.shortcut_conflict.is_none());
         assert!(ov.palette_selection.get().is_none());
+        assert_eq!(ov.palette_scroll.item_count(), 0);
         assert!(buf.palette_input.is_empty());
         assert!(ov.settings_open);
 
@@ -3340,11 +2858,6 @@ mod tests {
         assert!(ov.dialog.is_none());
         assert!(ov.pending_confirm.is_none());
         assert!(!buf.form_fields.contains_key(settings_keys::GLOBAL_SEARCH));
-
-        // Clearing modal fields bumps modal_session_gen so reopening the same modal resets scroll.
-        let gen0 = buf.modal_session_gen();
-        buf.clear_modal_fields();
-        assert!(buf.modal_session_gen() > gen0);
     }
 
     #[test]

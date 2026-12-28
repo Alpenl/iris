@@ -16,7 +16,6 @@ use crate::assets::Icon;
 use crate::theme::{SPACE_XS, ThemeFonts, ThemeTokens};
 
 const ROW_GROUP: &str = "media-list-row";
-const SCROLLBAR_GROUP: &str = "iris-vscroll";
 
 /// GPUI retains a pending press by element ID. A replacement at the same
 /// position must not inherit it. Keep paths and URLs out of the ID itself.
@@ -697,133 +696,169 @@ pub(in crate::ui) enum ThumbHit {
     TrackJump { grab_offset: f32, new_offset: f32 },
 }
 
+// A pointer grab supersedes keyboard/programmatic reveals, even if the mouse
+// is released before the next move. Release the borrow before calling the host.
+fn update_scrollbar(
+    handle: &UniformListScrollHandle,
+    pointer_y: gpui::Pixels,
+    grab: Option<f32>,
+) -> Option<f32> {
+    let mut state = handle.0.borrow_mut();
+    let scroll = &state.base_handle;
+    let bounds = scroll.bounds();
+    let offset = scroll.offset();
+    let y = f32::from(pointer_y - bounds.top());
+    let h = f32::from(bounds.size.height);
+    let max = f32::from(scroll.max_offset().y);
+    let (grab, next) = match grab {
+        Some(grab) => {
+            // A resize or filter change may have removed the track mid-drag.
+            if !y.is_finite() || !grab.is_finite() {
+                return None;
+            }
+            scrollbar_geometry(h, max, offset.y.into())?;
+            (grab, scrollbar_offset_for_pointer(y, h, max, grab))
+        }
+        None => match thumb_hit_test(y, h, max, offset.y.into())? {
+            ThumbHit::OnThumb { grab_offset } => (grab_offset, offset.y.into()),
+            ThumbHit::TrackJump {
+                grab_offset,
+                new_offset,
+            } => (grab_offset, new_offset),
+        },
+    };
+    scroll.set_offset(point(offset.x, px(next)));
+    state.deferred_scroll_to_item = None;
+    Some(grab)
+}
+
 pub(in crate::ui) fn drag_scrollbar(
     handle: &UniformListScrollHandle,
     pointer_y: gpui::Pixels,
     grab_offset: f32,
 ) {
-    let (track_top_y, view_h, max_y, cur_x) = {
-        let st = handle.0.borrow();
-        let b = st.base_handle.bounds();
-        (
-            f32::from(b.origin.y),
-            f32::from(b.size.height),
-            f32::from(st.base_handle.max_offset().y),
-            st.base_handle.offset().x,
-        )
-    };
-    let local_y = f32::from(pointer_y) - track_top_y;
-    let next_y = scrollbar_offset_for_pointer(local_y, view_h, max_y, grab_offset);
-    {
-        let mut st = handle.0.borrow_mut();
-        st.deferred_scroll_to_item = None;
-        st.base_handle.set_offset(point(cur_x, px(next_y)));
-    }
+    update_scrollbar(handle, pointer_y, Some(grab_offset));
 }
 
-/// Interactive right-aligned virtual scrollbar: 10px hit zone, 3px->6px thumb expansion on
-/// hover/drag, track-click jump, optional right inset (to avoid overlapping a left-docked
-/// sidebar's outer resize handle), and drag-start callback (zero host coupling).
+/// The list is prepainted first. Only then do its current bounds, maximum
+/// offset and deferred row reveal agree. Empty tracks have no hitbox.
 pub(in crate::ui) fn interactive_scrollbar(
-    id: impl Into<ElementId>,
     handle: &UniformListScrollHandle,
     dragging: bool,
     right_inset: f32,
     t: ThemeTokens,
     on_drag_start: impl Fn(f32, &mut Window, &mut App) + 'static,
-) -> Option<Stateful<Div>> {
-    let (top, thumb_h) = {
-        let state = handle.0.borrow();
-        let max_y = f32::from(state.base_handle.max_offset().y);
-        let offset = f32::from(state.base_handle.offset().y);
-        let view_h = f32::from(state.base_handle.bounds().size.height);
-        scrollbar_geometry(view_h, max_y, offset)?
-    };
-    let handle_down = handle.clone();
-    let track = div()
-        .id(id)
-        .group(SCROLLBAR_GROUP)
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .right(px(right_inset.max(0.)))
-        .w(px(10.))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
-            let (track_top_y, view_h, max_y, offset_y, cur_x) = {
-                let st = handle_down.0.borrow();
-                let b = st.base_handle.bounds();
-                let off = st.base_handle.offset();
-                (
-                    f32::from(b.origin.y),
-                    f32::from(b.size.height),
-                    f32::from(st.base_handle.max_offset().y),
-                    f32::from(off.y),
-                    off.x,
-                )
+) -> impl IntoElement {
+    let layout = handle.clone();
+    let input = handle.clone();
+    gpui::canvas(
+        move |bounds, window, _| {
+            let state = layout.0.borrow();
+            let scroll = &state.base_handle;
+            let view = scroll.bounds();
+            let (top, height) = scrollbar_geometry(
+                view.size.height.into(),
+                scroll.max_offset().y.into(),
+                scroll.offset().y.into(),
+            )?;
+            let hit = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
+            Some((hit, view.top() + px(top), px(height)))
+        },
+        move |bounds, track, window, _| {
+            let Some((hit, y, height)) = track else {
+                return;
             };
-            let local_y = f32::from(ev.position.y) - track_top_y;
-            if let Some(hit) = thumb_hit_test(local_y, view_h, max_y, offset_y) {
-                let grab_offset = match hit {
-                    ThumbHit::OnThumb { grab_offset } => grab_offset,
-                    ThumbHit::TrackJump {
-                        grab_offset,
-                        new_offset,
-                    } => {
-                        handle_down
-                            .0
-                            .borrow()
-                            .base_handle
-                            .set_offset(point(cur_x, px(new_offset)));
-                        grab_offset
+            let hovered = hit.is_hovered(window);
+            let (width, color) = if dragging {
+                (px(6.), t.accent)
+            } else if hovered {
+                (px(6.), t.text_dim)
+            } else {
+                (px(3.), t.line_strong)
+            };
+            let size = gpui::size(width, height);
+            let thumb = gpui::Bounds::new(point(bounds.right() - px(2.) - width, y), size);
+            let radii = gpui::Corners::all(t.radius_sm).clamp_radii_for_quad_size(size);
+            window.paint_quad(gpui::fill(thumb, color).corner_radii(radii));
+            window.set_cursor_style(gpui::CursorStyle::PointingHand, &hit);
+            if !dragging {
+                let view = window.current_view();
+                window.on_mouse_event(move |_: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() && hit.id.is_hovered(window) != hovered {
+                        cx.notify(view);
                     }
-                };
-                on_drag_start(grab_offset, window, cx);
+                });
             }
-            cx.stop_propagation();
-        });
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase.bubble()
+                    && ev.button == MouseButton::Left
+                    && hit.id.is_hovered(window)
+                    && let Some(grab) = update_scrollbar(&input, ev.position.y, None)
+                {
+                    on_drag_start(grab, window, cx);
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .right(px(right_inset.max(0.)))
+    .w(px(10.))
+}
 
-    if dragging {
-        Some(
-            track.child(
-                div()
-                    .absolute()
-                    .right(px(2.))
-                    .top(px(top))
-                    .w(px(6.))
-                    .h(px(thumb_h))
-                    .rounded(t.radius_sm)
-                    .bg(t.accent),
-            ),
-        )
-    } else {
-        Some(
-            track
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(2.))
-                        .top(px(top))
-                        .w(px(3.))
-                        .h(px(thumb_h))
-                        .rounded(t.radius_sm)
-                        .bg(t.line_strong)
-                        .group_hover(SCROLLBAR_GROUP, |s| s.opacity(0.)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(2.))
-                        .top(px(top))
-                        .w(px(6.))
-                        .h(px(thumb_h))
-                        .rounded(t.radius_sm)
-                        .bg(t.text_dim)
-                        .opacity(0.)
-                        .group_hover(SCROLLBAR_GROUP, |s| s.opacity(1.)),
-                ),
-        )
+/// Jump to the target itself when it lies beyond the measured part of a
+/// virtual menu. Summing estimated heights across a long gap can leave the
+/// selected row outside the viewport, especially when wrapping to the end.
+pub(in crate::ui) fn reveal_menu_row(scroll: &gpui::ListState, item_ix: usize) {
+    // The keyboard hint can shrink the viewport between intrinsic measurement
+    // and prepaint. Anchor the last row to the final bottom until the user
+    // navigates away. GPUI releases this anchor on a wheel or trackpad scroll.
+    if item_ix + 1 == scroll.item_count() {
+        scroll.set_follow_mode(gpui::FollowMode::Tail);
+        return;
     }
+    scroll.set_follow_mode(gpui::FollowMode::Normal);
+    if scroll.bounds_for_item(item_ix).is_some() {
+        scroll.scroll_to_reveal_item(item_ix);
+    } else {
+        scroll.scroll_to(gpui::ListOffset {
+            item_ix,
+            ..Default::default()
+        });
+    }
+}
+
+pub(in crate::ui) fn sync_menu_rows(
+    scroll: &gpui::ListState,
+    len: usize,
+    selected: Option<usize>,
+    row_h: gpui::Pixels,
+) {
+    if scroll.item_count() != len {
+        scroll.set_follow_mode(gpui::FollowMode::Normal);
+        scroll.reset_with_uniform_height(len, row_h);
+        if let Some(index) = selected {
+            reveal_menu_row(scroll, index);
+        }
+    }
+}
+
+pub(in crate::ui) fn virtual_scroll_indicator(
+    scroll: gpui::ListState,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    indicator(
+        move || {
+            (
+                scroll.viewport_bounds(),
+                scroll.max_offset_for_scrollbar().y,
+                scroll.scroll_px_offset_for_scrollbar().y,
+            )
+        },
+        t,
+    )
 }
 
 /// Non-interactive position indicator for variable-height, wheel-scrolled panels.
@@ -832,14 +867,24 @@ pub(in crate::ui) fn scroll_indicator(
     scroll: gpui::ScrollHandle,
     t: ThemeTokens,
 ) -> impl IntoElement {
+    indicator(
+        move || (scroll.bounds(), scroll.max_offset().y, scroll.offset().y),
+        t,
+    )
+}
+
+fn indicator(
+    geometry: impl Fn() -> (gpui::Bounds<gpui::Pixels>, gpui::Pixels, gpui::Pixels) + 'static,
+    t: ThemeTokens,
+) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| {},
         move |_, _, window, _| {
-            let view = scroll.bounds();
+            let (view, max, offset) = geometry();
             if let Some((top, height)) = scrollbar_geometry(
                 f32::from(view.size.height),
-                f32::from(scroll.max_offset().y),
-                f32::from(scroll.offset().y),
+                f32::from(max),
+                f32::from(offset),
             ) {
                 let thumb = gpui::Bounds::new(
                     point(view.right() - px(4.), view.origin.y + px(top)),
@@ -880,24 +925,15 @@ pub(in crate::ui) fn scrollbar_offset_for_pointer(
     max_y: f32,
     grab_offset: f32,
 ) -> f32 {
-    if !local_y.is_finite()
-        || !view_h.is_finite()
-        || !max_y.is_finite()
-        || !grab_offset.is_finite()
-        || max_y <= 1.
-        || view_h <= 20.
-    {
+    if !local_y.is_finite() || !grab_offset.is_finite() {
         return 0.;
     }
-    let max_thumb = view_h * 0.8;
-    let thumb_h = (view_h * (view_h / (view_h + max_y))).clamp(24.0_f32.min(max_thumb), max_thumb);
+    let Some((_, thumb_h)) = scrollbar_geometry(view_h, max_y, 0.) else {
+        return 0.;
+    };
     let travel = view_h - thumb_h;
-    if !travel.is_finite() || travel <= 1e-4 {
-        return 0.;
-    }
     let thumb_top = (local_y - grab_offset).clamp(0., travel);
-    let ratio = (thumb_top / travel).clamp(0., 1.);
-    let offset = -(ratio * max_y);
+    let offset = -(thumb_top / travel * max_y);
     if offset == 0. { 0. } else { offset }
 }
 
@@ -1053,6 +1089,15 @@ mod tests {
             assert!(bottom + height <= view);
         }
         assert!(scrollbar_geometry(f32::NAN, 100., 0.).is_none());
+    }
+
+    #[test]
+    fn stale_drag_cannot_cancel_a_reveal_after_the_track_disappears() {
+        let handle = gpui::UniformListScrollHandle::new();
+        handle.scroll_to_item(7, gpui::ScrollStrategy::Nearest);
+        super::drag_scrollbar(&handle, gpui::px(125.), 12.);
+        let reveal = handle.0.borrow().deferred_scroll_to_item;
+        assert_eq!(reveal.map(|row| row.item_index), Some(7));
     }
 
     #[test]

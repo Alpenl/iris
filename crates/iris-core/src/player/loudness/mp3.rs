@@ -11,13 +11,12 @@ use std::io::{Read, Seek, SeekFrom};
 use iris_base::rt::CancelToken;
 use nanomp3_core::{DecodeError, Decoder, MAX_SAMPLES_PER_FRAME};
 
-use super::pcm::read_up_to;
 use super::{CURVE_POINTS, record_bucket, sparse_probe_count};
+use crate::audio_container::{MAX_ID3_BYTES, MAX_ID3_TAGS, read_id3_tag, read_up_to};
 
 const PROBE_READ_BYTES: usize = 16 * 1024;
 const TARGET_FRAMES_PER_PROBE: usize = 4;
 const HEADER_SCAN_BYTES: usize = 32 * 1024;
-const MAX_ID3V2_BYTES: u64 = 24 * 1024 * 1024;
 
 /// Scans a standalone MP3 file directly via byte-offset/Xing-TOC sparse probes.
 /// Returns `None` if the file does not start with valid MPEG audio frames.
@@ -27,7 +26,16 @@ pub(super) fn scan_mp3_file(
     duration: f64,
     cancel: &CancelToken,
 ) -> Option<Vec<(f64, u64)>> {
-    let audio_start = skip_id3v2(file, file_len)?;
+    let mut audio_start = 0;
+    for _ in 0..MAX_ID3_TAGS {
+        let Some(tag) = read_id3_tag(file, audio_start, file_len).ok()? else {
+            break;
+        };
+        audio_start = tag.end;
+        if audio_start > MAX_ID3_BYTES {
+            return None;
+        }
+    }
     let audio_end = strip_trailing_tags(file, file_len, audio_start);
     let audio_len = audio_end.checked_sub(audio_start)?;
     if audio_len < 128 {
@@ -134,38 +142,6 @@ fn decode_mp3_window_rms(
     }
 
     (count > 0).then(|| (sum / count as f64).sqrt() as f32)
-}
-
-fn skip_id3v2(file: &mut File, file_len: u64) -> Option<u64> {
-    let mut pos = 0_u64;
-    for _ in 0..4 {
-        if pos + 10 > file_len {
-            break;
-        }
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        let mut hdr = [0u8; 10];
-        file.read_exact(&mut hdr).ok()?;
-        if &hdr[0..3] != b"ID3" || hdr[3] == 0xFF || hdr[4] == 0xFF {
-            break;
-        }
-        if (hdr[6] | hdr[7] | hdr[8] | hdr[9]) & 0x80 != 0 {
-            break;
-        }
-        let size = (u64::from(hdr[6]) << 21)
-            | (u64::from(hdr[7]) << 14)
-            | (u64::from(hdr[8]) << 7)
-            | u64::from(hdr[9]);
-        let footer = if (hdr[5] & 0x10) != 0 { 10 } else { 0 };
-        let next = pos
-            .checked_add(10)?
-            .checked_add(size)?
-            .checked_add(footer)?;
-        if next > file_len || next > MAX_ID3V2_BYTES {
-            return None;
-        }
-        pos = next;
-    }
-    Some(pos)
 }
 
 fn strip_trailing_tags(file: &mut File, file_len: u64, audio_start: u64) -> u64 {

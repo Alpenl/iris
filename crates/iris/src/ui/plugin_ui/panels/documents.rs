@@ -228,7 +228,7 @@ fn dismiss_markdown_tools(inputs: &mut TextInputBuffers, editor: &str, caption: 
         .and_then(|f| f.area.as_mut())
     {
         area.searching = false;
-        area.crop = None;
+        area.clear_frame_selection();
     }
 }
 fn insert_selection(
@@ -249,7 +249,7 @@ fn insert_selection(
     if field.text().len() - selection.len() + text.len() > area.limit {
         return Err(ResultCode::QuotaExceeded);
     }
-    field.replace_utf16(None, text);
+    field.insert_paste(text);
     Ok(())
 }
 fn apply_edit(
@@ -464,7 +464,7 @@ impl WindowShell {
         for d in self.panels.docs.values() {
             if let Some(f) = self.text_inputs.form_fields.get(&d.key) {
                 let (bytes, editors) = sizes.entry(d.info.owner.as_str()).or_default();
-                *bytes += f.text().len();
+                *bytes += f.reserved_bytes();
                 *editors += usize::from(matches!(d.info.content, Content::Editor { .. }));
             }
         }
@@ -475,7 +475,7 @@ impl WindowShell {
                 .filter(|m| m.video_frame)
                 .and_then(|_| notebook::asset_dir(self, d));
             if let Some(f) = self.text_inputs.form_fields.get_mut(&d.key) {
-                let len = f.text().len();
+                let len = f.reserved_bytes();
                 let (size, editors) = sizes[d.info.owner.as_str()];
                 if matches!(d.info.content, Content::Editor { .. }) {
                     f.trim_history(2 * iris_api::TEXT_WINDOW_BYTES / editors);
@@ -1204,12 +1204,10 @@ pub(in crate::ui) fn text_area(
         );
     let mut submit: Option<FormEnterCallback> = None;
     let key = if let Content::Form { .. } = content {
-        let Some((owner, m)) = shell.plugins().window().active_modal() else {
+        let Some((owner, m, session)) = shell.plugins().window().active_modal_session() else {
             return div().into_any_element();
         };
-        submit = Some(Rc::new(|s, w, cx| {
-            s.submit_active_plugin_modal(None, w, cx)
-        }));
+        submit = Some(super::super::submit_callback(session, None));
         format!("modal:{owner}:{}:{id}", m.id)
     } else {
         let Some(d) = doc else {
@@ -1413,7 +1411,10 @@ pub(in crate::ui) fn text_area(
                                         return;
                                     };
                                     match mode {
-                                        Mode::Source => area.source_mode = !area.source_mode,
+                                        Mode::Source => {
+                                            area.clear_frame_selection();
+                                            area.source_mode = !area.source_mode;
+                                        }
                                         Mode::Focus => {
                                             doc.focus_mode = !doc.focus_mode;
                                             doc.view_options = false;
@@ -1445,6 +1446,38 @@ pub(in crate::ui) fn text_area(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_blur_delivers_one_revision_without_submitting_an_active_preedit() {
+        let mut inputs = TextInputBuffers::default();
+        let owner = gpui::WindowId::from(1_u64);
+        let other = gpui::WindowId::from(2_u64);
+        let key = "doc:1";
+        let mut field = TextInputState::document("草稿".into(), false, 64);
+        field.area.as_mut().unwrap().revision = 1;
+        field.replace_and_mark_utf16(None, "pin", None);
+        inputs.form_fields.insert(key.into(), field);
+        inputs.select_form(key.into(), Some(owner));
+
+        // A submit button or another native window can run before blur.
+        assert_eq!(ready_revision(&inputs.form_fields[key]), None);
+        assert!(!inputs.clear_form_in_window(other));
+        let editor = inputs.active_form_mut().unwrap();
+        editor.replace_and_mark_utf16(None, "拼", None);
+        assert_eq!(ready_revision(editor), None);
+
+        assert!(inputs.finish_document_composition());
+        assert_eq!(inputs.active_form_key(), Some(key));
+        assert_eq!(ready_revision(&inputs.form_fields[key]), Some(2));
+        assert!(inputs.clear_active_form());
+        let editor = inputs.form_fields.get_mut(key).unwrap();
+        assert!(!editor.finish_composition());
+        assert_eq!(ready_revision(editor), Some(2));
+        assert_eq!(editor.text(), "草稿拼");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "草稿");
+    }
+
     #[test]
     fn plain_text_refresh_dismisses_markdown_tools_without_changing_the_document() {
         let mut inputs = TextInputBuffers::default();

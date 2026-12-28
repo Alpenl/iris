@@ -308,9 +308,7 @@ impl StreamSession {
                     .link(&cancel)
                     .map_err(|_| ErrorCode::Cancelled)?;
                 refresh.refresh(&cancel)?;
-                if request_cancel.is_cancelled() {
-                    return Err(ErrorCode::Cancelled);
-                }
+                crate::check_cancelled(request_cancel)?;
                 refreshed = true;
             }
         }
@@ -372,9 +370,7 @@ impl StreamSession {
         bytes: &[u8],
         init_keys: Option<&manifest::InitKeyMap>,
     ) -> Result<Prepared, ErrorCode> {
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         let previous = self.snapshot();
         if previous.revision != expected {
             return Err(ErrorCode::StaleHandle);
@@ -517,9 +513,7 @@ impl StreamSession {
         Ok(url)
     }
     pub(crate) fn set_refresh(&self, refresh: Arc<dyn Refresh>) -> Result<(), ErrorCode> {
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         *self.refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(refresh);
         Ok(())
     }
@@ -540,9 +534,7 @@ impl StreamSession {
     ) -> Result<(), ErrorCode> {
         let old = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&self.cancel)?;
             // Keep concurrent manifest updates while updating only attachment entries.
             resources.retain(|k, _| k.starts_with("__iris_attachment_"));
             for (k, v) in &state.resources {
@@ -625,9 +617,7 @@ impl StreamSession {
         }
         let (old, committed) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&self.cancel)?;
             if state.revision != prepared.expected
                 || state.profile.is_some() && state.profile != prepared.snapshot.profile
             {
@@ -664,9 +654,7 @@ impl StreamSession {
         context: &StreamContext,
         blob: Arc<Blob>,
     ) -> Result<(), ErrorCode> {
-        if self.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&self.cancel)?;
         match &self.backend {
             SessionBackend::Guest { store, .. } => store.refresh(expected, context, blob),
             SessionBackend::Direct { .. } => Err(ErrorCode::BadState),

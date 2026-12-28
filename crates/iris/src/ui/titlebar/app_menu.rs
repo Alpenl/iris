@@ -10,7 +10,7 @@ use super::super::WindowShell;
 use super::super::kit::list_row::with_kb_focus_ring;
 use super::super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
 use super::super::kit::stable_element_id;
-use super::super::nav::{ListCursor, MenuKeyAction};
+use super::super::nav::MenuKey;
 use super::super::state::{AppMenuState, SettingsTab};
 use super::super::strings::{actions::action_title, chrome, settings::workspace as s_ws};
 use super::super::views::model_listener;
@@ -166,36 +166,35 @@ impl WindowShell {
         if !self.app_menu_visible() {
             return false;
         }
+        if key == "escape" {
+            self.toggle_app_menu(window, cx);
+            return true;
+        }
+        let Some(command) = MenuKey::parse(key, true) else {
+            return false;
+        };
         let layout = app_menu_layout(self);
-        let len = layout.len();
         let current_idx = self
             .overlays
             .app_menu
             .as_ref()
             .and_then(|menu| app_menu_selected_index(&layout, menu));
-        if key == "escape" {
-            self.toggle_app_menu(window, cx);
-            return true;
-        }
-        match ListCursor::handle_menu_key(key, current_idx, len, true, |i| layout[i].is_some()) {
-            Some(MenuKeyAction::Move(idx)) => {
-                if let Some(menu) = self.overlays.app_menu.as_mut() {
-                    set_app_menu_selection(menu, &layout, idx);
-                }
-                self.overlays.menu_scroll.scroll_to_item(idx);
-                self.notify_ui(cx);
-                true
+        let Some(idx) = command.target(current_idx, layout.len(), |i| layout[i].is_some()) else {
+            return key == "space";
+        };
+        if command == MenuKey::Activate {
+            let Some(action) = layout.into_iter().nth(idx).flatten() else {
+                return false;
+            };
+            self.execute_app_menu_action(action, window, cx);
+        } else {
+            if let Some(menu) = self.overlays.app_menu.as_mut() {
+                set_app_menu_selection(menu, &layout, idx);
             }
-            Some(MenuKeyAction::Activate(idx)) => {
-                if let Some(Some(action)) = layout.get(idx).cloned() {
-                    self.execute_app_menu_action(action, window, cx);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => key == "space",
+            self.overlays.menu_scroll.scroll_to_item(idx);
+            self.notify_ui(cx);
         }
+        true
     }
 }
 

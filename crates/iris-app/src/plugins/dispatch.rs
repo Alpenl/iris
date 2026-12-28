@@ -7,7 +7,9 @@ use std::time::Instant;
 use iris_api::v2::{
     AutoRuleStateKey, Capability, ErrorCode, Generation, HostEvent, Id,
     enhance::{HeatRange, SkipRange},
-    source::{MediaDetails, PlaybackSnapshot, PlaybackStart, PlaylistEntry, SourceDescriptor},
+    source::{
+        MediaDetails, PlaybackSnapshot, PlaybackStart, PlaylistEntry, SourceDescriptor, SourcePage,
+    },
 };
 use iris_api::{SourceEntryKind, StreamVariant};
 use iris_core::catalog::QueueItem;
@@ -15,6 +17,7 @@ use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::ownership::{AutomationOutcome, AutomationOwner, ControlledStateKey};
 use iris_core::player::{Command, ScopedStart};
+use iris_core::store::Store;
 use iris_plugin_host::{
     AcceptedPage, ActionKind, Binding, Event as PluginEvent, Installed, Notice, Playback,
     PollReport, RequestTarget, RequestTicket, ResolvedTimelineMeta, SourceError, WindowAction,
@@ -39,9 +42,17 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let report = self.window.poll();
+        let mut retired = Vec::new();
+        let report = self
+            .window
+            .poll_with_retirements(&mut |pid| retired.push(pid.to_owned()));
+        let mut out = PluginBatchOutcome::default();
+        for pid in retired {
+            out.merge(self.retire_source(ctx.active_source, Some(&pid), None));
+            self.retire_provider(&pid);
+        }
         self.bind_current_file(ctx.player, ctx.settings);
-        let mut out = self.reconcile_lifetimes_inner(&mut ctx, now);
+        out.merge(self.reconcile_lifetimes_inner(&mut ctx, now));
         if self.owns_github_updater {
             out.merge(self.drain_github_updater_events_ref(&mut ctx, None));
         }
@@ -79,7 +90,7 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         self.bind_current_file(ctx.player, ctx.settings);
-        let report = self.window.broadcast(&event);
+        let report = self.window.broadcast(event);
         self.apply_poll_report(&mut ctx, report, now)
     }
 
@@ -92,8 +103,8 @@ impl PluginController {
             return PluginBatchOutcome::default();
         }
         self.bind_current_file(ctx.player, ctx.settings);
-        let snap = self.playback_snapshot(ctx.player, ctx.store);
-        let Some(report) = self.window.announce_media_opened(snap.clone()) else {
+        let snap = self.broadcast_state(ctx.player, ctx.store);
+        let Some(report) = self.window.announce_media_opened(snap.message(true)) else {
             return PluginBatchOutcome::default();
         };
         self.last_state_snapshot = Some(snap);
@@ -118,7 +129,7 @@ impl PluginController {
             paused: st.paused,
         };
         self.bind_current_file(ctx.player, ctx.settings);
-        let report = self.window.broadcast(&ev);
+        let report = self.window.broadcast(ev);
         self.apply_poll_report(&mut ctx, report, now)
     }
 
@@ -131,25 +142,25 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let (any_read_state, any_read_chapters) = self.any_enabled_snapshot_caps();
-        let snap = self.playback_snapshot(ctx.player, ctx.store);
+        if !any_read_state && !any_read_chapters {
+            self.clear_last_state_snapshot();
+            return PluginBatchOutcome::default();
+        }
+        let state = self.broadcast_state(ctx.player, ctx.store);
         if self
             .last_state_snapshot
             .as_ref()
-            .is_some_and(|prev| !state_changed_meaningfully(prev, &snap))
+            .is_some_and(|prev| !prev.changed(&state))
         {
             return PluginBatchOutcome::default();
         }
-        if !any_read_state && !any_read_chapters {
-            self.last_state_snapshot = Some(snap);
-            return PluginBatchOutcome::default();
-        }
-        self.last_state_snapshot = Some(snap.clone());
         let ev = HostEvent::StateChanged {
             generation: self.window.generation(),
-            snapshot: snap,
+            snapshot: state.message(any_read_chapters),
         };
+        self.last_state_snapshot = Some(state);
         self.bind_current_file(ctx.player, ctx.settings);
-        let report = self.window.broadcast(&ev);
+        let report = self.window.broadcast(ev);
         self.apply_poll_report(&mut ctx, report, now)
     }
 
@@ -162,7 +173,7 @@ impl PluginController {
         let ev = HostEvent::MediaClosed {
             generation: self.window.generation(),
         };
-        let report = self.window.broadcast(&ev);
+        let report = self.window.broadcast(ev);
         self.apply_poll_report(&mut ctx, report, now)
     }
 
@@ -174,7 +185,7 @@ impl PluginController {
         let ev = HostEvent::MediaEnded {
             generation: self.window.generation(),
         };
-        let report = self.window.broadcast(&ev);
+        let report = self.window.broadcast(ev);
         self.apply_poll_report(&mut ctx, report, now)
     }
 
@@ -199,7 +210,7 @@ impl PluginController {
                 generation: self.window.generation(),
                 position,
             };
-            let report = self.window.broadcast(&ev);
+            let report = self.window.broadcast(ev);
             out.merge(self.apply_poll_report(&mut ctx, report, now));
         }
         out
@@ -232,7 +243,7 @@ impl PluginController {
             sidebar_open: digest.sidebar_open,
             sidebar_mode: map_sidebar_mode_to_api(digest.sidebar_mode),
         };
-        let report = self.window.broadcast(&ev);
+        let report = self.window.broadcast(ev);
         self.apply_poll_report(&mut ctx, report, now)
     }
 
@@ -251,7 +262,7 @@ impl PluginController {
             current_index: digest.current_index,
             order: map_queue_order_to_api(digest.order),
         };
-        let report = self.window.broadcast(&ev);
+        let report = self.window.broadcast(ev);
         self.apply_poll_report(&mut ctx, report, now)
     }
 
@@ -285,9 +296,11 @@ impl PluginController {
             self.refresh_theme_summary();
         }
         if dirty.modal || active_modal_replied {
-            let active = self.window.active_modal();
-            let pending =
-                active.is_some_and(|(pid, modal)| self.modal.is_submitting(pid, &modal.id));
+            let active = self
+                .window
+                .active_modal_session()
+                .map(|(_, _, session)| session);
+            let pending = active.is_some_and(|session| self.modal.is_submitting(session));
             // A timer or independent action can refresh the draft while its
             // submission is still running. Only its own reply may unlock it.
             out.domain.modal_changed = dirty.modal || (active_modal_replied && pending);
@@ -575,8 +588,9 @@ impl PluginController {
             }
             ActionKind::ShowToast { message } => {
                 if origin.is_modal_reply()
-                    && self.window.active_modal().is_some_and(|(p, _)| p == pid)
-                    && self.modal.fail_submission_for(&pid, Some(&message))
+                    && let Some((p, _, session)) = self.window.active_modal_session()
+                    && p == pid
+                    && self.modal.fail_submission_for(session, Some(&message))
                 {
                     out.domain.modal_changed = true;
                 } else {
@@ -690,7 +704,12 @@ impl PluginController {
                 if submission.strong_count() == 0 {
                     return PluginBatchOutcome::default();
                 }
-                let changed = self.modal.fail_submission_for(&plugin, None);
+                let changed =
+                    self.window
+                        .active_modal_session()
+                        .is_some_and(|(pid, _, session)| {
+                            pid == plugin && self.modal.fail_submission_for(session, None)
+                        });
                 let mut out =
                     self.handle_error_notice(ctx.active_source, Some(plugin), None, code, None);
                 out.domain.modal_changed = changed;
@@ -810,36 +829,34 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        if !binding.is_live() || generation.context != self.window.generation().context {
+        if generation.context != self.window.generation().context {
             return out;
         }
         let pid = &binding.installed.plugin_id;
+        // Revocation can race the handoff from the inbox to this poll report.
+        // Finish the matching request just as the inbox would at dequeue time.
+        if !binding.is_live() {
+            return self.handle_error_notice(
+                ctx.active_source,
+                Some(pid.clone()),
+                Some(request),
+                ErrorCode::Cancelled,
+                None,
+            );
+        }
         if let Some(result) = self.accept_group_page(ctx, &binding, request, &page, now) {
             return result;
         }
         if let Some(result) = self.accept_visit_page(&binding.installed, request, &page, now) {
             return result;
         }
-        let Some(append) =
-            self.browse
-                .take_page(ctx.active_source, pid, request, &page.page.source_id, now)
+        let Some(view) = self
+            .browse
+            .take_page(ctx.active_source, pid, request, &page)
         else {
             return out;
         };
-        if self
-            .browse
-            .view
-            .as_ref()
-            .is_none_or(|(p, v)| p != pid || *v != page.view)
-        {
-            return out;
-        }
-        let ActiveSource::Plugin(view) = ctx.active_source else {
-            return out;
-        };
-        if view.plugin_id != *pid || view.source_id != page.page.source_id {
-            return out;
-        }
+        let append = page.append;
         let p = &page.page;
         view.error = None;
         view.has_loaded = true;
@@ -870,11 +887,7 @@ impl PluginController {
         let source_id_saved = p.source_id.clone();
         let folder_id_saved = p.folder_id.clone();
         if !ctx.settings.privacy_mode {
-            ctx.store.backfill_plugin_recent_titles(
-                pid,
-                &p.source_id,
-                p.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())),
-            );
+            backfill_page_titles(ctx.store, pid, p);
         }
         self.browse.page_binding = Some(binding);
         self.browse.push_page(page);
@@ -1104,7 +1117,7 @@ impl PluginController {
         player: &mut P,
         report: &mut crate::playback::PlaybackEventReport,
     ) -> Option<super::ConfirmedStreamItem> {
-        use super::{ConfirmedStreamItem, PlaybackOrigin};
+        use super::PlaybackOrigin;
 
         // Retire candidates before the UI broadcasts a final pause/EOF. A late
         // resolver reply must not replace the next item or reopen the ended one.
@@ -1138,30 +1151,10 @@ impl PluginController {
             return None;
         }
         let opening = self.stream.opening.take().expect("checked opening");
-        let item = match &opening.request.intent.origin {
-            PlaybackOrigin::Switch { .. } => None,
-            PlaybackOrigin::Queue { replay, entry, .. } => Some(ConfirmedStreamItem::Queue {
-                uri,
-                replay: *replay,
-                entry: entry.clone(),
-            }),
-            origin => {
-                let row = match origin {
-                    PlaybackOrigin::Selection { row, .. } => row.clone(),
-                    PlaybackOrigin::Group(group) => group
-                        .selected
-                        .distinct_row(&group.plugin_id, &opening.request.entry_id),
-                    _ => None,
-                };
-                Some(ConfirmedStreamItem::Source(super::SelectedSource {
-                    uri,
-                    row,
-                }))
-            }
-        };
+        let start = opening.request.intent.start.or(opening.default_start);
+        let item = self.apply_admitted_playback(*opening, uri);
         if item.is_some()
-            && let Some(PlaybackStart::At { seconds }) =
-                opening.request.intent.start.or(opening.default_start)
+            && let Some(PlaybackStart::At { seconds }) = start
             && (player.seekable() == Some(false)
                 || (player.state().duration > 0. && seconds > player.state().duration))
         {
@@ -1171,7 +1164,6 @@ impl PluginController {
                     .into(),
             );
         }
-        self.apply_admitted_playback(*opening);
         if item.is_none()
             && let Some(meta) = self.active_stream_meta()
             && let Some(index) = meta.reported_variant_index()
@@ -1185,7 +1177,11 @@ impl PluginController {
         item
     }
 
-    fn apply_admitted_playback(&mut self, meta: AdmittedStreamMeta) {
+    fn apply_admitted_playback(
+        &mut self,
+        meta: AdmittedStreamMeta,
+        loaded: MediaUri,
+    ) -> Option<super::ConfirmedStreamItem> {
         let AdmittedStreamMeta {
             binding,
             generation: _,
@@ -1203,7 +1199,7 @@ impl PluginController {
             heat,
             skip,
         } = meta;
-        use super::PlaybackOrigin;
+        use super::{ConfirmedStreamItem, PlaybackOrigin, SelectedSource};
         let pid = &binding.installed.plugin_id;
         let mut fallback = match &request.intent.origin {
             PlaybackOrigin::Queue {
@@ -1246,19 +1242,31 @@ impl PluginController {
             .start
             .or(default_start)
             .filter(|start| !matches!(start, PlaybackStart::At { .. }));
-        match request.intent.origin {
-            PlaybackOrigin::Switch { previous, .. } => fallback = previous.map(|d| *d),
-            PlaybackOrigin::Queue { interrupted, .. } => {
+        let item = match request.intent.origin {
+            PlaybackOrigin::Switch { previous, .. } => {
+                fallback = previous.map(|d| *d);
+                None
+            }
+            PlaybackOrigin::Queue {
+                interrupted,
+                replay,
+                entry,
+            } => {
                 if !interrupted {
                     stream.clear_playlist();
                 }
+                Some(ConfirmedStreamItem::Queue {
+                    uri: loaded,
+                    replay,
+                    entry,
+                })
             }
             PlaybackOrigin::Occurrence {
                 revision,
                 index,
                 shuffle,
             } => {
-                if revision == stream.playlist_revision
+                let row = if revision == stream.playlist_revision
                     && stream.playlist_binding.as_ref().is_some_and(|b| {
                         b.is_live()
                             && b.installed.installation_id == binding.installed.installation_id
@@ -1272,29 +1280,35 @@ impl PluginController {
                     stream.playlist_shuffle = shuffle;
                     stream.playlist_current = Some(index);
                     stream.playlist_anchor = Some(uri.clone());
-                }
+                    stream
+                        .group_source
+                        .as_ref()
+                        .and_then(|source| source.row(index, pid, &request.source_id))
+                } else {
+                    None
+                };
+                Some(ConfirmedStreamItem::Source(SelectedSource {
+                    uri: loaded,
+                    row,
+                }))
             }
             origin => {
-                let (entries, index, budget, snapshot) = match origin {
+                let (entries, index, source, row) = match origin {
                     PlaybackOrigin::Group(group) => {
                         if let Some(row) = group.entries.get(group.index)
                             && matches_actual(row)
                         {
                             fallback = row.details.clone();
                         }
-                        // Move the validated summaries and their budget as one unit.
-                        (
-                            group.entries,
-                            Some(group.index),
-                            Some(group.budget),
-                            group.revision,
-                        )
+                        let row = group.source.row(group.index, pid, &request.source_id);
+                        (group.entries, Some(group.index), Some(group.source), row)
                     }
-                    other => {
-                        if let PlaybackOrigin::Selection {
-                            details: Some(selected),
-                            ..
-                        } = other
+                    PlaybackOrigin::Selection {
+                        row,
+                        details: selected,
+                        ..
+                    } => {
+                        if let Some(selected) = selected
                             && same_entry
                         {
                             details = merge_media_details(details, Some(*selected));
@@ -1303,8 +1317,9 @@ impl PluginController {
                                 row.details.clone_from(&details);
                             }
                         }
-                        (playlist, resolved_index, None, None)
+                        (playlist, resolved_index, None, row)
                     }
+                    _ => (playlist, resolved_index, None, None),
                 };
                 stream.clear_playlist();
                 if let Some(index) = index.filter(|&i| i < entries.len()) {
@@ -1313,13 +1328,16 @@ impl PluginController {
                     stream.playlist_binding = Some(binding.clone());
                     stream.playlist_folder = folder_id.clone();
                     stream.playlist_start = start;
-                    stream.playlist_budget = budget;
-                    stream.playlist_snapshot = snapshot;
+                    stream.group_source = source;
                     stream.playlist_shuffle.prepare(entries.len());
                     stream.playlist = entries;
                 }
+                Some(ConfirmedStreamItem::Source(SelectedSource {
+                    uri: loaded,
+                    row,
+                }))
             }
-        }
+        };
         let resolved_child = request.intent.expected_entry.filter(|_| !same_entry);
         let details = if same_entry || switching {
             merge_media_details(details, fallback)
@@ -1366,6 +1384,7 @@ impl PluginController {
             }
             _ => None,
         };
+        item
     }
 
     fn handle_source_error_notice(
@@ -1833,6 +1852,34 @@ impl PluginController {
     }
 }
 
+fn backfill_page_titles(store: &mut Store, plugin: &str, page: &SourcePage) {
+    // Recent history is bounded. Pick at most one title per actual media URI,
+    // preferring a direct row in either order. Aliases only fill missing titles.
+    let mut titles = Vec::new();
+    for uri in store.recent() {
+        if let MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } = uri
+            && plugin_id == plugin
+            && source_id == &page.source_id
+            && let Some(row) = page
+                .entries
+                .iter()
+                .filter(|e| e.kind != SourceEntryKind::Folder || e.playable_folder)
+                .filter(|e| e.playback_id() == entry_id)
+                .min_by_key(|e| e.id != *entry_id)
+            && (row.id == *entry_id || store.recent_title(uri).is_none())
+        {
+            titles.push((row.playback_id(), row.name.as_str()));
+        }
+    }
+    if !titles.is_empty() {
+        store.backfill_plugin_recent_titles(plugin, &page.source_id, titles);
+    }
+}
+
 fn map_controlled_state_key_to_api(key: ControlledStateKey) -> AutoRuleStateKey {
     match key {
         ControlledStateKey::PlaybackSpeed => AutoRuleStateKey::PlaybackSpeed,
@@ -1977,6 +2024,70 @@ mod start_tests {
 mod tests {
     use super::*;
     use iris_core::ownership::SessionOwnership;
+
+    #[test]
+    fn recent_titles_follow_media_across_reused_rows_and_pages() {
+        use serde_json::json;
+
+        let dir = crate::test_support::TempDir::new("recent-aliases");
+        let mut store = Store::load_from_dir(&dir.0);
+        let uri = |id: &str| MediaUri::Plugin {
+            plugin_id: "demo.audio".into(),
+            source_id: "album".into(),
+            entry_id: id.into(),
+        };
+        for id in ["a", "b", "d", "folder", "disc"] {
+            store.push_recent(&uri(id));
+        }
+        store.push_recent_with_title(&uri("row"), Some("Former song"));
+        store.push_recent_with_title(&uri("c"), Some("Old C"));
+        store.push_recent_with_title(&uri("known"), Some("Saved"));
+        let page = |rows: serde_json::Value| {
+            serde_json::from_value(json!({
+                "source_id":"album", "title":"Album", "entries":rows
+            }))
+            .unwrap()
+        };
+        backfill_page_titles(
+            &mut store,
+            "demo.audio",
+            &page(json!([
+                {"kind":"audio","id":"row","playback_id":"a","name":"First A"},
+                {"kind":"audio","id":"alt","playback_id":"a","name":"Second A"},
+                {"kind":"audio","id":"b1","playback_id":"b","name":"Alias B"},
+                {"kind":"audio","id":"b","name":"Direct B"},
+                {"kind":"audio","id":"c","name":"Direct C"},
+                {"kind":"audio","id":"c1","playback_id":"c","name":"Alias C"},
+                {"kind":"audio","id":"d1","playback_id":"d","name":"Alias D"},
+                {"kind":"audio","id":"k1","playback_id":"known","name":"Alias K"},
+                {"kind":"folder","id":"folder","name":"Directory"},
+                {"kind":"folder","id":"disc","name":"Disc","playable_folder":true}
+            ])),
+        );
+        assert_eq!(store.recent_title(&uri("d")), Some("Alias D"));
+        backfill_page_titles(
+            &mut store,
+            "demo.audio",
+            &page(json!([
+                {"kind":"audio","id":"a2","playback_id":"a","name":"Later A"},
+                {"kind":"audio","id":"b2","playback_id":"b","name":"Later B"},
+                {"kind":"audio","id":"d","name":"Direct D"}
+            ])),
+        );
+        let saved = Store::load_from_dir(&dir.0);
+        for (id, expected) in [
+            ("row", Some("Former song")),
+            ("folder", None),
+            ("disc", Some("Disc")),
+            ("known", Some("Saved")),
+            ("a", Some("First A")),
+            ("b", Some("Direct B")),
+            ("c", Some("Direct C")),
+            ("d", Some("Direct D")),
+        ] {
+            assert_eq!(saved.recent_title(&uri(id)), expected, "{id}");
+        }
+    }
 
     #[test]
     fn cover_revision_only_follows_the_same_resource_and_grant() {

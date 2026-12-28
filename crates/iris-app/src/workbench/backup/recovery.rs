@@ -7,21 +7,22 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use iris_core::backup::BackupError;
 use iris_core::fs_util;
 use iris_core::profile_restore::{
-    self, Entry, checksum, clear_journal, destination, journal_path, lock, pending,
+    self, Entry, PortableProfileFile, checksum, clear_journal, destination, journal_path, lock,
+    pending,
 };
 
 use super::{MAX_RESTORE_BYTES, SectionWrite, backup_io, read_section};
 
 pub(super) const NAMES: [&str; 4] = [
-    "settings.conf",
-    "keymap.json",
-    "locations.json",
-    "presets.json",
+    PortableProfileFile::Settings.file_name(),
+    PortableProfileFile::Keymap.file_name(),
+    PortableProfileFile::Bookmarks.file_name(),
+    PortableProfileFile::Presets.file_name(),
 ];
 
 fn invalid() -> io::Error {
@@ -34,20 +35,15 @@ fn encode(files: &[SectionWrite]) -> io::Result<Vec<u8>> {
         if file.installed.len() > MAX_RESTORE_BYTES {
             return Err(invalid());
         }
-        fs_util::create_parent(&file.path)?;
         let slot = NAMES
             .iter()
             .position(|&n| n == file.name)
             .ok_or_else(invalid)?;
-        let entry = Entry::capture(&file.path, file.original.as_deref(), &file.installed)?;
-        if sections
-            .iter()
-            .flatten()
-            .any(|e| e.destination == entry.destination)
-        {
-            return Err(invalid());
-        }
-        sections[slot] = Some(entry);
+        sections[slot] = Some(Entry::capture(
+            &file.path,
+            file.original_bytes(),
+            &file.installed,
+        )?);
     }
     profile_restore::encode_journal(sections, MAX_RESTORE_BYTES)
 }
@@ -58,21 +54,34 @@ fn before_replace(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn revert(path: &Path, original: Option<&[u8]>, installed: [u8; 32]) -> io::Result<()> {
+fn revert(
+    path: &Path,
+    original: Option<&[u8]>,
+    installed: [u8; 32],
+    published: Option<fs::File>,
+) -> io::Result<()> {
     #[cfg(test)]
     super::interruptions::checkpoint("undo", path)?;
-    profile_restore::revert(path, MAX_RESTORE_BYTES, original, installed, || {
-        before_replace(path)
-    })
+    profile_restore::revert(
+        path,
+        MAX_RESTORE_BYTES,
+        original,
+        installed,
+        published,
+        || before_replace(path),
+    )
 }
 
-pub(super) fn rollback(written: &[SectionWrite]) -> Vec<&'static str> {
+pub(super) fn rollback<'a>(
+    written: impl DoubleEndedIterator<Item = (&'a SectionWrite, Option<fs::File>)>,
+) -> Vec<&'static str> {
     let mut failed = Vec::new();
-    for file in written.iter().rev().filter(|file| file.changed()) {
+    for (file, published) in written.rev() {
         if let Err(err) = revert(
             &file.path,
-            file.original.as_deref(),
+            file.original_bytes(),
             checksum(&file.installed),
+            published,
         ) {
             log::error!(
                 "cannot roll back {} after profile restore: {:?}",
@@ -94,8 +103,70 @@ fn verify_installed(files: &[SectionWrite]) -> Result<(), BackupError> {
     Ok(())
 }
 
-pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<(), BackupError> {
-    let Some(profile) = profile.or_else(|| files.first().map(|file| file.path.as_path())) else {
+// Check all destinations, including unselected stores that have not created
+// their first file yet. A collision makes both names unsafe to save.
+fn checked_targets(
+    paths: [Option<&Path>; 4],
+    active: [bool; 4],
+) -> Result<[Option<&Path>; 4], BackupError> {
+    let selected = std::array::from_fn(|i| paths[i].filter(|_| active[i]));
+    for (i, path) in selected.iter().enumerate() {
+        let Some(path) = path else { continue };
+        for (j, other) in paths.iter().enumerate() {
+            if active[j] && j <= i {
+                continue; // Already checked this pair of selected files.
+            }
+            if let Some(other) = other
+                && other.file_name().is_some()
+                && profile_restore::destinations_overlap(path, other).map_err(backup_io)?
+            {
+                return Err(BackupError::WriteBlocked(vec![NAMES[i], NAMES[j]]));
+            }
+        }
+        if profile_restore::reserved_destination(paths[0].unwrap_or(path), path, NAMES[i])
+            .map_err(backup_io)?
+        {
+            return Err(BackupError::WriteBlocked(vec![NAMES[i]]));
+        }
+    }
+    Ok(selected)
+}
+
+// Hold every override lock through commit or undo. A journal in the root
+// directory is ours during recovery. Another directory must be clear.
+fn guard_overrides(
+    profile: &Path,
+    selected: [Option<&Path>; 4],
+) -> Result<Vec<fs::File>, BackupError> {
+    let guards = profile_restore::lock_overrides(profile, selected.into_iter().flatten())
+        .map_err(backup_io)?;
+    let mut blocked = Vec::new();
+    for (i, path) in selected.into_iter().enumerate() {
+        if let Some(path) = path
+            && path.parent() != profile.parent()
+            && pending(path).map_err(backup_io)?
+            // Compare the journal slots, never the targets of terminal symlinks.
+            && destination(&journal_path(path)).map_err(backup_io)?
+                != destination(&journal_path(profile)).map_err(backup_io)?
+        {
+            blocked.push(NAMES[i]);
+        }
+    }
+    if blocked.is_empty() {
+        Ok(guards)
+    } else {
+        Err(BackupError::WriteBlocked(blocked))
+    }
+}
+
+pub(super) fn install(
+    paths: &[Option<PathBuf>; 4],
+    files: &[SectionWrite],
+) -> Result<(), BackupError> {
+    let Some(profile) = paths[0]
+        .as_deref()
+        .or_else(|| files.first().map(|file| file.path.as_path()))
+    else {
         return Ok(());
     };
     if files.is_empty() {
@@ -105,10 +176,15 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
             Ok(())
         };
     }
+    let selected = checked_targets(
+        paths.each_ref().map(Option::as_deref),
+        NAMES.map(|name| files.iter().any(|f| f.name == name)),
+    )?;
     let _guard = lock(profile).map_err(backup_io)?;
     if pending(profile).map_err(backup_io)? {
         return Err(BackupError::WriteBlocked(NAMES.to_vec()));
     }
+    let _overrides = guard_overrides(profile, selected)?;
     if !files.iter().any(SectionWrite::changed) {
         return verify_installed(files);
     }
@@ -130,33 +206,30 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
         }
     })?;
 
-    let mut written = 0;
+    let mut written = Vec::with_capacity(files.len());
     let result = (|| {
-        for (i, file) in files.iter().enumerate() {
-            if !file.changed() {
-                continue;
-            }
+        for file in files.iter().filter(|file| file.changed()) {
             #[cfg(test)]
             super::interruptions::checkpoint("install", &file.path).map_err(backup_io)?;
-            fs_util::atomic_write_private_checked(&file.path, &file.installed, || {
-                before_replace(&file.path)?;
-                // Losing read access to the original is a restore conflict too.
-                // A later save must not replace it once the path becomes readable.
-                profile_restore::require_current(
-                    &file.path,
-                    MAX_RESTORE_BYTES,
-                    file.original.as_deref(),
-                )
-                .map_err(|_| invalid())
-            })
-            .map_err(|err| {
-                if err.kind() == io::ErrorKind::InvalidData {
-                    BackupError::WriteBlocked(vec![file.name])
-                } else {
-                    backup_io(err)
-                }
-            })?;
-            written = i + 1;
+            let published =
+                fs_util::atomic_write_private_checked(&file.path, &file.installed, || {
+                    before_replace(&file.path)?;
+                    // Losing read access to the original is a restore conflict too.
+                    // A later save must not replace it once the path becomes readable.
+                    profile_restore::require_original(
+                        &file.path,
+                        MAX_RESTORE_BYTES,
+                        file.original.as_ref(),
+                    )
+                })
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::InvalidData {
+                        BackupError::WriteBlocked(vec![file.name])
+                    } else {
+                        backup_io(err)
+                    }
+                })?;
+            written.push((file, Some(published)));
             #[cfg(test)]
             super::interruptions::checkpoint("installed", &file.path).map_err(backup_io)?;
         }
@@ -165,7 +238,7 @@ pub(super) fn install(profile: Option<&Path>, files: &[SectionWrite]) -> Result<
         clear_journal(&path, &bytes).map_err(backup_io)
     })();
     if let Err(cause) = result {
-        let failed = rollback(&files[..written]);
+        let failed = rollback(written.into_iter());
         if !failed.is_empty() {
             return Err(BackupError::RollbackIncomplete(failed));
         }
@@ -222,11 +295,14 @@ pub(in crate::workbench) fn recover_before_load(
             return Err(invalid());
         }
     }
+    let selected = checked_targets(paths.map(Some), sections.each_ref().map(Option::is_some))
+        .map_err(|_| invalid())?;
+    let _overrides = guard_overrides(settings, selected).map_err(|_| invalid())?;
     let mut failed = false;
     for (slot, entry) in sections.into_iter().enumerate().rev() {
         let Some(entry) = entry else { continue };
         let original = entry.original.as_deref().map(str::as_bytes);
-        if let Err(err) = revert(paths[slot], original, entry.installed) {
+        if let Err(err) = revert(paths[slot], original, entry.installed, None) {
             log::error!(
                 "cannot recover {} after profile restore: {:?}",
                 NAMES[slot],

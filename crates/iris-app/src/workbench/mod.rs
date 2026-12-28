@@ -50,7 +50,7 @@ pub struct WorkbenchDomainChanges {
     pub theme_changed: bool,
     /// Viewport-affecting layout or chrome preference changed (`sync_viewport_effects` required).
     pub layout_changed: bool,
-    /// Keymap scheme or shortcut overrides changed (`ui::rebind_keys` required).
+    /// The scheme, overrides or availability of a bound preset changed (rebind keys).
     pub keymap_changed: bool,
     /// UI language preference changed (`ActiveLocale` global and app menus update required).
     pub locale_changed: bool,
@@ -115,12 +115,8 @@ impl WorkbenchDomainChanges {
         self.layout_changed |= other.layout_changed;
         self.keymap_changed |= other.keymap_changed;
         self.locale_changed |= other.locale_changed;
-        if other.always_on_top_changed.is_some() {
-            self.always_on_top_changed = other.always_on_top_changed;
-        }
-        if other.window_resize.is_some() {
-            self.window_resize = other.window_resize;
-        }
+        self.always_on_top_changed = other.always_on_top_changed.or(self.always_on_top_changed);
+        self.window_resize = other.window_resize.or(self.window_resize);
         self.deferred_save |= other.deferred_save;
     }
 }
@@ -373,31 +369,29 @@ impl WorkbenchController {
             loaded.write_block()
         };
         let mut settings = loaded.settings;
-        let wanted = settings.active_preset.trim().to_owned();
-        if wanted.is_empty()
-            || wanted == "default"
-            || (!is_plugin_preset_id(&wanted)
-                && presets.get(&wanted).is_none()
-                && !presets.is_write_blocked())
-        {
-            settings.active_preset = "default".into();
-        }
-        let mut preset_rt =
-            PresetRuntime::new(settings.clone(), settings_path.clone(), write_block);
+        // Keep the original selection until the next save can reconcile a missing preset.
+        let mut preset_rt = PresetRuntime::new(settings.clone(), settings_path, write_block);
+        let wanted = settings.active_preset.trim();
         let mut pending_startup_preset = None;
         let mut startup_preset_transition = None;
         let mut pending_startup_open_source = None;
-        if !wanted.is_empty() && wanted != "default" {
-            if is_plugin_preset_id(&wanted) {
-                pending_startup_preset = Some(wanted);
-            } else if let Some(preset) = presets.get(&wanted).cloned() {
-                let initial_layout = PresetLayout {
-                    window_size: settings.window_width.zip(settings.window_height),
-                    speed: settings.speed.unwrap_or(1.0),
-                    ..PresetLayout::default()
-                };
-                let tr = preset_rt.apply_startup_preset(&preset, &mut settings, initial_layout);
-                pending_startup_open_source = tr.open_source.clone();
+        if is_plugin_preset_id(wanted) {
+            pending_startup_preset = Some(wanted.to_owned());
+        } else if let Some(preset) = presets.get(wanted).or_else(|| {
+            if wanted.is_empty() || !presets.is_write_blocked() {
+                presets.get("default")
+            } else {
+                None
+            }
+        }) {
+            let initial_layout = PresetLayout {
+                window_size: settings.window_width.zip(settings.window_height),
+                speed: settings.speed.unwrap_or(1.0),
+                ..PresetLayout::default()
+            };
+            let mut tr = preset_rt.apply_startup_preset(preset, &mut settings, initial_layout);
+            if preset.id != "default" {
+                pending_startup_open_source = tr.open_source.take();
                 startup_preset_transition = Some(tr);
             }
         }
@@ -466,6 +460,11 @@ impl WorkbenchController {
 
     pub fn baseline_settings(&self) -> &Settings {
         self.preset_rt.baseline()
+    }
+
+    /// Compare a pending restore with the last successful save, excluding live preset overrides.
+    pub fn saved_settings(&self) -> &std::sync::Arc<Settings> {
+        self.preset_rt.saved_baseline()
     }
 
     pub fn pending_startup_preset(&self) -> Option<&str> {
@@ -569,6 +568,24 @@ impl WorkbenchController {
         }
     }
 
+    fn clear_pending_preset(&mut self) {
+        self.pending_startup_preset = None;
+        self.pending_startup_open_source = None;
+        self.startup_preset_transition = None;
+    }
+
+    fn adopt_imported_settings(&mut self, settings: Settings) -> WorkbenchDomainChanges {
+        self.clear_pending_preset();
+        let previous = std::mem::replace(&mut self.settings, settings);
+        WorkbenchDomainChanges {
+            locale_changed: previous.locale != self.settings.locale,
+            always_on_top_changed: (previous.always_on_top_mode
+                != self.settings.always_on_top_mode)
+                .then_some(self.settings.always_on_top_mode.should_pin(false)),
+            ..WorkbenchDomainChanges::theme()
+        }
+    }
+
     /// Reloads whichever workbench config files (`settings.conf`, `keymap.json`,
     /// `presets.json`) were copied into `dir` during portable profile inheritance.
     pub(crate) fn reload_imported_files(
@@ -581,33 +598,21 @@ impl WorkbenchController {
         let mut presets_changed = false;
 
         if copied_files.contains(&PortableProfileFile::Settings) {
-            let prev_locale = self.settings.locale;
-            let prev_on_top = self.settings.always_on_top_mode;
             let path = self
                 .preset_rt
                 .settings_path()
                 .map(Path::to_owned)
                 .unwrap_or_else(|| dir.join(PortableProfileFile::Settings.file_name()));
             let loaded = Settings::load_from_checked(&path);
-            changes.changed = true;
             if loaded.is_write_blocked() {
                 self.preset_rt
                     .merge_settings_write_guard(&loaded.write_guard);
+                changes.changed = true;
             } else {
-                self.settings = loaded.settings;
+                changes = self.adopt_imported_settings(loaded.settings);
                 self.preset_rt =
                     PresetRuntime::new(self.settings.clone(), Some(path), WriteBlock::None);
-                self.pending_startup_preset = None;
-                self.startup_preset_transition = None;
-                self.pending_startup_open_source = None;
                 settings_changed = true;
-                changes.theme_changed = true;
-                changes.layout_changed = true;
-                changes.locale_changed = self.settings.locale != prev_locale;
-                if self.settings.always_on_top_mode != prev_on_top {
-                    changes.always_on_top_changed =
-                        Some(self.settings.always_on_top_mode.should_pin(false));
-                }
             }
         }
 
@@ -626,7 +631,7 @@ impl WorkbenchController {
                 .presets
                 .persistence_path()
                 .unwrap_or_else(|| dir.join(PortableProfileFile::Presets.file_name()));
-            self.presets = PresetManager::load_from(&path);
+            self.replace_presets(PresetManager::load_from(&path));
             presets_changed = true;
             changes.changed = true;
         }
@@ -657,16 +662,12 @@ impl WorkbenchController {
         let mut changes = WorkbenchDomainChanges::empty();
         changes.changed =
             pending != self.settings_save_pending() || blocked != self.is_settings_write_blocked();
-        if self.settings.theme_id != merged.theme_id
+        changes.theme_changed = self.settings.theme_id != merged.theme_id
             || self.settings.ui_size != merged.ui_size
             || self.settings.ui_font != merged.ui_font
-            || self.settings.mono_font != merged.mono_font
-        {
-            changes.theme_changed = true;
-            changes.layout_changed = true;
-            changes.changed = true;
-        }
-        if self.settings.window_frame != merged.window_frame
+            || self.settings.mono_font != merged.mono_font;
+        changes.layout_changed = changes.theme_changed
+            || self.settings.window_frame != merged.window_frame
             || self.settings.dock_style != merged.dock_style
             || self.settings.timeline_visibility != merged.timeline_visibility
             || self.settings.timeline_curve != merged.timeline_curve
@@ -680,16 +681,12 @@ impl WorkbenchController {
             || self.settings.sidebar_row_density != merged.sidebar_row_density
             || self.settings.windowed_edge_hover_sidebar != merged.windowed_edge_hover_sidebar
             || self.settings.osd_anchor != merged.osd_anchor
-            || self.settings.photo_filmstrip != merged.photo_filmstrip
-        {
-            changes.layout_changed = true;
-            changes.changed = true;
-        }
-        if self.settings.locale != merged.locale {
-            changes.locale_changed = true;
-            changes.changed = true;
-        }
+            || self.settings.photo_filmstrip != merged.photo_filmstrip;
+        changes.locale_changed = self.settings.locale != merged.locale;
         if self.settings != merged {
+            if self.settings.active_preset != merged.active_preset {
+                self.clear_pending_preset();
+            }
             self.settings = merged;
             changes.changed = true;
         }
@@ -703,8 +700,16 @@ impl WorkbenchController {
             changes.changed = true;
         }
         if self.presets.list() != snap.presets.list() {
+            // Preset-only imports keep saved bindings. When their target appears or
+            // disappears, the foreground window must reclaim or release those keys.
+            changes.keymap_changed = changes.keymap_changed
+                || self
+                    .keymap
+                    .dynamic_targets()
+                    .filter_map(|target| target.strip_prefix("preset:"))
+                    .any(|id| self.presets.get(id).is_some() != snap.presets.get(id).is_some());
             let blocked = self.presets.is_write_blocked();
-            self.presets = snap.presets.clone();
+            self.replace_presets(snap.presets.clone());
             if blocked {
                 self.presets.block_writes();
             }

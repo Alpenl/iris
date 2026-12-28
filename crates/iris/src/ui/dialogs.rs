@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Pixels, Rgba, SharedString,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, SharedString, Styled,
+    Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::locale::UiLocale;
 use iris_core::player::{format_time, parse_jump_timestamp};
@@ -25,9 +25,11 @@ use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
 };
-use super::kit::{badge_pill, ellipsis_text, hstack};
+use super::kit::{badge_pill, ellipsis_text, hstack, text_label, vstack};
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
-use super::state::{BuiltinDialog, PortableImportPromptMode, dialog_keys, settings_keys};
+use super::state::{
+    BuiltinDialog, PluginInstallTarget, PortableImportPromptMode, dialog_keys, settings_keys,
+};
 use super::strings::presets as p_str;
 use super::strings::settings::backup as s_bk;
 use super::views::model_listener;
@@ -493,12 +495,18 @@ impl WindowShell {
                 }
             }
             BuiltinDialog::ConfirmUninstallPlugin {
-                plugin_id,
-                keep_data,
-                ..
+                target, keep_data, ..
             } => {
                 self.close_builtin_dialog(w, cx);
-                self.uninstall_plugin(&plugin_id, keep_data, cx);
+                if target.current(self.plugins().list()).is_some() {
+                    self.uninstall_plugin(&target.plugin_id, keep_data, cx);
+                } else {
+                    self.show_error_toast(
+                        iris_app::error_code_label(loc, iris_api::v2::ErrorCode::StaleHandle)
+                            .to_owned(),
+                        cx,
+                    );
+                }
             }
             BuiltinDialog::SavePreset { scope } => {
                 let name = self.form_value(dialog_keys::PRESET_NAME).trim().to_string();
@@ -521,15 +529,16 @@ impl WindowShell {
             BuiltinDialog::PortableConfigImport { candidate, mode } => {
                 let was_privacy = self.settings().privacy_mode;
                 let wid = self.window_id;
-                match self
-                    .app
-                    .import_portable_profile_from(&candidate, Instant::now(), |files| {
+                match self.with_font_sync(|app| {
+                    app.import_portable_profile_from(&candidate, Instant::now(), |files| {
                         // The importer still holds records.lock here.
                         WindowManager::update_import_peers(wid, cx, |app| {
                             app.catalog_mut().retire_imported_edits(files)
                         })
-                    }) {
+                    })
+                }) {
                     Ok((outcome, plugin_out)) => {
+                        WindowManager::profile_imports(cx).saved(&outcome.report.copied_files);
                         // After unlock, a background reader may already hold
                         // annotations.lock when the deferred disk refresh runs.
                         if outcome
@@ -541,9 +550,8 @@ impl WindowShell {
                                 app.adopt_imported_annotations(&self.app);
                             });
                         }
-                        self.overlays.recording_shortcut = None;
-                        self.overlays.shortcut_conflict = None;
-                        settings_keys::clear_font_drafts(&mut self.text_inputs);
+                        self.overlays
+                            .finish_profile_import(&mut self.text_inputs, outcome.settings_changed);
                         self.dismiss_builtin_dialog_only(w, cx);
                         self.apply_privacy_transition(was_privacy, cx);
                         if !was_privacy && self.settings().privacy_mode {
@@ -612,6 +620,8 @@ impl WindowShell {
                     .rename_custom_preset(&id, &name, &desc)
                 {
                     Ok(true) => {
+                        WindowManager::profile_imports(cx).saved(&[PortableProfileFile::Presets]);
+                        WindowManager::sync_workbench(self, cx);
                         let saved_name = self.app.find_preset(&id).map(|p| p.name).unwrap_or(name);
                         self.close_builtin_dialog(w, cx);
                         self.show_toast(p_str::renamed_toast(loc, &saved_name), cx);
@@ -731,15 +741,11 @@ impl DialogCx<'_> {
             UiLocale::ZhHans => format!("当前 {pos_text} / 总计 {dur_text}"),
             UiLocale::En => format!("Current {pos_text} / Total {dur_text}"),
         };
-        let content = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note(summary, t.text_sm, t.text_muted).font_family(ThemeFonts::of(self.cx).mono))
+        let content = vstack(8.).w_full()
+            .child(text_label(summary, t.text_sm, t.text_muted).font_family(ThemeFonts::of(self.cx).mono))
             .child(inp)
             .child(quick_row)
-            .child(note(
+            .child(text_label(
                 loc.pick(
                     "支持秒数（90）、分:秒（01:30）、时:分:秒（1:02:03）、百分比（45%）及相对偏移（+30 / -15）",
                     "Supports seconds (90), mm:ss (01:30), hh:mm:ss (1:02:03), percent (45%), and relative offsets (+30 / -15)",
@@ -793,14 +799,14 @@ impl DialogCx<'_> {
             UiLocale::ZhHans => format!("时间点 {ts}"),
             UiLocale::En => format!("Timestamp {ts}"),
         };
-        let content = div()
+        let content = vstack(8.)
             .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note(ts_line, t.text_sm, t.text_muted).font_family(ThemeFonts::of(self.cx).mono))
+            .child(
+                text_label(ts_line, t.text_sm, t.text_muted)
+                    .font_family(ThemeFonts::of(self.cx).mono),
+            )
             .child(inp)
-            .child(note(
+            .child(text_label(
                 loc.pick("颜色标签", "Color Tag"),
                 t.text_xs,
                 t.text_dim,
@@ -824,12 +830,9 @@ impl DialogCx<'_> {
                 "https://example.com/live/stream.m3u8 or video.mp4",
             ),
         );
-        let content = div()
+        let content = vstack(8.)
             .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note(
+            .child(text_label(
                 loc.pick(
                     "支持 HTTP / HTTPS 视频、HLS (.m3u8)、音频与远程图片直链",
                     "Supports HTTP/HTTPS video, HLS (.m3u8), audio, and direct remote image URLs",
@@ -894,12 +897,8 @@ impl DialogCx<'_> {
                 (format!("{label} ({spec})"), spec, active)
             }),
         );
-        let content = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note(
+        let content = vstack(8.).w_full()
+            .child(text_label(
                 loc.pick(
                     "支持 npm 风格简写（owner/repo、github:owner/repo）、#tag 或 @tag 版本锁定，以及完整 GitHub 仓库/Release 链接。",
                     "Supports owner/repo, github:owner/repo, #tag/@tag version pins, or full GitHub repo/release URLs.",
@@ -908,13 +907,13 @@ impl DialogCx<'_> {
                 t.text_dim,
             ))
             .child(inp)
-            .child(note(
+            .child(text_label(
                 loc.pick("常用社区插件快捷填入：", "Popular community plugins:"),
                 t.text_xs,
                 t.text_faint,
             ))
             .child(quick_row)
-            .child(note(
+            .child(text_label(
                 loc.pick(
                     "将从仓库 GitHub Releases 下载预编译 .irisplugin 并强校验 SHA-256，首次安装需确认权限；未锁版本时后续自动更新并保留登录态。",
                     "Downloads prebuilt .irisplugin from GitHub Releases with SHA-256 verification and permission review; unpinned installs auto-update while keeping credentials.",
@@ -932,20 +931,16 @@ impl DialogCx<'_> {
 
     fn confirm_uninstall(
         &self,
-        plugin_id: String,
+        target: PluginInstallTarget,
         plugin_name: String,
         keep_data: bool,
     ) -> DialogParts {
         let (loc, t) = (self.loc, self.t);
         let m = self.model.read(self.cx);
-        let warnings = m
-            .plugins()
-            .list()
-            .iter()
-            .find(|info| info.id == plugin_id)
+        let warnings = target
+            .current(m.plugins().list())
             .map(|info| super::settings::dependency_warnings(m, info, t))
             .unwrap_or_default();
-        let pid_toggle = plugin_id.clone();
         let desc = if keep_data {
             loc.pick(
                 "将立即停止并移除该插件包；登录凭据与偏好设置将保留在本地，重新安装插件包时可由你选择是否恢复。",
@@ -961,14 +956,12 @@ impl DialogCx<'_> {
             UiLocale::ZhHans => format!("确定要删除插件「{plugin_name}」吗？"),
             UiLocale::En => format!("Remove plugin \"{plugin_name}\"?"),
         };
-        let content = div()
+        let content = vstack(8.)
             .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note(prompt, t.text_md, t.text))
+            .child(text_label(prompt, t.text_md, t.text))
             .child(
-                note(plugin_id, t.text_sm, t.text_muted).font_family(ThemeFonts::of(self.cx).mono),
+                text_label(target.plugin_id.clone(), t.text_sm, t.text_muted)
+                    .font_family(ThemeFonts::of(self.cx).mono),
             )
             .children(warnings)
             .child(checkbox(
@@ -982,18 +975,18 @@ impl DialogCx<'_> {
                 None,
                 model_listener(self.model, move |this, &next, _, cx| {
                     if let Some(BuiltinDialog::ConfirmUninstallPlugin {
-                        plugin_id,
+                        target: current,
                         keep_data,
                         ..
                     }) = &mut this.overlays.dialog
-                        && *plugin_id == pid_toggle
+                        && *current == target
                     {
                         *keep_data = next;
                         this.notify_ui(cx);
                     }
                 }),
             ))
-            .child(note(desc, t.text_sm, t.text_dim))
+            .child(text_label(desc, t.text_sm, t.text_dim))
             .into_any_element();
         (
             loc.pick("删除插件", "Remove Plugin"),
@@ -1026,16 +1019,13 @@ impl DialogCx<'_> {
                 }
             })
         };
-        let content = div()
+        let content = vstack(8.)
             .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note(p_str::name_label(loc), t.text_xs, t.text_dim))
+            .child(text_label(p_str::name_label(loc), t.text_xs, t.text_dim))
             .child(name_inp)
-            .child(note(p_str::desc_label(loc), t.text_xs, t.text_dim))
+            .child(text_label(p_str::desc_label(loc), t.text_xs, t.text_dim))
             .child(desc_inp)
-            .child(note(p_str::scope_heading(loc), t.text_xs, t.text_dim).pt(px(2.)))
+            .child(text_label(p_str::scope_heading(loc), t.text_xs, t.text_dim).pt(px(2.)))
             .child(checkbox(
                 "preset-scope-layout",
                 scope.layout,
@@ -1088,14 +1078,11 @@ impl DialogCx<'_> {
             dialog_keys::PRESET_DESC,
             p_str::desc_placeholder(loc),
         );
-        let content = div()
+        let content = vstack(8.)
             .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note(p_str::name_label(loc), t.text_xs, t.text_dim))
+            .child(text_label(p_str::name_label(loc), t.text_xs, t.text_dim))
             .child(name_inp)
-            .child(note(p_str::desc_label(loc), t.text_xs, t.text_dim))
+            .child(text_label(p_str::desc_label(loc), t.text_xs, t.text_dim))
             .child(desc_inp)
             .into_any_element();
         (
@@ -1131,25 +1118,19 @@ impl DialogCx<'_> {
                         self.cx,
                     )
                 }));
-        let content = div()
+        let content = vstack(8.)
             .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note(lead, t.text_md, t.text))
-            .child(note(
+            .child(text_label(lead, t.text_md, t.text))
+            .child(text_label(
                 s_bk::portable_import_items_label(loc),
                 t.text_xs,
                 t.text_dim,
             ))
             .child(badges)
             .child(
-                div()
+                vstack(2.)
                     .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(note(
+                    .child(text_label(
                         s_bk::portable_import_source_label(loc),
                         t.text_xs,
                         t.text_dim,
@@ -1165,19 +1146,19 @@ impl DialogCx<'_> {
                     ),
             )
             .when(warn_overwrite, |d| {
-                d.child(note(
+                d.child(text_label(
                     s_bk::portable_import_manual_overwrite_warning(loc),
                     t.text_sm,
                     t.danger,
                 ))
             })
-            .child(note(
+            .child(text_label(
                 s_bk::portable_import_copy_safety_note(loc),
                 t.text_xs,
                 t.text_muted,
             ))
             .when(is_startup, |d| {
-                d.child(note(
+                d.child(text_label(
                     s_bk::portable_import_startup_later_hint(loc),
                     t.text_xs,
                     t.text_faint,
@@ -1251,11 +1232,6 @@ fn validate_preset_form(
     None
 }
 
-/// One line of dialog copy at the given size and colour.
-fn note(text: impl Into<SharedString>, size: Pixels, color: Rgba) -> Div {
-    div().text_size(size).text_color(color).child(text.into())
-}
-
 pub(super) fn render_builtin_dialog(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -1278,18 +1254,20 @@ pub(super) fn render_builtin_dialog(
     let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., (520. * scale).round());
 
     let cancel_cb: ModalCallback<WindowShell> = Rc::new(WindowShell::close_builtin_dialog);
-    let submit_cb: ModalCallback<WindowShell> =
-        if matches!(dialog, BuiltinDialog::PortableConfigImport { .. }) {
-            // Two clicks can reach the old button before the updated confirmation paints.
-            let displayed = dialog.clone();
-            Rc::new(move |this, w, cx| {
-                if this.overlays.dialog.as_ref() == Some(&displayed) {
-                    this.submit_builtin_dialog(w, cx);
-                }
-            })
-        } else {
-            Rc::new(WindowShell::submit_builtin_dialog)
-        };
+    let submit_cb: ModalCallback<WindowShell> = if matches!(
+        dialog,
+        BuiltinDialog::PortableConfigImport { .. } | BuiltinDialog::ConfirmUninstallPlugin { .. }
+    ) {
+        // Two clicks can reach the old button before the updated confirmation paints.
+        let displayed = dialog.clone();
+        Rc::new(move |this, w, cx| {
+            if this.overlays.dialog.as_ref() == Some(&displayed) {
+                this.submit_builtin_dialog(w, cx);
+            }
+        })
+    } else {
+        Rc::new(WindowShell::submit_builtin_dialog)
+    };
 
     let dcx = DialogCx {
         model,
@@ -1311,13 +1289,13 @@ pub(super) fn render_builtin_dialog(
         } => candidate.target_has_existing_data,
         _ => false,
     };
-    let scroll_key: SharedString = match &dialog {
+    let session_key: SharedString = match &dialog {
         BuiltinDialog::OpenUrl => "open-url".into(),
         BuiltinDialog::JumpToTime => "jump-to-time".into(),
         BuiltinDialog::EditTimeMarker { id, .. } => format!("edit-marker:{id}").into(),
         BuiltinDialog::InstallGithubPlugin => "install-github-plugin".into(),
-        BuiltinDialog::ConfirmUninstallPlugin { plugin_id, .. } => {
-            format!("confirm-uninstall:{plugin_id}").into()
+        BuiltinDialog::ConfirmUninstallPlugin { target, .. } => {
+            format!("confirm-uninstall:{}", super::kit::stable_ui_hash(target)).into()
         }
         BuiltinDialog::SavePreset { .. } => "save-preset".into(),
         BuiltinDialog::EditPreset { id } => format!("edit-preset:{id}").into(),
@@ -1327,6 +1305,10 @@ pub(super) fn render_builtin_dialog(
     };
     let cur_win_size = m.current_window_size_for_preset(Some(window));
     let default_cancel = loc.pick("取消", "Cancel");
+    let submit_key = match &dialog {
+        BuiltinDialog::ConfirmUninstallPlugin { keep_data, .. } => Some(u64::from(*keep_data)),
+        _ => None,
+    };
     let (title, cancel_label, submit_label, body) = match dialog {
         BuiltinDialog::OpenUrl => {
             let (title, submit, body) = dcx.open_url();
@@ -1352,11 +1334,11 @@ pub(super) fn render_builtin_dialog(
             (title, default_cancel, submit, body)
         }
         BuiltinDialog::ConfirmUninstallPlugin {
-            plugin_id,
+            target,
             plugin_name,
             keep_data,
         } => {
-            let (title, submit, body) = dcx.confirm_uninstall(plugin_id, plugin_name, keep_data);
+            let (title, submit, body) = dcx.confirm_uninstall(target, plugin_name, keep_data);
             (title, default_cancel, submit, body)
         }
         BuiltinDialog::SavePreset { scope } => {
@@ -1372,7 +1354,7 @@ pub(super) fn render_builtin_dialog(
         }
     };
 
-    let spec = ModalShellSpec::dialog(
+    let mut spec = ModalShellSpec::dialog(
         "builtin-dialog",
         title,
         scrim_top_px,
@@ -1384,9 +1366,12 @@ pub(super) fn render_builtin_dialog(
         cancel_cb,
         submit_cb,
     )
-    .with_body_scroll_key(scroll_key)
+    .with_session_key(session_key)
     .with_submit_danger(is_danger)
     .with_error(dialog_error);
+    if let Some(footer) = &mut spec.footer {
+        footer.submit_key = submit_key;
+    }
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let spec = spec.with_footer_probes(Default::default(), m.chrome.probes.dialog_submit.clone());
     Some(modal_shell(model, spec, t, cx))

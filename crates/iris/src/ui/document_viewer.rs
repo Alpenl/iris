@@ -1,13 +1,13 @@
 //! Document presentation owns one committed page and at most one pending render.
 //! Only a successful render changes the displayed image, page number and jump field.
+use crate::ui::strings::feedback;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::WindowShell;
-use super::actions::ToggleFullscreen;
 use super::kit::{
-    Button, ButtonSize, ButtonVariant,
+    Button, ButtonSize, ButtonVariant, hstack,
     text_field::{TextFieldSpec, render_text_field},
 };
 use super::state::DOCUMENT_PAGE_FIELD;
@@ -113,11 +113,7 @@ impl WindowShell {
         self.overlays.close_menus();
         let had_media = self.playback_view().current_media_uri().is_some();
         if self.app.stop_to_idle().is_err() {
-            self.show_toast(
-                self.ui_locale()
-                    .pick("无法停止当前播放", "Could not stop playback"),
-                cx,
-            );
+            self.show_toast(feedback::stop_failed(self.ui_locale()), cx);
             return;
         }
         if self.settings().privacy_mode {
@@ -131,6 +127,7 @@ impl WindowShell {
             let closed = self.app.broadcast_plugin_media_closed(Instant::now());
             self.apply_plugin_outcome(closed, None, cx);
         }
+        self.broadcast_workspace_changed_now(None, cx);
         self.document_viewer.reset();
         self.document_viewer.source = Some(source);
         self.document_viewer.controls_hidden = self.is_fullscreen();
@@ -392,19 +389,14 @@ pub(super) fn render_overlay(
                             .child(title),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
+                        hstack(8.)
                             .child(show_hide(locale.pick("隐藏控制栏", "Hide controls")))
                             .child(button(
                                 "document-fullscreen",
                                 fullscreen.into(),
                                 Secondary,
                                 false,
-                                |this, window, cx| {
-                                    this.toggle_fullscreen(&ToggleFullscreen, window, cx)
-                                },
+                                WindowShell::toggle_fullscreen,
                             ))
                             .child(button(
                                 "document-close",
@@ -472,14 +464,11 @@ pub(super) fn render_overlay(
                 locale.pick("播放", "Play")
             };
             d.child(
-                div()
+                hstack(8.)
                     .flex_wrap()
                     .py(px(8.))
                     .px(px(12.))
-                    .flex()
-                    .items_center()
                     .justify_center()
-                    .gap(px(8.))
                     .border_t_1()
                     .border_color(theme.line)
                     .child(button(

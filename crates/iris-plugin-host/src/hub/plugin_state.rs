@@ -177,7 +177,6 @@ pub(super) enum RuntimeSlot {
     #[default]
     Idle,
     Loading {
-        ticket: Id,
         cancel: CancelToken,
     },
     Running(Box<RunningRuntime>),
@@ -194,6 +193,7 @@ pub(super) struct PluginWindows {
 }
 
 pub(super) struct Plugin {
+    pub activation: super::Activation,
     pub record: Result<Installed, ErrorCode>,
     pub manifest: Option<Arc<iris_api::v2::Manifest>>,
     pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
@@ -217,6 +217,7 @@ impl Plugin {
     ) -> Self {
         let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
         Self {
+            activation: Default::default(),
             record,
             manifest,
             workbench,
@@ -312,20 +313,13 @@ impl Plugin {
     }
 
     pub(crate) fn stop_with_telemetry(&mut self, telemetry: &PluginLifecycleTelemetry) {
-        match &mut self.runtime {
-            RuntimeSlot::Idle => {}
-            RuntimeSlot::Loading { cancel, .. } => {
-                cancel.cancel();
-            }
-            RuntimeSlot::Running(running) => {
-                running.standby.leave(telemetry);
-                if let Some(binding) = running.binding.take() {
-                    binding.revoked.cancel();
-                }
-                running.control.stop();
-                running.sources = None;
-                running.init_confirmed = false;
-            }
+        self.activation.retire();
+        if let RuntimeSlot::Running(running) = &mut self.runtime {
+            running.standby.leave(telemetry);
+            running.binding = None;
+            running.control.stop();
+            running.sources = None;
+            running.init_confirmed = false;
         }
         self.windows.attached.clear();
         self.windows.want.clear();
@@ -357,8 +351,8 @@ impl Plugin {
         // and disappear before the hub records the fault or suspends retries.
         if self.control().is_some_and(Control::is_quiescent) && self.wants_control_reap(has_window)
         {
-            if let Some(binding) = self.binding() {
-                binding.revoked.cancel();
+            if self.binding().is_some() {
+                self.activation.retire();
             }
             self.runtime = RuntimeSlot::Idle;
             return true;

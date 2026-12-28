@@ -3,8 +3,8 @@
 //! (click/wheel/side-button actions), and `Photo` (view defaults & filmstrip).
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, SharedString, Styled,
+    Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::EqChannel;
 use iris_core::locale::UiLocale;
@@ -15,7 +15,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{
     StepAvailability, chip_button, segmented, setting_row, stepper_box, toggle,
 };
-use super::super::kit::{hstack, section_label, vstack};
+use super::super::kit::{hstack, section_label, text_label, vstack};
 use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
@@ -29,6 +29,25 @@ const VIEWS: [PlaybackView; 3] = [
     PlaybackView::Gestures,
     PlaybackView::Photo,
 ];
+
+const SEEK_STEPS: [(&str, f64); 5] = [
+    ("3s", 3.),
+    ("5s", 5.),
+    ("10s", 10.),
+    ("15s", 15.),
+    ("30s", 30.),
+];
+
+fn seek_step_row_copy(loc: UiLocale, seconds: f64) -> (SharedString, &'static str) {
+    let (title, hint) = s_media::seek_step_copy(loc);
+    // Presets and settings.conf also accept fractional and non-preset steps.
+    let title = if SEEK_STEPS.iter().any(|&(_, step)| step == seconds) {
+        title.into()
+    } else {
+        format!("{title} · {seconds}s").into()
+    };
+    (title, hint)
+}
 
 impl WindowShell {
     pub(super) fn show_playback_view(
@@ -187,12 +206,11 @@ fn video_equalizer_section(
         .border_t_1()
         .border_color(t.line)
         .child(section_label(s_media::video_equalizer_section(loc), t))
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .child(s_media::video_equalizer_hint(loc)),
-        )
+        .child(text_label(
+            s_media::video_equalizer_hint(loc),
+            t.text_sm,
+            t.text_faint,
+        ))
         .children(rows)
         .into_any_element()
 }
@@ -243,11 +261,11 @@ fn render_video_page(
         .child(wb_segmented_row(
             model,
             "set-seek-step",
-            s_media::seek_step_copy(loc),
-            &[("3s", 3), ("5s", 5), ("10s", 10), ("15s", 15), ("30s", 30)],
-            s.seek_step.round() as i32,
+            seek_step_row_copy(loc, s.seek_step),
+            &SEEK_STEPS,
+            s.seek_step,
             t,
-            |this, val| this.app.workbench_mut().set_seek_step(val as f64),
+            |this, val| this.app.workbench_mut().set_seek_step(val),
         ))
         .child(wb_segmented_row(
             model,
@@ -265,7 +283,7 @@ fn render_video_page(
             s.resume_playback,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_resume_playback(),
+            |this, next| this.app.workbench_mut().set_resume_playback(next),
         ))
         .child(wb_toggle_row(
             model,
@@ -274,7 +292,7 @@ fn render_video_page(
             s.single_window,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_single_window(),
+            |this, next| this.app.workbench_mut().set_single_window(next),
         ))
         .child(wb_toggle_row(
             model,
@@ -283,7 +301,7 @@ fn render_video_page(
             s.simultaneous_playback,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_simultaneous_playback(),
+            |this, next| this.app.workbench_mut().set_simultaneous_playback(next),
         ))
         .child(wb_toggle_row(
             model,
@@ -292,7 +310,7 @@ fn render_video_page(
             s.hold_right_speed_boost,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_hold_right_speed_boost(),
+            |this, next| this.app.workbench_mut().set_hold_right_speed_boost(next),
         ))
         .child(wb_segmented_row(
             model,
@@ -332,7 +350,7 @@ fn render_video_page(
             s.screenshot_subs,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_screenshot_subs(),
+            |this, next| this.app.workbench_mut().set_screenshot_subs(next),
         ))
         .child(wb_toggle_row(
             model,
@@ -341,7 +359,7 @@ fn render_video_page(
             s.screenshot_copy_clipboard,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_screenshot_copy_clipboard(),
+            |this, next| this.app.workbench_mut().set_screenshot_copy_clipboard(next),
         ))
         .child(wb_segmented_row(
             model,
@@ -406,7 +424,7 @@ fn render_gestures_page(
             s.single_click_pause,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_single_click_pause(),
+            |this, next| this.app.workbench_mut().set_single_click_pause(next),
         ))
         .child(wb_toggle_row(
             model,
@@ -415,7 +433,7 @@ fn render_gestures_page(
             s.plugin_gestures,
             None,
             t,
-            |this, _| this.app.workbench_mut().toggle_plugin_gestures(),
+            |this, next| this.app.workbench_mut().set_plugin_gestures(next),
         ))
         .child(wb_segmented_row(
             model,
@@ -509,8 +527,8 @@ fn render_photo_page(
                 s.photo_filmstrip,
                 t,
                 None,
-                model_listener(model, |this, _, _, cx| {
-                    this.toggle_filmstrip_preference(cx);
+                model_listener(model, |this, &next, _, cx| {
+                    this.set_filmstrip_preference(next, cx);
                 }),
             ),
             t,
@@ -544,10 +562,38 @@ pub(super) fn settings_playback(
                 view_ix: |v| v as usize,
                 on_select: WindowShell::show_playback_view,
             },
-            |v| s_media::playback_view_label(loc, v),
+            |v| s_str::playback_view_label(loc, v),
             |_| None,
             t,
             cx,
         ))
         .child(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_seek_steps_stay_visible_and_distinct_from_nearby_presets() {
+        let settings = Settings::parse_conf_text("seek_step = 2.5\n").unwrap();
+        let mut wb = iris_app::WorkbenchController::new(settings, Default::default());
+        let (_, three) = SEEK_STEPS[0];
+        assert_ne!(wb.settings().seek_step, three);
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            for seconds in [2.5, 3.01, 7., 60.] {
+                assert!(
+                    seek_step_row_copy(loc, seconds)
+                        .0
+                        .ends_with(&format!(" · {seconds}s"))
+                );
+            }
+            assert_eq!(
+                seek_step_row_copy(loc, three).0.as_ref(),
+                s_media::seek_step_copy(loc).0
+            );
+        }
+        assert!(wb.set_seek_step(three).changed);
+        assert_eq!(wb.settings().seek_step, 3.);
+    }
 }

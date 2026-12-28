@@ -434,9 +434,7 @@ impl RawState {
             return Err(ErrorCode::BadState);
         };
         upload.connection.grant.check_live()?;
-        if upload.connection.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&upload.connection.cancel)?;
         if Instant::now() >= upload.deadline {
             return Err(ErrorCode::Timeout);
         }
@@ -469,9 +467,7 @@ impl RawState {
             let cancel = upload.connection.cancel.clone();
             let received = response::receive(upload.connection, &upload.request, upload.deadline);
             grant.check_live()?;
-            if cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&cancel)?;
             let response = received.map_err(|e| match e {
                 ReceiveError::StalePooled => ErrorCode::IoError,
                 ReceiveError::Error(code) => code,
@@ -491,9 +487,7 @@ impl RawState {
             return Err(ErrorCode::BadState);
         };
         response.grant.check_live()?;
-        if response.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&response.cancel)?;
         response
             .body
             .set_body_deadline(Some(deadline))
@@ -503,9 +497,7 @@ impl RawState {
             .read(out)
             .map_err(|e| io_error(e, &response.grant, &response.cancel))?;
         response.grant.check_live()?;
-        if response.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&response.cancel)?;
         if response.body.is_eof() {
             response.maybe_recycle();
         }

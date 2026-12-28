@@ -268,8 +268,7 @@ impl LocationStore {
             Ok::<_, io::Error>((items, result))
         };
         let (items, result) = if let Some(path) = &self.backing_path {
-            let mut candidate = None;
-            let saved = save_fail_closed_json(
+            save_fail_closed_json(
                 path,
                 &self.write_guard,
                 "locations.json",
@@ -279,19 +278,15 @@ impl LocationStore {
                         .map(|s| Self::decode(s.as_bytes()))
                         .transpose()?
                         .unwrap_or_default();
-                    let (items, result) = apply(disk)?;
-                    let json = Self::encode(&items)?;
-                    candidate = Some((items, result));
-                    Ok(json)
+                    let next = apply(disk)?;
+                    Ok((Self::encode(&next.0)?, next))
                 },
-            );
-            if let Err(err) = saved {
+            )
+            .inspect_err(|err| {
                 if err.kind() == io::ErrorKind::ResourceBusy {
                     self.reload();
                 }
-                return Err(err);
-            }
-            candidate.expect("successful save rendered a candidate")
+            })?
         } else {
             apply(self.bookmarks.clone())?
         };
@@ -317,7 +312,7 @@ impl LocationStore {
             &self.write_guard,
             "locations.json",
             MAX_LOCATIONS_JSON_BYTES,
-            |existing| self.to_persisted_json(existing),
+            |existing| Ok((self.to_persisted_json(existing)?, ())),
         )
     }
 

@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use crate::player::fixtures::{LoopbackAssetServer, TestStream, tiny_y4m};
 
 use super::{ScopedAttachment, ScopedPlayback, ScopedStream, empty_scoped};
 use crate::library::Kind;
@@ -20,43 +18,6 @@ use crate::player::{
 };
 use crate::settings::Settings;
 use crate::test_util::TestDir;
-
-#[derive(Default)]
-struct TestStream {
-    url: String,
-    stops: AtomicUsize,
-    seeks: AtomicUsize,
-}
-
-impl TestStream {
-    fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            stops: AtomicUsize::new(0),
-            seeks: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl ScopedStream for TestStream {
-    fn root_url(&self) -> Result<String> {
-        Ok(if self.url.is_empty() {
-            "http://127.0.0.1/fixture".into()
-        } else {
-            self.url.clone()
-        })
-    }
-    fn is_cancelled(&self) -> bool {
-        self.stops.load(Ordering::SeqCst) > 0
-    }
-    fn advance_seek(&self) -> Result<()> {
-        self.seeks.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn stop(&self) {
-        self.stops.fetch_add(1, Ordering::SeqCst);
-    }
-}
 
 struct StubExternalSub {
     url: String,
@@ -86,79 +47,12 @@ impl ExternalTrack for StubExternalSub {
     }
 }
 
-struct LoopbackAssetServer {
-    url: String,
-    stopped: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl LoopbackAssetServer {
-    fn start(body: Vec<u8>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let done = Arc::clone(&stopped);
-        let worker = thread::spawn(move || {
-            while !done.load(Ordering::Acquire) {
-                let Ok((mut socket, _)) = listener.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                let _ = socket.set_nonblocking(false);
-                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut req = Vec::new();
-                let mut byte = [0u8; 1];
-                while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
-                    if socket.read_exact(&mut byte).is_err() {
-                        break;
-                    }
-                    req.push(byte[0]);
-                }
-                let _ = write!(
-                    socket,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(&body);
-            }
-        });
-        Self {
-            url: format!("http://{addr}/clip.y4m"),
-            stopped,
-            worker: Some(worker),
-        }
-    }
-}
-
-impl Drop for LoopbackAssetServer {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
 #[test]
 fn release_scoped_preserves_local_and_idle_sources() {
     let mut session = Session::new().unwrap();
     session.release_scoped();
     assert!(matches!(session.machine.source, MediaSourceState::Idle));
-    session.machine.begin_load(
-        1,
-        MediaIdentity {
-            local_path: None,
-            uri: "file:///local.mp4".into(),
-            title: None,
-            private_identity: false,
-            kind: Kind::Video,
-            photo: None,
-        },
-        false,
-        OpeningTransport::Local,
-        false,
-    );
+    session.begin_test_video(1, "file:///local.mp4", false);
     session.release_scoped();
     session.release_scoped();
     assert!(matches!(
@@ -174,18 +68,8 @@ fn release_scoped_preserves_local_and_idle_sources() {
 #[test]
 fn release_scoped_stops_plugin_stream_once_and_detaches_event_pump() {
     let mut session = Session::new().unwrap();
-    let stream = Arc::new(TestStream::default());
-    let playback = Arc::new(ScopedPlayback {
-        url: stream.root_url().unwrap(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Fixture".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream: stream.clone(),
-    });
+    let stream = TestStream::new("http://127.0.0.1/fixture");
+    let playback = Arc::new(stream.clone().playback("Fixture"));
     session
         .event_pump
         .set_scoped(Arc::downgrade(&playback.stream));
@@ -231,11 +115,7 @@ fn release_scoped_stops_plugin_stream_once_and_detaches_event_pump() {
 
 #[test]
 fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
-    let video = format!(
-        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-        "FRAME\nxxxxxx".repeat(60)
-    )
-    .into_bytes();
+    let video = tiny_y4m(60);
     let video_server = LoopbackAssetServer::start(video);
     let sub_server =
         LoopbackAssetServer::start(b"WEBVTT\n\n00:00.000 --> 00:03.000\nPlugin Sub\n".to_vec());
@@ -248,18 +128,8 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
     )
     .unwrap();
 
-    let stream = Arc::new(TestStream::new(video_server.url.clone()));
-    let playback = Arc::new(ScopedPlayback {
-        url: video_server.url.clone(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Scoped Local Sub Fixture".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream,
-    });
+    let stream = TestStream::new(&video_server.url);
+    let playback = Arc::new(stream.playback("Scoped Local Sub Fixture"));
     let mut session = Session::new_headless(true).unwrap();
     let mut events = session.events().unwrap();
     assert!(
@@ -295,9 +165,7 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
 
     let deadline = Instant::now() + Duration::from_secs(8);
     while !session.is_loaded() {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(Instant::now() < deadline, "scoped video never loaded");
         thread::sleep(Duration::from_millis(10));
     }
@@ -330,9 +198,7 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         session.flush_deferred();
         if !session.tracks_of(TrackKind::Sub).is_empty()
             && session.mpv.get_property_string("sub-text").ok().as_deref()
@@ -377,18 +243,8 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
 
 #[test]
 fn gpu_reset_reopen_of_plugin_scoped_does_not_advance_seek_and_clears_cancelled() {
-    let stream = Arc::new(TestStream::new("http://127.0.0.1:9/unloaded.mp4"));
-    let playback = Arc::new(ScopedPlayback {
-        url: stream.root_url().unwrap(),
-        profile: None,
-        kind: Kind::Video,
-        title: "GPU Reset Fixture".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream: stream.clone(),
-    });
+    let stream = TestStream::new("http://127.0.0.1:9/unloaded.mp4");
+    let playback = Arc::new(stream.clone().playback("GPU Reset Fixture"));
     let uri = MediaUri::Plugin {
         plugin_id: "stub".into(),
         source_id: "src".into(),
@@ -469,9 +325,7 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
     session.mpv.set_property_string("pause", "yes").unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !session.state().paused {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(Instant::now() < deadline, "idle pause=yes did not sync");
         thread::sleep(Duration::from_millis(5));
     }
@@ -479,9 +333,7 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
     session.mpv.set_property_string("pause", "no").unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while session.state().paused {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(Instant::now() < deadline, "idle pause=no did not sync");
         thread::sleep(Duration::from_millis(5));
     }
@@ -489,25 +341,15 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
     let dir = TestDir::new("post-eof-unpause");
     let clip1 = dir.join("clip1.y4m");
     let clip2 = dir.join("clip2.y4m");
-    let short_y4m = format!(
-        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-        "FRAME\nxxxxxx".repeat(3)
-    )
-    .into_bytes();
-    let long_y4m = format!(
-        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-        "FRAME\nxxxxxx".repeat(45)
-    )
-    .into_bytes();
+    let short_y4m = tiny_y4m(3);
+    let long_y4m = tiny_y4m(45);
     std::fs::write(&clip1, &short_y4m).unwrap();
     std::fs::write(&clip2, &long_y4m).unwrap();
 
     session.open(prepare(&clip1, None).unwrap(), 0.).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     while !(session.state().ended && session.state().paused) {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "clip1 never reached keep-open EOF: ended={} paused={}",
@@ -521,9 +363,7 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
     assert!(!session.state().paused);
     let deadline = Instant::now() + Duration::from_secs(8);
     while !(session.is_loaded() && session.state().time_pos >= 0.15 && !session.state().paused) {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "clip2 froze after EOF open: loaded={} paused={} pos={}",
@@ -538,26 +378,14 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
     session.open(prepare(&clip1, None).unwrap(), 0.).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     while !(session.state().ended && session.state().paused) {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(Instant::now() < deadline, "clip1 second EOF timed out");
         thread::sleep(Duration::from_millis(10));
     }
 
     let scoped_server = LoopbackAssetServer::start(long_y4m);
-    let stream = Arc::new(TestStream::new(scoped_server.url.clone()));
-    let playback = Arc::new(ScopedPlayback {
-        url: scoped_server.url.clone(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Post-EOF Scoped".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream,
-    });
+    let stream = TestStream::new(&scoped_server.url);
+    let playback = Arc::new(stream.playback("Post-EOF Scoped"));
     session
         .open_scoped(
             playback,
@@ -573,9 +401,7 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
     assert!(!session.state().paused);
     let deadline = Instant::now() + Duration::from_secs(8);
     while !(session.is_loaded() && session.state().time_pos >= 0.15 && !session.state().paused) {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "scoped clip froze after EOF: loaded={} paused={} pos={}",
@@ -590,11 +416,7 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
 
 #[test]
 fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_selection() {
-    let video = format!(
-        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-        "FRAME\nxxxxxx".repeat(60)
-    )
-    .into_bytes();
+    let video = tiny_y4m(60);
     let video_server = LoopbackAssetServer::start(video.clone());
     let scoped_sub_server = LoopbackAssetServer::start(
         b"WEBVTT\n\n00:00.000 --> 00:05.000\nDefault Scoped Sub\n".to_vec(),
@@ -613,14 +435,8 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
     let local_video = dir.join("local.y4m");
     std::fs::write(&local_video, &video).unwrap();
 
-    let stream = Arc::new(TestStream::new(video_server.url.clone()));
+    let stream = TestStream::new(&video_server.url);
     let playback = Arc::new(ScopedPlayback {
-        url: video_server.url.clone(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Deferred Sub Fixture".into(),
-        is_live: false,
-        photo: None,
         attachments: vec![ScopedAttachment {
             id: "default-sub".into(),
             url: scoped_sub_server.url.clone(),
@@ -629,8 +445,7 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
             default: true,
             audio: false,
         }],
-        chapters: None,
-        stream,
+        ..stream.playback("Deferred Sub Fixture")
     });
 
     let mut session = Session::new_headless(true).unwrap();
@@ -681,9 +496,7 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
 
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         session.flush_deferred();
         if session.tracks_of(TrackKind::Sub).len() == 2
             && session.mpv.get_property_string("sub-text").ok().as_deref() == Some("User Local Sub")
@@ -714,9 +527,7 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     while !session.is_loaded() {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(Instant::now() < deadline, "local video never loaded");
         thread::sleep(Duration::from_millis(5));
     }
@@ -733,9 +544,7 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         session.flush_deferred();
         if session.tracks_of(TrackKind::Sub).len() == 2 {
             break;
@@ -765,27 +574,13 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
     let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let video = format!(
-        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-        "FRAME\nxxxxxx".repeat(40)
-    )
-    .into_bytes();
+    let video = tiny_y4m(40);
     let video_server = LoopbackAssetServer::start(video);
     let sub_server =
         LoopbackAssetServer::start(b"WEBVTT\n\n00:00.000 --> 00:03.000\nRecovered Sub\n".to_vec());
 
-    let stream = Arc::new(TestStream::new(video_server.url.clone()));
-    let playback = Arc::new(ScopedPlayback {
-        url: video_server.url.clone(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Recovery Fixture".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream: stream.clone(),
-    });
+    let stream = TestStream::new(&video_server.url);
+    let playback = Arc::new(stream.clone().playback("Recovery Fixture"));
     let uri = MediaUri::Plugin {
         plugin_id: "stub".into(),
         source_id: "src".into(),
@@ -800,9 +595,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
 
     let deadline = Instant::now() + Duration::from_secs(8);
     while !session.is_loaded() {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(Instant::now() < deadline, "scoped video never loaded");
         thread::sleep(Duration::from_millis(5));
     }
@@ -874,9 +667,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
     );
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         session.flush_deferred();
         if session.is_loaded() && !session.tracks_of(TrackKind::Sub).is_empty() {
             break;
@@ -915,9 +706,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     while !session.is_loaded() {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "direct remote video never loaded"
@@ -955,9 +744,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
     ));
     let deadline = Instant::now() + Duration::from_secs(8);
     while !session.is_loaded() {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "direct remote did not reload after GPU reset"
@@ -969,13 +756,9 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
 
 #[test]
 fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_loaded() {
-    let video = format!(
-        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-        "FRAME\nxxxxxx".repeat(40)
-    )
-    .into_bytes();
+    let video = tiny_y4m(40);
     let video_server = LoopbackAssetServer::start(video);
-    let stream = Arc::new(TestStream::new(video_server.url.clone()));
+    let stream = TestStream::new(&video_server.url);
     let settings = Settings::default();
     let uri = MediaUri::Plugin {
         plugin_id: "stub".into(),
@@ -986,22 +769,15 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
     let mut events = session.events().unwrap();
 
     // >1000 chapters must be rejected up front before touching mpv.
-    let too_many: Vec<Chapter> = (0..1001)
+    let too_many: Arc<[Chapter]> = (0..1001)
         .map(|i| Chapter {
             title: format!("Ch {i}"),
             time: i as f64,
         })
         .collect();
     let oversized = Arc::new(ScopedPlayback {
-        url: video_server.url.clone(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Too Many Chapters".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
         chapters: Some(("stub-inst".into(), too_many)),
-        stream: stream.clone(),
+        ..stream.clone().playback("Too Many Chapters")
     });
     assert!(
         session
@@ -1011,16 +787,9 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
 
     // Valid chapters survive open_scoped -> Loaded -> flush_deferred -> ChaptersChanged.
     let valid = Arc::new(ScopedPlayback {
-        url: video_server.url.clone(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Chaptered Scoped".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
         chapters: Some((
             "stub-inst".into(),
-            vec![
+            Arc::from([
                 Chapter {
                     title: "Intro".into(),
                     time: 0.,
@@ -1029,9 +798,9 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
                     title: "Body".into(),
                     time: 1.5,
                 },
-            ],
+            ]),
         )),
-        stream,
+        ..stream.playback("Chaptered Scoped")
     });
     session
         .open_scoped(valid, uri, &settings, Default::default())
@@ -1040,9 +809,7 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
 
     let deadline = Instant::now() + Duration::from_secs(8);
     while !session.is_loaded() {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "chaptered scoped video never loaded"
@@ -1072,24 +839,10 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
 
 #[test]
 fn release_scoped_stops_active_mpv_playback_immediately() {
-    let long_y4m = format!(
-        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-        "FRAME\nxxxxxx".repeat(120)
-    )
-    .into_bytes();
+    let long_y4m = tiny_y4m(120);
     let server = LoopbackAssetServer::start(long_y4m);
-    let stream = Arc::new(TestStream::new(server.url.clone()));
-    let playback = Arc::new(ScopedPlayback {
-        url: server.url.clone(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Active Scoped".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream: stream.clone(),
-    });
+    let stream = TestStream::new(&server.url);
+    let playback = Arc::new(stream.clone().playback("Active Scoped"));
     let mut session = Session::new_headless(false).unwrap();
     let mut events = session.events().unwrap();
     session
@@ -1106,9 +859,7 @@ fn release_scoped_stops_active_mpv_playback_immediately() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     while !(session.is_loaded() && session.state().time_pos >= 0.1) {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "active scoped video never played"
@@ -1144,11 +895,7 @@ fn release_scoped_stops_active_mpv_playback_immediately() {
 
 #[test]
 fn user_open_unpauses_after_manual_pause() {
-    let long_y4m = format!(
-        "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-        "FRAME\nxxxxxx".repeat(60)
-    )
-    .into_bytes();
+    let long_y4m = tiny_y4m(60);
     let server = LoopbackAssetServer::start(long_y4m.clone());
     let dir = TestDir::new("manual-pause-open");
     let local_clip = dir.join("clip.y4m");
@@ -1161,25 +908,13 @@ fn user_open_unpauses_after_manual_pause() {
     session.mpv.set_property_string("pause", "yes").unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !session.state().paused {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(Instant::now() < deadline, "manual pause=yes did not sync");
         thread::sleep(Duration::from_millis(5));
     }
 
-    let stream = Arc::new(TestStream::new(server.url.clone()));
-    let playback = Arc::new(ScopedPlayback {
-        url: server.url.clone(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Auto-play Scoped".into(),
-        is_live: false,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream,
-    });
+    let stream = TestStream::new(&server.url);
+    let playback = Arc::new(stream.playback("Auto-play Scoped"));
     session
         .open_scoped(
             playback,
@@ -1195,9 +930,7 @@ fn user_open_unpauses_after_manual_pause() {
     assert!(!session.state().paused);
     let deadline = Instant::now() + Duration::from_secs(8);
     while !(session.is_loaded() && !session.state().paused && session.state().time_pos >= 0.15) {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "scoped video stayed paused on open: loaded={} paused={} pos={}",
@@ -1212,9 +945,7 @@ fn user_open_unpauses_after_manual_pause() {
     session.execute(Command::SetPaused(true)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !session.state().paused {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(Instant::now() < deadline, "SetPaused(true) did not sync");
         thread::sleep(Duration::from_millis(5));
     }
@@ -1224,9 +955,7 @@ fn user_open_unpauses_after_manual_pause() {
     assert!(!session.state().paused);
     let deadline = Instant::now() + Duration::from_secs(8);
     while !(session.is_loaded() && !session.state().paused && session.state().time_pos >= 0.15) {
-        while let Ok(update) = events.try_recv() {
-            session.apply_update(&update);
-        }
+        session.drain_test_events(&mut events);
         assert!(
             Instant::now() < deadline,
             "local video stayed paused on open: loaded={} paused={} pos={}",
@@ -1241,17 +970,10 @@ fn user_open_unpauses_after_manual_pause() {
 
 #[test]
 fn discard_scoped_resets_per_media_state_and_enhancements_symmetrically() {
-    let stream = Arc::new(TestStream::default());
+    let stream = TestStream::new("http://127.0.0.1/fixture");
     let playback = Arc::new(ScopedPlayback {
-        url: stream.root_url().unwrap(),
-        profile: None,
-        kind: Kind::Video,
-        title: "Discard Scoped".into(),
         is_live: true,
-        photo: None,
-        attachments: Vec::new(),
-        chapters: None,
-        stream: stream.clone(),
+        ..stream.clone().playback("Discard Scoped")
     });
     let mut session = Session::new_headless(true).unwrap();
     session.machine.begin_load(

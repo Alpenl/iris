@@ -427,12 +427,11 @@ pub fn prepare_archive(
     if !archive::is_archive(&archive_path) {
         return Err(ArchiveError::Corrupt.into());
     }
-    let disk_version = photo::FileVersion::read(&archive_path);
     let archive_dir = cached_archive
         .filter(|dir| {
             dir.archive_path() == archive_path.as_path()
                 && dir.version.is_some()
-                && dir.version == disk_version
+                && dir.version == photo::FileVersion::read_archive(&archive_path)
         })
         .map_or_else(|| archive::index_archive(&archive_path).map(Arc::new), Ok)?;
     if archive_dir.entries.is_empty() {
@@ -455,6 +454,7 @@ pub fn prepare_archive(
                 &archive_path,
                 &entry.entry_path,
                 archive::MAX_PHOTO_ENTRY_BYTES,
+                archive_dir.version.as_ref(),
             )?;
             let mut photo = match photo::probe_bytes_for_open(&bytes, Some(&entry.entry_path)) {
                 Ok(photo) => photo,
@@ -543,21 +543,9 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Result<Prepared> {
         if metadata.is_dir() {
             entries.extend(library::scan_local_or_share(&path).entries);
         } else if metadata.is_file()
-            && let Some(kind) = library::kind_of(&path)
-            && let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            && let Some(entry) = library::entry_with_metadata(path, |_| Some(metadata))
         {
-            let modified_secs = metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            entries.push(Entry {
-                path,
-                name,
-                kind,
-                size: metadata.len(),
-                modified_secs,
-            });
+            entries.push(entry);
         }
     }
     crate::catalog::retain_first_by_key(&mut entries, |entry| &entry.path);
@@ -916,6 +904,8 @@ mod tests {
 
     #[test]
     fn speed_steps_and_subtitle_safe_area_update_backend() {
+        assert_eq!(step_speed(0.99, 1), 1.);
+        assert_eq!(step_speed(1.01, -1), 1.);
         assert_eq!(step_speed(1.0, 1), 1.25);
         assert_eq!(step_speed(1.0, -1), 0.75);
         assert_eq!(step_speed(3.0, 1), 4.0);

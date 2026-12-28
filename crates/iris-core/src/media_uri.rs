@@ -65,21 +65,33 @@ pub enum MediaUri {
     },
 }
 
-/// Match the unescaped bytes of url's SPECIAL_PATH_SEGMENT. Separators
-/// are written between components, never as part of a component.
-#[inline]
-const fn is_file_url_unencoded(b: u8) -> bool {
-    matches!(b, 0x21..=0x7E)
-        && !matches!(
+/// Printable bytes left unescaped by url's SPECIAL_PATH_SEGMENT.
+/// Native path separators are handled separately on both platforms.
+#[cfg(any(unix, windows))]
+const FILE_URL_LITERAL: [bool; 256] = {
+    let mut literal = [false; 256];
+    let mut b = b'!';
+    while b <= b'~' {
+        literal[b as usize] = !matches!(
             b,
             b'"' | b'#' | b'%' | b'/' | b'<' | b'>' | b'?' | b'\\' | b'^' | b'`' | b'{' | b'}'
-        )
-}
+        );
+        b += 1;
+    }
+    literal
+};
 
 #[cfg(any(unix, windows))]
 fn fast_local_file_uri<'a>(path: &Path, scratch: &'a mut [u8]) -> Option<Cow<'a, str>> {
     #[cfg(unix)]
-    let (prefix, tail) = (b"file://".as_slice(), path.to_str()?.strip_prefix('/')?);
+    let (prefix, tail) = {
+        // Url::from_file_path percent-encodes the native bytes, including non-UTF-8.
+        use std::os::unix::ffi::OsStrExt;
+        (
+            b"file:///".as_slice(),
+            path.as_os_str().as_bytes().strip_prefix(b"/")?,
+        )
+    };
     #[cfg(windows)]
     let normalized = path
         .to_str()?
@@ -87,9 +99,9 @@ fn fast_local_file_uri<'a>(path: &Path, scratch: &'a mut [u8]) -> Option<Cow<'a,
         .then(|| crate::library::windows_unverbatim_path(path))
         .flatten();
     #[cfg(windows)]
-    let mut drive = *b"file:///C:";
+    let mut drive = *b"file:///C:/";
     #[cfg(windows)]
-    let (prefix, tail) = {
+    let (prefix, text) = {
         let raw = normalized.as_deref().unwrap_or(path).to_str()?;
         let [letter, b':', b'\\', ..] = raw.as_bytes() else {
             return None;
@@ -100,16 +112,28 @@ fn fast_local_file_uri<'a>(path: &Path, scratch: &'a mut [u8]) -> Option<Cow<'a,
         drive[8] = letter.to_ascii_uppercase();
         (drive.as_slice(), &raw[3..])
     };
+    #[cfg(windows)]
+    let tail = text.as_bytes();
+
+    let invalid_part = |start: usize, end: usize| {
+        // The only boundaries are ASCII separators and the ends of the path.
+        #[cfg(windows)]
+        if crate::library::windows_verbatim_component(&text[start..end]) {
+            return true;
+        }
+        matches!(&tail[start..end], b"" | b"." | b"..")
+    };
 
     // The common case fits even if every byte expands to %XX. For longer
     // names, size the buffer exactly so unescaped paths can still use scratch.
     let mut heap = None;
-    if prefix.len() + 1 + tail.len().checked_mul(3)? > scratch.len() {
+    const SEPARATOR: u8 = std::path::MAIN_SEPARATOR as u8;
+    if prefix.len().checked_add(tail.len().checked_mul(3)?)? > scratch.len() {
         let escapes = tail
-            .bytes()
-            .filter(|&b| b != std::path::MAIN_SEPARATOR as u8 && !is_file_url_unencoded(b))
+            .iter()
+            .filter(|&&b| b != SEPARATOR && !FILE_URL_LITERAL[b as usize])
             .count();
-        let len = prefix.len() + 1 + tail.len() + escapes * 2;
+        let len = prefix.len() + tail.len() + escapes * 2;
         if len > scratch.len() {
             heap = Some(vec![0; len]);
         }
@@ -117,28 +141,27 @@ fn fast_local_file_uri<'a>(path: &Path, scratch: &'a mut [u8]) -> Option<Cow<'a,
     let buf = heap.as_deref_mut().unwrap_or(scratch);
     let mut pos = prefix.len();
     buf[..pos].copy_from_slice(prefix);
-    for part in tail.split(std::path::MAIN_SEPARATOR) {
-        if !tail.is_empty() && matches!(part, "" | "." | "..") {
-            return None;
-        }
-        #[cfg(windows)]
-        if crate::library::windows_verbatim_component(part) {
-            return None;
-        }
-        buf[pos] = b'/';
-        pos += 1;
-        for b in part.bytes() {
-            if is_file_url_unencoded(b) {
-                buf[pos] = b;
-                pos += 1;
-            } else if matches!(b, 0 | b'\\') {
+    let mut start = 0;
+    for (i, &b) in tail.iter().enumerate() {
+        if FILE_URL_LITERAL[b as usize] {
+            buf[pos] = b;
+            pos += 1;
+        } else if b == SEPARATOR {
+            if invalid_part(start, i) {
                 return None;
-            } else {
-                buf[pos..pos + 3]
-                    .copy_from_slice(percent_encoding::percent_encode_byte(b).as_bytes());
-                pos += 3;
             }
+            start = i + 1;
+            buf[pos] = b'/';
+            pos += 1;
+        } else if matches!(b, 0 | b'\\') {
+            return None;
+        } else {
+            buf[pos..pos + 3].copy_from_slice(percent_encoding::percent_encode_byte(b).as_bytes());
+            pos += 3;
         }
+    }
+    if !tail.is_empty() && invalid_part(start, tail.len()) {
+        return None;
     }
     Some(if let Some(raw) = heap {
         debug_assert_eq!(pos, raw.len());
@@ -546,7 +569,11 @@ impl MediaUri {
                     && url.query().is_none()
                     && url.fragment().is_none()
             }),
-            Self::Local(path) => !path.as_os_str().is_empty(),
+            Self::Local(path) => {
+                // Both native path decoders reject NUL. Keep all other OS bytes opaque.
+                let bytes = path.as_os_str().as_encoded_bytes();
+                !bytes.is_empty() && !bytes.contains(&0)
+            }
             Self::Archive { archive, entry } => {
                 !archive.as_os_str().is_empty()
                     && crate::archive::validate_entry_path(entry).is_ok()
@@ -568,6 +595,16 @@ impl MediaUri {
 
     pub fn is_archive(&self) -> bool {
         matches!(self, MediaUri::Archive { .. })
+    }
+
+    /// Photos share an album within a local directory or the same archive
+    /// (including its subdirectories). Other sources have no local album.
+    pub fn same_photo_album(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(a), Self::Local(b)) => a.parent().is_some_and(|p| b.parent() == Some(p)),
+            (Self::Archive { archive: a, .. }, Self::Archive { archive: b, .. }) => a == b,
+            _ => false,
+        }
     }
 
     pub fn as_local_path(&self) -> Option<&Path> {
@@ -760,6 +797,52 @@ mod tests {
     }
 
     #[test]
+    fn nul_path_cannot_be_a_local_or_archive_identity() {
+        for path in ["a\0b.mp4", "film\0.zip"] {
+            assert!(!MediaUri::archive(path, "page.jpg").may_share_identity());
+            assert!(!MediaUri::Local(path.into()).may_share_identity());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn nul_path_checks_preserve_opaque_local_and_archive_names() {
+        use std::ffi::OsString;
+        #[cfg(unix)]
+        let opaque = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"series-\xff%\xfe.zip".to_vec())
+        };
+        #[cfg(windows)]
+        let opaque = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x41, 0x100, 0xd800, 0x42])
+        };
+        assert!(opaque.to_str().is_none());
+        let mut invalid = opaque.clone();
+        invalid.push("\0b");
+        assert!(!MediaUri::archive(&invalid, "page.jpg").may_share_identity());
+        let base = Path::new(if cfg!(windows) { r"C:\media" } else { "/media" });
+        for path in [
+            PathBuf::from("AĀ电影.mp4"),
+            base.join(&opaque),
+            PathBuf::from(opaque),
+        ] {
+            for uri in [MediaUri::archive(&path, "page.jpg"), MediaUri::Local(path)] {
+                assert!(uri.may_share_identity());
+                assert_eq!(MediaUri::parse(&uri.to_uri_string()), uri);
+            }
+        }
+        #[cfg(unix)]
+        {
+            let uri = MediaUri::Local("/movies/clip\tpart\n2.mp4".into());
+            assert!(uri.may_share_identity());
+            assert_eq!(MediaUri::parse(&uri.to_uri_string()), uri);
+        }
+        assert!(!MediaUri::Local(invalid.into()).may_share_identity());
+    }
+
+    #[test]
     fn malformed_plugin_uri_components_cannot_be_shared_as_identity() {
         for raw in [
             "iris-plugin:///source/entry",
@@ -942,6 +1025,84 @@ mod tests {
         use std::os::windows::ffi::OsStringExt;
         let opaque = MediaUri::from(PathBuf::from(std::ffi::OsString::from_wide(&[0xd800, 65])));
         assert_eq!(MediaUri::parse(&opaque.to_uri_string()), opaque);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_windows_file_uri_requires_unambiguous_disk_components() {
+        let mut scratch = [0; 128];
+        for (raw, expected) in [
+            (r"c:\", "file:///C:/"),
+            (
+                r"d:\媒体\01 #2.mkv",
+                "file:///D:/%E5%AA%92%E4%BD%93/01%20%232.mkv",
+            ),
+            (r"\\?\C:\Movies\one.mkv", "file:///C:/Movies/one.mkv"),
+        ] {
+            let direct = super::fast_local_file_uri(Path::new(raw), &mut scratch).unwrap();
+            assert_eq!(direct, expected);
+        }
+        for raw in [
+            r"C:\a/b",
+            r"C:\a\\b",
+            r"C:\a\",
+            r"C:\.\a",
+            r"C:\a\..",
+            r"C:\AUX\file",
+            r"C:\a\COM1.mp4",
+            r"C:\a\file.",
+            r"C:\a \file",
+            r"C:\a\file:stream",
+            r"\\server\share\a",
+            r"\\?\C:\a\file.",
+            "C:\\a\0b",
+        ] {
+            assert!(
+                super::fast_local_file_uri(Path::new(raw), &mut scratch).is_none(),
+                "{raw:?}"
+            );
+        }
+        use std::os::windows::ffi::OsStringExt;
+        let path = Path::new(r"C:\a").join(std::ffi::OsString::from_wide(&[0xd800]));
+        assert!(super::fast_local_file_uri(&path, &mut scratch).is_none());
+        assert!(
+            MediaUri::Local(path)
+                .to_uri_string()
+                .starts_with("iris-local-windows:")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_unix_file_uri_preserves_native_bytes_and_exact_scratch_bounds() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut scratch = [0; 32];
+        for b in 0..=255 {
+            let raw = [b'/', 0xff, b, b'z'];
+            let path = Path::new(OsStr::from_bytes(&raw));
+            if matches!(b, 0 | b'\\') {
+                assert!(super::fast_local_file_uri(path, &mut scratch).is_none());
+                continue;
+            }
+            let expected = url::Url::from_file_path(path).unwrap();
+            let len = expected.as_str().len();
+            for size in [0, len - 1, len, len + 1] {
+                let uri = super::fast_local_file_uri(path, &mut scratch[..size]).unwrap();
+                assert_eq!(uri, expected.as_str());
+                assert_eq!(matches!(uri, std::borrow::Cow::Borrowed(_)), size >= len);
+            }
+            assert_eq!(MediaUri::parse(expected.as_str()), MediaUri::from(path));
+        }
+        for raw in [b"/\xff/".as_slice(), b"/\xff//a", b"/\xff/./a", b"/\xff/.."] {
+            let path = Path::new(OsStr::from_bytes(raw));
+            assert!(super::fast_local_file_uri(path, &mut scratch).is_none());
+            assert_eq!(
+                MediaUri::Local(path.into()).to_uri_string(),
+                MediaUri::encode_local_path(path)
+            );
+        }
     }
 
     #[cfg(unix)]

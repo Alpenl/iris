@@ -7,7 +7,7 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::{chip_button, setting_row, toggle};
-use super::super::kit::{hstack, section_label, vstack};
+use super::super::kit::{hstack, section_label, text_label, vstack};
 use super::super::strings::settings::account as copy;
 use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;
@@ -35,12 +35,11 @@ fn account_panel(
             .on_click(move |_, _, cx| WindowManager::account_action(action, cx))
     };
     if let Some(error) = account.error() {
-        panel = panel.child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.danger)
-                .child(copy::error_label(loc, error)),
-        );
+        panel = panel.child(text_label(
+            copy::error_label(loc, error),
+            t.text_sm,
+            t.danger,
+        ));
     }
     if let Some(pending) = account.pending() {
         if pending == Action::Discover
@@ -158,12 +157,7 @@ fn account_panel(
     ));
     if let Some(plugins) = account.plugins() {
         if plugins.is_empty() {
-            panel = panel.child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_muted)
-                    .child(copy::no_packages(loc)),
-            );
+            panel = panel.child(text_label(copy::no_packages(loc), t.text_sm, t.text_muted));
         }
         let busy = model.read(cx).plugins().is_github_installing().is_some();
         for (index, plugin) in plugins.iter().cloned().enumerate() {
@@ -212,12 +206,7 @@ pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
         } else {
             copy::unconfigured(loc)
         };
-        page = page.child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_muted)
-                .child(message),
-        );
+        page = page.child(text_label(message, t.text_sm, t.text_muted));
     }
     let activity = toggle(
         "telemetry",
@@ -286,12 +275,11 @@ pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
                 page = page.child(
                     hstack(8.)
                         .flex_wrap()
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text)
-                                .child(format!("{} · {receipt}", copy::sent(loc))),
-                        )
+                        .child(text_label(
+                            format!("{} · {receipt}", copy::sent(loc)),
+                            t.text_sm,
+                            t.text,
+                        ))
                         .child(CopyButton::new(
                             "copy-diagnostic-id",
                             copy::copy_id(loc),
@@ -306,23 +294,13 @@ pub(super) fn render(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
                 );
             }
             UploadStatus::Failed => {
-                page = page.child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.danger)
-                        .child(copy::failed(loc)),
-                );
+                page = page.child(text_label(copy::failed(loc), t.text_sm, t.danger));
             }
             UploadStatus::Idle | UploadStatus::Sending => {}
         }
     }
     if enabled && settings.privacy_mode {
-        page = page.child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_muted)
-                .child(copy::private_mode(loc)),
-        );
+        page = page.child(text_label(copy::private_mode(loc), t.text_sm, t.text_muted));
     }
     page.into_any_element()
 }

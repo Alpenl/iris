@@ -106,7 +106,7 @@ pub(crate) struct Package {
     _reservation: Option<super::ledger::Reservation>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct OfficialPin {
     pub(crate) version: String,
     pub(crate) archive: [u8; 32],
@@ -211,8 +211,9 @@ impl Package {
                 reservation.replace(&[(super::ledger::Resource::HostBytes, needed as u64)])?;
             }
             // Probe EOF/CRC without growing an already full output buffer.
-            let mut data = vec![0; entry_len];
-            file.read_exact(&mut data)
+            // Allocate the final shared slice once, including for multi-MiB Wasm entries.
+            let mut data: Arc<[u8]> = std::iter::repeat_n(0, entry_len).collect();
+            file.read_exact(Arc::make_mut(&mut data))
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             let mut extra = [0];
             if file
@@ -223,7 +224,7 @@ impl Package {
                 return Err(ErrorCode::InvalidArgument);
             }
             total += data.len();
-            files.insert(name, Arc::<[u8]>::from(data));
+            files.insert(name, data);
         }
         Ok(files)
     }
@@ -586,34 +587,13 @@ pub(crate) fn file_limit(name: &str) -> usize {
     }
 }
 
-pub(crate) fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, ErrorCode> {
-    let mut bytes = Vec::new();
-    let mut block = [0u8; 65_536];
-    loop {
-        let len = reader.read(&mut block).map_err(|_| ErrorCode::IoError)?;
-        if len == 0 {
-            break;
+pub(crate) fn read_bounded(file: std::fs::File, limit: usize) -> Result<Vec<u8>, ErrorCode> {
+    iris_core::fs_util::read_file_bounded(&file, limit).map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::OutOfMemory => {
+            ErrorCode::QuotaExceeded
         }
-        let needed = bytes
-            .len()
-            .checked_add(len)
-            .ok_or(ErrorCode::QuotaExceeded)?;
-        if needed > limit {
-            return Err(ErrorCode::QuotaExceeded);
-        }
-        if needed > bytes.capacity() {
-            let capacity = bytes.capacity().saturating_mul(2).max(needed).min(limit);
-            bytes
-                .try_reserve_exact(capacity - bytes.len())
-                .map_err(|_| ErrorCode::QuotaExceeded)?;
-        }
-        bytes.extend_from_slice(&block[..len]);
-    }
-    if bytes.capacity().saturating_sub(bytes.len()) > 4096 {
-        Ok(bytes.into_boxed_slice().into_vec())
-    } else {
-        Ok(bytes)
-    }
+        _ => ErrorCode::IoError,
+    })
 }
 
 fn preflight_zip(bytes: &[u8]) -> Result<(), ErrorCode> {

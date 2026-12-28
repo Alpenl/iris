@@ -62,7 +62,7 @@ impl AnnotationTarget {
         // or an unreadable replacement. Keep those distinct from validation of
         // the caller's edit below so the application can enter its fail-closed
         // state when a transaction discovers damage after startup.
-        let mut records = read(&path).map_err(|error| match error {
+        let (mut records, original) = read(&path).map_err(|error| match error {
             AnnotationError::InvalidArgument | AnnotationError::QuotaExceeded => {
                 AnnotationError::Io
             }
@@ -109,7 +109,8 @@ impl AnnotationTarget {
             let bytes = bounded_json::encode(&records, BYTE_LIMIT)?;
             check()?;
             crate::profile_restore::guard_store_write(&path).map_err(|_| AnnotationError::Io)?;
-            fs_util::atomic_write_private(&path, &bytes).map_err(|_| AnnotationError::Io)?;
+            fs_util::atomic_write_private_at(&path, &bytes, original.as_ref())
+                .map_err(|_| AnnotationError::Io)?;
         } else {
             check()?;
         }
@@ -175,7 +176,7 @@ impl AnnotationStore {
         if snapshot.revision <= self.revision {
             return false;
         }
-        let changed = !self.loaded || self.records != snapshot.records;
+        let changed = !self.loaded || self.is_write_blocked() || self.records != snapshot.records;
         self.records = snapshot.records;
         self.loaded = true;
         // Only a successful read or commit publishes a snapshot, so the
@@ -378,6 +379,21 @@ mod tests {
         let wire = serde_json::to_string(&page).unwrap();
         assert!(!wire.contains("source.mp4") && !wire.contains("path"));
         assert_eq!(std::fs::read(media).unwrap(), b"untouched source");
+        let path = dir.join("annotations.json");
+        let first_check = Cell::new(true);
+        let result = target.transact(
+            Some((&uris, &AnnotationEdit::Rating { rating: 3 })),
+            "two",
+            reserve,
+            || {
+                if !first_check.replace(false) {
+                    std::fs::write(&path, b"external").unwrap();
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(AnnotationError::Io)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"external");
         drop((store, reloaded));
         assert_eq!(used.load(Ordering::Relaxed), 0);
     }

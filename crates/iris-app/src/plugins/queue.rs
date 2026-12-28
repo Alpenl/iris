@@ -44,7 +44,7 @@ impl QueuedSourceEntry {
             return Err(ErrorCode::StaleHandle);
         }
         let mut budget = binding.playlist_budget()?;
-        budget.charge(std::slice::from_ref(&entry))?;
+        budget.charge(std::slice::from_ref(&entry), 0)?;
         Ok(Self(Arc::new(RetainedEntry {
             window: plugins.window.window_id(),
             context: plugins.generation().context,
@@ -96,7 +96,7 @@ impl QueuedSourceEntry {
         let MediaUri::Plugin {
             plugin_id,
             source_id,
-            entry_id,
+            ..
         } = row
         else {
             return Err(ErrorCode::InvalidArgument);
@@ -106,15 +106,8 @@ impl QueuedSourceEntry {
             .filter(|b| b.installed.plugin_id == *plugin_id)
             .ok_or(ErrorCode::StaleHandle)?;
         let entry = plugins
-            .source_entry_for_plugin(plugin_id, source_id, entry_id)
-            .filter(|e| {
-                e.is_playable()
-                    && matches!(
-                        target,
-                        MediaUri::Plugin { plugin_id: pid, source_id: sid, entry_id: id }
-                            if pid == plugin_id && sid == source_id && id == e.playback_id()
-                    )
-            })
+            .source_entry_for_target(row, target)
+            .filter(|e| e.is_playable())
             .ok_or(ErrorCode::StaleHandle)?;
         let page = plugins.pages().first().ok_or(ErrorCode::StaleHandle)?;
         Self::admit(

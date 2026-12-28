@@ -10,7 +10,7 @@ use iris_plugin_host::{PluginStatus, PluginUpdaterConfig};
 use ring::digest::{SHA256, digest};
 use zip::write::SimpleFileOptions;
 
-use super::{AppRig, PluginContext, PluginSideEffect, wait_until};
+use super::{AppRig, PluginSideEffect, wait_until};
 use crate::plugins::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState};
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -200,8 +200,7 @@ fn installed_github_demo_with_available_update() -> (AppRig, DemoRelease) {
         );
     }
     let _ = rig.ctrl.approve_host_consent();
-    wait_until("github plugin v0.0.1 ready", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("github plugin v0.0.1 ready", |rig| {
         rig.ctrl
             .list()
             .iter()
@@ -275,8 +274,7 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
         let second = rig.ctrl.next_dependency().unwrap();
         assert_eq!(second.id, "demo.github");
         rig.ctrl.download_dependency(second).unwrap();
-        wait_until("separate companion review", || {
-            rig.poll(Instant::now());
+        rig.poll_until("separate companion review", |rig| {
             rig.ctrl
                 .review_summary()
                 .is_some_and(|r| r.manifest.id == "demo.github")
@@ -309,8 +307,7 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
                 );
             }
         }
-        wait_until("main still usable", || {
-            rig.poll(Instant::now());
+        rig.poll_until("main still usable", |rig| {
             !rig.ctrl.has_host_consent()
                 && rig.ctrl.list().iter().any(|p| {
                     p.id == "demo.main"
@@ -327,16 +324,8 @@ fn dependency_chain_survives_bad_download_cancel_and_window_close() {
 }
 
 fn drain_shared(rig: &mut AppRig) {
-    rig.ctrl.drain_shared_github_updater_events(
-        &mut PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        &BTreeSet::new(),
-    );
+    rig.ctrl
+        .drain_shared_github_updater_events(&mut test_context!(rig), &BTreeSet::new());
 }
 
 fn companion(id: &str) -> iris_api::v2::PluginDependency {
@@ -426,8 +415,7 @@ fn closing_a_companion_owner_discards_the_result_before_a_same_spec_retry() {
             .is_ok()
     );
     wait_until("new download completed", || !updater.is_busy());
-    wait_until("new review only", || {
-        primary.poll(Instant::now());
+    primary.poll_until("new review only", |primary| {
         primary.ctrl.review_summary().is_some()
     });
     let summary = primary.ctrl.review_summary().unwrap();
@@ -488,8 +476,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
 
     // Finish playback -> deferred update flushes automatically and hot-reloads to v0.0.2!
     rig.player.state.ended = true;
-    wait_until("v0.0.2 applied after playback ends", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("v0.0.2 applied after playback ends", |rig| {
         rig.ctrl
             .list()
             .iter()
@@ -561,16 +548,14 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         entry_id: "vid-2".into(),
     });
     let _ = rig.ctrl.open_plugin_github_review("demo.github");
-    wait_until("review download also waits for idle", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("review download also waits for idle", |rig| {
         matches!(rig.ctrl.github_card_state("demo.github"),
             Some(PluginGithubCardState::PendingPlaybackIdle { version }) if version == "0.0.3")
     });
     assert!(!rig.ctrl.has_host_consent());
     rig.player.loaded = false;
     rig.player.uri = None;
-    wait_until("escalated review sheet opens", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("escalated review sheet opens", |rig| {
         rig.ctrl.review_summary().is_some()
     });
     assert!(
@@ -578,10 +563,9 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         "same-origin GitHub upgrade review should pre-check keep_identity"
     );
     let _ = rig.ctrl.approve_host_consent();
-    wait_until(
+    rig.poll_until(
         "v0.0.3 ready with preserved identity and expanded grant",
-        || {
-            let _ = rig.poll(Instant::now());
+        |rig| {
             rig.ctrl
                 .list()
                 .iter()
@@ -625,8 +609,7 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
     let (mut rig, _release) = installed_github_demo_with_available_update();
     let id = "demo.github";
     rig.ctrl.set_plugin_github_policy(id, false, false);
-    wait_until("automatic updates disabled", || {
-        rig.poll(Instant::now());
+    rig.poll_until("automatic updates disabled", |rig| {
         rig.ctrl.list()[0]
             .installed
             .as_ref()
@@ -643,16 +626,8 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
         (true, 1)
     );
     wait_until("manual update deferred by sibling playback", || {
-        rig.ctrl.drain_shared_github_updater_events(
-            &mut PluginContext {
-                player: &mut rig.player,
-                store: &mut rig.store,
-                settings: &rig.settings,
-                active_source: &mut rig.active_source,
-                ownership: None,
-            },
-            &playing,
-        );
+        rig.ctrl
+            .drain_shared_github_updater_events(&mut test_context!(rig), &playing);
         matches!(
             rig.ctrl.github_card_state(id),
             Some(PluginGithubCardState::PendingPlaybackIdle { .. })
@@ -676,10 +651,9 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
     assert_eq!(rig.ctrl.list()[0].installed, before);
     assert!(rig.ctrl.github_card_state(id).is_some());
     rig.player.state.ended = true;
-    wait_until(
+    rig.poll_until(
         "explicit check applied with automatic updates still off",
-        || {
-            rig.poll(Instant::now());
+        |rig| {
             let plugin = &rig.ctrl.list()[0];
             plugin.status == PluginStatus::Ready
                 && plugin
@@ -722,8 +696,7 @@ fn unparseable_installation_can_fetch_a_verified_update_but_only_recover_by_revi
         crate::plugins::PluginController::open_window(host, &[], "graphite", Instant::now());
     rig.ctrl
         .enable_github_updater_with_config(release.config.clone());
-    wait_until("broken package quarantined", || {
-        rig.poll(Instant::now());
+    rig.poll_until("broken package quarantined", |rig| {
         rig.ctrl.list().first().is_some_and(|p| {
             matches!(p.status, PluginStatus::Failed(_))
                 && p.manifest.is_none()
@@ -845,8 +818,7 @@ fn github_tag_pinning_skips_auto_update_until_unpinned_and_persists_policy() {
         rig.ctrl.review_summary().is_some()
     });
     let _ = rig.ctrl.approve_host_consent();
-    wait_until("pinned v0.0.1 ready", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("pinned v0.0.1 ready", |rig| {
         rig.ctrl
             .list()
             .iter()
@@ -878,8 +850,7 @@ fn github_tag_pinning_skips_auto_update_until_unpinned_and_persists_policy() {
     // Unpin (`clear_pin = true`) while toggling `auto_update = false` -> still skipped when auto_update is off!
     rig.ctrl
         .set_plugin_github_policy("demo.pinned", false, true);
-    wait_until("policy updated to unpinned + auto_update=false", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("policy updated to unpinned + auto_update=false", |rig| {
         rig.ctrl
             .list()
             .iter()
@@ -893,8 +864,7 @@ fn github_tag_pinning_skips_auto_update_until_unpinned_and_persists_policy() {
     // Re-enable `auto_update = true` -> next check automatically upgrades to v0.0.2!
     rig.ctrl
         .set_plugin_github_policy("demo.pinned", true, false);
-    wait_until("policy updated to auto_update=true", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("policy updated to auto_update=true", |rig| {
         rig.ctrl
             .list()
             .iter()
@@ -904,8 +874,7 @@ fn github_tag_pinning_skips_auto_update_until_unpinned_and_persists_policy() {
     });
     let t3 = t2 + PLUGIN_AUTO_CHECK_INTERVAL + Duration::from_secs(10);
     assert_eq!(rig.ctrl.check_github_updates(false, None, t3), (true, 1));
-    wait_until("upgraded to v0.0.2 after unpinning", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("upgraded to v0.0.2 after unpinning", |rig| {
         rig.ctrl
             .list()
             .iter()
@@ -1016,13 +985,11 @@ fn github_install_single_flight_and_uninstalled_update_drop() {
         Some("github:Alpenl/iris-plugin-gated")
     );
     gate_release.store(true, Ordering::Release);
-    wait_until("first gated install completes review", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("first gated install completes review", |rig| {
         rig.ctrl.review_summary().is_some()
     });
     let _ = rig.ctrl.approve_host_consent();
-    wait_until("demo.ghguard v0.0.1 installed", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("demo.ghguard v0.0.1 installed", |rig| {
         rig.ctrl
             .list()
             .iter()
@@ -1044,20 +1011,10 @@ fn github_install_single_flight_and_uninstalled_update_drop() {
         gate_hit.load(Ordering::Acquire)
     });
 
-    let _ = rig.ctrl.uninstall_plugin(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.ghguard",
-        false,
-        Instant::now(),
-    );
-    wait_until("demo.ghguard uninstalled before update finishes", || {
-        let _ = rig.poll(Instant::now());
+    let _ = rig
+        .ctrl
+        .uninstall_plugin(test_context!(rig), "demo.ghguard", false, Instant::now());
+    rig.poll_until("demo.ghguard uninstalled before update finishes", |rig| {
         rig.ctrl.list().iter().all(|p| p.id != "demo.ghguard")
     });
 
@@ -1091,36 +1048,21 @@ fn approved_permission_update_keeps_a_disabled_plugin_disabled() {
     let prior = rig.ctrl.list()[0].installed.clone().unwrap();
     release.state.lock().unwrap().zip_bytes =
         declarative_plugin_zip("demo.github", "0.0.2", r#"["ui_theme","secrets"]"#);
-    rig.ctrl.toggle_plugin_enabled(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        &prior.plugin_id,
-        false,
-        Instant::now(),
-    );
-    wait_until("disabled before review", || {
-        rig.poll(Instant::now());
-        !rig.ctrl.list()[0].enabled
-    });
+    rig.ctrl
+        .toggle_plugin_enabled(test_context!(rig), &prior.plugin_id, false, Instant::now());
+    rig.poll_until("disabled before review", |rig| !rig.ctrl.list()[0].enabled);
     assert_eq!(
         rig.ctrl
             .check_github_updates(true, Some(&prior.plugin_id), Instant::now()),
         (true, 1)
     );
-    wait_until("review for disabled plugin", || {
-        rig.poll(Instant::now());
+    rig.poll_until("review for disabled plugin", |rig| {
         rig.ctrl.review_summary().is_some()
     });
     assert!(!rig.ctrl.review_summary().unwrap().bundled_upgrade);
     assert!(rig.ctrl.keep_identity());
     rig.ctrl.approve_host_consent();
-    wait_until("reviewed version installed", || {
-        rig.poll(Instant::now());
+    rig.poll_until("reviewed version installed", |rig| {
         rig.ctrl.list()[0]
             .installed
             .as_ref()

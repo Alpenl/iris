@@ -133,6 +133,7 @@ pub enum BackupError {
     /// Only fixed logical names. Never include paths or imported values in the UI.
     RollbackIncomplete(Vec<&'static str>),
     DestinationExists,
+    ProtectedDestination,
     Io(String),
 }
 
@@ -158,6 +159,9 @@ impl fmt::Display for BackupError {
                     "backup restore failed and could not revert {}",
                     files.join(", ")
                 )
+            }
+            Self::ProtectedDestination => {
+                f.write_str("destination is reserved for Iris profile data")
             }
             Self::DestinationExists => f.write_str("auto-suffixed backup already exists"),
             Self::Io(msg) => write!(f, "backup I/O error: {msg}"),
@@ -269,6 +273,7 @@ pub fn write_backup_file(path: &Path, json: &str) -> Result<(), BackupError> {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
     let extension = (!has_json).then_some("json");
     export::write_file(path, json.as_bytes(), extension).map_err(|err| match err {
+        ExportError::ProtectedDestination => BackupError::ProtectedDestination,
         ExportError::DestinationExists => BackupError::DestinationExists,
         ExportError::Io(err) => BackupError::Io(err.to_string()),
     })
@@ -400,6 +405,79 @@ mod tests {
         BACKUP_SCHEMA_VERSION, BackupError, BackupSelection, MAX_BACKUP_BYTES,
         export_profile_bundle, inspect_backup_bundle, serialize_profile_bundle, write_backup_file,
     };
+
+    #[test]
+    fn backup_keeps_live_profile_files_intact() {
+        // The profile is fixed for the lifetime of the process. Exercise the
+        // real save path without changing another test's environment.
+        let Some(root) = std::env::var_os("IRIS_TEST_BACKUP_ROOT") else {
+            let dir = crate::test_util::TestDir::new("backup-export");
+            let (_, name) = concat!(module_path!(), "::backup_keeps_live_profile_files_intact")
+                .split_once("::")
+                .unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("IRIS_TEST_BACKUP_ROOT", dir.path())
+                .env("IRIS_SETTINGS", dir.join("live/custom.json"))
+                .env("IRIS_KEYMAP", dir.join("keys.json"))
+                .env_remove("IRIS_PRESETS")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                std::fs::read(dir.join("live/backup.json")).unwrap(),
+                b"export"
+            );
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("iris-backup-export-")
+        );
+        let live = root.join("live");
+        assert_eq!(crate::fs_util::data_dir().unwrap(), live);
+        std::fs::create_dir(&live).unwrap();
+        let queue = live.join("queue.json");
+        std::fs::write(&queue, b"saved").unwrap();
+        for name in [
+            "live/queue.json",
+            "live/new/../queue.json",
+            "live/custom.json",
+            "live/locations",
+            "keys",
+            "keys.json/archive",
+            "live/records.tsv/../archive",
+            ".iris-profile-restore/archive",
+        ] {
+            assert_eq!(
+                write_backup_file(&root.join(name), "export"),
+                Err(BackupError::ProtectedDestination),
+                "{name}"
+            );
+        }
+        assert_eq!(std::fs::read(queue).unwrap(), b"saved");
+        assert_eq!(std::fs::read_dir(&live).unwrap().count(), 1);
+        assert!(!root.join("keys.json").exists());
+        assert!(!root.join(".iris-profile-restore").exists());
+        #[cfg(unix)]
+        {
+            // A damaged profile can already contain a directory in a file slot.
+            let occupied = live.join("recent.tsv");
+            std::fs::create_dir(&occupied).unwrap();
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&occupied, &alias).unwrap();
+            assert_eq!(
+                write_backup_file(&alias.join("archive"), "export"),
+                Err(BackupError::ProtectedDestination)
+            );
+            assert_eq!(std::fs::read_dir(occupied).unwrap().count(), 0);
+        }
+        write_backup_file(&live.join("backup"), "export").unwrap();
+    }
 
     #[test]
     fn backup_export_only_replaces_the_confirmed_path() {

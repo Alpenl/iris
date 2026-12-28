@@ -1,15 +1,15 @@
 //! Popover action definitions, keyboard navigation, and action dispatch on [`WindowShell`].
 
-use gpui::{Context, Window};
+use gpui::{Context, SharedString, Window};
 
 use super::menus::{
     build_photo_zoom_model, build_playback_mode_model, build_plugin_overflow_model,
     build_speed_model, build_variants_model,
 };
-use super::{PopoverEntry, more, presets, tracks};
+use super::{PopoverEntry, PopoverModel, more, presets, tracks};
 use crate::ui::WindowShell;
-use crate::ui::nav::{ListCursor, MenuKeyAction};
-use crate::ui::state::PopoverKind;
+use crate::ui::nav::MenuKey;
+use crate::ui::state::{ChapterTarget, PopoverKind};
 use iris_core::player::SubtitleSlot;
 use iris_core::settings::OnEof;
 
@@ -34,12 +34,15 @@ pub(in crate::ui) enum PopoverAction {
     FitPhotoWidth,
     SetPlaybackMode(OnEof),
     SelectVariant(String),
-    PluginToolbar {
-        plugin_id: String,
-        action_id: String,
+    // A plugin may bind the same command and label to distinct controls.
+    // Toolbar and status IDs are scoped to their own surfaces.
+    PluginControl {
+        plugin_id: SharedString,
+        control: PluginControlId,
+        action_id: SharedString,
     },
     OpenPopover(PopoverKind),
-    SelectChapter(usize),
+    SelectChapter(ChapterTarget),
     ActivatePreset(String),
     SaveNewPreset,
     UpdateActivePreset(String),
@@ -47,7 +50,21 @@ pub(in crate::ui) enum PopoverAction {
     ManagePresets,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ui) enum PluginControlId {
+    Toolbar(SharedString),
+    Status(SharedString),
+}
+
 impl PopoverAction {
+    pub(super) fn plugin_toolbar(plugin_id: &str, button: &iris_api::ToolbarButton) -> Self {
+        Self::PluginControl {
+            plugin_id: plugin_id.into(),
+            control: PluginControlId::Toolbar((&button.id).into()),
+            action_id: (&button.action_id).into(),
+        }
+    }
+
     pub(super) const fn dismiss(id: &'static str) -> Self {
         Self::Dispatch { id, dismiss: true }
     }
@@ -57,36 +74,95 @@ impl PopoverAction {
     }
 }
 
+/// A selection stays attached to the action the user saw, across live menu changes.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ui) struct PopoverSelection {
+    pub(in crate::ui) generation: u64,
+    pub(in crate::ui) label: SharedString,
+    pub(in crate::ui) action: PopoverAction,
+}
+
+impl PopoverSelection {
+    pub(super) fn matches(&self, label: &SharedString, action: &PopoverAction) -> bool {
+        &self.action == action && &self.label == label
+    }
+}
+
+impl<S, A> PopoverModel<S, A> {
+    fn target_entry(&self, m: &WindowShell, command: MenuKey) -> Option<PopoverEntry> {
+        let with_chapters = m.overlays.popover == Some(PopoverKind::More);
+        let chapters = &m.playback_view().state().chapters;
+        let count = self.entry_count();
+        let len = if with_chapters {
+            count + chapters.len()
+        } else {
+            count
+        };
+        let current = match m.live_popover_selection().map(|s| &s.action) {
+            Some(PopoverAction::SelectChapter(target)) if with_chapters => target
+                .resolve(m.playback().committed_generation(), chapters)
+                .map(|i| count + i),
+            _ => self.focused_index(m),
+        };
+        let ix = command.target(current, len, |_| true)?;
+        if ix < count {
+            // Select by reference before cloning. Mapping first also copies skipped actions.
+            return self.rows().nth(ix).map(Self::owned_entry);
+        }
+        let index = ix - count;
+        let (target, label) = more::chapter_item(m, index)?;
+        Some(PopoverEntry {
+            label,
+            action: PopoverAction::SelectChapter(target),
+            scroll_child: Some(self.scroll_nodes.len() + index),
+        })
+    }
+}
+
 impl WindowShell {
+    pub(super) fn live_popover_selection(&self) -> Option<&PopoverSelection> {
+        self.overlays
+            .popover_selection
+            .as_ref()
+            .filter(|s| s.generation == self.playback().load_generation())
+    }
+
+    pub(in crate::ui) fn select_chapter_target(
+        &mut self,
+        target: ChapterTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = target.resolve(
+            self.playback().committed_generation(),
+            &self.playback_view().state().chapters,
+        ) else {
+            return false;
+        };
+        let out = self.app.select_chapter(index);
+        self.apply_playback_action(out, cx);
+        true
+    }
+
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn photo_width_menu_index(&self) -> Option<usize> {
         if self.overlays.popover != Some(PopoverKind::PhotoZoom) {
             return None;
         }
         build_photo_zoom_model(self)
-            .entries()
-            .iter()
-            .position(|entry| entry.action == PopoverAction::FitPhotoWidth)
+            .rows()
+            .position(|(_, action, _)| matches!(action, PopoverAction::FitPhotoWidth))
     }
 
     pub(in crate::ui) fn dismiss_popover(&mut self, cx: &mut Context<Self>) {
         self.overlays.popover = None;
-        self.overlays.popover_index = None;
+        self.overlays.popover_selection = None;
         self.touch_dock_if_visible(cx);
     }
 
-    fn popover_entries(&self, kind: PopoverKind, window: &Window) -> Vec<PopoverEntry> {
-        match kind {
-            PopoverKind::Subtitles => tracks::build_sub_model(self).entries(),
-            PopoverKind::Audio => tracks::build_audio_model(self).entries(),
-            PopoverKind::Speed => build_speed_model(self).entries(),
-            PopoverKind::PhotoZoom => build_photo_zoom_model(self).entries(),
-            PopoverKind::PlaybackMode => build_playback_mode_model(self).entries(),
-            PopoverKind::Variants => build_variants_model(self).entries(),
-            PopoverKind::PluginOverflow => build_plugin_overflow_model(self, window).1.entries(),
-            PopoverKind::More => more::build_more_model(self, window).1.entries(),
-            PopoverKind::Presets => presets::build_presets_model(self).entries(),
-        }
+    pub(super) fn set_volume_boost(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let (out, wb) = self.app.set_volume_boost(enabled);
+        self.apply_remembered_playback_action(out, wb, cx);
+        self.notify_ui(cx);
     }
 
     pub(in crate::ui) fn execute_popover_action(
@@ -135,10 +211,7 @@ impl WindowShell {
                 self.prompt_load_subtitles(slot, cx);
             }
             PopoverAction::ToggleVolumeBoost => {
-                let (out, wb) = self.app.toggle_volume_boost();
-                self.apply_playback_action(out, cx);
-                self.apply_workbench_changes(wb, None, cx);
-                self.notify_ui(cx);
+                self.set_volume_boost(!self.settings().volume_boost, cx);
             }
             PopoverAction::SelectAudioTrack(id) => {
                 let out = self.app.playback_mut().select_audio(id);
@@ -178,16 +251,17 @@ impl WindowShell {
                 self.apply_playback_mode_selection(mode, Some(window), cx);
             }
             PopoverAction::SelectVariant(id) => self.switch_stream_variant(&id, cx),
-            PopoverAction::PluginToolbar {
+            PopoverAction::PluginControl {
                 plugin_id,
                 action_id,
+                ..
             } => {
                 self.dismiss_popover(cx);
                 self.invoke_plugin_action(&plugin_id, &action_id, window, cx);
             }
             PopoverAction::OpenPopover(target) => {
                 self.overlays.popover = Some(target);
-                self.overlays.popover_index = None;
+                self.overlays.popover_selection = None;
                 self.overlays.reset_menu_scroll();
                 self.notify_ui(cx);
             }
@@ -201,11 +275,13 @@ impl WindowShell {
                 }
                 self.notify_ui(cx);
             }
-            PopoverAction::SelectChapter(i) => {
-                let out = self.app.select_chapter(i);
-                self.dismiss_popover(cx);
-                self.apply_playback_action(out, cx);
-                self.notify_ui(cx);
+            PopoverAction::SelectChapter(target) => {
+                if self.overlays.popover == Some(PopoverKind::More)
+                    && self.select_chapter_target(target, cx)
+                {
+                    self.dismiss_popover(cx);
+                    self.notify_ui(cx);
+                }
             }
             PopoverAction::ActivatePreset(id) => {
                 self.dismiss_popover(cx);
@@ -240,35 +316,104 @@ impl WindowShell {
         let Some(kind) = self.overlays.popover else {
             return false;
         };
-        let mut entries = self.popover_entries(kind, window);
-        let len = entries.len();
-        if len == 0 {
+        let Some(command) = MenuKey::parse(key, false) else {
             return false;
-        }
-        let current = ListCursor::clamp(self.overlays.popover_index, len);
-        match ListCursor::handle_menu_key(key, current, len, false, |_| true) {
-            Some(MenuKeyAction::Move(ix)) => {
-                self.overlays.popover_index = Some(ix);
-                if let Some(child_ix) = entries.get(ix).and_then(|e| e.scroll_child) {
-                    self.overlays.menu_scroll.scroll_to_item(child_ix);
-                }
-                self.notify_ui(cx);
-                true
+        };
+        let target = match kind {
+            PopoverKind::Subtitles => tracks::build_sub_model(self).target_entry(self, command),
+            PopoverKind::Audio => tracks::build_audio_model(self).target_entry(self, command),
+            PopoverKind::Speed => build_speed_model(self).target_entry(self, command),
+            PopoverKind::PhotoZoom => build_photo_zoom_model(self).target_entry(self, command),
+            PopoverKind::PlaybackMode => {
+                build_playback_mode_model(self).target_entry(self, command)
             }
-            Some(MenuKeyAction::Activate(idx)) => {
-                let entry = entries.swap_remove(idx);
-                self.execute_popover_action(entry.action, window, cx);
-                true
-            }
-            None => false,
+            PopoverKind::Variants => build_variants_model(self).target_entry(self, command),
+            PopoverKind::PluginOverflow => build_plugin_overflow_model(self, window)
+                .1
+                .target_entry(self, command),
+            PopoverKind::More => more::build_more_model(self, window)
+                .1
+                .target_entry(self, command),
+            PopoverKind::Presets => presets::build_presets_model(self).target_entry(self, command),
+        };
+        let Some(entry) = target else {
+            return command == MenuKey::Activate && self.overlays.popover_selection.is_some();
+        };
+        if command == MenuKey::Activate {
+            self.execute_popover_action(entry.action, window, cx);
+            return true;
         }
+        self.overlays.popover_selection = Some(PopoverSelection {
+            generation: self.playback().load_generation(),
+            label: entry.label,
+            action: entry.action,
+        });
+        if let Some(child) = entry.scroll_child {
+            if kind == PopoverKind::More {
+                crate::ui::kit::list_row::reveal_menu_row(&self.overlays.more_scroll, child);
+            } else {
+                self.overlays.menu_scroll.scroll_to_item(child);
+            }
+        }
+        self.notify_ui(cx);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PopoverAction;
+    use super::{ChapterTarget, PopoverAction, PopoverSelection};
     use iris_core::keymap;
+
+    #[test]
+    fn chapter_cursor_follows_the_target_and_rejects_a_replaced_timeline() {
+        use iris_core::player::Chapter;
+        let target = ChapterTarget::new(7, 0, 9.);
+        let selected = PopoverSelection {
+            generation: 7,
+            label: "Intro".into(),
+            action: PopoverAction::SelectChapter(target),
+        };
+        let row = PopoverAction::SelectChapter(target);
+        let other = PopoverAction::ToggleVolumeBoost;
+        let locate = |rows: &[&PopoverAction]| {
+            rows.iter()
+                .position(|row| selected.matches(&"Intro".into(), row))
+        };
+        assert_eq!(locate(&[&other, &row]), Some(1));
+        assert_eq!(locate(&[&other]), None);
+        let replaced = PopoverAction::SelectChapter(ChapterTarget::new(7, 0, 5.));
+        assert_eq!(locate(&[&replaced]), None);
+        let mut chapters = [Chapter {
+            time: 9.,
+            title: String::new(),
+        }];
+        assert_eq!(target.resolve(7, &chapters), Some(0));
+        assert_eq!(target.resolve(8, &chapters), None);
+        chapters[0].time = 5.;
+        assert_eq!(target.resolve(7, &chapters), None);
+        assert_eq!(target.resolve(7, &[]), None);
+    }
+
+    #[test]
+    fn inserting_clear_ab_loop_cannot_switch_frame_direction() {
+        let forward = PopoverAction::dismiss("frame_forward");
+        let back = PopoverAction::dismiss("frame_back");
+        let clear = PopoverAction::dismiss("clear_ab_loop");
+        let selected = PopoverSelection {
+            generation: 1,
+            label: "Next".into(),
+            action: forward.clone(),
+        };
+        let locate = |rows: &[&PopoverAction]| {
+            rows.iter()
+                .position(|row| selected.matches(&"Next".into(), row))
+        };
+        assert_eq!(locate(&[&back, &forward]), Some(1));
+        assert_eq!(locate(&[&clear, &back, &forward]), Some(2));
+        assert_eq!(locate(&[&clear, &back]), None);
+        assert!(!selected.matches(&"Previous".into(), &forward));
+    }
 
     #[test]
     fn popover_dispatch_constructors_target_registered_keymap_actions() {

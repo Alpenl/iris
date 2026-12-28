@@ -382,8 +382,7 @@ fn a_resolved_variant_waits_for_a_cue_result_and_retries_only_without_movement()
         app.switch_stream_variant("720p", now).unwrap();
         assert!(!app.seek_subtitle_cue(next).repositioned);
         let id = app.playback.session().ops.len() as u64;
-        wait_until("reply held while subtitle move is undecided", || {
-            let _ = app.poll_plugins(Instant::now());
+        app.poll_plugins_until("reply held while subtitle move is undecided", |app| {
             app.plugins
                 .browse
                 .pending_resolve

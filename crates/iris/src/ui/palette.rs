@@ -3,11 +3,12 @@
 //! `browsable_media_sources()`, pinned bookmarks, recent media, and plugin commands using `kit::text_field`.
 
 use std::cell::OnceCell;
-use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    App, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, list, prelude::FluentBuilder, px,
 };
 use iris_app::UpdaterState;
 use iris_core::bookmarks::PinnedBookmark;
@@ -15,19 +16,20 @@ use iris_core::catalog::SidebarMode;
 use iris_core::keymap;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::player::format_time;
+use iris_core::player::{Chapter, format_time};
+use iris_core::store::Annotations;
 
-use super::WindowShell;
 use super::actions::{MenuPluginCommand, ShortcutTrigger, shortcut_trigger};
-use super::kit::list_row::with_kb_focus_ring;
+use super::kit::list_row::{reveal_menu_row, sync_menu_rows, with_kb_focus_ring};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{badge_pill, ellipsis_text, hstack, stable_ui_hash};
+use super::kit::{badge_pill, ellipsis_text, hstack, stable_element_id};
 use super::nav::ListCursor;
-use super::state::{ActiveOverlayLayer, BuiltinDialog, MenuSelection, SettingsTab};
+use super::state::{ActiveOverlayLayer, BuiltinDialog, ChapterTarget, SettingsTab};
 use super::strings::actions::{action_category_label, action_search_keywords, action_title};
 use super::strings::chrome;
 use super::strings::presets as p_str;
 use super::views::model_listener;
+use super::{SearchQuery, WindowShell};
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::{BUILTIN_THEMES, ThemeFonts, ThemeTokens, builtin_theme_id};
@@ -47,9 +49,9 @@ fn format_zh_prefix_label(prefix: &str, label: &str, suffix: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 enum PaletteTarget {
-    Action(String),
+    Action(&'static str),
     Host(&'static str),
     Theme(String),
     UiSize(iris_core::settings::UiSize),
@@ -66,36 +68,15 @@ enum PaletteTarget {
         title: Option<String>,
     },
     PinLocation,
-    Chapter(usize),
-    SeekSeconds(f64),
+    Chapter(ChapterTarget),
+    Marker {
+        id: String,
+        position_ms: u64,
+    },
     OpenNotes(bool),
     OpenPanel(String, String),
     Plugin(MenuPluginCommand),
     AddSource(MenuPluginCommand),
-}
-
-impl Hash for PaletteTarget {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match self {
-            Self::Action(id) | Self::Theme(id) | Self::ActivatePreset(id) => id.hash(state),
-            Self::Host(id) => id.hash(state),
-            Self::UiSize(size) => std::mem::discriminant(size).hash(state),
-            Self::SidebarMode(mode) => std::mem::discriminant(mode).hash(state),
-            Self::SavePreset | Self::PinLocation => {}
-            Self::BrowsePluginSource {
-                plugin_id,
-                source_id,
-            } => (plugin_id, source_id).hash(state),
-            Self::Bookmark(bookmark) => bookmark.hash(state),
-            Self::RecentMedia { uri, title } => (uri, title).hash(state),
-            Self::Chapter(index) => index.hash(state),
-            Self::SeekSeconds(seconds) => seconds.to_bits().hash(state),
-            Self::OpenNotes(media) => media.hash(state),
-            Self::OpenPanel(plugin, panel) => (plugin, panel).hash(state),
-            Self::Plugin(command) | Self::AddSource(command) => command.hash(state),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +90,21 @@ struct PaletteEntry {
 }
 
 impl PaletteEntry {
+    // GPUI carries pointer-down state over a repaint by element ID. The
+    // keyboard cursor and the pressed row must follow the very same target.
+    fn element_id(&self, generation: u64) -> ElementId {
+        stable_element_id("pal-row", (generation, &self.target))
+    }
+
+    fn matches(&self, query: &mut SearchQuery) -> bool {
+        query.matches([
+            self.title.as_str(),
+            self.badge.as_str(),
+            self.subtitle.as_deref().unwrap_or(""),
+            self.keywords.as_str(),
+            self.shortcut.as_deref().unwrap_or(""),
+        ])
+    }
     fn new(title: impl Into<String>, badge: impl Into<String>, target: PaletteTarget) -> Self {
         Self {
             title: title.into(),
@@ -136,43 +132,155 @@ impl PaletteEntry {
     }
 }
 
-#[inline]
-fn palette_entry_element_id(entry: &PaletteEntry) -> SharedString {
-    SharedString::from(format!("pal-row:{:016x}", stable_ui_hash(&entry.target)))
-}
-
-fn palette_selected_index(
-    selection: &OnceCell<MenuSelection>,
-    entries: &[PaletteEntry],
+fn palette_selected_index<'a>(
+    selection: &OnceCell<(usize, ElementId)>,
+    entries: impl IntoIterator<Item = &'a PaletteEntry, IntoIter: Clone>,
     generation: u64,
 ) -> Option<usize> {
-    // Remember even the initial highlighted result. Rebuilding the list before
-    // Enter must not silently pick a different command after a plugin unload.
-    let first = entries.first()?;
-    let selection = selection.get_or_init(|| MenuSelection {
-        id: palette_entry_element_id(first),
-        generation: Some(generation),
-    });
-    if selection.generation != Some(generation) {
-        return None;
+    let mut entries = entries.into_iter();
+    // The usual case includes keyboard wrap to the last of thousands of rows.
+    // The old position is only a hint. Never dispatch it without verifying the
+    // command and its generation in the current list.
+    let first = entries.clone().next()?;
+    let (hint, id) = selection.get_or_init(|| (0, first.element_id(generation)));
+    let matches = |entry: &PaletteEntry| &entry.element_id(generation) == id;
+    if entries.clone().nth(*hint).is_some_and(matches) {
+        return Some(*hint);
     }
-    entries
-        .iter()
-        .position(|entry| palette_entry_element_id(entry) == selection.id)
+    entries.position(matches)
 }
 
-fn palette_matches_query(entry: &PaletteEntry, tokens: &[String]) -> bool {
-    if tokens.is_empty() {
-        return true;
+// Media rows are contiguous. Only these rows have immutable input snapshots.
+// Built-ins, recents, permissions and plugin commands are evaluated live.
+pub(super) struct PaletteMedia {
+    chapters: Arc<[Chapter]>,
+    generation: u64,
+    annotations: Option<(MediaUri, u64)>,
+    locale: UiLocale,
+    entries: Rc<Vec<PaletteEntry>>,
+    tokens: Vec<iris_app::CaseInsensitiveNeedle>,
+    visible: Rc<[usize]>,
+}
+
+impl PaletteMedia {
+    fn current<'a>(
+        cache: &'a mut Option<Self>,
+        chapters: &Arc<[Chapter]>,
+        generation: u64,
+        locale: UiLocale,
+        markers: Option<(MediaUri, u64, &Annotations)>,
+        mut query: SearchQuery,
+    ) -> &'a Self {
+        let (annotations, values) = match markers {
+            Some((uri, revision, ann)) => (Some((uri, revision)), Some(ann)),
+            None => (None, None),
+        };
+        if cache.as_ref().is_some_and(|prev| {
+            prev.generation != generation
+                || prev.locale != locale
+                || prev.annotations != annotations
+                || !Arc::ptr_eq(chapters, &prev.chapters)
+        }) {
+            cache.take();
+        }
+        let media = cache.get_or_insert_with(|| {
+            let entries = Self::build(chapters, generation, locale, values);
+            Self {
+                chapters: chapters.clone(),
+                generation,
+                annotations,
+                locale,
+                visible: (0..entries.len()).collect(),
+                entries: Rc::new(entries),
+                tokens: Vec::new(),
+            }
+        });
+        if query.tokens != media.tokens {
+            media.visible = media
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, row)| row.matches(&mut query).then_some(ix))
+                .collect();
+            media.tokens = query.tokens;
+        }
+        media
     }
-    let fields = [
-        entry.title.as_str(),
-        entry.badge.as_str(),
-        entry.subtitle.as_deref().unwrap_or(""),
-        entry.keywords.as_str(),
-        entry.shortcut.as_deref().unwrap_or(""),
-    ];
-    super::fields_match_query_tokens(tokens, &fields)
+
+    fn build(
+        chapters: &[Chapter],
+        generation: u64,
+        loc: UiLocale,
+        annotations: Option<&Annotations>,
+    ) -> Vec<PaletteEntry> {
+        let mut entries =
+            Vec::with_capacity(chapters.len() + annotations.map_or(0, |ann| ann.markers.len()));
+        let timed = |badge: &str, label: &str, seconds, target| {
+            let ts = format_time(seconds);
+            let sep = loc.pick("：", ": ");
+            PaletteEntry::new(format!("{badge}{sep}{label} ({ts})"), badge, target).sub(ts)
+        };
+        for (ix, ch) in chapters.iter().enumerate() {
+            let fallback;
+            let label = if ch.title.trim().is_empty() {
+                fallback = chrome::chapter_title(loc, ix, &ch.title);
+                &fallback
+            } else {
+                &ch.title
+            };
+            let target = PaletteTarget::Chapter(ChapterTarget::new(generation, ix, ch.time));
+            entries.push(
+                timed(loc.pick("章节", "Chapter"), label, ch.time, target)
+                    .kw(format!("chapter zhangjie ch {}", ix + 1)),
+            );
+        }
+        if let Some(ann) = annotations {
+            let mut markers: Vec<_> = ann.markers.values().collect();
+            // The store's BTreeMap iterates equal timestamps in marker ID order.
+            markers.sort_by_key(|m| m.position_ms);
+            for marker in markers {
+                let label = if marker.label.trim().is_empty() {
+                    &marker.id
+                } else {
+                    &marker.label
+                };
+                let target = PaletteTarget::Marker {
+                    id: marker.id.clone(),
+                    position_ms: marker.position_ms,
+                };
+                entries.push(
+                    timed(
+                        loc.pick("标记", "Marker"),
+                        label,
+                        marker.position_ms as f64 / 1000.,
+                        target,
+                    )
+                    .kw("marker bookmark time biaoji mk"),
+                );
+            }
+        }
+        entries
+    }
+}
+
+struct PaletteEntries {
+    before: Vec<PaletteEntry>,
+    media: Rc<Vec<PaletteEntry>>,
+    visible: Rc<[usize]>,
+    after: Vec<PaletteEntry>,
+}
+
+impl PaletteEntries {
+    fn len(&self) -> usize {
+        self.before.len() + self.visible.len() + self.after.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &PaletteEntry> + Clone {
+        self.before
+            .iter()
+            .chain(self.visible.iter().map(|&ix| &self.media[ix]))
+            .chain(&self.after)
+    }
 }
 
 fn sidebar_mode_entry(loc: UiLocale, current: SidebarMode) -> PaletteEntry {
@@ -235,7 +343,7 @@ fn palette_action_entry(
         PaletteEntry::new(
             action_title(loc, id),
             action_category_label(loc, action.category),
-            PaletteTarget::Action(id.into()),
+            PaletteTarget::Action(id),
         )
         .kw(format!("{id} {}", action_search_keywords(id))),
     )
@@ -297,16 +405,13 @@ impl WindowShell {
         }
     }
 
-    fn live_key(&self, id: &str) -> Option<String> {
-        self.key_hint(id).map(|s| s.to_string())
-    }
-
     /// High-frequency daily actions plus bindable core actions, followed by low-frequency
     /// maintenance & emergency recovery entries (which still match immediately when searching).
     fn builtin_palette_entries(
         &self,
         window: &Window,
         cx: &App,
+        hint: &impl Fn(&str) -> Option<String>,
     ) -> (Vec<PaletteEntry>, Vec<PaletteEntry>) {
         use PaletteTarget::Host;
 
@@ -335,7 +440,7 @@ impl WindowShell {
         let action_entry = |action: &keymap::ActionEntry| {
             palette_action_entry(loc, action, capabilities)
                 .filter(|_| self.palette_target_available(action.id))
-                .map(|entry| entry.keys(self.live_key(action.id)))
+                .map(|entry| entry.keys(hint(action.id)))
         };
 
         let mut primary = Vec::with_capacity(72);
@@ -354,13 +459,13 @@ impl WindowShell {
                 chrome::open_stream_label(loc),
                 loc.pick("网络", "Network"),
                 &format!("open_url {}", action_search_keywords("open_url")),
-                PaletteTarget::Action("open_url".into()),
+                PaletteTarget::Action("open_url"),
             )
             .sub(loc.pick(
                 "原生直连播放 HTTP / HTTPS 视频、HLS 或远程照片",
                 "Play HTTP/HTTPS video, HLS streams, or remote photos directly",
             ))
-            .keys(self.live_key("open_url")),
+            .keys(hint("open_url")),
             item(
                 loc.pick("打开文件目录面板", "Open Files Panel"),
                 ws,
@@ -452,7 +557,7 @@ impl WindowShell {
                     action_title(loc, id),
                     badge,
                     &format!("{id} {}", action_search_keywords(id)),
-                    PaletteTarget::Action(id.into()),
+                    PaletteTarget::Action(id),
                 )
                 .sub(sub),
             );
@@ -520,7 +625,7 @@ impl WindowShell {
                 &reset_title,
                 loc.pick("安全", "Safety"),
                 "reset appearance theme restore huifu waiguan",
-                PaletteTarget::Action("reset_appearance".into()),
+                PaletteTarget::Action("reset_appearance"),
             )
             .sub(loc.pick(
                 "一键停用异常外观插件、恢复标题栏与默认石墨配色",
@@ -542,6 +647,7 @@ impl WindowShell {
         top_context: &mut Vec<PaletteEntry>,
         secondary_dynamic: &mut Vec<PaletteEntry>,
         has_query: bool,
+        hint: &impl Fn(&str) -> Option<String>,
     ) {
         let loc = self.ui_locale();
         let active_tag = loc.pick(" [当前]", " [Active]");
@@ -622,74 +728,6 @@ impl WindowShell {
             top_context.push(entry);
         }
 
-        let pb = self.playback_view();
-        let chapter_dest = if has_query {
-            &mut *top_context
-        } else {
-            &mut *secondary_dynamic
-        };
-        for (ix, ch) in pb.state().chapters.iter().enumerate() {
-            let ts = format_time(ch.time);
-            let ch_name = if ch.title.trim().is_empty() {
-                match loc {
-                    UiLocale::ZhHans => format!("第 {} 章", ix + 1),
-                    UiLocale::En => format!("Chapter {}", ix + 1),
-                }
-            } else {
-                ch.title.clone()
-            };
-            let title = match loc {
-                UiLocale::ZhHans => format!("章节：{ch_name} ({ts})"),
-                UiLocale::En => format!("Chapter: {ch_name} ({ts})"),
-            };
-            chapter_dest.push(
-                PaletteEntry::new(
-                    title,
-                    loc.pick("章节", "Chapter"),
-                    PaletteTarget::Chapter(ix),
-                )
-                .sub(ts)
-                .kw(format!("chapter zhangjie ch {}", ix + 1)),
-            );
-        }
-        if let Some(cur_uri) = self.app.visible_annotation_uri()
-            && let Some(ann) = self.catalog().store().annotations(&cur_uri)
-        {
-            let mut markers: Vec<_> = ann.markers.values().collect();
-            markers.sort_by(|a, b| {
-                a.position_ms
-                    .cmp(&b.position_ms)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            let marker_dest = if has_query {
-                &mut *top_context
-            } else {
-                &mut *secondary_dynamic
-            };
-            for marker in markers {
-                let secs = marker.position_ms as f64 / 1000.0;
-                let ts = format_time(secs);
-                let label = if marker.label.trim().is_empty() {
-                    marker.id.as_str()
-                } else {
-                    marker.label.as_str()
-                };
-                let title = match loc {
-                    UiLocale::ZhHans => format!("标记：{label} ({ts})"),
-                    UiLocale::En => format!("Marker: {label} ({ts})"),
-                };
-                marker_dest.push(
-                    PaletteEntry::new(
-                        title,
-                        loc.pick("标记", "Marker"),
-                        PaletteTarget::SeekSeconds(secs),
-                    )
-                    .sub(ts)
-                    .kw("marker bookmark time biaoji mk"),
-                );
-            }
-        }
-
         if !self.plugins().is_safe_mode() && self.app.active_custom_workbench().is_none() {
             for (pid, name, panel) in self.plugins().window().panel_specs() {
                 secondary_dynamic.push(
@@ -703,10 +741,10 @@ impl WindowShell {
             }
         }
         for (pid, pname, cmd) in self.plugins().window().commands() {
-            let Some((command, binding)) = self.menu_plugin_command(pid, &cmd.id) else {
+            let Some(command) = self.menu_plugin_command(pid, &cmd.id) else {
                 continue;
             };
-            let bound = binding.map(|key| key.to_string());
+            let bound = hint(&command.shortcut_id());
             let hint_note = if bound.is_none() {
                 cmd.shortcut_hint.as_deref().and_then(|s| {
                     let disp = keymap::format_keystroke_display(s, IS_MACOS);
@@ -733,10 +771,10 @@ impl WindowShell {
         }
 
         for (pid, spec) in self.plugins().window().source_providers() {
-            let Some((command, binding)) = self.menu_plugin_command(&pid, &spec.add_command_id)
-            else {
+            let Some(command) = self.menu_plugin_command(&pid, &spec.add_command_id) else {
                 continue;
             };
+            let bound = hint(&command.shortcut_id());
             let title = match loc {
                 UiLocale::ZhHans => format_zh_prefix_label("媒体库：添加", &spec.label, "…"),
                 UiLocale::En => format!("Library: Add {}…", spec.label),
@@ -747,7 +785,7 @@ impl WindowShell {
                     loc.pick("媒体库", "Library"),
                     PaletteTarget::AddSource(command),
                 )
-                .keys(binding.map(|key| key.to_string()))
+                .keys(bound)
                 .kw("library source provider add meitiku sjy"),
             );
         }
@@ -760,7 +798,7 @@ impl WindowShell {
             let name = p_str::preset_display_name(loc, &preset);
             let desc = p_str::preset_display_description(loc, &preset);
             let badge = p_str::preset_origin_badge(loc, &preset.origin);
-            let bound = self.live_key(&format!("preset:{}", preset.id));
+            let bound = hint(&format!("preset:{}", preset.id));
             let mut entry = PaletteEntry::new(
                 p_str::palette_preset_title(loc, &name, active),
                 badge,
@@ -837,27 +875,15 @@ impl WindowShell {
         }
     }
 
-    fn palette_entries(&self, window: &Window, cx: &App) -> Vec<PaletteEntry> {
-        let tokens: Vec<String> = self
-            .text_inputs
-            .palette_input
-            .text()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let (primary_builtins, maintenance) = self.builtin_palette_entries(window, cx);
-        let mut top_context = Vec::new();
-        let mut secondary_dynamic = Vec::new();
-        self.dynamic_palette_entries(&mut top_context, &mut secondary_dynamic, !tokens.is_empty());
-
-        let mut entries = Vec::with_capacity(
-            top_context.len()
-                + primary_builtins.len()
-                + secondary_dynamic.len()
-                + maintenance.len()
-                + 1,
-        );
+    fn palette_entries(&self, window: &Window, cx: &App) -> PaletteEntries {
+        let mut query = SearchQuery::new(self.text_inputs.palette_input.text());
+        let scope = self.shortcut_scope();
+        let live = self.live_keymap();
+        let keys = live.bindings();
+        let hint = |id: &str| keys.key_hint(self.hint_target(id, scope)?, scope);
+        let (mut primary, maintenance) = self.builtin_palette_entries(window, cx, &hint);
+        let mut entries = Vec::new();
+        let mut secondary = Vec::new();
         let loc = self.ui_locale();
         if let UpdaterState::ReadyToRestart {
             info, replacement, ..
@@ -882,15 +908,37 @@ impl WindowShell {
             );
         }
 
-        entries.extend(top_context);
-        entries.extend(primary_builtins);
-        entries.extend(secondary_dynamic);
-        entries.extend(maintenance);
-
-        if !tokens.is_empty() {
-            entries.retain(|e| palette_matches_query(e, &tokens));
+        self.dynamic_palette_entries(&mut entries, &mut secondary, !query.is_empty(), &hint);
+        if query.is_empty() {
+            entries.append(&mut primary);
         }
-        entries
+        primary.extend(secondary);
+        primary.extend(maintenance);
+        if !query.is_empty() {
+            entries.retain(|e| e.matches(&mut query));
+            primary.retain(|e| e.matches(&mut query));
+        }
+
+        let store = self.catalog().store();
+        let markers = self.app.visible_annotation_uri().and_then(|uri| {
+            let values = store.annotations(&uri)?;
+            (!values.markers.is_empty()).then_some((uri, store.annotation_revision(), values))
+        });
+        let mut cache = self.overlays.palette_media.borrow_mut();
+        let media = PaletteMedia::current(
+            &mut cache,
+            &self.playback_view().state().chapters,
+            self.playback().committed_generation(),
+            loc,
+            markers,
+            query,
+        );
+        PaletteEntries {
+            before: entries,
+            media: media.entries.clone(),
+            visible: media.visible.clone(),
+            after: primary,
+        }
     }
 
     pub(in crate::ui) fn move_palette_selection(
@@ -901,15 +949,16 @@ impl WindowShell {
     ) {
         let entries = self.palette_entries(window, cx);
         let generation = self.playback().load_generation();
-        let cur = palette_selected_index(&self.overlays.palette_selection, &entries, generation);
+        let cur =
+            palette_selected_index(&self.overlays.palette_selection, entries.iter(), generation);
         let Some(next) = ListCursor::move_by(cur, delta, entries.len()) else {
             return;
         };
-        self.overlays.palette_selection = OnceCell::from(MenuSelection {
-            id: palette_entry_element_id(&entries[next]),
-            generation: Some(generation),
-        });
-        self.overlays.palette_scroll.scroll_to_item(next);
+        let Some(row) = entries.iter().nth(next) else {
+            return;
+        };
+        self.overlays.palette_selection = OnceCell::from((next, row.element_id(generation)));
+        reveal_menu_row(&self.overlays.palette_scroll, next);
         self.notify_ui(cx);
     }
 
@@ -923,20 +972,25 @@ impl WindowShell {
 
     fn run_palette_selection(
         &mut self,
-        selection: OnceCell<MenuSelection>,
+        selection: OnceCell<(usize, ElementId)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.top_overlay_layer() != Some(ActiveOverlayLayer::Palette) {
             return;
         }
-        let mut entries = self.palette_entries(window, cx);
-        let Some(index) =
-            palette_selected_index(&selection, &entries, self.playback().load_generation())
-        else {
+        let entries = self.palette_entries(window, cx);
+        let Some(index) = palette_selected_index(
+            &selection,
+            entries.iter(),
+            self.playback().load_generation(),
+        ) else {
             return;
         };
-        let target = entries.swap_remove(index).target;
+        let Some(entry) = entries.iter().nth(index) else {
+            return;
+        };
+        let target = entry.target.clone();
         self.overlays
             .close_palette_with_inputs(&mut self.text_inputs);
         self.touch_dock_if_visible(cx);
@@ -944,11 +998,11 @@ impl WindowShell {
 
         match target {
             PaletteTarget::Action(action_id) => {
-                if keymap::find_action(&action_id).is_none_or(|action| {
+                if keymap::find_action(action_id).is_none_or(|action| {
                     self.palette_capabilities(window, cx).supports(action)
                         && self.palette_target_available(action.id)
                 }) {
-                    self.dispatch_action_id(&action_id, window, cx);
+                    self.dispatch_action_id(action_id, window, cx);
                 }
             }
             PaletteTarget::SidebarMode(mode) => self.set_sidebar_mode(mode, cx),
@@ -1003,7 +1057,7 @@ impl WindowShell {
                 plugin_id,
                 source_id,
             } => {
-                self.browse_plugin_source(&plugin_id, &source_id, None, None, None, cx);
+                self.browse_plugin_source(&plugin_id, &source_id, None, cx);
             }
             PaletteTarget::Bookmark(bm) => self.open_bookmark(&bm, cx),
             PaletteTarget::RecentMedia { uri, title } => {
@@ -1019,12 +1073,11 @@ impl WindowShell {
                 });
             }
             PaletteTarget::PinLocation => self.pin_current_location(cx),
-            PaletteTarget::Chapter(ix) => {
-                let out = self.app.select_chapter(ix);
-                self.apply_playback_action(out, cx);
+            PaletteTarget::Chapter(target) => {
+                self.select_chapter_target(target, cx);
             }
-            PaletteTarget::SeekSeconds(secs) => {
-                let out = self.app.seek_absolute(secs);
+            PaletteTarget::Marker { position_ms, .. } => {
+                let out = self.app.seek_absolute(position_ms as f64 / 1000.0);
                 self.apply_playback_action(out, cx);
             }
             PaletteTarget::OpenNotes(media) => self.open_notes(media, cx),
@@ -1048,8 +1101,100 @@ pub(super) fn render_command_palette(
     let mono_font = ThemeFonts::of(cx).mono;
     let entries = m.palette_entries(window, cx);
     let generation = m.playback().load_generation();
-    let active_ix = palette_selected_index(&m.overlays.palette_selection, &entries, generation);
-    let scroll_handle = m.overlays.palette_scroll.clone();
+    let active_ix =
+        palette_selected_index(&m.overlays.palette_selection, entries.iter(), generation);
+    let scroll = m.overlays.palette_scroll.clone();
+    sync_menu_rows(&scroll, entries.len(), active_ix, t.row_h);
+    let results = if entries.len() == 0 {
+        div()
+            .w_full()
+            .p(px(20.))
+            .pb(px(22.))
+            .text_size(t.text_md)
+            .text_color(t.text_faint)
+            .child(loc.pick("没有匹配的命令", "No matching commands"))
+            .into_any_element()
+    } else {
+        let rows = model.clone();
+        list(scroll, move |ix, _, cx| {
+            let Some(entry) = entries.iter().nth(ix) else {
+                return div().into_any_element();
+            };
+            let selected = Some(ix) == active_ix;
+            let selection = entry.element_id(generation);
+            let row = with_kb_focus_ring(
+                div()
+                    .id(selection.clone())
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .rounded(t.radius_sm)
+                    .cursor_pointer()
+                    .when(!selected, |d| d.hover(|s| s.bg(t.hover))),
+                selected,
+                t,
+            );
+            let row = row
+                .when(selected, |d| d.bg(t.selected))
+                .on_click(model_listener(&rows, move |this, _, w, cx| {
+                    this.run_palette_selection(OnceCell::from((ix, selection.clone())), w, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            hstack(0.).w_full().child(
+                                ellipsis_text(entry.title.clone())
+                                    .flex_1()
+                                    .text_size(t.text_md)
+                                    .text_color(t.text),
+                            ),
+                        )
+                        .when_some(entry.subtitle.clone(), |d, sub| {
+                            d.child(
+                                hstack(0.).w_full().child(
+                                    ellipsis_text(sub)
+                                        .flex_1()
+                                        .text_size(t.text_xs)
+                                        .text_color(t.text_dim),
+                                ),
+                            )
+                        }),
+                )
+                .child(
+                    hstack(6.)
+                        .flex_none()
+                        .child(
+                            badge_pill(entry.badge.clone(), selected, t, cx)
+                                .when(selected, |d| d.bg(t.panel)),
+                        )
+                        .when_some(entry.shortcut.clone(), |d, key| {
+                            d.child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .font_family(mono_font.clone())
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_dim)
+                                    .child(key),
+                            )
+                        }),
+                );
+            div().w_full().pb(px(2.)).child(row).into_any_element()
+        })
+        .flex_1()
+        .w_full()
+        .min_h(px(0.))
+        .p(px(6.))
+        .into_any_element()
+    };
     let viewport = window.viewport_size();
     let scrim_top = m.modal_scrim_top(t);
     let avail_h = (f32::from(viewport.height) - f32::from(scrim_top)).max(0.);
@@ -1132,101 +1277,7 @@ pub(super) fn render_command_palette(
                             )),
                         ),
                 )
-                .child(
-                    div()
-                        .id("palette-list")
-                        .w_full()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll_handle)
-                        .p(px(6.))
-                        .pb(px(8.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .when(entries.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .p(px(14.))
-                                    .text_size(t.text_md)
-                                    .text_color(t.text_faint)
-                                    .child(loc.pick("没有匹配的命令", "No matching commands")),
-                            )
-                        })
-                        .children(entries.into_iter().enumerate().map(|(ix, entry)| {
-                            let selected = Some(ix) == active_ix;
-                            let row_id = palette_entry_element_id(&entry);
-                            let selection = MenuSelection { id: row_id.clone(), generation: Some(generation) };
-                            let row = with_kb_focus_ring(
-                                div()
-                                    .id(row_id)
-                                    .w_full()
-                                    .px(px(10.))
-                                    .py(px(7.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(10.))
-                                    .rounded(t.radius_sm)
-                                    .cursor_pointer()
-                                    .when(!selected, |d| d.hover(|s| s.bg(t.hover))),
-                                selected,
-                                t,
-                            );
-                            row.when(selected, |d| d.bg(t.selected))
-                                .on_click(model_listener(model, move |this, _, w, cx| {
-                                    this.run_palette_selection(OnceCell::from(selection.clone()), w, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            hstack(0.).w_full().child(
-                                                ellipsis_text(entry.title)
-                                                    .flex_1()
-                                                    .text_size(t.text_md)
-                                                    .text_color(t.text),
-                                            ),
-                                        )
-                                        .when_some(entry.subtitle, |d, sub| {
-                                            d.child(
-                                                hstack(0.).w_full().child(
-                                                    ellipsis_text(sub)
-                                                        .flex_1()
-                                                        .text_size(t.text_xs)
-                                                        .text_color(t.text_dim),
-                                                ),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            badge_pill(entry.badge, selected, t, cx)
-                                                .when(selected, |d| d.bg(t.panel)),
-                                        )
-                                        .when_some(entry.shortcut, |d, key| {
-                                            d.child(
-                                                div()
-                                                    .whitespace_nowrap()
-                                                    .font_family(mono_font.clone())
-                                                    .text_size(t.text_xs)
-                                                    .text_color(t.text_dim)
-                                                    .child(key),
-                                            )
-                                        }),
-                                )
-                        })),
-                ),
+                .child(results),
         )
 }
 
@@ -1249,10 +1300,10 @@ mod tests {
             assert_eq!(entry.subtitle.as_deref(), Some(transition));
             assert!(matches!(entry.target, PaletteTarget::SidebarMode(mode) if mode == target));
             for alias in ["files", "library", "queue", "媒体库", "队列"] {
-                assert!(palette_matches_query(&entry, &[alias.into()]));
+                assert!(entry.matches(&mut SearchQuery::new(alias)));
             }
-            assert!(!palette_matches_query(&entry, &["plugins".into()]));
-            assert!(!palette_matches_query(&entry, &["插件".into()]));
+            assert!(!entry.matches(&mut SearchQuery::new("plugins")));
+            assert!(!entry.matches(&mut SearchQuery::new("插件")));
         }
     }
 
@@ -1282,11 +1333,7 @@ mod tests {
                 let action = keymap::find_action(id).unwrap();
                 let entry = palette_action_entry(loc, action, audio).unwrap();
                 for query in [zh, en] {
-                    let tokens = query
-                        .split_whitespace()
-                        .map(str::to_lowercase)
-                        .collect::<Vec<_>>();
-                    assert!(palette_matches_query(&entry, &tokens), "{id} {query}");
+                    assert!(entry.matches(&mut SearchQuery::new(query)), "{id} {query}");
                 }
                 assert!(matches!(entry.target, PaletteTarget::Action(target) if target == id));
             }
@@ -1373,7 +1420,7 @@ mod tests {
                 PaletteTarget::Plugin(MenuPluginCommand::new("demo", "run", installation)),
             )
         };
-        let open = PaletteEntry::new("Open", "Host", PaletteTarget::Action("open_file".into()));
+        let open = PaletteEntry::new("Open", "Host", PaletteTarget::Action("open_file"));
         let old = command("first");
         let mut selected = OnceCell::new();
         assert_eq!(palette_selected_index(&selected, &[], 4), None);
@@ -1403,31 +1450,32 @@ mod tests {
     }
 
     #[test]
+    fn palette_rejects_reused_chapter_numbers_even_with_the_same_load_generation() {
+        let selection = OnceCell::new();
+        let selected = |generation, time| {
+            let target = PaletteTarget::Chapter(ChapterTarget::new(generation, 0, time));
+            palette_selected_index(&selection, &[PaletteEntry::new("Intro", "", target)], 8)
+        };
+        assert_eq!(selected(7, 5.), Some(0));
+        assert_eq!(selected(7, 9.), None);
+        assert_eq!(selected(8, 5.), None);
+        assert_eq!(selected(7, 5.), Some(0));
+    }
+
+    #[test]
     fn palette_row_ids_follow_targets_when_filtering_reorders_entries() {
-        let first = PaletteEntry::new("Open", "Host", PaletteTarget::Action("open_file".into()));
-        let second = PaletteEntry::new(
-            "Close",
-            "Host",
-            PaletteTarget::Action("close_window".into()),
-        );
-        assert_ne!(
-            palette_entry_element_id(&first),
-            palette_entry_element_id(&second)
-        );
+        let first = PaletteEntry::new("Open", "Host", PaletteTarget::Action("open_file"));
+        let second = PaletteEntry::new("Close", "Host", PaletteTarget::Action("close_window"));
+        assert_ne!(first.element_id(3), second.element_id(3));
         let relabeled = PaletteEntry::new("打开", "Host", first.target.clone());
-        assert_eq!(
-            palette_entry_element_id(&first),
-            palette_entry_element_id(&relabeled)
-        );
+        assert_eq!(first.element_id(3), relabeled.element_id(3));
     }
 
     #[test]
     fn palette_ids_keep_private_targets_opaque_and_distinct() {
         let id = |target| {
-            let row = palette_entry_element_id(&PaletteEntry::new("row", "badge", target));
-            let key = row.strip_prefix("pal-row:").unwrap();
-            assert_eq!(key.len(), 16);
-            assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+            let row = PaletteEntry::new("row", "badge", target).element_id(3);
+            assert!(matches!(&row, ElementId::NamedInteger(name, _) if name == "pal-row"));
             row
         };
         let media = |token: &str| PaletteTarget::RecentMedia {
@@ -1446,43 +1494,117 @@ mod tests {
                 "installation"
             )))
         );
-        assert_ne!(
-            id(PaletteTarget::SeekSeconds(0.0625)),
-            id(PaletteTarget::SeekSeconds(0.125))
-        );
+        let marker = |name: &str, position_ms| PaletteTarget::Marker {
+            id: name.into(),
+            position_ms,
+        };
+        assert_ne!(id(marker("a", 62)), id(marker("a", 125)));
+        assert_ne!(id(marker("a", 62)), id(marker("b", 62)));
     }
 
     #[test]
-    fn zero_alloc_query_matcher_handles_ascii_cjk_unicode_and_multi_field_tokens() {
-        use super::super::{contains_lowercased_needle, fields_match_query_tokens};
+    fn palette_reuses_results_until_the_timeline_or_marker_visibility_changes() {
+        use iris_core::store::TimeMarker;
+        let chapters = |name: &str| {
+            Arc::from([Chapter {
+                time: 0.,
+                title: name.into(),
+            }])
+        };
+        let original = chapters("First");
+        let mut cache = None;
+        let mut load = |list: &Arc<[Chapter]>, generation, loc, markers, query: &str| {
+            let media = PaletteMedia::current(
+                &mut cache,
+                list,
+                generation,
+                loc,
+                markers,
+                SearchQuery::new(query),
+            );
+            (media.entries.clone(), media.visible.clone())
+        };
+        let en = UiLocale::En;
+        let (a, hits) = load(&original, 1, en, None, "first");
+        let (b, same) = load(&original, 1, en, None, "FIRST");
+        assert!(Rc::ptr_eq(&a, &b) && Rc::ptr_eq(&hits, &same));
+        assert!(load(&chapters("Second"), 1, en, None, "first").1.is_empty());
+        let (c, _) = load(&original, 2, en, None, "");
+        assert_ne!(a[0].element_id(2), c[0].element_id(2));
+        assert_eq!(
+            load(&original, 2, UiLocale::ZhHans, None, "章节").1.len(),
+            1
+        );
 
-        assert!(contains_lowercased_needle("Volume Up", "volume"));
-        assert!(contains_lowercased_needle("主题：Graphite", "graphite"));
-        assert!(!contains_lowercased_needle("Graphite", "obsidian"));
-        assert!(contains_lowercased_needle("切换快捷键设置", "快捷键"));
-        assert!(!contains_lowercased_needle("ascii only", "中文"));
-        assert!(contains_lowercased_needle("Café Studio", "café"));
-        assert!(!contains_lowercased_needle("Café Studio", "thé"));
+        let mut ann = Annotations::default();
+        let uri = MediaUri::Local("sample.mp4".into());
+        ann.markers.insert(
+            "a".into(),
+            TimeMarker {
+                id: "a".into(),
+                position_ms: 3_000,
+                label: "Tag".into(),
+                color: None,
+            },
+        );
+        assert_eq!(
+            load(&original, 2, en, Some((uri.clone(), 7, &ann)), "tag")
+                .1
+                .len(),
+            1
+        );
+        let mut changed = ann.clone();
+        changed.markers.get_mut("a").unwrap().label = "Renamed".into();
+        assert!(
+            load(&original, 2, en, Some((uri, 8, &changed)), "tag")
+                .1
+                .is_empty()
+        );
+        assert!(load(&original, 2, en, None, "renamed").1.is_empty());
+    }
+
+    #[test]
+    fn markers_at_the_same_time_can_be_selected_independently() {
+        let rows = ["a", "b", "c"].map(|id| {
+            PaletteEntry::new(
+                id,
+                "Marker",
+                PaletteTarget::Marker {
+                    id: id.into(),
+                    position_ms: 33_000,
+                },
+            )
+        });
+        let selected = OnceCell::from((1, rows[1].element_id(4)));
+        assert_eq!(palette_selected_index(&selected, &rows, 4), Some(1));
+        assert_eq!(palette_selected_index(&selected, &rows[1..], 4), Some(0));
+        assert_eq!(palette_selected_index(&selected, &rows[..1], 4), None);
+        assert_eq!(palette_selected_index(&selected, &rows, 5), None);
+    }
+
+    #[test]
+    fn query_matcher_handles_ascii_cjk_unicode_and_multi_field_tokens() {
+        let matches = |text: &str, query: &str| SearchQuery::new(query).matches([text]);
+
+        assert!(matches("Volume Up", "volume"));
+        assert!(matches("主题：Graphite", "graphite"));
+        assert!(!matches("Graphite", "obsidian"));
+        assert!(matches("切换快捷键设置", "快捷键"));
+        assert!(!matches("ascii only", "中文"));
+        assert!(matches("Café Studio", "café"));
+        assert!(!matches("Café Studio", "thé"));
         // Unicode titlecase (`Lt`), dotted capital I (`İ`), and Kelvin sign (`K`) parity.
-        assert!(contains_lowercased_needle("ǅep", "ǆep"));
-        assert!(contains_lowercased_needle("ᾈδης", "ᾀδης"));
-        assert!(contains_lowercased_needle("İstanbul", "i"));
-        assert!(contains_lowercased_needle("İstanbul", "\u{0307}"));
-        assert!(contains_lowercased_needle("İstanbul", "i\u{0307}stanbul"));
-        assert!(contains_lowercased_needle("300K", "300k"));
-        assert!(!contains_lowercased_needle("300K", "300m"));
+        assert!(matches("ǅep", "ǆep"));
+        assert!(matches("ᾈδης", "ᾀδης"));
+        assert!(matches("İstanbul", "i"));
+        assert!(matches("İstanbul", "\u{0307}"));
+        assert!(matches("İstanbul", "i\u{0307}stanbul"));
+        assert!(matches("300K", "300k"));
+        assert!(!matches("300K", "300m"));
 
-        let tokens =
-            |q: &str| -> Vec<String> { q.split_whitespace().map(str::to_lowercase).collect() };
         let fields = ["主题：切换到 Graphite", "Theme", "zhuti graphite", "⌘⇧T"];
-        assert!(fields_match_query_tokens(
-            &tokens("theme graphite"),
-            &fields
-        ));
-        assert!(fields_match_query_tokens(&tokens("切换 ⌘⇧t"), &fields));
-        assert!(!fields_match_query_tokens(
-            &tokens("theme missing"),
-            &fields
-        ));
+        assert!(SearchQuery::new("theme graphite").matches(fields));
+        assert!(SearchQuery::new("切换 ⌘⇧t").matches(fields));
+        assert!(!SearchQuery::new("theme missing").matches(fields));
     }
 }

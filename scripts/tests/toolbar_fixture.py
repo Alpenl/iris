@@ -2,10 +2,11 @@
 
 Run `python3 -B scripts/tests/toolbar_fixture.py OUTPUT_DIRECTORY` with the
 wasm32-unknown-unknown Rust target installed. Pass the printed archive path
-to install_dev_plugin. After clicking button-N, wait for the first toolbar
-ID to change to picked-N before clicking a different button. The action
+to install_dev_plugin. After invoking pick-N, wait for the first toolbar
+ID to change to picked-N before invoking a different action. The action
 IDs, labels and number of buttons stay fixed, including on narrow windows.
-The separate status badge reports picked-11 and has no matching toolbar action.
+Buttons 6 and 7 share the label T06 and action pick-6. The separate status
+badge reports picked-11 and has no matching toolbar action.
 """
 
 import argparse
@@ -27,7 +28,7 @@ def build_toolbar_fixture(directory: Path) -> Path:
     manifest = {
         "id": PLUGIN_ID,
         "name": "Toolbar action probe",
-        "version": "0.1.0",
+        "version": "0.0.1",
         "api_version": runpy.run_path(str(Path(__file__).resolve().parents[1] / "iris-plugin.py"))["PLUGIN_API_VERSION"],
         "protocol": 2,
         "abi": 2,

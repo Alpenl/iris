@@ -173,9 +173,7 @@ impl Control {
         cancel: &CancelToken,
     ) -> Result<Self, ErrorCode> {
         let package = installer.load(&installed)?;
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let compat = package
             .manifest
             .check_api_compatibility(iris_api::PLUGIN_API_VERSION);
@@ -284,9 +282,7 @@ impl Control {
                     .map_err(json_error)?,
             )?;
         }
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let sources = if installed
             .grants
             .contains(&iris_api::v2::Capability::MediaSource)

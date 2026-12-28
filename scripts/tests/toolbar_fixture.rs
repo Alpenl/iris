@@ -23,7 +23,9 @@ fn reply(event: &str) -> String {
                 (1, Some(selected)) => format!("picked-{selected}"),
                 _ => format!("button-{n}"),
             };
-            format!(r#"{{"id":"{id}","label":"T{n:02}","action_id":"pick-{n}"}}"#)
+            // Two distinct controls may present and invoke exactly the same command.
+            let action = if n == 7 { 6 } else { n };
+            format!(r#"{{"id":"{id}","label":"T{action:02}","action_id":"pick-{action}"}}"#)
         })
         .collect::<Vec<_>>()
         .join(",");

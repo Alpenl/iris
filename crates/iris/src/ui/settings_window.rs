@@ -1,5 +1,6 @@
 //! One native settings window per player. The player owns the session and settings.
 use super::{IrisWindow, WindowShell, actions, dialogs, settings, strings, views::model_listener};
+use crate::ui::strings::feedback;
 use crate::{platform, theme::ThemeTokens};
 use gpui::{
     AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -132,11 +133,7 @@ impl WindowShell {
                 log::warn!("opening settings window failed: {err:#}");
                 let _ = this.update(cx, |m, cx| {
                     m.close_settings_panel();
-                    m.show_error_toast(
-                        m.ui_locale()
-                            .pick("无法打开设置窗口", "Could not open Settings"),
-                        cx,
-                    );
+                    m.show_error_toast(feedback::settings_window_failed(m.ui_locale()), cx);
                 });
             }
         })

@@ -21,7 +21,7 @@ use std::{collections::BTreeSet, sync::Arc};
 struct WindowSend {
     queue_revision: u64,
     window: Id,
-    event: HostEvent<serde_json::Value>,
+    event: Arc<HostEvent<serde_json::Value>>,
     generation: Generation,
     request: Option<Arc<RequestTicket>>,
     origin: crate::hub::EventOrigin,
@@ -54,27 +54,34 @@ impl Worker {
             return;
         }
         match command {
-            Command::Snapshot { window, snapshot } => {
-                if let Some(window) = self.active_window_mut(window) {
-                    window.snapshot = Some(snapshot);
+            Command::Snapshot {
+                window,
+                generation,
+                snapshot,
+            } => {
+                if let Some(window) = self.active_window_mut(window)
+                    && generation == window.generation
+                {
+                    window.snapshot = Some(*snapshot);
                 }
             }
             Command::SyncChapters {
                 window,
+                generation,
                 duration,
                 chapters,
             } => {
-                if let Some(window) = self.active_window_mut(window) {
+                if let Some(window) = self.active_window_mut(window)
+                    && crate::scope::EventScope::MediaScoped.matches(generation, window.generation)
+                {
                     let snap = window
                         .snapshot
                         .get_or_insert_with(iris_api::v2::source::PlaybackSnapshot::default);
                     snap.duration = duration;
-                    if !chapters.is_empty() {
-                        snap.chapters = chapters;
-                    }
+                    snap.chapters = chapters;
                 }
             }
-            Command::Open { inbox, snapshot } => {
+            Command::Open(inbox) => {
                 let (closed, generation) = {
                     let state = inbox.lock();
                     (state.closed, state.generation)
@@ -87,7 +94,7 @@ impl Worker {
                     id,
                     Window {
                         inbox,
-                        snapshot,
+                        snapshot: None,
                         generation,
                     },
                 );
@@ -147,8 +154,10 @@ impl Worker {
                 }
                 if !refreshed_access.is_empty() {
                     let mut inbox_state = inbox.lock();
-                    for access in refreshed_access {
-                        inbox_state.access.insert(access.owner.clone(), access);
+                    if !inbox_state.closed {
+                        for access in refreshed_access {
+                            inbox_state.access.insert(access.owner.clone(), access);
+                        }
                     }
                 }
                 for (id, error) in failed {
@@ -175,7 +184,7 @@ impl Worker {
                     WindowSend {
                         queue_revision,
                         window,
-                        event: *event,
+                        event,
                         generation,
                         request,
                         origin,
@@ -516,7 +525,8 @@ impl Worker {
         if let crate::hub::EventOrigin::Component(t) = &origin {
             t.checkpoint(crate::actor::component::Checkpoint::Dispatch, window);
         }
-        if matches!(&origin,crate::hub::EventOrigin::Component(t) if !t.eligible())
+        if request.as_ref().is_some_and(|r| r.cancel.is_cancelled())
+            || matches!(&origin,crate::hub::EventOrigin::Component(t) if !t.eligible())
             || matches!(&origin,crate::hub::EventOrigin::Bound{request_scope,..} if request_scope.is_cancelled())
         {
             return Err((ErrorCode::Cancelled, request));
@@ -528,7 +538,7 @@ impl Worker {
         };
         let (closed, inbox_gen, media_trigger) = {
             let s = state.inbox.lock();
-            let trigger = match &event {
+            let trigger = match event.as_ref() {
                 HostEvent::MediaOpened { snapshot, .. } if wake_if_dormant => {
                     let Some(grant) = s
                         .media_triggers
@@ -543,15 +553,15 @@ impl Worker {
             };
             (s.closed, s.generation, trigger)
         };
-        let gen_ok =
-            scope.matches(generation, state.generation) && scope.matches(generation, inbox_gen);
+        let gen_ok = scope.matches(generation, state.generation)
+            && scope.matches(generation, inbox_gen)
+            && !crate::scope::event_generation_stale(&event, inbox_gen);
         if closed || !gen_ok {
             return Err((ErrorCode::StaleHandle, request));
         }
-        match &event {
-            HostEvent::MediaOpened { snapshot, .. } | HostEvent::StateChanged { snapshot, .. } => {
-                state.snapshot = Some(snapshot.clone());
-            }
+        match event.as_ref() {
+            // Full snapshots are stored once per broadcast. Individual deliveries
+            // may be filtered, stale or targeted to a single plugin.
             HostEvent::Seeked { position, .. } => {
                 if let Some(snapshot) = state.snapshot.as_mut() {
                     snapshot.position = *position;
@@ -576,7 +586,7 @@ impl Worker {
         // busy mailbox forever. Keep the same lease and pending-work checks as
         // the normal poll, and never evict in front of a foreground request.
         let end_use = matches!(
-            event,
+            event.as_ref(),
             HostEvent::ComponentUse {
                 change: iris_api::v2::ComponentChange::End,
                 ..
@@ -598,6 +608,8 @@ impl Worker {
             return Err((ErrorCode::StaleHandle, request));
         };
         if entry.is_uninstalling()
+            || !origin.accepts_installation(entry.record.as_ref().ok())
+            || !origin.accepts_binding(entry.binding())
             || media_trigger
                 .as_ref()
                 .is_some_and(|grant| !entry.record.as_ref().is_ok_and(|i| grant.matches(i)))
@@ -636,7 +648,7 @@ impl Worker {
                     AttachedSend {
                         queue_revision,
                         window,
-                        event,
+                        event: Arc::unwrap_or_clone(event),
                         generation,
                         request: request.as_ref(),
                         origin,
@@ -657,7 +669,7 @@ impl Worker {
             queue_revision,
             media_trigger,
             window,
-            event,
+            event: Arc::unwrap_or_clone(event),
             generation,
             request,
             origin,
@@ -687,26 +699,30 @@ impl Worker {
         if !scope.matches(generation, state.generation) {
             return Err(ErrorCode::StaleHandle);
         }
-        let latest_snapshot = state.snapshot.clone();
         let current_generation = state.generation;
         let plugin_entry = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
+        // A queued interaction can outlive the installation or control that
+        // declared it, even when a replacement has the same public ID.
+        if !origin.accepts_binding(plugin_entry.binding()) {
+            return Err(ErrorCode::StaleHandle);
+        }
         let control = plugin_entry.control().ok_or(ErrorCode::Backpressure)?;
         let (user_initiated, request_scope, mut preset) = match origin {
-            crate::hub::EventOrigin::Modal {
-                binding,
+            crate::hub::EventOrigin::Interaction {
                 submission,
                 user_initiated,
+                ..
             } => {
-                if !matches!(event, HostEvent::ModalSubmit { .. })
-                    || plugin_entry.binding().is_none_or(|live| {
-                        !live.is_live() || !binding.ptr_eq(&Arc::downgrade(live))
-                    })
-                {
+                if !matches!(
+                    (&event, &submission),
+                    (HostEvent::ModalSubmit { .. }, Some(_))
+                        | (HostEvent::SourceEntryAction { .. }, None)
+                ) {
                     return Err(ErrorCode::StaleHandle);
                 }
                 (
                     user_initiated,
-                    Some(EventRequest::Modal {
+                    submission.map(|submission| EventRequest::Modal {
                         submission,
                         cancel: None,
                     }),
@@ -723,26 +739,11 @@ impl Worker {
                 }
                 return control.send_component(window, event, turn, queue_revision);
             }
-            crate::hub::EventOrigin::Panel {
-                installation,
-                digest,
-                binding,
-            } => {
-                if installation != control.installed().installation_id
-                    || digest != control.installed().digest
-                    || binding.is_some_and(|b| {
-                        plugin_entry
-                            .binding()
-                            .is_none_or(|live| !live.is_live() || !b.ptr_eq(&Arc::downgrade(live)))
-                    })
-                {
+            crate::hub::EventOrigin::Installed { user_initiated, .. } => {
+                if !origin.accepts_installation(Some(control.installed())) {
                     return Err(ErrorCode::StaleHandle);
                 }
-                (
-                    matches!(event, HostEvent::DockPanelAction { .. }),
-                    None,
-                    None,
-                )
+                (user_initiated, None, None)
             }
             crate::hub::EventOrigin::Ordinary { user_initiated } => (user_initiated, None, None),
             crate::hub::EventOrigin::Bound {
@@ -766,10 +767,14 @@ impl Worker {
                 .grants
                 .contains(&Capability::ReadChapters)
         {
-            let snap = latest_snapshot.unwrap_or_else(|| iris_api::v2::source::PlaybackSnapshot {
-                duration: *duration,
-                ..Default::default()
-            });
+            let snap =
+                state
+                    .snapshot
+                    .clone()
+                    .unwrap_or_else(|| iris_api::v2::source::PlaybackSnapshot {
+                        duration: *duration,
+                        ..Default::default()
+                    });
             let _ = control.send(
                 window,
                 HostEvent::StateChanged {
@@ -1155,14 +1160,12 @@ impl Worker {
             }
             if !indices.is_empty()
                 && let Some(win) = self.active_window(window)
-                && win
-                    .inbox
-                    .push(Notice::Commands(Commands {
-                        binding,
-                        update,
-                        indices,
-                    }))
-                    .is_err()
+                && win.inbox.push(Notice::Commands(Commands {
+                    binding,
+                    update,
+                    replay: false,
+                    indices,
+                })) == Err(ErrorCode::Backpressure)
             {
                 self.fail_plugin(plugin, ErrorCode::Backpressure);
             }
@@ -1202,13 +1205,17 @@ impl Worker {
         let commands = Commands {
             binding,
             update,
+            replay: false,
             indices,
         };
         if let Some(state) = self.plugins.get_mut(plugin) {
-            if state.windows.global_updates.len() >= 8 {
+            if state.windows.global_updates.len() >= super::GLOBAL_REPLAY_LIMIT {
                 state.windows.global_updates.remove(0);
             }
-            state.windows.global_updates.push(commands.clone());
+            state.windows.global_updates.push(Commands {
+                replay: true,
+                ..commands.clone()
+            });
         }
         let attached_windows = self
             .plugins
@@ -1218,7 +1225,8 @@ impl Worker {
         let mut backpressured = false;
         for win_id in attached_windows {
             if let Some(win) = self.windows.get(&win_id)
-                && win.inbox.push(Notice::Commands(commands.clone())).is_err()
+                && win.inbox.push(Notice::Commands(commands.clone()))
+                    == Err(ErrorCode::Backpressure)
             {
                 backpressured = true;
             }
@@ -1240,18 +1248,29 @@ impl Worker {
             .active_window(window)
             .ok_or(ErrorCode::StaleHandle)?
             .inbox;
-        let page = inbox.lock().requests.accept_page(
-            &binding.installed.installation_id,
-            request,
-            generation.context,
-            page,
-        )?;
-        inbox.push(Notice::Page {
-            binding,
-            generation,
-            request,
-            page: Arc::new(page),
-        })
+        // The cursor advances exactly when its notice can be queued. Neither
+        // window timeout nor backpressure can strand a committed cursor.
+        let mut state = inbox.lock();
+        if state.closed || generation.context != state.generation.context || !binding.is_live() {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let owner = &binding.installed.installation_id;
+        if state.occupied() >= super::INBOX_NORMAL_LIMIT {
+            state.requests.checked(owner, request, generation.context)?;
+            return Err(ErrorCode::Backpressure);
+        }
+        let page = state
+            .requests
+            .accept_page(owner, request, generation.context, page)?;
+        inbox.push_locked(
+            state,
+            Notice::Page {
+                binding,
+                generation,
+                request,
+                page: Arc::new(page),
+            },
+        )
     }
 
     fn playback(

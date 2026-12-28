@@ -187,12 +187,14 @@ impl TransportControls {
         } else {
             MediaPlaybackType::Music
         };
-        if self.published.as_ref().is_none_or(|(last_kind, title)| {
-            *last_kind != kind || title.as_str() != media.title.as_ref()
-        }) {
+        if self
+            .published
+            .as_ref()
+            .is_none_or(|(last_kind, title)| *last_kind != kind || *title != media.title)
+        {
             self.display.ClearAll()?;
             self.display.SetType(kind)?;
-            let title = HSTRING::from(media.title.as_ref());
+            let title = HSTRING::from(media.title.as_str());
             if media.is_video {
                 self.display.VideoProperties()?.SetTitle(&title)?;
             } else {
@@ -200,7 +202,7 @@ impl TransportControls {
             }
             self.display.Update()?;
             self.controls.SetIsEnabled(true)?;
-            self.published = Some((kind, media.title.into_owned()));
+            self.published = Some((kind, media.title));
         }
         let state = media.state;
         let status = if state.ended {

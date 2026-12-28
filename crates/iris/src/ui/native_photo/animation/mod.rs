@@ -3,6 +3,7 @@
 //! canvas a second time, and dropping the task cancels a pending timer.
 mod decode;
 
+use crate::ui::strings::feedback;
 use std::fs::File;
 use std::io::Read;
 use std::sync::Arc;
@@ -33,62 +34,45 @@ struct Next {
 }
 
 impl Stream {
-    fn open_bytes(bytes: Arc<[u8]>, photo: &Photo, scope: &DecodeScope) -> Option<Next> {
-        let size = photo.size?;
-        if !scope.live()
-            || photo
-                .colour
-                .is_some_and(|c| c.primaries != "bt.709" || c.gamma != Some("srgb"))
-        {
-            return None;
-        }
-        let memory = PhotoCharge::workspace(decode::workspace(size, bytes.len() as u64)?)?;
-        let stream = Self {
-            frames: decode::Frames::new(bytes, size)?,
-            orientation: photo.exif_orientation.unwrap_or(1),
-            _memory: memory,
-            #[cfg(windows)]
-            source_id: Arc::new(()),
-        };
-        if stream.frames.has_profile() && photo.colour.is_none() {
-            return None;
-        }
-        let (rgba, hold, stream) = stream.decode_next(scope)?;
-        let PublishOutcome::Ready(first) = stream.publish_rgba(rgba, hold) else {
-            return None;
-        };
-        scope.live().then_some(first)
-    }
-
     fn open(prepared: &Prepared, photo: &Photo, scope: &DecodeScope) -> Option<Next> {
         let size = photo.size?;
-        let path = prepared.target()?;
-        let version = photo.version()?;
         if !scope.live()
-            || &FileVersion::read(path)? != version
             || photo
                 .colour
                 .is_some_and(|c| c.primaries != "bt.709" || c.gamma != Some("srgb"))
         {
             return None;
         }
-        // Keep an immutable bounded snapshot. Seeking back to a pathname at
-        // loop boundaries could splice another file into this animation.
-        let mut file = File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !version.matches_file(&file) {
-            return None;
-        }
-        let memory = PhotoCharge::workspace(decode::workspace(size, meta.len())?)?;
-        let mut bytes = vec![0; meta.len() as usize];
-        for chunk in bytes.chunks_mut(256 << 10) {
-            if !scope.live() {
+        // Loops read one bounded immutable snapshot, including archived animations.
+        let (bytes, memory) = if let Some(bytes) = prepared.archive_photo_bytes() {
+            let memory = PhotoCharge::workspace(decode::workspace(size, bytes.len() as u64)?)?;
+            (Arc::clone(bytes), memory)
+        } else {
+            let path = prepared.target()?;
+            let version = photo.version()?;
+            if &FileVersion::read(path)? != version {
                 return None;
             }
-            file.read_exact(chunk).ok()?;
-        }
+            let mut file = File::open(path).ok()?;
+            if !version.matches_file(&file) {
+                return None;
+            }
+            let len = file.metadata().ok()?.len();
+            let memory = PhotoCharge::workspace(decode::workspace(size, len)?)?;
+            let mut bytes = vec![0; len as usize];
+            for chunk in bytes.chunks_mut(256 << 10) {
+                if !scope.live() {
+                    return None;
+                }
+                file.read_exact(chunk).ok()?;
+            }
+            if !version.matches_file(&file) {
+                return None;
+            }
+            (bytes.into(), memory)
+        };
         let stream = Self {
-            frames: decode::Frames::new(bytes.into(), size)?,
+            frames: decode::Frames::new(bytes, size)?,
             orientation: photo.exif_orientation.unwrap_or(1),
             _memory: memory,
             #[cfg(windows)]
@@ -102,8 +86,7 @@ impl Stream {
         let PublishOutcome::Ready(first) = stream.publish_rgba(rgba, hold) else {
             return None;
         };
-        (scope.live() && version.matches_file(&file) && FileVersion::read(path)? == *version)
-            .then_some(first)
+        Some(first)
     }
 
     fn decode_next(mut self, scope: &DecodeScope) -> Option<(image::RgbaImage, Duration, Self)> {
@@ -163,21 +146,18 @@ pub(in crate::ui) struct Decoded {
 
 impl PhotoRequest {
     pub(in crate::ui) async fn decode_open(self, prepared: &Prepared) -> Option<Decoded> {
-        let preview = prepared
-            .target_uri()
-            .as_ref()
-            .is_some_and(super::uri_is_preview_format);
-        if !preview && let Some(photo) = prepared.animation_candidate() {
+        let uri = prepared.target_uri()?;
+        if !super::uri_is_preview_format(&uri)
+            && let Some(photo) = prepared.animation_candidate()
+        {
             let _guard = self.scope.lock.lock().await;
-            let next = if let Some(bytes) = prepared.archive_photo_bytes() {
-                Stream::open_bytes(Arc::clone(bytes), photo, &self.scope)
-            } else {
-                Stream::open(prepared, photo, &self.scope)
-            };
-            if let Some(next) = next {
+            if let Some(next) = Stream::open(prepared, photo, &self.scope) {
+                if !self.scope.accepts(&uri, photo.version()) {
+                    return None;
+                }
                 return Some(Decoded {
                     frame: Frame {
-                        uri: prepared.target_uri()?,
+                        uri,
                         version: photo.version().cloned(),
                         pixels: next.pixels,
                         animated: true,
@@ -291,6 +271,11 @@ impl WindowShell {
         generation: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(version) = &decoded.frame.version {
+            self.catalog_ui
+                .thumbs
+                .photo_opened(&decoded.frame.uri, version);
+        }
         self.photos
             .install_for_generation((decoded.frame, decoded.hit), reusable, generation);
         if let Some((stream, hold)) = decoded.stream {
@@ -365,13 +350,7 @@ impl WindowShell {
                     // Retain the last valid frame. Reopening a damaged sequence
                     // on every tick would hide the error and spin the decoder.
                     this.photos.stop_animation();
-                    this.show_toast(
-                        this.ui_locale().pick(
-                            "动图解码中断，已保留最后一帧",
-                            "Animation interrupted. Showing the last decoded frame.",
-                        ),
-                        cx,
-                    );
+                    this.show_toast(feedback::animation_interrupted(this.ui_locale()), cx);
                     this.notify_ui(cx);
                     return;
                 };

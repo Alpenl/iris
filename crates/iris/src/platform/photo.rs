@@ -153,25 +153,15 @@ fn decode_photo_bytes_fallback(
     use image::ImageDecoder as _;
     use std::io::Cursor;
 
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+    let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(SINGLE_LIMIT);
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().ok()?;
+    let decoder = super::bounded_image_decoder(reader, super::MAX_SOURCE_DIM, SINGLE_LIMIT)?;
     let (raw_w, raw_h) = decoder.dimensions();
-    if !super::valid_thumbnail_source(raw_w.into(), raw_h.into()) {
-        return None;
-    }
     let workspace_bytes = decoder
         .total_bytes()
         .max(u64::from(raw_w) * u64::from(raw_h) * 4);
     let _workspace = Charge::workspace(workspace_bytes)?;
-    limits.reserve(decoder.total_bytes()).ok()?;
-    decoder.set_limits(limits).ok()?;
     let orientation = iris_core::photo::exif_orientation_bytes(bytes, None);
     let oriented_source =
         iris_core::geometry::OrientationTransform::from_exif_orientation(orientation)
@@ -180,14 +170,8 @@ fn decode_photo_bytes_fallback(
         return None;
     }
     let img = image::DynamicImage::from_decoder(decoder).ok()?;
-    let img = if orientation != 1 {
-        super::apply_exif_orientation(img, orientation)
-    } else {
-        img
-    };
-    let (ow, oh) = (img.width(), img.height());
-    let long = ow.max(oh);
-    let scaled = if long > max_edge {
+    let img = super::apply_exif_orientation(img, orientation);
+    let scaled = if img.width().max(img.height()) > max_edge {
         img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
     } else {
         img

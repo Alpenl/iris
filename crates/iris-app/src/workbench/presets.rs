@@ -38,24 +38,18 @@ impl WorkbenchController {
         let prev_size = self.settings.ui_size;
         let prev_disabled_plugins = self.settings.disabled_plugins.clone();
         let prev_pinned = self.settings.always_on_top_mode;
-        self.pending_startup_preset = None;
-        self.pending_startup_open_source = None;
-        self.startup_preset_transition = None;
+        self.clear_pending_preset();
 
         let transition = apply(&mut self.preset_rt, &mut self.settings);
         let theme_changed = self.settings.theme_id != prev_theme
             || self.settings.ui_size != prev_size
             || prev_disabled_plugins != self.settings.disabled_plugins;
         let changes = WorkbenchDomainChanges {
-            changed: true,
             theme_changed,
-            layout_changed: true,
-            keymap_changed: false,
-            locale_changed: false,
             always_on_top_changed: (self.settings.always_on_top_mode != prev_pinned)
                 .then_some(self.settings.always_on_top_mode.should_pin(false)),
             window_resize: transition.window_size,
-            deferred_save: false,
+            ..WorkbenchDomainChanges::layout()
         };
         PresetSwitchStep {
             prev_preset_id,
@@ -105,12 +99,32 @@ impl WorkbenchController {
         )
     }
 
+    // A switch can also restore a previous source. Only cancel navigation owned
+    // by the edited preset when it no longer requests that exact source.
+    fn awaits_preset_source(&self) -> bool {
+        self.pending_startup_open_source.is_some()
+            && self
+                .presets
+                .get(&self.settings.active_preset)
+                .and_then(|preset| preset.open_source.as_ref())
+                == self.pending_startup_open_source.as_ref()
+    }
+
+    pub(super) fn replace_presets(&mut self, next: PresetManager) {
+        let pending = self.awaits_preset_source();
+        self.presets = next;
+        if pending && !self.awaits_preset_source() {
+            self.pending_startup_open_source = None;
+        }
+    }
+
     pub(crate) fn update_custom_preset(
         &mut self,
         id: &str,
         scope: PresetCaptureScope,
         layout_snap: &PresetLayout,
     ) -> Result<Option<WorkbenchDomainChanges>, String> {
+        let pending = self.awaits_preset_source();
         if !self.presets.update_from_current(
             id,
             scope,
@@ -121,10 +135,13 @@ impl WorkbenchController {
             return Ok(None);
         }
         if self.settings.active_preset == id
-            && let Some(updated) = self.presets.get(id).cloned()
+            && let Some(updated) = self.presets.get(id)
         {
             self.preset_rt
-                .sync_updated_active_preset(&updated, &self.settings);
+                .sync_updated_active_preset(updated, &self.settings);
+            if pending && updated.open_source != self.pending_startup_open_source {
+                self.pending_startup_open_source = None;
+            }
         }
         Ok(Some(WorkbenchDomainChanges::changed()))
     }
@@ -149,6 +166,9 @@ impl WorkbenchController {
         let binding_removed =
             self.keymap.is_overridden(&binding_id) && self.keymap.reset_binding(&binding_id);
         let was_active = self.settings.active_preset == id;
+        if was_active {
+            self.clear_pending_preset();
+        }
         Ok(Some(PresetDeleteStep {
             deleted_id: id.to_owned(),
             was_active,
@@ -170,8 +190,7 @@ impl WorkbenchController {
     /// Reverts untouched active-preset overrides onto `self.settings` BEFORE disabling offending
     /// theme plugins during `ResetAppearance`, returning any layout/playback transition to restore.
     pub(crate) fn revert_active_preset_for_appearance_reset(&mut self) -> PresetTransition {
-        self.pending_startup_preset = None;
-        self.pending_startup_open_source = None;
+        self.clear_pending_preset();
         self.preset_rt
             .revert_untouched_for_appearance_reset(&mut self.settings)
     }
@@ -184,8 +203,7 @@ impl WorkbenchController {
         prior_transition: Option<PresetTransition>,
         disabled_plugins: &[String],
     ) -> WorkbenchDomainChanges {
-        self.pending_startup_preset = None;
-        self.pending_startup_open_source = None;
+        self.clear_pending_preset();
         let committed_tr = self.preset_rt.commit_appearance_reset(
             &mut self.settings,
             disabled_plugins,
@@ -195,12 +213,9 @@ impl WorkbenchController {
             .and_then(|t| t.window_size)
             .or(committed_tr.window_size);
         WorkbenchDomainChanges {
-            changed: true,
-            theme_changed: true,
-            layout_changed: true,
             always_on_top_changed: Some(false),
             window_resize,
-            ..WorkbenchDomainChanges::empty()
+            ..WorkbenchDomainChanges::theme()
         }
     }
 }

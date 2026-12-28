@@ -6,6 +6,7 @@
 pub use iris_base::{bounded_json, fs_util, semver, text};
 
 pub mod archive;
+mod audio_container;
 pub mod audio_cover;
 pub mod backup;
 pub mod bookmarks;

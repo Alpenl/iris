@@ -892,6 +892,10 @@ impl std::fmt::Display for StageError {
 
 impl std::error::Error for StageError {}
 
+fn invalid_archive(reason: impl Into<String>) -> anyhow::Error {
+    StageError::InvalidArchive(reason.into()).into()
+}
+
 static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
@@ -919,41 +923,36 @@ pub(crate) fn probe_dir_writable(dir: &Path) -> bool {
 
 pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
     if raw.is_empty() || raw.contains('\\') || raw.contains('\0') || raw.starts_with('/') {
-        return Err(StageError::InvalidArchive(format!("unsafe ZIP entry path: {raw}")).into());
+        return Err(invalid_archive(format!("unsafe ZIP entry path: {raw}")));
     }
     let mut clean = PathBuf::new();
     for comp in Path::new(raw).components() {
         match comp {
             Component::Normal(seg) => {
                 let Some(seg_str) = seg.to_str() else {
-                    return Err(StageError::InvalidArchive(format!(
+                    return Err(invalid_archive(format!(
                         "non-UTF-8 ZIP path segment: {raw}"
-                    ))
-                    .into());
+                    )));
                 };
                 if seg_str.is_empty()
                     || seg_str.ends_with('.')
                     || seg_str.ends_with(' ')
                     || seg_str.contains(':')
                 {
-                    return Err(StageError::InvalidArchive(format!(
-                        "unsafe ZIP path segment: {raw}"
-                    ))
-                    .into());
+                    return Err(invalid_archive(format!("unsafe ZIP path segment: {raw}")));
                 }
                 clean.push(seg);
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "out-of-bounds ZIP entry path: {raw}"
-                ))
-                .into());
+                )));
             }
         }
     }
     if clean.as_os_str().is_empty() {
-        return Err(StageError::InvalidArchive(format!("empty ZIP entry path: {raw}")).into());
+        return Err(invalid_archive(format!("empty ZIP entry path: {raw}")));
     }
     Ok(clean)
 }
@@ -963,10 +962,9 @@ pub(crate) fn validate_relative_symlink_target(
     raw_target: &str,
 ) -> anyhow::Result<PathBuf> {
     if raw_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
-        return Err(StageError::InvalidArchive(
-            "ZIP symlink target exceeds 4096 byte limit".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "ZIP symlink target exceeds 4096 byte limit",
+        ));
     }
     if raw_target.is_empty()
         || raw_target.contains('\0')
@@ -974,9 +972,9 @@ pub(crate) fn validate_relative_symlink_target(
         || raw_target.starts_with('/')
         || Path::new(raw_target).is_absolute()
     {
-        return Err(
-            StageError::InvalidArchive(format!("unsafe symlink target: {raw_target}")).into(),
-        );
+        return Err(invalid_archive(format!(
+            "unsafe symlink target: {raw_target}"
+        )));
     }
     let mut resolved = entry_rel.parent().unwrap_or(Path::new("")).to_path_buf();
     for comp in Path::new(raw_target).components() {
@@ -985,17 +983,15 @@ pub(crate) fn validate_relative_symlink_target(
             Component::CurDir => {}
             Component::ParentDir => {
                 if !resolved.pop() {
-                    return Err(StageError::InvalidArchive(format!(
+                    return Err(invalid_archive(format!(
                         "symlink escapes extraction root: {raw_target}"
-                    ))
-                    .into());
+                    )));
                 }
             }
             Component::RootDir | Component::Prefix(_) => {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "invalid symlink target prefix: {raw_target}"
-                ))
-                .into());
+                )));
             }
         }
     }

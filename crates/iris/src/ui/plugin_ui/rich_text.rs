@@ -128,9 +128,8 @@ struct RichText {
 
 struct Document {
     blocks: Vec<TextBlock>,
-    source: String,
-    aria_label: SharedString,
-    boundaries: Vec<usize>,
+    source: SharedString,
+    images: Vec<Range<usize>>,
 }
 impl Document {
     fn new(content: &TextContent) -> Self {
@@ -143,25 +142,23 @@ impl Document {
             }],
         };
         let mut source = String::new();
+        let mut images = Vec::new();
         for (i, block) in blocks.iter().enumerate() {
             if i != 0 {
                 source.push('\n');
             }
             for span in &block.spans {
+                let start = source.len();
                 source.push_str(&span.text);
+                if span.image.is_some() {
+                    images.push(start..source.len());
+                }
             }
         }
-        let boundaries = source
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .chain(std::iter::once(source.len()))
-            .collect();
-        let aria_label = SharedString::from(source.clone());
         Self {
             blocks,
-            source,
-            aria_label,
-            boundaries,
+            source: source.into(),
+            images,
         }
     }
 
@@ -184,19 +181,38 @@ impl Document {
         }
     }
 
-    fn nearest(&self, offset: usize) -> usize {
-        let next = self.boundaries.partition_point(|b| *b < offset);
-        let after = self
-            .boundaries
-            .get(next)
-            .copied()
-            .unwrap_or(self.source.len());
-        let before = self.boundaries[next.saturating_sub(1)];
-        if offset.saturating_sub(before) < after.saturating_sub(offset) {
-            before
+    // The source keeps both bytes for copying. A CR before LF is part
+    // of the hard break even when the spans have different styles.
+    fn line_part(&self, range: Range<usize>) -> &str {
+        let text = &self.source[range.clone()];
+        if self.source.as_bytes().get(range.end) == Some(&b'\n') {
+            text.strip_suffix('\r').unwrap_or(text)
         } else {
-            after
+            text
         }
+    }
+
+    // Formatting can change inside a grapheme. Only images interrupt
+    // segmentation, and their copyable alternative text is one unit.
+    fn units(&self, range: Range<usize>) -> impl Iterator<Item = (usize, Option<&str>)> {
+        let mut start = range.start;
+        let end = range.end;
+        self.images
+            .iter()
+            .filter(move |img| range.contains(&img.start))
+            .map(Some)
+            .chain([None])
+            .flat_map(move |image| {
+                let base = start;
+                let stop = image.map_or(end, |img| img.start);
+                if let Some(img) = image {
+                    start = img.end;
+                }
+                self.source[base..stop]
+                    .grapheme_indices(true)
+                    .map(move |(i, g)| (base + i, Some(g)))
+                    .chain(image.map(|img| (img.start, None)))
+            })
     }
 }
 
@@ -371,13 +387,27 @@ fn shape(window: &Window, text: &str, font_size: Pixels, mut run: TextRun) -> Sh
     run.len = text.len();
     window
         .text_system()
-        .shape_line(text.to_string().into(), font_size, &[run], None)
+        .shape_line(text.into(), font_size, &[run], None)
+}
+
+// A span has exactly one style. Only request GPUI's full ShapedLine
+// (32 inline decorations) when the glyph cursor needs to split a span.
+fn measure(
+    window: &Window,
+    text: &str,
+    font_size: Pixels,
+    run: &mut TextRun,
+) -> Arc<gpui::LineLayout> {
+    run.len = text.len();
+    window
+        .text_system()
+        .layout_line(text, font_size, std::slice::from_ref(run), None)
 }
 
 struct Piece {
     span: usize,
     source: Range<usize>,
-    line: ShapedLine,
+    line: Arc<gpui::LineLayout>,
     image: bool,
     x: Pixels,
     width: Pixels,
@@ -417,17 +447,49 @@ impl Piece {
     }
 }
 
+#[derive(Default)]
 struct Row {
+    carets: std::cell::OnceCell<Vec<usize>>,
     y: Pixels,
     height: Pixels,
     left: Pixels,
     start: usize,
     pieces: Vec<Piece>,
-    prefix: Option<ShapedLine>,
+    prefix: Option<Arc<gpui::LineLayout>>,
     kind: BlockKind,
 }
 
 impl Row {
+    // Wraps never divide a grapheme. The first pointer event in a row
+    // indexes just that row, including across independent style runs.
+    fn nearest(&self, doc: &Document, offset: usize) -> usize {
+        let end = self.end();
+        if offset <= self.start || offset >= end {
+            return offset.clamp(self.start, end);
+        }
+        let carets = self.carets.get_or_init(|| {
+            let range = self.start..end;
+            let text = &doc.source[range.clone()];
+            if doc.images.is_empty() && text.is_ascii() && !text.contains("\r\n") {
+                return Vec::new();
+            }
+            doc.units(range)
+                .map(|(byte, _)| byte)
+                .chain([end])
+                .collect()
+        });
+        if carets.is_empty() {
+            return offset;
+        }
+        let i = carets.partition_point(|at| *at < offset);
+        let (before, after) = (carets[i - 1], carets[i]);
+        if offset - before < after - offset {
+            before
+        } else {
+            after
+        }
+    }
+
     fn x(&self) -> Pixels {
         self.pieces
             .last()
@@ -444,44 +506,61 @@ impl Row {
             size(piece.width, piece.height),
         )
     }
-    fn wrap(&mut self, rows: &mut Vec<Self>, start: usize, height: Pixels) {
+    fn wrap(&mut self, rows: &mut Vec<Self>, start: usize, height: Pixels, limit: usize) -> bool {
         let next = Row {
             y: self.y + self.height,
             height,
             left: self.left,
             start,
-            pieces: Vec::new(),
-            prefix: None,
             kind: self.kind,
+            ..Default::default()
         };
         rows.push(std::mem::replace(self, next));
+        rows.len() >= limit
     }
 
-    /// Lays out one line of the source, starting on this empty row.
-    fn flow(&mut self, rows: &mut Vec<Self>, line: Vec<Piece>, full: Pixels, height: Pixels) {
-        // The shaping engine already measured each span. Only inspect
-        // graphemes if the line actually needs a break.
-        let width = line.iter().fold(px(0.), |w, piece| w + piece.width);
-        let mut breaks = if width > full {
-            breaks(&atoms(&line), full)
-        } else {
-            Vec::new()
+    /// Place one hard line, splitting glyphs only across soft wraps.
+    /// Returns true once another row would exceed the visible limit.
+    fn flow(
+        &mut self,
+        rows: &mut Vec<Self>,
+        full: Pixels,
+        limit: usize,
+        doc: &Document,
+        shape_piece: impl Fn(&Piece) -> ShapedLine,
+    ) -> bool {
+        let height = self.height;
+        let width = self.pieces.iter().fold(px(0.), |w, piece| w + piece.width);
+        if width <= full {
+            let mut x = self.left;
+            for piece in &mut self.pieces {
+                piece.x = x;
+                self.height = self.height.max(piece.height);
+                x += piece.width;
+            }
+            return false;
         }
-        .into_iter()
-        .peekable();
+        let line = std::mem::take(&mut self.pieces);
+        let mut breaks = breaks(atoms(&line, doc), full, limit - rows.len())
+            .into_iter()
+            .peekable();
         for (index, piece) in line.into_iter().enumerate() {
             let mut start = piece.source.start;
-            if breaks.next_if_eq(&(index, start)).is_some() {
-                self.wrap(rows, start, height);
+            if breaks.next_if_eq(&(index, start)).is_some() && self.wrap(rows, start, height, limit)
+            {
+                return true;
             }
             // GPUI's cursor copies glyphs even when taking an entire span.
             if breaks.peek().is_none_or(|(i, _)| *i != index) {
                 self.height = self.height.max(piece.height);
-                let x = self.x();
-                self.pieces.push(Piece { x, ..piece });
+                self.pieces.push(Piece {
+                    x: self.x(),
+                    ..piece
+                });
                 continue;
             }
-            let mut cursor = piece.line.cursor();
+            let shaped = shape_piece(&piece);
+            let mut cursor = shaped.cursor();
             loop {
                 let next = breaks.next_if(|(i, _)| *i == index).map(|(_, at)| at);
                 let end = next.unwrap_or(piece.source.end);
@@ -489,8 +568,8 @@ impl Row {
                 self.pieces.push(Piece {
                     span: piece.span,
                     source: start..end,
+                    line: Arc::clone(&line),
                     width: line.width().max(px(0.)),
-                    line,
                     image: false,
                     x: self.x(),
                     height,
@@ -498,17 +577,32 @@ impl Row {
                 if next.is_none() {
                     break;
                 }
-                self.wrap(rows, end, height);
+                if self.wrap(rows, end, height, limit) {
+                    return true;
+                }
                 start = end;
             }
         }
+        false
+    }
+}
+
+// Each run references the original span so resizing doesn't duplicate labels or actions.
+struct Run {
+    block: usize,
+    index: usize,
+    style: TextRun,
+}
+impl Run {
+    fn span<'a>(&self, doc: &'a Document) -> &'a TextSpan {
+        &doc.blocks[self.block].spans[self.index]
     }
 }
 
 struct Layout {
     width: Pixels,
     rows: Vec<Row>,
-    actions: Vec<Option<(String, TextAction)>>,
+    runs: Vec<Run>,
     fold: bool,
     height: Pixels,
     aria_label: SharedString,
@@ -518,125 +612,142 @@ impl Layout {
     fn new(reader: &Reader, width: Pixels, window: &Window) -> Self {
         let t = reader.theme;
         let mut rows = Vec::new();
-        let mut actions = Vec::new();
+        let mut runs = Vec::new();
+        let source = &reader.document.source;
+        let limit = reader.max_lines.map_or(usize::MAX, usize::from);
+        let visible = if reader.expanded.get() {
+            usize::MAX
+        } else {
+            limit
+        };
+        let flow = |row: &mut Row, rows: &mut Vec<Row>, runs: &[Run]| {
+            row.flow(rows, width - row.left, visible, &reader.document, |piece| {
+                shape(
+                    window,
+                    &source[piece.source.clone()],
+                    piece.line.font_size,
+                    runs[piece.span].style.clone(),
+                )
+            })
+        };
         let mut offset = 0;
         let mut y = px(0.);
-        let limit = reader.max_lines.map_or(usize::MAX, usize::from);
-        let collapsed = !reader.expanded.get();
-        // Once a hard break or another block proves the fold is needed,
-        // shaping the hidden remainder cannot change the visible lines.
-        let mut clipped = false;
-        'blocks: for (ix, block) in reader.document.blocks.iter().enumerate() {
-            if collapsed && rows.len() >= limit {
-                clipped = true;
-                break;
-            }
-            let kind = block.kind;
-            if ix > 0 {
-                offset += 1;
-                y += t.text_md
-                    * if matches!(kind, BlockKind::ListItem { .. }) {
-                        0.15
-                    } else {
-                        0.45
-                    };
-            }
-            let font_size = match kind {
-                BlockKind::Heading { level } => t.text_md * (1.7 - f32::from(level) * 0.1),
-                BlockKind::Code => t.text_sm,
-                _ => t.text_md,
-            };
-            let height = (font_size * 1.5).ceil();
-            let (left, prefix) = match kind {
-                BlockKind::ListItem { depth, ordinal } => {
-                    let text = ordinal.map_or_else(|| "•".to_owned(), |n| format!("{n}."));
-                    let bullet = shape(
-                        window,
-                        &text,
-                        font_size,
-                        reader.run(kind, SpanStyle::default(), false),
-                    );
-                    (font_size * f32::from(depth) + bullet.width(), Some(bullet))
+        // Stop at the first hard or soft wrap beyond the visible rows.
+        let clipped = 'layout: {
+            for (ix, block) in reader.document.blocks.iter().enumerate() {
+                if rows.len() >= visible {
+                    break 'layout true;
                 }
-                BlockKind::Quote | BlockKind::Code => (font_size * 0.7, None),
-                _ => (px(0.), None),
-            };
-            let left = left.min(width / 2.);
-            let mut row = Row {
-                y,
-                height,
-                left,
-                start: offset,
-                pieces: Vec::new(),
-                prefix,
-                kind,
-            };
-            let mut line = Vec::new();
-            for span in &block.spans {
-                let index = actions.len();
-                actions.push(span.action.clone().map(|a| (span.text.clone(), a)));
-                let run = reader.run(kind, span.style, span.action.is_some());
-                if let Some(img) = &span.image {
-                    let w = px(f32::from(img.width) * t.ui_scale).min(width - left);
-                    let h = w * (f32::from(img.height) / f32::from(img.width.max(1)));
-                    line.push(Piece {
-                        span: index,
-                        source: offset..offset + span.text.len(),
-                        line: shape(window, &span.text, t.text_sm, run),
-                        image: true,
-                        x: px(0.),
-                        width: w,
-                        height: h,
-                    });
-                    offset += span.text.len();
-                    continue;
+                let kind = block.kind;
+                if ix > 0 {
+                    offset += 1;
+                    y += t.text_md
+                        * if matches!(kind, BlockKind::ListItem { .. }) {
+                            0.15
+                        } else {
+                            0.45
+                        };
                 }
-                for (part, text) in span.text.split('\n').enumerate() {
-                    if part > 0 {
-                        row.flow(&mut rows, std::mem::take(&mut line), width - left, height);
-                        offset += 1;
-                        row.wrap(&mut rows, offset, height);
-                        if collapsed && rows.len() >= limit {
-                            clipped = true;
-                            break 'blocks;
-                        }
+                let font_size = match kind {
+                    BlockKind::Heading { level } => t.text_md * (1.7 - f32::from(level) * 0.1),
+                    BlockKind::Code => t.text_sm,
+                    _ => t.text_md,
+                };
+                let height = (font_size * 1.5).ceil();
+                let (left, prefix) = match kind {
+                    BlockKind::ListItem { depth, ordinal } => {
+                        let text = ordinal.map_or_else(|| "•".to_owned(), |n| format!("{n}."));
+                        let bullet = measure(
+                            window,
+                            &text,
+                            font_size,
+                            &mut reader.run(kind, SpanStyle::default(), false),
+                        );
+                        (font_size * f32::from(depth) + bullet.width, Some(bullet))
                     }
-                    if text.is_empty() {
+                    BlockKind::Quote | BlockKind::Code => (font_size * 0.7, None),
+                    _ => (px(0.), None),
+                };
+                let left = left.min(width / 2.);
+                let mut row = Row {
+                    y,
+                    height,
+                    left,
+                    start: offset,
+                    prefix,
+                    kind,
+                    ..Default::default()
+                };
+                for (part, span) in block.spans.iter().enumerate() {
+                    let index = runs.len();
+                    runs.push(Run {
+                        block: ix,
+                        index: part,
+                        style: reader.run(kind, span.style, span.action.is_some()),
+                    });
+                    if let Some(img) = &span.image {
+                        let w = px(f32::from(img.width) * t.ui_scale).min(width - left);
+                        let h = w * (f32::from(img.height) / f32::from(img.width.max(1)));
+                        row.pieces.push(Piece {
+                            span: index,
+                            source: offset..offset + span.text.len(),
+                            line: measure(window, &span.text, t.text_sm, &mut runs[index].style),
+                            image: true,
+                            x: px(0.),
+                            width: w,
+                            height: h,
+                        });
+                        offset += span.text.len();
                         continue;
                     }
-                    let shaped = shape(window, text, font_size, run.clone());
-                    line.push(Piece {
-                        span: index,
-                        source: offset..offset + text.len(),
-                        width: shaped.width(),
-                        line: shaped,
-                        image: false,
-                        x: px(0.),
-                        height,
-                    });
-                    offset += text.len();
+                    for (part, text) in span.text.split('\n').enumerate() {
+                        if part > 0 {
+                            offset += 1;
+                            if flow(&mut row, &mut rows, &runs)
+                                || row.wrap(&mut rows, offset, height, visible)
+                            {
+                                break 'layout true;
+                            }
+                        }
+                        let start = offset;
+                        offset += text.len();
+                        let text = reader.document.line_part(start..offset);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let shaped = measure(window, text, font_size, &mut runs[index].style);
+                        row.pieces.push(Piece {
+                            span: index,
+                            source: start..start + text.len(),
+                            width: shaped.width,
+                            line: shaped,
+                            image: false,
+                            x: px(0.),
+                            height,
+                        });
+                    }
                 }
+                if flow(&mut row, &mut rows, &runs) {
+                    break 'layout true;
+                }
+                y = row.y + row.height;
+                rows.push(row);
             }
-            row.flow(&mut rows, line, width - left, height);
-            y = row.y + row.height;
-            rows.push(row);
-        }
+            false
+        };
         let fold = reader.expandable && (clipped || rows.len() > limit);
-        if collapsed {
-            rows.truncate(limit);
-        }
         let height = rows.last().map_or(t.text_md, |row| row.y + row.height)
             + if fold { t.control_h_md } else { px(0.) };
         let end = rows.last().map_or(0, Row::end);
-        let aria_label = if end == reader.document.source.len() {
-            reader.document.aria_label.clone()
+        let aria_label = if end == source.len() {
+            source.clone()
         } else {
-            SharedString::from(reader.document.source[..end].to_owned())
+            SharedString::from(&source[..end])
         };
         Self {
             width,
             rows,
-            actions,
+            runs,
             fold,
             height,
             aria_label,
@@ -653,14 +764,15 @@ impl Layout {
         };
         let Some(piece) = row.pieces.iter().find(|piece| p.x < piece.x + piece.width) else {
             return Hit {
-                caret: doc.nearest(row.end()),
+                caret: row.end(),
                 target: None,
             };
         };
-        let target = (row.rect(piece).contains(&p) && self.actions[piece.span].is_some())
-            .then_some(piece.span);
+        let target = (row.rect(piece).contains(&p)
+            && self.runs[piece.span].span(doc).action.is_some())
+        .then_some(piece.span);
         Hit {
-            caret: doc.nearest(piece.index(p.x)),
+            caret: row.nearest(doc, piece.index(p.x)),
             target,
         }
     }
@@ -679,35 +791,53 @@ struct Atom {
     width: Pixels,
 }
 
-fn atoms(pieces: &[Piece]) -> Vec<Atom> {
-    let mut atoms = Vec::new();
-    for (index, piece) in pieces.iter().enumerate() {
-        let start = piece.source.start;
-        if piece.image {
-            atoms.push(Atom {
-                at: (index, start),
-                ch: None,
-                width: piece.width,
-            });
-            continue;
-        }
-        let line = &piece.line;
-        let mut glyphs = line.runs.iter().flat_map(|r| &r.glyphs).peekable();
-        let mut left = px(0.);
-        for (i, grapheme) in line.text.grapheme_indices(true) {
-            while glyphs.peek().is_some_and(|g| g.index < i + grapheme.len()) {
-                glyphs.next();
+fn atoms(pieces: &[Piece], doc: &Document) -> impl Iterator<Item = Atom> {
+    let glyphs = |i: usize| {
+        pieces[i]
+            .line
+            .runs
+            .iter()
+            .flat_map(|r| &r.glyphs)
+            .peekable()
+    };
+    let mut index = 0;
+    let mut left = px(0.);
+    let mut current = glyphs(index);
+    let range = pieces[0].source.start..pieces.last().unwrap().source.end;
+    doc.units(range).map(move |(byte, g)| {
+        let at = (index, byte);
+        let end = g.map_or(pieces[index].source.end, |g| byte + g.len());
+        let mut width = px(0.);
+        // One grapheme may span several independently shaped runs.
+        while let Some(piece) = pieces.get(index)
+            && end >= piece.source.end
+        {
+            width += piece.width - left;
+            left = px(0.);
+            index += 1;
+            if index < pieces.len() {
+                current = glyphs(index);
             }
-            let right = glyphs.peek().map_or(line.width(), |g| g.position.x);
-            atoms.push(Atom {
-                at: (index, start + i),
-                ch: grapheme.chars().next(),
-                width: right - left,
-            });
+        }
+        if let Some(piece) = pieces.get(index)
+            && end > piece.source.start
+        {
+            while current
+                .peek()
+                .is_some_and(|g| g.index < end - piece.source.start)
+            {
+                current.next();
+            }
+            let right = current.peek().map_or(piece.width, |g| g.position.x);
+            width += right - left;
             left = right;
         }
-    }
-    atoms
+        Atom {
+            at,
+            ch: g.and_then(|g| g.chars().next()),
+            width,
+        }
+    })
 }
 
 /// Closing marks, which stay with the text before them.
@@ -733,32 +863,47 @@ fn breakable(before: Option<char>, after: Option<char>) -> bool {
 
 /// Where each row after the first starts. A stretch wider than a whole row is
 /// cut wherever the row fills up.
-fn breaks(atoms: &[Atom], full: Pixels) -> Vec<(usize, usize)> {
+fn breaks(
+    atoms: impl IntoIterator<Item = Atom>,
+    full: Pixels,
+    limit: usize,
+) -> Vec<(usize, usize)> {
     let mut result = Vec::new();
-    let mut start = 0;
+    let mut previous = None;
     let mut used = px(0.);
-    // The last place this row may end, and the width used up to there.
     let mut preferred = None;
-    for (i, atom) in atoms.iter().enumerate() {
-        if i > start && breakable(atoms[i - 1].ch, atom.ch) {
-            preferred = Some((i, used));
+    atoms.into_iter().enumerate().try_for_each(|(i, atom)| {
+        if i > 0 && breakable(previous, atom.ch) {
+            preferred = Some((atom.at, used));
         }
-        if i > start && used + atom.width > full {
-            let (at, before) = preferred.take().unwrap_or((i, used));
-            result.push(atoms[at].at);
-            start = at;
+        if i > 0 && used + atom.width > full {
+            let (at, before) = preferred.take().unwrap_or((atom.at, used));
+            result.push(at);
             used -= before;
-            if i > start && used + atom.width > full {
+            if at != atom.at && used + atom.width > full {
                 result.push(atom.at);
-                start = i;
                 used = px(0.);
+            }
+            if result.len() >= limit {
+                return None;
             }
         }
         used += atom.width;
-    }
+        previous = atom.ch;
+        Some(())
+    });
     result
 }
 
+fn decoration(run: &TextRun, len: usize) -> gpui::DecorationRun {
+    gpui::DecorationRun {
+        len: len as u32,
+        color: run.color,
+        background_color: run.background_color,
+        underline: run.underline,
+        strikethrough: run.strikethrough,
+    }
+}
 impl Layout {
     fn paint(
         &self,
@@ -779,17 +924,26 @@ impl Layout {
             a: 0.30,
             ..t.accent
         };
-        for row in &self.rows {
+        let first = self
+            .rows
+            .partition_point(|row| origin.y + row.y + row.height <= mask.top());
+        for row in &self.rows[first..] {
             let top = origin + point(px(0.), row.y);
             if top.y > mask.bottom() {
                 break;
             }
-            if top.y + row.height <= mask.top() {
-                continue;
-            }
             if let Some(prefix) = &row.prefix {
-                let p = top + point((row.left - prefix.width() - px(4.)).max(px(0.)), px(0.));
-                let _ = prefix.paint(p, row.height, TextAlign::Left, None, window, cx);
+                let p = top + point((row.left - prefix.width - px(4.)).max(px(0.)), px(0.));
+                let style = reader.run(row.kind, SpanStyle::default(), false);
+                let _ = prefix.paint(
+                    p,
+                    row.height,
+                    TextAlign::Left,
+                    None,
+                    &[decoration(&style, prefix.len)],
+                    window,
+                    cx,
+                );
             }
             if row.kind == BlockKind::Quote {
                 window.paint_quad(fill(
@@ -824,6 +978,7 @@ impl Layout {
                         piece.height,
                         TextAlign::Left,
                         None,
+                        &[decoration(&self.runs[piece.span].style, piece.source.len())],
                         window,
                         cx,
                     );
@@ -845,6 +1000,7 @@ impl Layout {
                             piece.height,
                             TextAlign::Center,
                             Some(piece.width),
+                            &[decoration(&self.runs[piece.span].style, piece.source.len())],
                             window,
                             cx,
                         );
@@ -932,7 +1088,7 @@ impl Layout {
                 up.selection.set((press.hit.caret, hit.caret));
                 window.refresh();
                 if let Some(i) = press.released_on(hit)
-                    && let Some((_, action)) = &release_view.actions[i]
+                    && let Some(action) = &release_view.runs[i].span(&up.document).action
                 {
                     activate(action.clone(), window, cx);
                 }
@@ -988,11 +1144,22 @@ impl Layout {
         cx: &App,
     ) -> AnyElement {
         let mut root = self.pointer(reader, spec, bounds);
-        let mut seen = vec![false; self.actions.len()];
+        // Wrapping preserves document order: all boxes of one link are adjacent.
+        let mut last = None;
         let t = reader.theme;
-        for row in &self.rows {
+        let rows = if self
+            .runs
+            .iter()
+            .any(|r| r.span(&reader.document).action.is_some())
+        {
+            self.rows.as_slice()
+        } else {
+            &[]
+        };
+        for row in rows {
             for piece in &row.pieces {
-                let Some((label, action)) = &self.actions[piece.span] else {
+                let span = self.runs[piece.span].span(&reader.document);
+                let Some(action) = &span.action else {
                     continue;
                 };
                 let rect = row.rect(piece);
@@ -1003,7 +1170,7 @@ impl Layout {
                     .w(rect.size.width)
                     .h(rect.size.height)
                     .cursor_pointer();
-                if std::mem::replace(&mut seen[piece.span], true) {
+                if last.replace(piece.span) == Some(piece.span) {
                     root = root.child(area);
                     continue;
                 }
@@ -1020,7 +1187,7 @@ impl Layout {
                 root = root.child(
                     area.id(("span", piece.span))
                         .role(role)
-                        .aria_label(label.clone())
+                        .aria_label(span.text.clone())
                         .focusable()
                         .tab_stop(true)
                         .focus_visible(move |d| d.border_1().border_color(t.accent))
@@ -1201,9 +1368,9 @@ impl Element for RichText {
             let mut links = 0;
             for row in &layout.rows {
                 for piece in &row.pieces {
-                    let name = match &layout.actions[piece.span] {
-                        Some((_, TextAction::Seek { .. })) => "rich_seek",
-                        Some((_, TextAction::Link { .. })) if links < 2 => {
+                    let name = match &layout.runs[piece.span].span(&reader.document).action {
+                        Some(TextAction::Seek { .. }) => "rich_seek",
+                        Some(TextAction::Link { .. }) if links < 2 => {
                             links += 1;
                             if links == 1 {
                                 "rich_link"
@@ -1377,6 +1544,21 @@ pub(in crate::ui) fn preview(
 mod tests {
     use super::*;
 
+    fn selection_row(doc: &Document) -> Row {
+        Row {
+            pieces: vec![Piece {
+                span: 0,
+                source: 0..doc.source.len(),
+                line: Arc::default(),
+                image: false,
+                x: px(0.),
+                width: px(0.),
+                height: px(0.),
+            }],
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn copy_preserves_clusters_alt_text_and_only_real_line_breaks() {
         let doc = Document::new(&TextContent::Blocks {
@@ -1403,8 +1585,12 @@ mod tests {
             ],
         });
         assert_eq!(doc.source, "中👩🏽‍💻a\u{301}\n\n图文\n");
+        let row = selection_row(&doc);
         for offset in 0..=doc.source.len() {
-            assert!(doc.boundaries.contains(&doc.nearest(offset)));
+            let pos = row.nearest(&doc, offset);
+            assert!(
+                pos == doc.source.len() || doc.source.grapheme_indices(true).any(|(i, _)| i == pos)
+            );
         }
     }
 
@@ -1424,7 +1610,7 @@ mod tests {
         }
         let mut start = 0;
         let mut rows = Vec::new();
-        for (_, at) in breaks(&atoms, px(full)) {
+        for (_, at) in breaks(atoms, px(full), usize::MAX) {
             rows.push(text[start..at].to_owned());
             start = at;
         }
@@ -1440,19 +1626,17 @@ mod tests {
                 height: px(12.),
                 left: px(3.),
                 start: 0,
-                pieces: Vec::new(),
-                prefix: None,
-                kind: BlockKind::Paragraph,
+                ..Default::default()
             };
-            let pieces = ["一", "二"]
+            row.pieces = ["一", "二"]
                 .into_iter()
                 .enumerate()
                 .map(|(span, text)| {
-                    let mut line = ShapedLine::default();
-                    line.text = text.into();
-                    let layout = Arc::get_mut(&mut line).unwrap();
-                    layout.len = text.len();
-                    layout.width = px(10.);
+                    let line = Arc::new(gpui::LineLayout {
+                        len: text.len(),
+                        width: px(10.),
+                        ..Default::default()
+                    });
                     Piece {
                         span,
                         source: span * 3..span * 3 + 3,
@@ -1464,9 +1648,15 @@ mod tests {
                     }
                 })
                 .collect::<Vec<_>>();
-            let second = pieces[1].line.clone();
+            let second = row.pieces[1].line.clone();
             let mut rows = Vec::new();
-            row.flow(&mut rows, pieces, px(width), px(12.));
+            assert!(!row.flow(
+                &mut rows,
+                px(width),
+                usize::MAX,
+                &Document::new(&TextContent::plain("一二")),
+                |_| panic!("intact span reshaped")
+            ));
             assert_eq!(rows.len(), usize::from(wrapped));
             let last = row.pieces.last().unwrap();
             assert!(Arc::ptr_eq(&second, &last.line));
@@ -1474,6 +1664,76 @@ mod tests {
             assert_eq!(last.x, px(if wrapped { 3. } else { 13. }));
             assert_eq!(row.start, if wrapped { 3 } else { 0 });
         }
+    }
+
+    #[test]
+    fn folds_keep_styled_graphemes_and_image_alternatives_together() {
+        let mut flag = TextSpan::new("🇳");
+        flag.style.bold = true;
+        let image = TextSpan {
+            image: Some(iris_api::content::InlineImage {
+                url: "https://example.org/flag.png".into(),
+                width: 20,
+                height: 20,
+            }),
+            ..TextSpan::new("map")
+        };
+        let doc = Document::new(&TextContent::Blocks {
+            blocks: vec![TextBlock {
+                spans: vec![TextSpan::new("🇨"), flag, image, TextSpan::new("\u{301}x")],
+                ..Default::default()
+            }],
+        });
+        let mut offset = 0;
+        let pieces = doc.blocks[0]
+            .spans
+            .iter()
+            .enumerate()
+            .map(|(span, text)| {
+                let start = offset;
+                offset += text.text.len();
+                Piece {
+                    span,
+                    source: start..offset,
+                    line: Arc::default(),
+                    image: text.image.is_some(),
+                    x: px(0.),
+                    width: px(10.),
+                    height: px(12.),
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut units = atoms(&pieces, &doc);
+        let flag = units.next().unwrap();
+        assert_eq!((flag.at, flag.width), ((0, 0), px(20.)));
+        assert_eq!(units.next().unwrap().ch, None);
+        assert_eq!(units.next().unwrap().at, (3, 11));
+        assert_eq!(breaks(atoms(&pieces, &doc), px(1.), 1), [(2, 8)]);
+        let row = selection_row(&doc);
+        assert_eq!(row.nearest(&doc, 4), 8);
+        assert_eq!(row.nearest(&doc, 9), 8);
+        assert_eq!(row.nearest(&doc, 10), 11);
+    }
+
+    #[test]
+    fn hard_breaks_keep_crlf_in_copies_but_out_of_both_rows() {
+        let doc = Document::new(&TextContent::plain("A\r\nB\r"));
+        assert_eq!(doc.line_part(0..2), "A");
+        assert_eq!(doc.line_part(1..2), "");
+        assert_eq!(doc.line_part(3..5), "B\r");
+        assert_eq!(doc.source, "A\r\nB\r");
+    }
+
+    #[test]
+    fn fold_stops_scanning_at_the_first_hidden_row() {
+        let atoms = (0..2)
+            .map(|i| Atom {
+                at: (0, i),
+                ch: Some('a'),
+                width: px(10.),
+            })
+            .chain(std::iter::once_with(|| panic!("scanned past the fold")));
+        assert_eq!(breaks(atoms, px(1.), 1), [(0, 1)]);
     }
 
     #[test]
@@ -1500,18 +1760,51 @@ mod tests {
     }
 
     #[test]
+    fn selection_rounds_to_the_closest_grapheme_across_span_boundaries() {
+        let text = "e\u{301}🇨🇳👩🏽‍💻\r\nक्ष";
+        let doc = Document::new(&TextContent::Blocks {
+            blocks: vec![TextBlock {
+                spans: text.chars().map(|c| TextSpan::new(c.to_string())).collect(),
+                ..Default::default()
+            }],
+        });
+        let row = selection_row(&doc);
+        for (i, g) in text.grapheme_indices(true) {
+            for j in 0..g.len() {
+                assert_eq!(
+                    row.nearest(&doc, i + j),
+                    if j * 2 < g.len() { i } else { i + g.len() }
+                );
+            }
+        }
+        assert_eq!(row.nearest(&doc, usize::MAX), text.len());
+    }
+
+    #[test]
     fn adjacent_links_have_distinct_hit_boxes_and_reserve_inline_image_space() {
-        let doc = Document::new(&TextContent::plain("图图"));
-        let link = Some((
-            "图".to_string(),
-            TextAction::Link {
+        let span = TextSpan {
+            text: "图".into(),
+            action: Some(TextAction::Link {
                 url: "https://example.org/".into(),
-            },
-        ));
+            }),
+            ..Default::default()
+        };
+        let doc = Document::new(&TextContent::Blocks {
+            blocks: vec![TextBlock {
+                spans: vec![span.clone(), span],
+                ..Default::default()
+            }],
+        });
         let layout = Layout {
             width: px(60.),
-            aria_label: doc.aria_label.clone(),
-            actions: vec![link.clone(), link],
+            aria_label: doc.source.clone(),
+            runs: (0..2)
+                .map(|index| Run {
+                    block: 0,
+                    index,
+                    style: TextRun::default(),
+                })
+                .collect(),
             rows: vec![Row {
                 y: px(8.),
                 height: px(40.),
@@ -1521,15 +1814,14 @@ mod tests {
                     .map(|i| Piece {
                         span: i,
                         source: i * 3..(i + 1) * 3,
-                        line: ShapedLine::default(),
+                        line: Arc::default(),
                         image: true,
                         x: px(4. + 20. * i as f32),
                         width: px(20.),
                         height: px(20.),
                     })
                     .collect(),
-                prefix: None,
-                kind: BlockKind::Paragraph,
+                ..Default::default()
             }],
             fold: false,
             height: px(48.),

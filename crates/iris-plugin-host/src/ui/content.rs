@@ -188,7 +188,7 @@ impl WindowSession {
         if !Arc::ptr_eq(&slot.binding, binding) || !binding.manifest.supports_content() {
             return None;
         }
-        slot.content_owner.map(|id| id.to_string())
+        slot.session.map(|id| id.to_string())
     }
 
     pub fn content_action_allowed(

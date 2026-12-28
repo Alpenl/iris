@@ -11,7 +11,7 @@ mod capture_sort;
 type App = AppModel<MockAppSession>;
 
 fn album(dir: &TempAppDir) -> App {
-    let (mut app, _, _, video) = build_test_app_model(dir, Rc::default());
+    let (mut app, _, _, video) = build_test_app_model(dir);
     let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.join(name));
     let current = MediaUri::Local(a.clone());
     std::fs::write(&a, b"unchanged").unwrap();
@@ -591,7 +591,7 @@ fn private_photo_hides_imported_markers_until_the_identity_can_be_shared() {
 #[test]
 fn plugin_annotation_selections_hide_private_photos_and_preserve_video_access() {
     let dir = TempAppDir::new("private-photo-selection");
-    let (mut app, _, _, video) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, video) = build_test_app_model(&dir);
     let selection = |app: &App| {
         PluginController::annotation_selection_uri(app.playback.session(), app.settings())
     };
@@ -931,7 +931,7 @@ fn photo_filters_intersect_search_and_keep_the_current_sort_anchor() {
     filter(&mut app, Rating::AtLeast(3), Color::Unlabelled);
     assert_eq!(app.matching_photo_count(), 0);
     assert!(app.photo_step_target(1).is_none());
-    assert!(app.catalog.rows().is_empty());
+    assert_eq!(app.catalog.row_count(), 0);
     app.set_photo_filter(PhotoFilter::default());
     assert_eq!(app.catalog.photo_uris(), &[MediaUri::Local(c)]);
     app.set_search_query(String::new());
