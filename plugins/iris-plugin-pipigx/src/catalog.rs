@@ -213,9 +213,7 @@ pub fn parse_user_profile_page(
         id: posts_folder,
         name: "公开帖子".to_owned(),
         kind: SourceEntryKind::Folder,
-        size: profile.pointer("/postListInfo/total")
-            .or_else(|| profile.pointer("/post_list_info/total"))
-            .and_then(Value::as_u64),
+        size: None,
         modified_secs: None,
         duration: None,
         subtitle: Some("查看该用户发布的帖子".to_owned()),
