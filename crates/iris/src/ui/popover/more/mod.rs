@@ -17,7 +17,6 @@ use iris_app::playback::deinterlace_label;
 use iris_app::{
     EqChannel, PlaybackActionOutcome, SlideshowContext, SlideshowInterval, SlideshowTick, UiLocale,
 };
-use iris_core::catalog::MediaFilter;
 use iris_core::library::Kind;
 use iris_core::photo::PhotoBackground;
 use iris_core::player::{AspectMode, format_time};
@@ -39,6 +38,7 @@ use super::{
 };
 use crate::assets::Icon;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
+use iris_app::catalog::GalleryAlbum;
 
 const MORE_HEADER_PT: f32 = 6.;
 const MORE_HEADER_PB: f32 = 2.;
@@ -423,7 +423,7 @@ impl WindowShell {
         }
         let interval = self.catalog_ui.slideshow.interval().label(loc);
         self.reschedule_slideshow_timer(cx);
-        let msg = if active {
+        let msg = if self.catalog_ui.slideshow.is_active() {
             match loc {
                 UiLocale::ZhHans => format!("幻灯片播放 · 每 {interval}"),
                 UiLocale::En => format!("Slideshow · every {interval}"),
@@ -465,8 +465,6 @@ impl WindowShell {
     fn handle_slideshow_tick(
         &mut self,
         generation: u64,
-        from_queue: bool,
-        album_anchor: Option<&iris_core::media_uri::MediaUri>,
         interval: std::time::Duration,
         cx: &mut Context<Self>,
     ) -> Option<std::time::Duration> {
@@ -477,17 +475,12 @@ impl WindowShell {
             .on_tick(generation, ctx, Instant::now())
         {
             SlideshowTick::Advance => {
-                // Clearing the queue or opening another folder/archive must not silently
-                // turn the running slideshow into one of the newly visible photos.
-                let in_queue = self.app.photo_queue_active();
-                let same_album = album_anchor.is_none_or(|anchor| {
-                    self.playback()
-                        .photo_selection_uri()
-                        .as_ref()
-                        .is_some_and(|cur| anchor.same_photo_album(cur))
-                });
-                if in_queue == from_queue
-                    && same_album
+                if let Some((album, _)) = &self.catalog_ui.slideshow_task
+                    && album.allows_slideshow(
+                        self.catalog(),
+                        self.app.photo_queue_active(),
+                        self.playback().photo_selection_uri().as_ref(),
+                    )
                     && let Some(target) = self.app.slideshow_target(&mut self.catalog_ui.slideshow)
                 {
                     self.photos.direction = 1;
@@ -509,30 +502,26 @@ impl WindowShell {
     }
 
     fn reschedule_slideshow_timer(&mut self, cx: &mut Context<Self>) {
-        self.catalog_ui.slideshow_task = None;
+        let previous = self.catalog_ui.slideshow_task.take();
         if !self.catalog_ui.slideshow.is_active() {
             return;
         }
-        let generation = self.catalog_ui.slideshow.generation();
-        let from_queue = self.app.photo_queue_active();
-        let album_anchor = if from_queue || self.catalog().filter() == MediaFilter::FavoritesOnly {
-            None
-        } else {
-            self.playback().photo_selection_uri()
+        // Changing the interval must not rebind a running timer to another album.
+        let Some(album) = previous
+            .map(|(album, _)| album)
+            .or_else(|| GalleryAlbum::current(self.catalog(), self.app.photo_queue_active()))
+        else {
+            self.catalog_ui.slideshow.stop();
+            return;
         };
+        let generation = self.catalog_ui.slideshow.generation();
         let interval = self.catalog_ui.slideshow.interval().duration();
-        self.catalog_ui.slideshow_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let mut delay = interval;
             loop {
                 cx.background_executor().timer(delay).await;
                 let Ok(Some(next)) = this.update(cx, |this, cx| {
-                    this.handle_slideshow_tick(
-                        generation,
-                        from_queue,
-                        album_anchor.as_ref(),
-                        interval,
-                        cx,
-                    )
+                    this.handle_slideshow_tick(generation, interval, cx)
                 }) else {
                     break;
                 };
@@ -543,7 +532,8 @@ impl WindowShell {
                     this.catalog_ui.slideshow_task = None;
                 }
             });
-        }));
+        });
+        self.catalog_ui.slideshow_task = Some((album, task));
     }
 }
 

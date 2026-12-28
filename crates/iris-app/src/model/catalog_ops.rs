@@ -962,24 +962,13 @@ impl<S: SessionPort> AppModel<S> {
             .or(Some(playing))
     }
 
-    /// A queue may change independently of the directory. Check its filtered order
-    /// once, borrowing entries until we know the gallery needs a new snapshot.
-    pub fn filtered_photos(
-        &self,
-        previous_queue: Option<&Arc<Vec<MediaUri>>>,
-    ) -> Arc<Vec<MediaUri>> {
-        if !self.photo_queue_active() {
-            return Arc::clone(self.catalog.photo_snapshot());
+    /// The gallery and slideshow share the current ordered photo selection.
+    pub fn filtered_photos(&self) -> Arc<Vec<MediaUri>> {
+        if self.photo_queue_active() {
+            self.catalog.queue_photo_snapshot()
+        } else {
+            Arc::clone(self.catalog.photo_snapshot())
         }
-        let Some(previous) = previous_queue else {
-            return Arc::new(self.catalog.queue_photos().cloned().collect());
-        };
-        let mut photos = Vec::with_capacity(previous.len());
-        photos.extend(self.catalog.queue_photos());
-        if previous.iter().eq(photos.iter().copied()) {
-            return Arc::clone(previous);
-        }
-        Arc::new(photos.into_iter().cloned().collect())
     }
 
     /// Borrow matching files in export order. Archive pages do not have a local photo path.
@@ -1058,7 +1047,7 @@ impl<S: SessionPort> AppModel<S> {
         let action = if slides.shuffled()
             && let Some(current) = self.playback.photo_selection_uri()
         {
-            let uri = slides.shuffled_target(&self.filtered_photos(None), &current)?;
+            let uri = slides.shuffled_target(&self.filtered_photos(), &current)?;
             StepAction::OpenMediaUri {
                 replay: None,
                 uri,

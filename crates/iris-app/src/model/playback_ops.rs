@@ -18,7 +18,7 @@ use iris_core::settings::{
     MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
     MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY,
     MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof, Settings, SubLang,
-    sanitize_sub_font,
+    sanitize_font_name,
 };
 use iris_core::store::FolderSkip;
 
@@ -855,7 +855,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn set_sub_font(&mut self, font: &str) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        self.commit_sub_style(|s| &mut s.sub_font, sanitize_sub_font(font))
+        self.commit_sub_style(|s| &mut s.sub_font, sanitize_font_name(font))
     }
 
     pub fn step_sub_border_size(

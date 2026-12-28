@@ -23,7 +23,7 @@ use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use super::backup::render_backup_section;
 use super::file_associations::render_file_associations_section;
-use super::{confirm_button, wb_segmented_row};
+use super::{confirm_button, segmented_row};
 use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -128,7 +128,7 @@ fn startup_window_section(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    wb_segmented_row(
+    segmented_row(
         model,
         "set-win-startup",
         s_str::window_startup_copy(loc),

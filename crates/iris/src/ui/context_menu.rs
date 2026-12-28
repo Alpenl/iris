@@ -14,7 +14,7 @@ use iris_app::sidebar_pages::{
 };
 use iris_app::{ActiveSource, CatalogController};
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::catalog::QueueItem;
+use iris_core::catalog::{CatalogItem, QueueItem};
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -1052,6 +1052,16 @@ impl ContextTarget {
     }
 }
 
+fn context_media_row<'a>(
+    catalog: &'a CatalogController,
+    row: &MediaUri,
+    uri: &MediaUri,
+) -> Option<&'a CatalogItem> {
+    catalog
+        .item_by_row_uri(row)
+        .filter(|item| &item.uri == uri && item.can_open_media())
+}
+
 fn media_context_entries<'a>(
     loc: UiLocale,
     catalog: &CatalogController,
@@ -1059,13 +1069,13 @@ fn media_context_entries<'a>(
     playlist: impl FnOnce() -> PlaylistView<'a>,
 ) -> Vec<ContextEntry> {
     let queue = catalog.queue();
-    let (uri, title, kind, folder_id, playlist_row, catalog_row) = match target {
+    let (uri, title, kind, folder_id, playlist_row, catalog_item) = match target {
         ContextTarget::Playlist(key) => {
             // The playing list can outlive the folder currently open in Browse.
             let view = playlist();
             let (name, kind, row) =
                 if let Some(PlaylistTarget::Catalog(item)) = view.source_target(key) {
-                    (item.name.as_str(), item.media_kind(), Some(item.row_uri()))
+                    (item.name.as_str(), item.media_kind(), Some(item))
                 } else if let PlaylistVirtualRow::Queue { queue_index } = key.row()
                     && view.matches_row(key)
                     && let Some(item) = view.queue_item_by_index(queue_index)
@@ -1083,24 +1093,21 @@ fn media_context_entries<'a>(
             kind,
             folder_id,
         } => {
-            if let Some(row) = catalog_row
-                && !catalog
-                    .item_by_row_uri(row)
-                    .is_some_and(|item| &item.uri == uri && item.is_playable())
-            {
-                return Vec::new();
-            }
-            (
-                uri,
-                title.as_str(),
-                *kind,
-                folder_id.as_deref(),
-                None,
-                catalog_row.as_deref(),
-            )
+            let item = if let Some(row) = catalog_row {
+                let Some(item) =
+                    context_media_row(catalog, row, uri).filter(|item| item.media_kind() == *kind)
+                else {
+                    return Vec::new();
+                };
+                Some(item)
+            } else {
+                None
+            };
+            (uri, title.as_str(), *kind, folder_id.as_deref(), None, item)
         }
         _ => unreachable!("non-media context target"),
     };
+    let catalog_row = catalog_item.map(CatalogItem::row_uri);
     let mut out = Vec::new();
     let is_fav = catalog.store().is_favorite(uri);
     let in_queue = queue.contains(uri);
@@ -1140,7 +1147,9 @@ fn media_context_entries<'a>(
         },
     ));
 
-    if let Some(k) = kind {
+    if let Some(k) = kind
+        && (in_queue || catalog_item.is_none_or(CatalogItem::is_playable))
+    {
         let queue_row =
             playlist_row.filter(|key| matches!(key.row(), PlaylistVirtualRow::Queue { .. }));
         // Click and Enter resolve by ID against the live menu. A background add
@@ -1192,6 +1201,8 @@ fn media_context_entries<'a>(
                 }
             }
         }
+    }
+    if kind.is_some() {
         out.push(ContextEntry::item(
             Some(if is_fav { Icon::StarFill } else { Icon::Star }),
             if is_fav {
@@ -1666,11 +1677,7 @@ impl WindowShell {
                     }
                 } else {
                     if let Some(row) = catalog_row {
-                        let Some(item) = self
-                            .catalog()
-                            .item_by_row_uri(&row)
-                            .filter(|item| item.uri == uri && item.is_playable())
-                            .cloned()
+                        let Some(item) = context_media_row(self.catalog(), &row, &uri).cloned()
                         else {
                             return;
                         };
@@ -1873,6 +1880,70 @@ mod tests {
         assert!(!resolves(&replaced, &favorite));
         assert!(resolves(&queued, &favorite));
         assert!(resolves(&replaced, &cursor(&replaced, queue_action)));
+    }
+
+    #[test]
+    fn missing_favorite_can_be_retried_or_removed_but_not_queued_until_restored() {
+        use super::{ContextTarget, MediaUri, QueueItem, media_context_entries};
+        use iris_core::catalog::MediaFilter;
+
+        let (mut rig, current) = TestPlaylistRig::new("missing-video", &["A"], Some(0), &[]);
+        let uri = current.unwrap();
+        assert!(rig.catalog.toggle_favorite(&uri, &rig.plugins, None, None));
+        rig.catalog.set_filter(MediaFilter::FavoritesOnly, None);
+        let scan = rig.catalog.begin_favorite_scan().unwrap().run();
+        assert!(rig.catalog.finish_favorite_scan(scan, None));
+        let menu = |rig: &TestPlaylistRig, media: &MediaUri| {
+            let target = ContextTarget::Media {
+                uri: media.clone(),
+                catalog_row: Some(Box::new(uri.clone())),
+                title: "A".into(),
+                kind: Some(Kind::Video),
+                folder_id: None,
+            };
+            media_context_entries(UiLocale::En, &rig.catalog, &target, || unreachable!())
+        };
+        let contains = |rows: &[ContextEntry], accepts: fn(&ContextAction) -> bool| {
+            rows.iter()
+                .any(|e| matches!(e, ContextEntry::Item { action, .. } if accepts(action)))
+        };
+        let queue = |a: &ContextAction| matches!(a, ContextAction::MediaToggleQueue { .. });
+        assert!(menu(&rig, &MediaUri::Local("other.mp4".into())).is_empty());
+        let missing = menu(&rig, &uri);
+        assert!(contains(&missing, |a| matches!(
+            a,
+            ContextAction::MediaOpen { .. }
+        )));
+        assert!(contains(&missing, |a| matches!(
+            a,
+            ContextAction::MediaToggleFavorite(_)
+        )));
+        assert!(!contains(&missing, queue));
+        let row = rig.catalog.item_by_row_uri(&uri).unwrap();
+        assert!(QueueItem::from_catalog_item(row).is_none());
+        assert!(
+            rig.catalog
+                .push_queue_item(QueueItem::new(uri.clone(), "A", Kind::Video))
+        );
+        assert!(contains(&menu(&rig, &uri), |a| matches!(
+            a,
+            ContextAction::MediaToggleQueue {
+                remove_revision: Some(_),
+                ..
+            }
+        )));
+        assert!(rig.catalog.remove_queue_uri(&uri));
+
+        std::fs::write(uri.as_local_path().unwrap(), b"restored").unwrap();
+        rig.catalog.invalidate_favorite_items();
+        let scan = rig.catalog.begin_favorite_scan().unwrap().run();
+        assert!(rig.catalog.finish_favorite_scan(scan, Some(&uri)));
+        assert!(contains(&menu(&rig, &uri), queue));
+        assert!(
+            !rig.catalog
+                .toggle_favorite(&uri, &rig.plugins, Some(&uri), None)
+        );
+        assert!(menu(&rig, &uri).is_empty());
     }
 
     #[test]

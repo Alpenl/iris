@@ -26,6 +26,7 @@ use gpui::{
     ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
+use iris_app::{PlaybackActionOutcome, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
 use iris_core::settings::path as settings_path;
 
@@ -144,15 +145,31 @@ pub(super) fn render_sub_view_tabs<V: Copy + Eq + 'static>(
     }))
 }
 
-/// Click/toggle listener that applies a [`iris_app::WorkbenchDomainChanges`] mutation
-/// against the latest shell state (even if rapid clicks arrive before repaint).
-pub(super) fn wb_listener<E: 'static>(
+// Controls share the same rendering and event plumbing. Only playback settings
+// must also apply a player outcome before publishing the workbench changes.
+trait ApplySetting {
+    fn apply(self, shell: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>);
+}
+
+impl ApplySetting for WorkbenchDomainChanges {
+    fn apply(self, shell: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>) {
+        shell.apply_workbench_changes(self, Some(window), cx);
+    }
+}
+
+impl ApplySetting for (PlaybackActionOutcome, WorkbenchDomainChanges) {
+    fn apply(self, shell: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>) {
+        shell.apply_playback_action(self.0, cx);
+        self.1.apply(shell, window, cx);
+    }
+}
+
+fn setting_listener<E: 'static, R: ApplySetting>(
     model: &Entity<WindowShell>,
-    mutate: impl Fn(&mut WindowShell) -> iris_app::WorkbenchDomainChanges + 'static,
+    mutate: impl Fn(&mut WindowShell) -> R + 'static,
 ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
     model_listener(model, move |this, _, w, cx| {
-        let wb = mutate(this);
-        this.apply_workbench_changes(wb, Some(w), cx);
+        mutate(this).apply(this, w, cx);
     })
 }
 
@@ -173,14 +190,14 @@ pub(super) fn confirm_button(
     Button::text(id, text, variant, size, t)
 }
 
-pub(super) fn wb_toggle_row(
+fn toggle_row<R: ApplySetting>(
     model: &Entity<WindowShell>,
     id: &'static str,
     (title, hint): (impl Into<SharedString>, impl Into<SharedString>),
     checked: bool,
     disabled_reason: Option<SharedString>,
     t: ThemeTokens,
-    mutate: impl Fn(&mut WindowShell, bool) -> iris_app::WorkbenchDomainChanges + 'static,
+    mutate: impl Fn(&mut WindowShell, bool) -> R + 'static,
 ) -> gpui::Div {
     setting_row(
         title,
@@ -191,96 +208,34 @@ pub(super) fn wb_toggle_row(
             t,
             disabled_reason,
             model_listener(model, move |this, &next, w, cx| {
-                let wb = mutate(this, next);
-                this.apply_workbench_changes(wb, Some(w), cx);
+                mutate(this, next).apply(this, w, cx);
             }),
         ),
         t,
     )
 }
 
-pub(super) fn wb_segmented_row<T: Copy + PartialEq + 'static>(
+fn segmented_row<T: Copy + PartialEq + 'static, R: ApplySetting>(
     model: &Entity<WindowShell>,
     id: &'static str,
     (title, hint): (impl Into<SharedString>, impl Into<SharedString>),
     options: &[(&'static str, T)],
     current: T,
     t: ThemeTokens,
-    mutate: impl Fn(&mut WindowShell, T) -> iris_app::WorkbenchDomainChanges + Copy + 'static,
+    mutate: impl Fn(&mut WindowShell, T) -> R + Copy + 'static,
 ) -> gpui::Div {
     setting_row(
         title,
         hint,
         segmented(id, options, current, t, model, move |this, val, w, cx| {
-            let wb = mutate(this, val);
-            this.apply_workbench_changes(wb, Some(w), cx);
-        }),
-        t,
-    )
-}
-
-pub(super) fn pb_toggle_row(
-    model: &Entity<WindowShell>,
-    id: &'static str,
-    (title, hint): (&'static str, &'static str),
-    checked: bool,
-    t: ThemeTokens,
-    mutate: impl Fn(
-        &mut WindowShell,
-        bool,
-    ) -> (
-        iris_app::PlaybackActionOutcome,
-        iris_app::WorkbenchDomainChanges,
-    ) + 'static,
-) -> gpui::Div {
-    setting_row(
-        title,
-        hint,
-        toggle(
-            id,
-            checked,
-            t,
-            None,
-            model_listener(model, move |this, &next, w, cx| {
-                let (out, wb) = mutate(this, next);
-                this.apply_playback_action(out, cx);
-                this.apply_workbench_changes(wb, Some(w), cx);
-            }),
-        ),
-        t,
-    )
-}
-
-pub(super) fn pb_segmented_row<T: Copy + PartialEq + 'static>(
-    model: &Entity<WindowShell>,
-    id: &'static str,
-    (title, hint): (&'static str, &'static str),
-    options: &[(&'static str, T)],
-    current: T,
-    t: ThemeTokens,
-    mutate: impl Fn(
-        &mut WindowShell,
-        T,
-    ) -> (
-        iris_app::PlaybackActionOutcome,
-        iris_app::WorkbenchDomainChanges,
-    ) + Copy
-    + 'static,
-) -> gpui::Div {
-    setting_row(
-        title,
-        hint,
-        segmented(id, options, current, t, model, move |this, val, w, cx| {
-            let (out, wb) = mutate(this, val);
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, Some(w), cx);
+            mutate(this, val).apply(this, w, cx);
         }),
         t,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stepper_row<T: PartialOrd + Copy>(
+fn stepper_row<T: PartialOrd + Copy, R: ApplySetting>(
     model: &Entity<WindowShell>,
     id: &'static str,
     (title, hint): (&'static str, &'static str),
@@ -290,8 +245,8 @@ fn stepper_row<T: PartialOrd + Copy>(
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
-    on_step: impl Fn(&mut WindowShell, isize, &mut Window, &mut Context<WindowShell>) + Copy + 'static,
-    on_reset: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
+    step: impl Fn(&mut WindowShell, isize) -> R + Copy + 'static,
+    reset: impl Fn(&mut WindowShell) -> R + 'static,
 ) -> gpui::Div {
     setting_row(
         title,
@@ -304,95 +259,11 @@ fn stepper_row<T: PartialOrd + Copy>(
             loc,
             t,
             cx,
-            model_listener(model, move |this, _, w, cx| on_step(this, -1, w, cx)),
-            model_listener(model, move |this, _, w, cx| on_step(this, 1, w, cx)),
-            model_listener(model, move |this, _, w, cx| on_reset(this, w, cx)),
+            setting_listener(model, move |this| step(this, -1)),
+            setting_listener(model, move |this| step(this, 1)),
+            setting_listener(model, reset),
         ),
         t,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn wb_stepper_row<T: PartialOrd + Copy>(
-    model: &Entity<WindowShell>,
-    id: &'static str,
-    copy: (&'static str, &'static str),
-    display: String,
-    bounds: (T, T, T),
-    dirty: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-    step: impl Fn(&mut WindowShell, isize) -> iris_app::WorkbenchDomainChanges + Copy + 'static,
-    reset: impl Fn(&mut WindowShell) -> iris_app::WorkbenchDomainChanges + 'static,
-) -> gpui::Div {
-    stepper_row(
-        model,
-        id,
-        copy,
-        display,
-        bounds,
-        dirty,
-        loc,
-        t,
-        cx,
-        move |this, dir, w, cx| {
-            let wb = step(this, dir);
-            this.apply_workbench_changes(wb, Some(w), cx);
-        },
-        move |this, w, cx| {
-            let wb = reset(this);
-            this.apply_workbench_changes(wb, Some(w), cx);
-        },
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn pb_stepper_row<T: PartialOrd + Copy>(
-    model: &Entity<WindowShell>,
-    id: &'static str,
-    copy: (&'static str, &'static str),
-    display: String,
-    bounds: (T, T, T),
-    dirty: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-    step: impl Fn(
-        &mut WindowShell,
-        isize,
-    ) -> (
-        iris_app::PlaybackActionOutcome,
-        iris_app::WorkbenchDomainChanges,
-    ) + Copy
-    + 'static,
-    reset: impl Fn(
-        &mut WindowShell,
-    ) -> (
-        iris_app::PlaybackActionOutcome,
-        iris_app::WorkbenchDomainChanges,
-    ) + 'static,
-) -> gpui::Div {
-    stepper_row(
-        model,
-        id,
-        copy,
-        display,
-        bounds,
-        dirty,
-        loc,
-        t,
-        cx,
-        move |this, dir, w, cx| {
-            let (out, wb) = step(this, dir);
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, Some(w), cx);
-        },
-        move |this, w, cx| {
-            let (out, wb) = reset(this);
-            this.apply_playback_action(out, cx);
-            this.apply_workbench_changes(wb, Some(w), cx);
-        },
     )
 }
 

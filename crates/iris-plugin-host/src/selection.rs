@@ -14,29 +14,34 @@ use iris_core::store::{self, AnnotationError};
 pub(crate) use upload::Uploads;
 pub use upload::{SelectedFile, SelectionPicker};
 
-pub fn annotation_error_code(error: AnnotationError) -> ErrorCode {
-    match error {
-        AnnotationError::InvalidArgument => ErrorCode::InvalidArgument,
-        AnnotationError::Denied => ErrorCode::Denied,
-        AnnotationError::QuotaExceeded => ErrorCode::QuotaExceeded,
-        AnnotationError::Backpressure => ErrorCode::Backpressure,
-        AnnotationError::RangeInvalid => ErrorCode::RangeInvalid,
-        AnnotationError::Conflict => ErrorCode::StaleHandle,
-        AnnotationError::Cancelled => ErrorCode::Cancelled,
-        AnnotationError::Io => ErrorCode::IoError,
-    }
+// Rechecking the selection during a transaction crosses this boundary twice.
+// In particular an expired selection must still surface as a stale handle.
+macro_rules! annotation_errors {
+    ($($store:ident => $api:ident),+ $(,)?) => {
+        pub fn annotation_error_code(error: AnnotationError) -> ErrorCode {
+            match error {
+                $(AnnotationError::$store => ErrorCode::$api,)+
+            }
+        }
+
+        pub(crate) fn error_code_to_annotation(code: ErrorCode) -> AnnotationError {
+            match code {
+                $(ErrorCode::$api => AnnotationError::$store,)+
+                _ => AnnotationError::Io,
+            }
+        }
+    };
 }
 
-pub(crate) fn error_code_to_annotation(code: ErrorCode) -> AnnotationError {
-    match code {
-        ErrorCode::InvalidArgument => AnnotationError::InvalidArgument,
-        ErrorCode::Denied => AnnotationError::Denied,
-        ErrorCode::QuotaExceeded => AnnotationError::QuotaExceeded,
-        ErrorCode::Backpressure => AnnotationError::Backpressure,
-        ErrorCode::RangeInvalid => AnnotationError::RangeInvalid,
-        ErrorCode::Cancelled => AnnotationError::Cancelled,
-        _ => AnnotationError::Io,
-    }
+annotation_errors! {
+    InvalidArgument => InvalidArgument,
+    Denied => Denied,
+    QuotaExceeded => QuotaExceeded,
+    Backpressure => Backpressure,
+    RangeInvalid => RangeInvalid,
+    Conflict => StaleHandle,
+    Cancelled => Cancelled,
+    Io => IoError,
 }
 
 fn color_to_store(c: ColorLabel) -> store::ColorLabel {
@@ -238,10 +243,11 @@ impl SelectionGrants {
         let mut bytes = 0;
         for uri in &uris {
             let key = uri.to_uri_string();
-            if !uri.may_share_identity() || key.len() > 8192 || !keys.insert(key.clone()) {
+            let len = key.len();
+            if !uri.may_share_identity() || len > 8192 || !keys.insert(key) {
                 return Err(ErrorCode::InvalidArgument);
             }
-            bytes += key.len() + 512;
+            bytes += len + 512;
         }
         if bytes > 1 << 20 {
             return Err(ErrorCode::QuotaExceeded);
@@ -264,13 +270,13 @@ impl SelectionGrants {
         );
         Ok(id)
     }
-    fn get(
+    pub(crate) fn permit(
         &self,
         owner: &str,
         instance: Id,
         generation: Id,
         id: Id,
-    ) -> Result<&Selection, ErrorCode> {
+    ) -> Result<SelectionPermit, ErrorCode> {
         if owner != self.owner {
             return Err(ErrorCode::Denied);
         }
@@ -281,17 +287,7 @@ impl SelectionGrants {
         if value.generation != generation || value.expires <= Instant::now() {
             return Err(ErrorCode::StaleHandle);
         }
-        Ok(value)
-    }
-    pub(crate) fn permit(
-        &self,
-        owner: &str,
-        instance: Id,
-        generation: Id,
-        id: Id,
-    ) -> Result<SelectionPermit, ErrorCode> {
-        self.get(owner, instance, generation, id)?;
-        Ok(SelectionPermit(self.values[&id].clone()))
+        Ok(SelectionPermit(Arc::clone(value)))
     }
     pub(crate) fn revoke(&mut self) {
         for value in self.values.values() {
@@ -343,7 +339,13 @@ mod tests {
         );
         scope.revoke();
         assert_eq!(permit.check(), Err(ErrorCode::StaleHandle));
-        assert!(permit.uris().is_err());
+        assert_eq!(permit.uris(), Err(ErrorCode::StaleHandle));
+        let recheck = permit.check().map_err(error_code_to_annotation);
+        assert_eq!(recheck, Err(AnnotationError::Conflict));
+        assert_eq!(
+            recheck.map_err(annotation_error_code),
+            Err(ErrorCode::StaleHandle)
+        );
         assert_eq!(ledger.used(None, Resource::Handle), 1);
         drop(permit);
         assert!(scope.permit("a", Id(3), Id(1), id).is_err());

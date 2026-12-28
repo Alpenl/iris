@@ -24,7 +24,7 @@ use super::window_manager::WindowManager;
 
 // Browsing a folder is independent of whether the provider can play it.
 fn catalog_open_error(item: &CatalogItem, locale: UiLocale) -> Option<&'static str> {
-    (!item.is_folder() && !item.is_playable())
+    (!item.is_folder() && !item.can_open_media())
         .then_some(locale.pick("播放项不可用", "Playback item unavailable"))
 }
 
@@ -259,7 +259,14 @@ impl WindowShell {
                 self.clear_search_on_navigation();
                 self.open_path(&path, cx);
             }
-            (_, MediaUri::Local(path)) => self.open_path(&path, cx),
+            (_, MediaUri::Local(path)) => {
+                if item.unavailable && self.catalog().filter() == MediaFilter::FavoritesOnly {
+                    // Refresh the list in parallel with the user's explicit open.
+                    self.app.catalog_mut().invalidate_favorite_items();
+                    self.scan_visible_favorites(cx);
+                }
+                self.open_path(&path, cx);
+            }
             (_, MediaUri::Archive { archive, entry }) => {
                 self.open_archive_entry(&archive, &entry, cx);
             }
@@ -548,21 +555,8 @@ impl WindowShell {
     ) {
         match action {
             StepAction::OpenMediaUri { uri, title, replay } => match (&uri, replay) {
-                (MediaUri::Local(path), Some(replay)) => {
-                    self.start_local_open(
-                        path,
-                        iris_app::LocalOpenIntent::Replay(replay),
-                        None,
-                        cx,
-                    );
-                }
-                (MediaUri::Archive { archive, entry }, Some(replay)) => {
-                    self.open_archive_entry_with_intent(
-                        archive,
-                        entry,
-                        iris_app::LocalOpenIntent::Replay(replay),
-                        cx,
-                    );
+                (MediaUri::Local(_) | MediaUri::Archive { .. }, Some(replay)) => {
+                    self.start_local_open(uri, iris_app::LocalOpenIntent::Replay(replay), None, cx);
                 }
                 (MediaUri::HttpUrl(url), replay) => self.open_direct_stream(url, title, replay, cx),
                 _ => self.open_media_uri(&uri, title, cx),
@@ -596,7 +590,7 @@ impl WindowShell {
 }
 
 #[test]
-fn unavailable_media_is_rejected_before_open_but_folders_remain_browsable() {
+fn unavailable_provider_media_is_blocked_but_local_files_can_be_retried() {
     let uri = MediaUri::parse("iris-plugin://demo/drive/clip");
     let mut item = iris_app::fav_uri_to_catalog_item((uri, None));
     assert_eq!(catalog_open_error(&item, UiLocale::En), None);
@@ -607,4 +601,8 @@ fn unavailable_media_is_rejected_before_open_but_folders_remain_browsable() {
     );
     item.kind = CatalogItemKind::Folder { folder_id: None };
     assert_eq!(catalog_open_error(&item, UiLocale::En), None);
+    item.kind = CatalogItemKind::Media(Kind::Photo);
+    item.uri = MediaUri::Local("restored.jpg".into());
+    assert_eq!(catalog_open_error(&item, UiLocale::En), None);
+    assert!(!item.is_playable());
 }

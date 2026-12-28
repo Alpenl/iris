@@ -23,7 +23,7 @@ use crate::settings::{
     MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH,
     MIN_SPEED, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
     MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault, Settings, Side, UiSize, WindowFrame,
-    sanitize_sub_font,
+    sanitize_font_name,
 };
 use crate::write_guard::{WriteGuard, save_fail_closed_json};
 
@@ -460,7 +460,7 @@ pub fn sanitize_preset(preset: &mut WorkspacePreset) {
             .filter(|s| s.is_finite())
             .map(|s| s.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE));
         pb.sub_pos = pb.sub_pos.map(|p| p.clamp(MIN_SUB_POS, MAX_SUB_POS));
-        pb.sub_font = pb.sub_font.as_deref().map(sanitize_sub_font);
+        pb.sub_font = pb.sub_font.as_deref().map(sanitize_font_name);
         pb.sub_border_size = pb
             .sub_border_size
             .filter(|v| v.is_finite())

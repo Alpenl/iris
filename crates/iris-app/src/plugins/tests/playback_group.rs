@@ -881,6 +881,28 @@ fn native_directory_uses_row_identity_for_navigation_and_target_identity_for_que
     let (_, source, position) = catalog.play_source_view(Some(&second.uri)).unwrap();
     assert_eq!(source.len(), 3);
     assert_eq!(source[position.unwrap()].row_uri(), second.row_uri());
+    // Browsing a different folder may reuse the captured playlist's row ID.
+    // The old occurrence must not inherit the new target's watch progress.
+    let original = rig.ctrl.pages().last().unwrap().clone();
+    for (target, expected) in [("song-A", Some(0.5)), ("song-B", None)] {
+        let mut page = original.page.clone();
+        let row = page.entries.last_mut().unwrap();
+        assert_eq!(row.id, "row-3");
+        row.playback_id = Some(target.into());
+        row.watched_ratio = Some(0.5);
+        *rig.ctrl.browse.pages.last_mut().unwrap() = Arc::new(iris_plugin_host::AcceptedPage {
+            view: original.view,
+            append: original.append,
+            page,
+            lease: original.lease.clone(),
+        });
+        let view = crate::sidebar_pages::PlaylistView::new(&catalog, &rig.ctrl, Some(&second.uri));
+        assert_eq!(
+            view.source_row(position.unwrap()).unwrap().watched_ratio,
+            expected
+        );
+    }
+    *rig.ctrl.browse.pages.last_mut().unwrap() = original;
     assert!(!catalog.is_queue_active(Some(&second.uri)));
     catalog.begin_queue_cut_in(&rig.ctrl, &second.uri);
     assert!(catalog.is_queue_active(Some(&second.uri)));

@@ -22,7 +22,7 @@ use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_THEME_ID};
 
 pub(crate) use parse::MAX_SETTINGS_FILE_BYTES;
 pub(crate) use parse::sanitize_bounded_text;
-pub use parse::sanitize_sub_font;
+pub use parse::sanitize_font_name;
 pub use types::{
     AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode,
     AutoUpdateMode, BOOST_MAX_VOLUME, DEFAULT_AUDIO_GAIN_DB, DEFAULT_AUDIO_MIX_DB,
@@ -31,8 +31,8 @@ pub use types::{
     DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, DEFAULT_SUB_SHADOW_OFFSET,
     DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle, FitWindowToVideoPreference, FullscreenClock,
     HoldSpeedBoostRate, Hwdec, MAX_AUDIO_DELAY, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB,
-    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SECONDARY_SUB_GAP, MAX_SPEED,
-    MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_FONT_LEN, MAX_SUB_POS,
+    MAX_DIRECTORY_WIDTH, MAX_FONT_NAME_BYTES, MAX_FULLSCREEN_HIDE_MS, MAX_SECONDARY_SUB_GAP,
+    MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY, MAX_SUB_POS,
     MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB,
     MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SECONDARY_SUB_GAP, MIN_SPEED,
     MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
@@ -89,21 +89,18 @@ macro_rules! field {
             },
         }
     };
-    ($name:ident: $ty:ty $(= $initial:expr)? => opt_text($max:expr)) => {
+    ($name:ident: $ty:ty => font($normalize:expr)) => {{
+        const NORMALIZE: fn(&str) -> Option<String> = $normalize;
         Field {
             key: stringify!($name),
             load: |s, v| {
-                let clean = sanitize_line_value(v);
-                if clean.len() <= $max {
+                if let Some(clean) = NORMALIZE(v) {
                     s.$name = clean;
                 }
             },
-            save: |s| {
-                let clean = sanitize_line_value(&s.$name);
-                (!clean.is_empty() && clean.len() <= $max).then_some(clean)
-            },
+            save: |s| NORMALIZE(&s.$name).filter(|name| !name.is_empty()),
         }
-    };
+    }};
     ($name:ident: $ty:ty $(= $initial:expr)? => ids) => {
         Field {
             key: stringify!($name),
@@ -284,15 +281,7 @@ settings! {
     /// `secondary_sub_follow_primary` is enabled.
     secondary_sub_gap: i64 = DEFAULT_SECONDARY_SUB_GAP => int(MIN_SECONDARY_SUB_GAP, MAX_SECONDARY_SUB_GAP),
     /// Optional custom subtitle font family name (empty uses mpv default `sans-serif`).
-    sub_font: String => custom(
-        load = |s, v| {
-            s.sub_font = sanitize_sub_font(v);
-        },
-        save = |s| {
-            let clean = sanitize_sub_font(&s.sub_font);
-            (!clean.is_empty()).then_some(clean)
-        }
-    ),
+    sub_font: String => font(|v| Some(sanitize_font_name(v))),
     /// Subtitle outline/border thickness (`0.0..=6.0`, mpv `sub-border-size`).
     sub_border_size: f64 = DEFAULT_SUB_BORDER_SIZE => float(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE, "{:.2}"),
     /// Subtitle drop-shadow offset (`0.0..=4.0`, mpv `sub-shadow-offset`).
@@ -424,9 +413,9 @@ settings! {
     /// Global UI size: Small, Standard, Large, or XLarge.
     ui_size: UiSize => enum,
     /// Optional custom UI font family name (empty uses built-in Space Grotesk).
-    ui_font: String => opt_text(128),
+    ui_font: String => font(parse::checked_font_name),
     /// Optional custom monospace font family name (empty uses built-in IBM Plex Mono).
-    mono_font: String => opt_text(128),
+    mono_font: String => font(parse::checked_font_name),
     /// Automatic client update check and background download policy.
     auto_update: AutoUpdateMode => enum,
     /// UI language preference (`system`, `zh-hans`, or `en`).
@@ -765,14 +754,14 @@ mod tests {
         DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE,
         DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, DockStyle, FIELDS,
         FitWindowToVideoPreference, FullscreenClock, HoldSpeedBoostRate, Hwdec, MAX_AUDIO_GAIN_DB,
-        MAX_AUDIO_MIX_DB, MAX_DIRECTORY_WIDTH, MAX_SECONDARY_SUB_GAP, MAX_SUB_BACK_OPACITY,
-        MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
-        MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY,
-        MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof,
-        OpenWindowSize, OsdAnchor, PhotoBackground, PhotoDefault, ScreenshotFormat, Settings, Side,
-        SideButtonsMode, SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang,
+        MAX_AUDIO_MIX_DB, MAX_DIRECTORY_WIDTH, MAX_FONT_NAME_BYTES, MAX_SECONDARY_SUB_GAP,
+        MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
+        MAX_VIDEO_EQ, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SECONDARY_SUB_GAP,
+        MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction,
+        OnEof, OpenWindowSize, OsdAnchor, PhotoBackground, PhotoDefault, ScreenshotFormat,
+        Settings, Side, SideButtonsMode, SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang,
         TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
-        audio_swresample_opts, sanitize_sub_font, sub_back_color_hex,
+        audio_swresample_opts, sanitize_font_name, sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -1642,17 +1631,45 @@ mod tests {
     }
 
     #[test]
-    fn sub_font_sanitization_back_color_audio_eq_and_video_eq_profiles_enforce_invariants() {
-        // Control chars, bidi overrides, BOM, and >128 UTF-8 byte inputs are stripped/truncated safely.
+    fn font_names_share_cleanup_and_keep_distinct_disk_overflow_rules() {
+        let clean = format!("{} 字", "A".repeat(MAX_FONT_NAME_BYTES - 4));
+        let raw = format!("\u{FEFF}\t \u{202E}{clean}\0\u{2066}  ");
+        let input = format!("ui_font = {raw}\nmono_font = {raw}\nsub_font = {raw}\n");
+        let read = Settings::parse_conf_text(&input).unwrap();
+        assert_eq!(read.ui_font, clean);
+        assert_eq!(read.mono_font, clean);
+        assert_eq!(read.sub_font, clean);
+        let saved = |name: String| {
+            Settings {
+                ui_font: name.clone(),
+                mono_font: name.clone(),
+                sub_font: name,
+                ..Settings::default()
+            }
+            .to_conf_text()
+        };
+        assert_eq!(saved(raw), read.to_conf_text());
+
+        // A repeated, oversized value must leave the earlier valid family intact.
+        let long = "思".repeat(43);
+        let read = Settings::parse_conf_text(&format!(
+            "{input}ui_font = {long}\nmono_font = {long}\nsub_font = {long}\n"
+        ))
+        .unwrap();
+        assert_eq!(read.ui_font, clean);
+        assert_eq!(read.mono_font, clean);
+        assert_eq!(read.sub_font, "思".repeat(42));
+        let saved = saved(long);
+        assert!(!saved.contains("ui_font =") && !saved.contains("mono_font ="));
+        assert!(saved.contains(&format!("sub_font = {}\n", read.sub_font)));
         assert_eq!(
-            sanitize_sub_font("  \u{FEFF}Arial\u{202E}\n\r\t\0 Bold\u{2066}  "),
+            sanitize_font_name("  \u{FEFF}Arial\u{202E}\n\r\t\0 Bold\u{2066}  "),
             "Arial Bold"
         );
-        let overlong = "思源黑体".repeat(40);
-        let truncated = sanitize_sub_font(&overlong);
-        assert!(truncated.len() <= MAX_SUB_FONT_LEN);
-        assert!(truncated.starts_with("思源黑体"));
+    }
 
+    #[test]
+    fn sub_back_color_audio_eq_and_video_eq_profiles_enforce_invariants() {
         // Deterministic #AARRGGBB mapping.
         assert_eq!(sub_back_color_hex(0), "#00000000");
         assert_eq!(sub_back_color_hex(50), "#80000000");

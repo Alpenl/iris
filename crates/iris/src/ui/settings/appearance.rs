@@ -23,8 +23,7 @@ use super::super::strings::chrome::reset_appearance_label;
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use super::{
-    font_section_header, font_text_field, wb_listener as workbench_listener, wb_segmented_row,
-    wb_stepper_row, wb_toggle_row,
+    font_section_header, font_text_field, segmented_row, setting_listener, stepper_row, toggle_row,
 };
 use crate::assets::Icon;
 use crate::theme::{
@@ -284,7 +283,7 @@ fn window_layout_section(
                     t.text_faint,
                 )),
         )
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-window-frame",
             (s_str::window_frame_label(loc), ""),
@@ -293,7 +292,7 @@ fn window_layout_section(
             t,
             |this, val| this.app.workbench_mut().set_window_frame(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-dock-style",
             (s_str::dock_style_label(loc), ""),
@@ -302,7 +301,7 @@ fn window_layout_section(
             t,
             |this, val| this.app.workbench_mut().set_dock_style(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-timeline-visibility",
             s_str::timeline_visibility_copy(loc),
@@ -311,7 +310,7 @@ fn window_layout_section(
             t,
             |this, val| this.app.workbench_mut().set_timeline_visibility(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-timeline-curve",
             s_str::timeline_curve_copy(loc),
@@ -320,7 +319,7 @@ fn window_layout_section(
             t,
             |this, next| this.app.workbench_mut().set_timeline_curve(next),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-always-on-top-mode",
             s_str::always_on_top_copy(loc),
@@ -329,7 +328,7 @@ fn window_layout_section(
             t,
             |this, val| this.app.workbench_mut().set_always_on_top_mode(val),
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-dock-precision-controls",
             s_str::dock_precision_controls_copy(loc),
@@ -394,7 +393,7 @@ fn ui_size_row(
             .when(size != UiSize::Standard, |d| {
                 d.child(
                     chip_button("reset-ui-size", s_str::reset_default(loc), false, t).on_click(
-                        workbench_listener(model, |this| this.app.workbench_mut().reset_ui_size()),
+                        setting_listener(model, |this| this.app.workbench_mut().reset_ui_size()),
                     ),
                 )
             }),
@@ -428,7 +427,7 @@ fn render_layout_overlays_page(
     let (side_t, side_h) = s_str::sidebar_side_copy(loc);
     vstack(14.)
         .w_full()
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-fit-window-to-video",
             s_str::fit_window_to_video_copy(loc),
@@ -437,7 +436,7 @@ fn render_layout_overlays_page(
             t,
             |this, val| this.app.workbench_mut().set_fit_window_to_video(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-open-window-size",
             s_str::open_window_size_copy(loc),
@@ -446,7 +445,7 @@ fn render_layout_overlays_page(
             t,
             |this, val| this.app.workbench_mut().set_open_window_size(val),
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-music-fit-window",
             s_str::music_fit_window_copy(loc),
@@ -468,7 +467,7 @@ fn render_layout_overlays_page(
             ),
             t,
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-windowed-edge-hover-sidebar",
             s_str::windowed_edge_hover_sidebar_copy(loc),
@@ -481,7 +480,7 @@ fn render_layout_overlays_page(
                     .set_windowed_edge_hover_sidebar(next)
             },
         ))
-        .child(wb_stepper_row(
+        .child(stepper_row(
             model,
             "set-dir-width",
             s_str::sidebar_width_copy(loc),
@@ -499,7 +498,7 @@ fn render_layout_overlays_page(
             },
             |this| this.app.workbench_mut().reset_directory_width_auto(),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-sidebar-row-density",
             s_str::sidebar_row_density_copy(loc),
@@ -508,7 +507,7 @@ fn render_layout_overlays_page(
             t,
             |this, val| this.app.workbench_mut().set_sidebar_row_density(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-fullscreen-clock",
             s_str::fullscreen_clock_copy(loc),
@@ -517,7 +516,7 @@ fn render_layout_overlays_page(
             t,
             |this, val| this.app.workbench_mut().set_fullscreen_clock(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-osd-anchor",
             s_str::osd_anchor_copy(loc),
@@ -526,7 +525,7 @@ fn render_layout_overlays_page(
             t,
             |this, val| this.app.workbench_mut().set_osd_anchor(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-hide-ms",
             s_str::fullscreen_hide_copy(loc),

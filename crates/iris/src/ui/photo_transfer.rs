@@ -641,6 +641,8 @@ impl WindowShell {
         let trashed_uri = MediaUri::from(path);
         self.catalog_ui.thumbs.evict(&trashed_uri);
         let outcome = self.app.remove_trashed_local_photo(path, still_viewing);
+        self.sync_favorite_scan_handle();
+        self.scan_visible_favorites(cx);
         if outcome.queue_changed {
             self.broadcast_queue_changed_now(Some(window), cx);
         }

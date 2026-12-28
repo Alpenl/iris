@@ -76,7 +76,7 @@ pub struct CatalogItem {
     pub uri: MediaUri,
     /// Only when a directory occurrence has a different key from the media it opens.
     pub source_row: Option<Box<MediaUri>>,
-    /// A provider may keep a disabled media row visible in a finite list.
+    /// A missing local favorite or a disabled provider row stays visible.
     pub unavailable: bool,
     pub name: String,
     pub kind: CatalogItemKind,
@@ -148,6 +148,12 @@ impl CatalogItem {
 
     pub fn is_playable(&self) -> bool {
         !self.is_folder() && !self.unavailable
+    }
+
+    /// A user can retry a local file restored since the last scan. Automatic
+    /// playback and queue insertion still require a playable row.
+    pub fn can_open_media(&self) -> bool {
+        !self.is_folder() && (!self.unavailable || self.uri.is_local())
     }
 
     pub fn media_kind(&self) -> Option<Kind> {

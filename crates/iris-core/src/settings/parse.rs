@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use crate::fs_util;
 
-use super::types::{ConfEnum, MAX_SUB_FONT_LEN, UiSize};
+use super::types::{ConfEnum, MAX_FONT_NAME_BYTES, UiSize};
 use super::{FIELDS, Field, Settings};
 
 pub(super) const WINDOW_WIDTH: std::ops::RangeInclusive<f32> = 480. ..=7680.;
@@ -176,10 +176,17 @@ pub(crate) fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> String {
     out
 }
 
-/// Sanitizes a subtitle font family name: strips control and Unicode bidi characters,
-/// trims whitespace, and truncates safely on UTF-8 boundaries to `MAX_SUB_FONT_LEN` bytes.
-pub fn sanitize_sub_font(raw: &str) -> String {
-    sanitize_bounded_text(raw, MAX_SUB_FONT_LEN)
+/// Remove controls and bidi marks, trim whitespace and truncate at a UTF-8 boundary.
+/// Applies to edited font names and all subtitle font preferences.
+pub fn sanitize_font_name(raw: &str) -> String {
+    sanitize_bounded_text(raw, MAX_FONT_NAME_BYTES)
+}
+
+/// Ignore oversized UI and monospace names in settings.conf. Check the complete
+/// cleaned value so a truncated family cannot silently select another typeface.
+pub(super) fn checked_font_name(raw: &str) -> Option<String> {
+    let clean = sanitize_bounded_text(raw, raw.len());
+    (clean.len() <= MAX_FONT_NAME_BYTES).then_some(clean)
 }
 
 pub(super) fn parse_bool(v: &str) -> Option<bool> {

@@ -9,6 +9,7 @@ use iris_core::settings::{
     MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OpenWindowSize, OsdAnchor,
     PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SidebarRowDensity,
     SlideshowInterval, SpeedStep, SubLang, UiSize, VideoWheel, WheelAction, WindowFrame,
+    sanitize_font_name,
 };
 
 use super::{PersistMode, WorkbenchController, WorkbenchDomainChanges};
@@ -232,27 +233,6 @@ pub fn resolve_responsive_sidebar_width(params: SidebarWidthParams) -> f32 {
     } else {
         base
     }
-}
-
-/// Matches `field!(ui_font/mono_font: opt_text max 128)` byte limit in `settings.conf`.
-const MAX_FONT_NAME_BYTES: usize = 128;
-
-fn sanitize_font_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_FONT_NAME_BYTES));
-    let mut started = false;
-    for ch in raw.chars() {
-        if ch.is_control() || (!started && ch.is_whitespace()) {
-            continue;
-        }
-        started = true;
-        if out.len() + ch.len_utf8() > MAX_FONT_NAME_BYTES {
-            break;
-        }
-        out.push(ch);
-    }
-    let trimmed_len = out.trim_end().len();
-    out.truncate(trimmed_len);
-    out
 }
 
 /// Resets appearance and chrome fields on `settings` back to the safe built-in Graphite defaults.

@@ -2464,6 +2464,123 @@ fn archive_refresh_checks_the_returned_path_and_retires_real_failures() {
 }
 
 #[test]
+fn trashed_favorite_stays_out_of_playback_until_restored_even_with_a_late_scan() {
+    let mut rig = CatalogRig::new("favorite-trash");
+    let dir = rig.dir.0.join("subdir");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("..").join("selected.jpg");
+    let alias = dir.join("..").join(".").join("selected.jpg");
+    let trash = rig.dir.0.join("moved");
+    std::fs::write(&path, b"photo").unwrap();
+    let uri = MediaUri::from(path.as_path());
+    let catalog = &mut rig.catalog;
+    assert!(catalog.toggle_favorite(&uri, &rig.plugins, None, None));
+    assert!(
+        !catalog
+            .store()
+            .is_favorite(&MediaUri::from(alias.as_path()))
+    );
+    catalog.set_filter(MediaFilter::FavoritesOnly, None);
+
+    for in_flight in [true, false] {
+        catalog.invalidate_favorite_items();
+        let scan = catalog.begin_favorite_scan().unwrap().run();
+        if !in_flight {
+            assert!(catalog.finish_favorite_scan(scan.clone(), None));
+            assert_eq!(catalog.playable_count(), 1);
+        }
+        std::fs::rename(&path, &trash).unwrap();
+        let removed = if in_flight { &alias } else { &path };
+        catalog.remove_trashed_local_photo(removed, &rig.plugins, None, None, false);
+        assert!(!catalog.finish_favorite_scan(scan, None));
+        if in_flight {
+            let fresh = catalog.begin_favorite_scan().unwrap().run();
+            assert!(catalog.finish_favorite_scan(fresh, None));
+        }
+        assert!(catalog.store().is_favorite(&uri));
+        assert_eq!(catalog.items().len(), 1);
+        assert_eq!(catalog.playable_count(), 0);
+        assert!(catalog.photo_uris().is_empty());
+
+        std::fs::rename(&trash, &path).unwrap();
+        catalog.invalidate_favorite_items();
+        let fresh = catalog.begin_favorite_scan().unwrap().run();
+        assert!(catalog.finish_favorite_scan(fresh, None));
+        assert_eq!(catalog.photo_uris(), std::slice::from_ref(&uri));
+    }
+}
+
+#[test]
+fn trash_skips_every_favorite_spelling_in_the_album_and_captured_source() {
+    let mut rig = CatalogRig::new("favorite-trash-alias");
+    let save_photo = |folder: &str, name: &str| {
+        let dir = rig.dir.0.join(folder);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("..").join(name);
+        std::fs::write(&path, b"photo").unwrap();
+        MediaUri::from(path)
+    };
+    // Parent components preserve the distinct on-disk keys across platforms.
+    // The folder names also establish the order of these favorites.
+    let before = save_photo("a", "before.jpg");
+    let photo = save_photo("b", "photo.jpg");
+    let after = save_photo("c", "after.jpg");
+    let alias = MediaUri::from(rig.dir.0.join("b").join("..").join(".").join("photo.jpg"));
+    assert_eq!(photo, alias);
+    assert_ne!(photo.to_uri_string(), alias.to_uri_string());
+    let path = photo.as_local_path().unwrap();
+    let trash = rig.dir.0.join("moved");
+    let catalog = &mut rig.catalog;
+    for uri in [&before, &photo, &alias, &after] {
+        assert!(catalog.toggle_favorite(uri, &rig.plugins, None, None));
+    }
+    for (remove, expected) in [
+        (None, Some(&after)),
+        (Some(&after), Some(&before)),
+        (Some(&before), None),
+    ] {
+        if let Some(remove) = remove {
+            assert!(!catalog.toggle_favorite(remove, &rig.plugins, None, None));
+        }
+        for browse_elsewhere in [false, true] {
+            catalog.invalidate_favorite_items();
+            catalog.set_filter(MediaFilter::FavoritesOnly, Some(&photo));
+            let scan = catalog.begin_favorite_scan().unwrap().run();
+            assert!(catalog.finish_favorite_scan(scan, Some(&photo)));
+            assert_eq!(
+                catalog.photo_uris().iter().filter(|&u| u == &photo).count(),
+                2
+            );
+            if browse_elsewhere {
+                catalog.set_filter(MediaFilter::All, Some(&photo));
+                assert!(catalog.photo_uris().is_empty());
+                assert!(catalog.play_source_view(Some(&photo)).is_some());
+            }
+            std::fs::rename(path, &trash).unwrap();
+            let outcome = catalog.remove_trashed_local_photo(
+                path,
+                &rig.plugins,
+                Some(&photo),
+                Some(path),
+                true,
+            );
+            assert_eq!(outcome.next_photo.as_ref(), expected);
+            assert_eq!(
+                catalog
+                    .favorite_items()
+                    .iter()
+                    .filter(|item| item.uri == photo && item.unavailable)
+                    .count(),
+                2
+            );
+            assert!(catalog.store().is_favorite(&photo));
+            assert!(catalog.store().is_favorite(&alias));
+            std::fs::rename(&trash, path).unwrap();
+        }
+    }
+}
+
+#[test]
 fn refresh_shared_stores_invalidates_favorites_cache_for_rescan() {
     let mut rig = CatalogRig::new("favorites-refresh-sync");
     let media_dir = rig.dir.0.join("favs");

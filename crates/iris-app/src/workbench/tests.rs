@@ -1143,26 +1143,20 @@ fn set_ui_and_mono_font_truncate_utf8_bytes_to_128_and_roundtrip_cjk() {
     let settings_file = dir.0.join("settings.conf");
     let mut wb = open_workbench(&dir);
 
-    // 50 CJK chars = 150 UTF-8 bytes (> 128 bytes, but <= 128 chars).
-    let long_ui = format!("  {}\n\t  ", "思源黑体".repeat(13)); // 52 CJK chars = 156 bytes
-    let long_mono = "更纱黑体等宽".repeat(10); // 60 CJK chars = 180 bytes
-    let _ = wb.set_ui_font(&long_ui);
-    let _ = wb.set_mono_font(&long_mono);
-
-    let ui_saved = wb.settings().ui_font.clone();
-    let mono_saved = wb.settings().mono_font.clone();
-    assert!(!ui_saved.is_empty() && ui_saved.len() <= 128);
-    assert!(!mono_saved.is_empty() && mono_saved.len() <= 128);
-    // 42 CJK chars * 3 bytes = 126 bytes <= 128 < 43 * 3 = 129 bytes.
-    assert_eq!(ui_saved.chars().count(), 42);
-    assert_eq!(ui_saved.len(), 126);
-    assert_eq!(mono_saved.chars().count(), 42);
-    assert_eq!(mono_saved.len(), 126);
-
-    // Must survive save/load round-trip through settings.conf instead of being dropped.
+    // 42 CJK characters fit in 128 bytes. Formatting marks do not consume the budget.
+    let _ = wb.set_ui_font(&format!(
+        "  \u{FEFF}{}\n\t  ",
+        "思\u{202E}源黑体".repeat(13)
+    ));
+    let _ = wb.set_mono_font(&format!(
+        "\u{2066} {} \u{2069}",
+        "更纱\0黑体等宽".repeat(10)
+    ));
     let reloaded = Settings::load_from(&settings_file);
-    assert_eq!(reloaded.ui_font, ui_saved);
-    assert_eq!(reloaded.mono_font, mono_saved);
+    for settings in [wb.settings(), &reloaded] {
+        assert_eq!(settings.ui_font, "思源黑体".repeat(10) + "思源");
+        assert_eq!(settings.mono_font, "更纱黑体等宽".repeat(7));
+    }
 
     // Trailing space exposed by byte-boundary truncation is trimmed so in-memory == reloaded.
     let spaced = format!("{} 中", "A".repeat(125)); // 125 + 1 + 3 = 129 bytes -> trims trailing space

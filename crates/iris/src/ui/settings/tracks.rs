@@ -8,7 +8,6 @@ use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
 };
-use iris_app::{PlaybackActionOutcome, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
 use iris_core::player::AudioDevice;
 use iris_core::settings::{
@@ -28,8 +27,7 @@ use super::super::state::{TracksView, settings_keys};
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
 use super::{
-    font_section_header, font_text_field, pb_segmented_row, pb_stepper_row, pb_toggle_row,
-    wb_segmented_row, wb_stepper_row,
+    font_section_header, font_text_field, segmented_row, setting_listener, stepper_row, toggle_row,
 };
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, ThemeFonts, ThemeTokens};
@@ -50,17 +48,6 @@ impl WindowShell {
         self.overlays.tracks_view = view;
         self.switch_settings_sub_view(window, cx);
     }
-}
-
-fn playback_setting_listener<E: 'static>(
-    model: &Entity<WindowShell>,
-    mutate: impl Fn(&mut WindowShell) -> (PlaybackActionOutcome, WorkbenchDomainChanges) + 'static,
-) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-    model_listener(model, move |this, _, w, cx| {
-        let (out, wb) = mutate(this);
-        this.apply_playback_action(out, cx);
-        this.apply_workbench_changes(wb, Some(w), cx);
-    })
 }
 
 fn apply_sub_font_field(this: &mut WindowShell, cx: &mut Context<WindowShell>) {
@@ -193,7 +180,7 @@ fn sub_style_section(
                     cx,
                 )),
         )
-        .child(pb_stepper_row(
+        .child(stepper_row(
             model,
             "set-sub-border",
             s_media::sub_border_copy(loc),
@@ -206,7 +193,7 @@ fn sub_style_section(
             |this, dir| this.app.step_sub_border_size(dir as f64 * 0.5),
             |this| this.app.reset_sub_border_size(),
         ))
-        .child(pb_stepper_row(
+        .child(stepper_row(
             model,
             "set-sub-shadow",
             s_media::sub_shadow_copy(loc),
@@ -223,7 +210,7 @@ fn sub_style_section(
             |this, dir| this.app.step_sub_shadow_offset(dir as f64 * 0.5),
             |this| this.app.reset_sub_shadow_offset(),
         ))
-        .child(pb_stepper_row(
+        .child(stepper_row(
             model,
             "set-sub-back-opacity",
             s_media::sub_back_opacity_copy(loc),
@@ -240,7 +227,7 @@ fn sub_style_section(
             |this, dir| this.app.step_sub_back_opacity(dir as i16 * 10),
             |this| this.app.reset_sub_back_opacity(),
         ))
-        .child(pb_segmented_row(
+        .child(segmented_row(
             model,
             "set-sub-ass-override",
             s_media::sub_ass_override_copy(loc),
@@ -294,13 +281,13 @@ fn audio_processing_section(
                             false,
                             t,
                         )
-                        .on_click(playback_setting_listener(model, |this| {
+                        .on_click(setting_listener(model, |this| {
                             this.app.reset_audio_processing()
                         })),
                     )
                 }),
         )
-        .child(pb_segmented_row(
+        .child(segmented_row(
             model,
             "set-audio-channels",
             s_media::audio_channels_copy(loc),
@@ -309,7 +296,7 @@ fn audio_processing_section(
             t,
             |this, val| this.app.set_audio_channels(val),
         ))
-        .child(pb_segmented_row(
+        .child(segmented_row(
             model,
             "set-audio-passthrough",
             s_media::audio_passthrough_copy(loc),
@@ -318,23 +305,25 @@ fn audio_processing_section(
             t,
             |this, val| this.app.set_audio_passthrough(val),
         ))
-        .child(pb_toggle_row(
+        .child(toggle_row(
             model,
             "set-audio-normalize-downmix",
             s_media::audio_normalize_downmix_copy(loc),
             s.audio_normalize_downmix,
+            None,
             t,
             |this, next| this.app.set_audio_normalize_downmix(next),
         ))
-        .child(pb_toggle_row(
+        .child(toggle_row(
             model,
             "set-audio-lfe-downmix",
             s_media::audio_lfe_downmix_copy(loc),
             s.audio_lfe_downmix,
+            None,
             t,
             |this, next| this.app.set_audio_lfe_downmix(next),
         ))
-        .child(pb_stepper_row(
+        .child(stepper_row(
             model,
             "set-audio-center-mix",
             s_media::audio_center_mix_copy(loc),
@@ -347,7 +336,7 @@ fn audio_processing_section(
             |this, dir| this.app.step_audio_center_mix_db(dir as f64 * 0.5),
             |this| this.app.reset_audio_center_mix_db(),
         ))
-        .child(pb_stepper_row(
+        .child(stepper_row(
             model,
             "set-audio-surround-mix",
             s_media::audio_surround_mix_copy(loc),
@@ -360,7 +349,7 @@ fn audio_processing_section(
             |this, dir| this.app.step_audio_surround_mix_db(dir as f64 * 0.5),
             |this| this.app.reset_audio_surround_mix_db(),
         ))
-        .child(pb_stepper_row(
+        .child(stepper_row(
             model,
             "set-audio-gain",
             s_media::audio_gain_copy(loc),
@@ -373,7 +362,7 @@ fn audio_processing_section(
             |this, dir| this.app.step_audio_gain_db(dir as f64 * 0.5),
             |this| this.app.reset_audio_gain_db(),
         ))
-        .child(pb_segmented_row(
+        .child(segmented_row(
             model,
             "set-audio-eq",
             s_media::audio_eq_copy(loc),
@@ -395,7 +384,7 @@ fn render_subtitles_page(
 ) -> AnyElement {
     vstack(14.)
         .w_full()
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-slang",
             s_media::sub_lang_copy(loc),
@@ -404,7 +393,7 @@ fn render_subtitles_page(
             t,
             |this, val| this.app.set_sub_lang(val),
         ))
-        .child(wb_stepper_row(
+        .child(stepper_row(
             model,
             "set-sub-scale",
             s_media::sub_scale_copy(loc),
@@ -417,7 +406,7 @@ fn render_subtitles_page(
             |this, dir| this.app.step_sub_scale(dir as f64 * 0.1),
             |this| this.app.reset_sub_scale(),
         ))
-        .child(pb_stepper_row(
+        .child(stepper_row(
             model,
             "set-sub-pos",
             s_media::sub_pos_copy(loc),
@@ -430,7 +419,7 @@ fn render_subtitles_page(
             |this, dir| this.app.step_sub_pos(dir as i64 * 5),
             |this| this.app.reset_sub_pos(),
         ))
-        .child(pb_segmented_row(
+        .child(segmented_row(
             model,
             "set-secondary-sub-follow",
             s_media::secondary_sub_follow_copy(loc),
@@ -440,7 +429,7 @@ fn render_subtitles_page(
             |this, val| this.app.set_secondary_sub_follow_primary(val),
         ))
         .when(s.secondary_sub_follow_primary, |d| {
-            d.child(pb_stepper_row(
+            d.child(stepper_row(
                 model,
                 "set-secondary-sub-gap",
                 s_media::secondary_sub_gap_copy(loc),
@@ -459,7 +448,7 @@ fn render_subtitles_page(
             ))
         })
         .when(!s.secondary_sub_follow_primary, |d| {
-            d.child(pb_stepper_row(
+            d.child(stepper_row(
                 model,
                 "set-secondary-sub-pos",
                 s_media::secondary_sub_pos_copy(loc),
@@ -506,19 +495,21 @@ fn render_audio_page(
     vstack(14.)
         .w_full()
         .child(audio_processing_section(model, s, loc, t, cx))
-        .child(pb_toggle_row(
+        .child(toggle_row(
             model,
             "set-vol-boost",
             s_media::volume_boost_copy(loc),
             s.volume_boost,
+            None,
             t,
             |this, next| this.app.set_volume_boost(next),
         ))
-        .child(pb_toggle_row(
+        .child(toggle_row(
             model,
             "set-pitch-corr",
             s_media::pitch_correction_copy(loc),
             s.audio_pitch_correction,
+            None,
             t,
             |this, next| this.app.set_audio_pitch_correction(next),
         ))

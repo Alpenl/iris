@@ -19,7 +19,7 @@ use crate::settings::{
     DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_SHADOW_OFFSET, MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB,
     MAX_SPEED, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
     MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB, MIN_SPEED, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
-    MIN_SUB_SHADOW_OFFSET, audio_swresample_opts, sanitize_sub_font, sub_back_color_hex,
+    MIN_SUB_SHADOW_OFFSET, audio_swresample_opts, sanitize_font_name, sub_back_color_hex,
 };
 
 impl PlayerMachine {
@@ -513,7 +513,7 @@ impl PlayerMachine {
         back_opacity: u8,
         ass_override: AssOverride,
     ) -> Vec<MpvOp> {
-        let clean_font = sanitize_sub_font(font);
+        let clean_font = sanitize_font_name(font);
         let mpv_font = if clean_font.is_empty() {
             "sans-serif"
         } else {

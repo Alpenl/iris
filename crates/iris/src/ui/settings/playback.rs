@@ -20,7 +20,7 @@ use super::super::state::PlaybackView;
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;
-use super::{pb_segmented_row, pb_stepper_row, wb_segmented_row, wb_toggle_row};
+use super::{segmented_row, stepper_row, toggle_row};
 use crate::platform::IS_MACOS;
 use crate::theme::ThemeTokens;
 
@@ -185,7 +185,7 @@ fn video_equalizer_section(
                 } else {
                     format!("{value:+}")
                 };
-                pb_stepper_row(
+                stepper_row(
                     model,
                     ids[index],
                     (channel.label(loc), hint),
@@ -258,7 +258,7 @@ fn render_video_page(
             ),
             t,
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-seek-step",
             seek_step_row_copy(loc, s.seek_step),
@@ -267,7 +267,7 @@ fn render_video_page(
             t,
             |this, val| this.app.workbench_mut().set_seek_step(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-speed-step",
             s_media::speed_step_copy(loc),
@@ -276,7 +276,7 @@ fn render_video_page(
             t,
             |this, val| this.app.workbench_mut().set_speed_step(val),
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-resume",
             s_media::resume_playback_copy(loc),
@@ -285,7 +285,7 @@ fn render_video_page(
             t,
             |this, next| this.app.workbench_mut().set_resume_playback(next),
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-single-window",
             s_media::single_window_copy(loc),
@@ -294,7 +294,7 @@ fn render_video_page(
             t,
             |this, next| this.app.workbench_mut().set_single_window(next),
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-simultaneous-playback",
             s_media::simultaneous_playback_copy(loc),
@@ -303,7 +303,7 @@ fn render_video_page(
             t,
             |this, next| this.app.workbench_mut().set_simultaneous_playback(next),
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-hold-right-speed",
             s_media::hold_right_speed_boost_copy(loc, &model.read(cx).hold_seek_key_label()),
@@ -312,7 +312,7 @@ fn render_video_page(
             t,
             |this, next| this.app.workbench_mut().set_hold_right_speed_boost(next),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-hold-speed-rate",
             s_media::hold_speed_boost_rate_copy(loc),
@@ -323,7 +323,7 @@ fn render_video_page(
         ))
         .child(folder_skip_controls(model, loc, t, cx))
         .child(section_label(s_media::video_decoding_section(loc), t))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-hwdec",
             s_media::hwdec_copy(loc),
@@ -332,7 +332,7 @@ fn render_video_page(
             t,
             |this, val| this.app.set_hwdec(val),
         ))
-        .child(pb_segmented_row(
+        .child(segmented_row(
             model,
             "set-deinterlace",
             s_media::deinterlace_copy(loc),
@@ -343,7 +343,7 @@ fn render_video_page(
         ))
         .child(video_equalizer_section(model, s, loc, t, cx))
         .child(section_label(s_media::video_screenshots_section(loc), t))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-shot-subs",
             s_media::screenshot_subs_copy(loc),
@@ -352,7 +352,7 @@ fn render_video_page(
             t,
             |this, next| this.app.workbench_mut().set_screenshot_subs(next),
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-shot-copy-clipboard",
             clip_copy,
@@ -361,7 +361,7 @@ fn render_video_page(
             t,
             |this, next| this.app.workbench_mut().set_screenshot_copy_clipboard(next),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-shot-fmt",
             s_media::screenshot_format_copy(loc),
@@ -417,7 +417,7 @@ fn render_gestures_page(
     let mouse_opts = s_media::mouse_action_options(loc);
     vstack(14.)
         .w_full()
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-click-pause",
             s_media::single_click_pause_copy(loc),
@@ -426,7 +426,7 @@ fn render_gestures_page(
             t,
             |this, next| this.app.workbench_mut().set_single_click_pause(next),
         ))
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "set-plugin-gestures",
             s_media::plugin_gestures_copy(loc),
@@ -435,7 +435,7 @@ fn render_gestures_page(
             t,
             |this, next| this.app.workbench_mut().set_plugin_gestures(next),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-wheel",
             s_media::video_wheel_copy(loc),
@@ -444,7 +444,7 @@ fn render_gestures_page(
             t,
             |this, val| this.app.workbench_mut().set_video_wheel(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-ctrl-wheel",
             s_media::ctrl_wheel_copy(loc, IS_MACOS),
@@ -453,7 +453,7 @@ fn render_gestures_page(
             t,
             |this, val| this.app.workbench_mut().set_ctrl_wheel(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-shift-wheel",
             s_media::shift_wheel_copy(loc),
@@ -462,7 +462,7 @@ fn render_gestures_page(
             t,
             |this, val| this.app.workbench_mut().set_shift_wheel(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-vid-dbl",
             s_media::video_dbl_copy(loc),
@@ -471,7 +471,7 @@ fn render_gestures_page(
             t,
             |this, val| this.app.workbench_mut().set_video_double_click(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-mid-click",
             s_media::middle_click_copy(loc),
@@ -480,7 +480,7 @@ fn render_gestures_page(
             t,
             |this, val| this.app.workbench_mut().set_middle_click(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-side-btns",
             s_media::side_buttons_copy(loc),
@@ -501,7 +501,7 @@ fn render_photo_page(
     let (strip_t, strip_h) = s_media::photo_filmstrip_copy(loc);
     vstack(14.)
         .w_full()
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-photo-default",
             s_media::photo_default_copy(loc),
@@ -510,7 +510,7 @@ fn render_photo_page(
             t,
             |this, val| this.app.workbench_mut().set_photo_default(val),
         ))
-        .child(wb_segmented_row(
+        .child(segmented_row(
             model,
             "set-photo-dbl",
             s_media::photo_dbl_copy(loc),

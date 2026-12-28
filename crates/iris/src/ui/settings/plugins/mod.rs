@@ -26,7 +26,7 @@ use super::super::kit::{
 use super::super::state::{BuiltinDialog, PluginInstallTarget, PluginsView, SettingsTab};
 use super::super::strings::settings::{self as s_str, account, workspace as s_ws};
 use super::super::views::model_listener;
-use super::{SubViewTabStrip, render_sub_view_tabs, wb_toggle_row};
+use super::{SubViewTabStrip, render_sub_view_tabs, toggle_row};
 use crate::assets::Icon;
 use crate::platform::reveal_in_file_manager_label;
 use crate::theme::{SPACE_XS, ThemeFonts, ThemeTokens};
@@ -433,7 +433,7 @@ fn render_discover(
                 ),
         );
     let developer = surface_card(8., t)
-        .child(wb_toggle_row(
+        .child(toggle_row(
             model,
             "plugin-developer-mode",
             s_ws::developer_mode_copy(loc),

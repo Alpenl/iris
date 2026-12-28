@@ -65,7 +65,7 @@ pub enum WorkbenchNavigation<'a> {
         visit: u64,
         generation: u64,
         segment: Option<u32>,
-        jump: Option<u32>,
+        jump_slot: Option<usize>,
     },
     Retry {
         visit: u64,
@@ -282,15 +282,14 @@ impl PluginController {
                 visit,
                 generation,
                 segment,
-                jump,
+                jump_slot,
             } => {
                 let v = origin(visit)?;
                 if v.page_generation != generation || bound != Some(visit) || !v.can_use_entries() {
                     return None;
                 }
                 let v = self.catalog_visits.visit_mut(visit)?;
-                v.episode_segment = segment;
-                v.jump = jump;
+                v.select_episode(segment, jump_slot)?;
                 return Some(out);
             }
             Nav::Retry { visit, generation }

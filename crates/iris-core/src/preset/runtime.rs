@@ -13,7 +13,7 @@ use crate::settings::{
     AlwaysOnTopMode, MAX_DIRECTORY_WIDTH, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
     MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_DIRECTORY_WIDTH, MIN_SPEED,
     MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET,
-    Settings, sanitize_sub_font,
+    Settings, sanitize_font_name,
 };
 use crate::write_guard::{WriteBlock, WriteGuard};
 
@@ -167,7 +167,7 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
                 SUB_SCALE
             ),
             (pb.sub_pos.map(|p| p.clamp(MIN_SUB_POS, MAX_SUB_POS)), sub_pos, SUB_POS),
-            (pb.sub_font.as_deref().map(sanitize_sub_font), sub_font, SUB_FONT),
+            (pb.sub_font.as_deref().map(sanitize_font_name), sub_font, SUB_FONT),
             (
                 pb.sub_border_size
                     .filter(|v| v.is_finite())

@@ -1,6 +1,6 @@
 //! Bilingual (`zh-Hans` / `en`) playback chrome labels, capability badges, and canonical UI terminology.
 
-use iris_api::v2::Capability;
+pub(in crate::ui) use iris_app::i18n::capability_label;
 pub(in crate::ui) use iris_app::{aspect_label, track_label};
 use iris_core::catalog::{MediaFilter, SidebarMode};
 use iris_core::locale::UiLocale;
@@ -114,57 +114,6 @@ pub(in crate::ui) fn chapter_title(locale: UiLocale, index: usize, raw: &str) ->
     }
 }
 
-pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -> &'static str {
-    match cap {
-        Capability::ReadState => locale.pick(
-            "读取播放状态与媒体身份",
-            "Read Playback State & Media Identity",
-        ),
-        Capability::ControlPlayback => locale.pick("控制播放", "Control Playback"),
-        Capability::MediaSource => locale.pick("媒体数据源", "Media Source"),
-        Capability::UrlResolver => locale.pick("解析媒体网址", "Resolve Media URLs"),
-        Capability::MediaEnhance => locale.pick("添加媒体增强", "Media Enhancements"),
-        Capability::Annotations => locale.pick("编辑已授权的标注", "Edit Authorized Annotations"),
-        Capability::Secrets => locale.pick("私有凭据", "Private Credentials"),
-        Capability::Notifications => locale.pick("通知", "Notifications"),
-        Capability::UiDockPanel => {
-            locale.pick("可停靠和独立显示的面板", "Dockable and detached panels")
-        }
-        Capability::InsertVideoFrame => {
-            locale.pick("点击后将视频帧插入笔记", "Insert a video frame on click")
-        }
-        Capability::ReadSubtitleCue => {
-            locale.pick("点击后摘录当前字幕", "Quote the current subtitle on click")
-        }
-        Capability::TranscribeAudio => locale.pick(
-            "确认后向指定服务发送音频转写",
-            "Send audio to a confirmed transcription service",
-        ),
-        Capability::ReadMediaAudio => {
-            locale.pick("读取当前影片的声音", "Read audio from the current video")
-        }
-        Capability::ReadLocalFiles => locale.pick(
-            "读取安装时列出的本机文件",
-            "Read the local files listed at installation",
-        ),
-        Capability::UiTextChanges => {
-            locale.pick("自动接收编辑中的文本", "Receive text while you type")
-        }
-        Capability::UiSidebar => locale.pick("侧栏", "Sidebar"),
-        Capability::UiStatus => locale.pick("状态栏", "Status Bar"),
-        Capability::UiOverlay => locale.pick("画面叠加", "Video Overlay"),
-        Capability::UiToolbar => locale.pick("工具栏", "Toolbar"),
-        Capability::UiModal => locale.pick("插件表单", "Plugin Modals"),
-        Capability::UiTheme => locale.pick("主题与样式", "Theme & Style"),
-        Capability::UploadSelection => locale.pick("上传已确认的文件", "Upload Selected Files"),
-        Capability::NetHttp => locale.pick("HTTP 网络", "HTTP Network"),
-        Capability::NetWs => locale.pick("WebSocket 网络", "WebSocket Network"),
-        Capability::NetTcp => locale.pick("TCP 网络", "TCP Network"),
-        Capability::ReadChapters => locale.pick("读取章节列表", "Read Chapters"),
-        Capability::SubtitleTranslate => locale.pick("受限字幕翻译", "Scoped Subtitle Translation"),
-    }
-}
-
 pub(in crate::ui) fn temp_speed_boost_hud(
     locale: UiLocale,
     rate: iris_core::settings::HoldSpeedBoostRate,
@@ -178,12 +127,9 @@ pub(in crate::ui) fn temp_speed_boost_hud(
 
 #[cfg(test)]
 mod tests {
-    use iris_api::v2::Capability;
     use iris_core::locale::UiLocale;
 
-    use super::capability_label;
-
-    use super::super::has_cjk;
+    use super::super::assert_bilingual;
 
     #[test]
     fn pin_action_labels_follow_the_requested_mode_even_when_playback_changes() {
@@ -229,53 +175,14 @@ mod tests {
             MediaFilter::FavoritesOnly,
         ];
         for filter in all {
-            let zh = super::media_filter_label(UiLocale::ZhHans, filter);
-            let en = super::media_filter_label(UiLocale::En, filter);
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
-            assert!(
-                !has_cjk(en),
-                "unexpected CJK in EN media filter label: {en}"
+            assert_bilingual(
+                super::media_filter_label(UiLocale::ZhHans, filter),
+                super::media_filter_label(UiLocale::En, filter),
             );
-
-            let empty_zh = super::media_filter_empty_label(UiLocale::ZhHans, filter);
-            let empty_en = super::media_filter_empty_label(UiLocale::En, filter);
-            assert!(!empty_zh.is_empty() && !empty_en.is_empty() && empty_zh != empty_en);
-            assert!(
-                !has_cjk(empty_en),
-                "unexpected CJK in EN empty filter label: {empty_en}"
+            assert_bilingual(
+                super::media_filter_empty_label(UiLocale::ZhHans, filter),
+                super::media_filter_empty_label(UiLocale::En, filter),
             );
-        }
-    }
-
-    #[test]
-    fn capability_labels_cover_all_variants_bilingually() {
-        let all = [
-            Capability::ReadState,
-            Capability::ControlPlayback,
-            Capability::MediaSource,
-            Capability::UrlResolver,
-            Capability::MediaEnhance,
-            Capability::Annotations,
-            Capability::Secrets,
-            Capability::Notifications,
-            Capability::UiSidebar,
-            Capability::UiStatus,
-            Capability::UiOverlay,
-            Capability::UiToolbar,
-            Capability::UiModal,
-            Capability::UiTheme,
-            Capability::NetHttp,
-            Capability::NetWs,
-            Capability::NetTcp,
-            Capability::ReadChapters,
-            Capability::ReadMediaAudio,
-            Capability::SubtitleTranslate,
-        ];
-        for cap in all {
-            let zh = capability_label(UiLocale::ZhHans, cap);
-            let en = capability_label(UiLocale::En, cap);
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
-            assert!(!has_cjk(en), "unexpected CJK in EN capability label: {en}");
         }
     }
 }

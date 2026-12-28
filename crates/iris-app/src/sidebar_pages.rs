@@ -20,7 +20,8 @@ pub use crate::catalog::default_sidebar_mode;
 use crate::plugins::{PluginController, PluginMediaSource};
 use crate::state_util::EpisodeGridLayout;
 pub use crate::state_util::{
-    NUMBER_GRID_COLUMNS, NUMBER_GRID_MIN_ENTRIES, NUMBER_GRID_SEGMENT, episode_number,
+    EpisodeNumbers, NUMBER_GRID_COLUMNS, NUMBER_GRID_MIN_ENTRIES, NUMBER_GRID_SEGMENT,
+    episode_number,
 };
 
 /// Effective watch progress ratio (`0.0..=1.0`) for a playlist item, preferring real `Store`
@@ -505,6 +506,10 @@ impl<'a> PlaylistView<'a> {
         self.grid.is_some()
     }
 
+    pub fn episode_numbers(&self) -> Option<&EpisodeNumbers> {
+        self.grid.map(|grid| &grid.numbers)
+    }
+
     pub fn show_episode_slot(&mut self, slot: usize) {
         if let Some(segment) = self.grid.and_then(|grid| grid.segment(slot)) {
             self.visible = segment;
@@ -736,17 +741,10 @@ impl<'a> PlaylistView<'a> {
             PlaylistTarget::PluginEntry => key.uri(),
             PlaylistTarget::Catalog(item) => item.row_uri(),
         };
-        let entry_watched = match row_uri {
-            MediaUri::Plugin {
-                plugin_id,
-                source_id,
-                entry_id,
-            } => self
-                .plugins
-                .source_entry_for_plugin(plugin_id, source_id, entry_id)
-                .and_then(|entry| entry.watched_ratio),
-            _ => None,
-        };
+        let entry_watched = self
+            .plugins
+            .source_entry_for_target(row_uri, key.uri())
+            .and_then(|entry| entry.watched_ratio);
         let ratio = effective_watched_ratio(self.store, key.uri(), entry_watched);
         let watched = is_row_watched(index, self.anchor, self.played_slots.clone(), ratio);
         Some(PlaylistRow {
@@ -1183,6 +1181,9 @@ mod tests {
         titles[..3].copy_from_slice(&["P1", "P31", "P2"]);
         let grid = EpisodeGridLayout::new(titles.into_iter()).unwrap();
         assert_eq!(grid.segments, [(0, 1, 30), (1, 31, 31), (2, 1, 30)]);
+        assert_eq!(grid.numbers.first_slot(3), Some(3));
+        assert_eq!(grid.numbers.first_slot(31), Some(1));
+        assert_eq!(grid.numbers.first_slot(4), None);
         assert_eq!(grid.segment(2), Some(2));
         assert_eq!(grid.row(2), Some(2..8));
         assert_eq!(grid.row(33), Some(32..34));
@@ -1256,10 +1257,8 @@ mod tests {
         let clip = dir.join("episode.mkv");
         std::fs::write(&clip, b"data").unwrap();
         let data_dir = dir.join("data");
-        let loc_file = data_dir.join("locations.json");
-        let mut catalog = CatalogController::with_stores(
-            LocationStore::load_from(&loc_file),
-            Store::load_from_dir(&data_dir),
+        let mut catalog = CatalogController::load_from_dir(
+            &data_dir,
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
@@ -1665,6 +1664,10 @@ mod tests {
         assert!(first_grid_view.number_grid());
         let first_layout_ptr = first_grid_view.grid.unwrap() as *const _;
         assert_eq!(first_grid_view.episode_row(5_432), Some(5_430..5_436));
+        let numbers = first_grid_view.episode_numbers().unwrap();
+        assert_eq!(numbers.first_slot(0), None);
+        assert_eq!(numbers.first_slot(10_000), Some(9_999));
+        assert_eq!(numbers.first_slot(10_001), None);
 
         let first_shuffle_view =
             PlaylistView::with_mode(&catalog, &plugins, Some(&active_uri), OnEof::Shuffle);

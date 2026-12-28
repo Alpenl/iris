@@ -217,7 +217,7 @@ pub(in crate::ui) struct CatalogUiState {
     /// 已播放 section of the playlist page is expanded.
     pub(in crate::ui) played_expanded: bool,
     pub(in crate::ui) slideshow: iris_app::SlideshowState,
-    pub(in crate::ui) slideshow_task: Option<gpui::Task<()>>,
+    pub(in crate::ui) slideshow_task: Option<(iris_app::catalog::GalleryAlbum, gpui::Task<()>)>,
     pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
     pub(in crate::ui) capture_sort: Option<gpui::Task<()>>,
     pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,

@@ -126,20 +126,23 @@ impl CatalogController {
         before: Option<&MediaUri>,
         idle: bool,
     ) -> (usize, Option<QueueItem>) {
-        if !matches!(item.uri, MediaUri::Plugin { .. }) {
-            return self.insert_queue_items(vec![item], before, idle);
-        }
-        // A persisted favorite carries its own stable URI, never page grants.
-        // Re-read the visible row so stale drags cannot supply an alias or metadata.
+        let plugin = matches!(item.uri, MediaUri::Plugin { .. });
         if self.visible_source().is_none() {
-            let Some(saved) = self
-                .item_by_row_uri(row)
-                .filter(|saved| saved.uri == item.uri)
-                .and_then(QueueItem::from_catalog_item)
-            else {
-                return (0, None);
-            };
-            return self.insert_queue_items(vec![saved], before, idle);
+            // A refresh can mark a favorite missing during a drag. A local
+            // playlist can also supply rows outside the visible favorites.
+            let saved = self.item_by_row_uri(row);
+            if plugin || saved.is_some() {
+                let Some(saved) = saved
+                    .filter(|saved| saved.uri == item.uri)
+                    .and_then(QueueItem::from_catalog_item)
+                else {
+                    return (0, None);
+                };
+                return self.insert_queue_items(vec![saved], before, idle);
+            }
+        }
+        if !plugin {
+            return self.insert_queue_items(vec![item], before, idle);
         }
         let Ok(entry) = QueuedSourceEntry::from_native(plugins, row, &item.uri) else {
             return (0, None);

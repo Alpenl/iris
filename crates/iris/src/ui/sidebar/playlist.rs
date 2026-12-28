@@ -15,7 +15,7 @@ use gpui::{
 use iris_app::UiLocale;
 use iris_app::sidebar_pages::{
     NUMBER_GRID_COLUMNS, PlaylistEdit, PlaylistExpansion, PlaylistRowKey, PlaylistSection,
-    PlaylistTarget, PlaylistView, PlaylistVirtualRow, episode_number, plugin_action_buttons,
+    PlaylistTarget, PlaylistView, PlaylistVirtualRow, plugin_action_buttons,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
@@ -804,9 +804,8 @@ pub(super) fn render_playlist_page(
                         return;
                     };
                     let view = this.app.playlist_view();
-                    let Some(slot) = (0..view.source_len()).find(|&i| {
-                        n != 0 && view.source_title_at(i).and_then(episode_number) == Some(n)
-                    }) else {
+                    let Some(slot) = view.episode_numbers().and_then(|nums| nums.first_slot(n))
+                    else {
                         this.show_toast(
                             match loc {
                                 UiLocale::ZhHans => format!("没有第 {n} 集"),
@@ -1678,9 +1677,7 @@ fn render_grid_cell(
         .flatten()
         .filter(|ratio| *ratio > 0.01 && *ratio < 0.99);
     let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
-    let label: SharedString = episode_number(r.title)
-        .map_or_else(|| (six + 1).to_string(), |n| n.to_string())
-        .into();
+    let label: SharedString = ctx.view.episode_numbers()?.at(six).to_string().into();
     let key = r.key;
     let cell = div().id(stable_element_id("pl-src", &key));
     let cell = if ctx.guard.is_none() {
@@ -2157,10 +2154,8 @@ pub(in crate::ui) mod tests {
             anchor_idx: Option<usize>,
             queue_names: &[&str],
         ) -> (Self, Option<MediaUri>) {
-            use iris_core::bookmarks::LocationStore;
             use iris_core::catalog::{LocalDirectory, SidebarMode};
             use iris_core::library::{Entry, Kind, SortBy, SortOrder};
-            use iris_core::store::Store;
             use iris_core::vault::CredentialVault;
             use iris_plugin_host::PluginHost;
             use std::time::Instant;
@@ -2177,9 +2172,8 @@ pub(in crate::ui) mod tests {
                 .expect("open test PluginHost");
             let (plugins, _wake_rx) =
                 iris_app::PluginController::open_window(host, &[], "graphite", now);
-            let mut catalog = iris_app::CatalogController::with_stores(
-                LocationStore::load_from(&data_dir.join("locations.json")),
-                Store::default(),
+            let mut catalog = iris_app::CatalogController::load_from_dir(
+                &data_dir,
                 SidebarMode::Playlist,
                 SortBy::Name,
                 SortOrder::Asc,

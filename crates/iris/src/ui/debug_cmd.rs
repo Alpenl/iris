@@ -1448,7 +1448,9 @@ impl WindowShell {
                     visit.map_or(0, |v| v.entries.len()),
                     visit.map_or(0, |v| v.siblings.len()),
                     visit.is_some_and(|v| v.is_exhausted() && !v.loading()),
-                    visit.and_then(|v| v.jump).unwrap_or(0),
+                    visit
+                        .and_then(|v| v.episode_jump())
+                        .map_or(0, |(number, _)| number),
                     playing.unwrap_or(0),
                     playlist.episode_segments().len(),
                 );

@@ -34,6 +34,7 @@ use std::time::Instant;
 
 use super::sources::{SOURCE_TIMEOUT, build_browse_target};
 use super::{PendingIntentKind, PluginBatchOutcome, PluginController, PluginSideEffect};
+use crate::state_util::episode_number;
 use iris_api::GridMetrics;
 use iris_api::v2::source::SourceEntry;
 use iris_api::v2::{ErrorCode, Id};
@@ -227,7 +228,7 @@ pub struct CatalogVisit {
     mount: Option<u64>,
     fixed_owner: Option<(String, String)>,
     pub episode_segment: Option<u32>,
-    pub jump: Option<u32>,
+    jump: Option<(u32, CatalogEntryKey)>,
 
     pub(crate) provider_digest: Option<[u8; 32]>,
     page_leases: Arc<Vec<iris_plugin_host::SourcePageLease>>,
@@ -362,6 +363,27 @@ impl CatalogVisit {
 
     pub const fn page_generation(&self) -> u64 {
         self.page_generation
+    }
+
+    fn select_episode(&mut self, segment: Option<u32>, jump_slot: Option<usize>) -> Option<()> {
+        self.jump = match jump_slot {
+            Some(slot) => {
+                let row = self.entries.get(slot)?;
+                let number = episode_number(&row.entry.name).filter(|&n| n > 0)?;
+                Some((number, row.key.clone()))
+            }
+            None => None,
+        };
+        self.episode_segment = segment;
+        Some(())
+    }
+
+    /// First Enter bookmarks the exact episode. Refresh may reorder the rows
+    /// or deliver it on a later page, but cannot change its number or target.
+    pub fn episode_jump(&self) -> Option<(u32, usize)> {
+        let (number, key) = self.jump.as_ref()?;
+        let slot = self.entry_index(key)?;
+        (episode_number(&self.entries[slot].entry.name) == Some(*number)).then_some((*number, slot))
     }
 
     pub fn entry_target(&self, key: CatalogEntryKey) -> CatalogEntryTarget {
@@ -1296,10 +1318,17 @@ mod tests {
             ..Default::default()
         });
         let other = visits.open_visit(NewCatalogVisit::default());
+        let mut episode = sample_entry("row", "P398");
+        let generation = visits.visit(id).unwrap().page_generation();
+        visits.apply_page(
+            id,
+            generation,
+            None,
+            vec![episode.clone()],
+            Some("next".into()),
+        );
         let v = visits.visit_mut(id).unwrap();
-        let generation = v.page_generation();
-        v.episode_segment = Some(3);
-        v.jump = Some(398);
+        v.select_episode(Some(3), Some(0)).unwrap();
         v.view = Some(Id(42));
         v.pending = Some(VisitRequest {
             id: Id(43),
@@ -1316,7 +1345,47 @@ mod tests {
         );
         let v = visits.visit(id).unwrap();
         assert!(!v.loading());
-        assert_eq!((v.episode_segment, v.jump), (Some(3), Some(398)));
+        assert_eq!(v.episode_segment, Some(3));
+        assert_eq!(v.episode_jump(), Some((398, 0)));
+
+        // Metadata and page boundaries changed, but the selected target did not.
+        visits.apply_page(
+            id,
+            v.page_generation(),
+            None,
+            vec![sample_entry("earlier", "397")],
+            Some("more".into()),
+        );
+        let v = visits.visit(id).unwrap();
+        assert_eq!(v.episode_jump(), None);
+        episode.name = "第 398 集".into();
+        episode.playback_id = Some(episode.id.clone());
+        visits.apply_page(id, v.page_generation(), Some("more"), vec![episode], None);
+        assert_eq!(visits.visit(id).unwrap().episode_jump(), Some((398, 1)));
+    }
+
+    #[test]
+    fn episode_jump_requires_a_new_selection_after_retargeting_or_renumbering() {
+        let mut visits = CatalogVisitManager::new();
+        let id = visits.open_visit(NewCatalogVisit::default());
+        let mut row = sample_entry("row", "P101");
+        for (title, playback, number) in [
+            ("P101", "first", 101),
+            ("P101", "second", 101),
+            ("P102", "second", 102),
+        ] {
+            row.name = title.into();
+            row.playback_id = Some(playback.into());
+            let generation = visits.visit(id).unwrap().page_generation();
+            visits.apply_page(id, generation, None, vec![row.clone()], None);
+            let v = visits.visit_mut(id).unwrap();
+            assert_eq!(v.episode_jump(), None);
+            v.select_episode(Some(1), Some(0)).unwrap();
+            assert_eq!(v.episode_jump(), Some((number, 0)));
+        }
+        let v = visits.visit_mut(id).unwrap();
+        v.select_episode(None, None).unwrap();
+        assert_eq!(v.episode_jump(), None);
     }
 
     #[test]

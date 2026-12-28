@@ -26,6 +26,59 @@ use crate::test_support::{
     FakePlayer, TempDir, build_routed_wat, package_zip, source_entry, source_page, wait_until,
 };
 
+#[test]
+fn slideshow_checks_the_list_even_when_the_displayed_photo_did_not_change() {
+    use super::GalleryAlbum;
+    use iris_core::archive::ArchiveDirectory;
+
+    let mut rig = CatalogRig::new("slideshow-source");
+    let catalog = &mut rig.catalog;
+    let a = MediaUri::Local("album-a/1.jpg".into());
+    let other = rig.dir.0.join("2.jpg");
+    std::fs::write(&other, b"photo").unwrap();
+    let b = MediaUri::Local(other);
+    catalog.install_local_directory(LocalDirectory {
+        folder: Some("album-a".into()),
+        ..Default::default()
+    });
+    let local = GalleryAlbum::current(catalog, false).unwrap();
+    catalog.set_filter(MediaFilter::Photo, Some(&a));
+    let sibling = MediaUri::Local("album-a/3.jpg".into());
+    assert!(local.allows_slideshow(catalog, false, Some(&sibling)));
+    assert!(!local.allows_slideshow(catalog, false, Some(&b)));
+    assert!(!local.allows_slideshow(catalog, true, Some(&a)));
+
+    // With only B in Favorites, shuffle could otherwise pick it while A is displayed.
+    assert!(catalog.toggle_favorite(&b, &rig.plugins, Some(&a), None));
+    catalog.set_filter(MediaFilter::FavoritesOnly, Some(&a));
+    let scan = catalog.begin_favorite_scan().unwrap().run();
+    assert!(catalog.finish_favorite_scan(scan, Some(&a)));
+    assert_eq!(catalog.photo_uris(), std::slice::from_ref(&b));
+    assert!(!local.allows_slideshow(catalog, false, Some(&a)));
+    let favorites = GalleryAlbum::current(catalog, false).unwrap();
+    assert!(!favorites.allows_slideshow(catalog, false, Some(&a)));
+    assert!(catalog.toggle_favorite(&a, &rig.plugins, Some(&a), None));
+    for uri in [&a, &b] {
+        assert!(favorites.allows_slideshow(catalog, false, Some(uri)));
+        assert!(GalleryAlbum::Queue.allows_slideshow(catalog, true, Some(uri)));
+    }
+    catalog.set_filter(MediaFilter::All, Some(&a));
+    assert!(!favorites.allows_slideshow(catalog, false, Some(&a)));
+    assert!(!GalleryAlbum::Queue.allows_slideshow(catalog, false, Some(&a)));
+
+    catalog.install_archive_directory(ArchiveDirectory {
+        archive_path: "book.cbz".into(),
+        version: None,
+        entries: Vec::new(),
+    });
+    let archive = GalleryAlbum::current(catalog, false).unwrap();
+    let page = MediaUri::archive("book.cbz", "2.jpg");
+    assert!(archive.allows_slideshow(catalog, false, Some(&page)));
+    let other = MediaUri::archive("other.cbz", "2.jpg");
+    assert!(!archive.allows_slideshow(catalog, false, Some(&other)));
+    assert!(!local.allows_slideshow(catalog, false, Some(&a)));
+}
+
 fn projected_rows(catalog: &CatalogController) -> Vec<DirRow<'_>> {
     assert_eq!(catalog.row_at(catalog.row_count()), None);
     assert_eq!(catalog.row_at(usize::MAX), None);
@@ -421,6 +474,12 @@ fn photo_queue_counters_use_absolute_positions_and_repeated_steps_follow_pending
                 .push_queue_item(QueueItem::new(uri, title, kind))
         );
     }
+    let photos = rig.catalog.queue_photo_snapshot();
+    assert_eq!(photos.as_slice(), [a.clone(), b.clone(), c.clone()]);
+    assert!(std::sync::Arc::ptr_eq(
+        &photos,
+        &rig.catalog.queue_photo_snapshot()
+    ));
     let counter = |catalog: &CatalogController, uri: &MediaUri| {
         catalog.photo_counter_strings(Some(uri), uri.as_local_path().is_some(), true)
     };
@@ -446,6 +505,11 @@ fn photo_queue_counters_use_absolute_positions_and_repeated_steps_follow_pending
     }
     assert_eq!(rig.catalog.queue(), &before);
     assert!(rig.catalog.remove_queue_uri(&b));
+    assert_eq!(
+        rig.catalog.queue_photo_snapshot().as_slice(),
+        [a.clone(), c.clone()]
+    );
+    assert_eq!(photos[1], b);
     assert_eq!(counter(&rig.catalog, &b), ("—".to_owned(), "4".to_owned()));
     assert!(
         matches!(rig.catalog.photo_step_target(&b, 1), Some(StepAction::OpenMediaUri { uri, .. }) if uri == c)
@@ -904,7 +968,10 @@ fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
         color: PhotoColorFilter::Label(ColorLabel::Red),
         ..unrated
     };
+    let photos = rig.catalog.queue_photo_snapshot();
+    assert_eq!(photos.len(), 2);
     rig.catalog.set_photo_filter(red, Some(&a));
+    assert!(rig.catalog.queue_photo_snapshot().is_empty());
     assert_eq!(rig.catalog.filter(), MediaFilter::Video);
     assert_eq!(rig.catalog.playable_count(), 1);
     assert!(rig.catalog.photo_step_target(&a, 1).is_none());
@@ -933,6 +1000,14 @@ fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
     assert_eq!(rig.catalog.items().len(), 1);
     assert_eq!(rig.catalog.items()[0].name, "local_ep.mkv");
     assert_eq!(rig.catalog.local_queue_photos().count(), 0);
+
+    // Reading a failed annotation store must invalidate the live "unrated" grid.
+    rig.catalog.set_photo_filter(unrated, Some(&a));
+    let shown = rig.catalog.queue_photo_snapshot();
+    assert_eq!(shown.len(), 2);
+    rig.catalog
+        .with_plugin_parts(|store, _| store.block_annotation_writes());
+    assert!(rig.catalog.queue_photo_snapshot().is_empty());
 }
 
 fn queued_page_and_timeout(timer_first: bool) {

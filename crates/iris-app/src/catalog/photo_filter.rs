@@ -2,6 +2,7 @@
 //! The original queue, media, and text search remain untouched.
 
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 use iris_core::catalog::{MediaFilter, step_index};
 use iris_core::library::Kind;
@@ -70,6 +71,16 @@ impl PhotoFilter {
     }
 }
 
+// The gallery and slideshow own the snapshot. A closed view must not keep
+// paths from a previous queue (including private photos) alive.
+#[derive(Default)]
+pub(super) struct QueuePhotos {
+    revision: u64,
+    filter: PhotoFilter,
+    marks: Option<u64>,
+    uris: Weak<Vec<MediaUri>>,
+}
+
 impl CatalogController {
     pub fn photo_filter(&self) -> PhotoFilter {
         self.photo_filter
@@ -106,7 +117,7 @@ impl CatalogController {
         })
     }
 
-    pub(crate) fn queue_photos(&self) -> impl Iterator<Item = &MediaUri> {
+    fn queue_photos(&self) -> impl Iterator<Item = &MediaUri> {
         self.queue
             .items()
             .iter()
@@ -116,6 +127,28 @@ impl CatalogController {
                     && self.photo_filter.matches(&item.uri, &self.store)
             })
             .map(|item| &item.uri)
+    }
+
+    pub(crate) fn queue_photo_snapshot(&self) -> Arc<Vec<MediaUri>> {
+        let mut snapshot = self.cache.queue_photos.borrow_mut();
+        let revision = self.queue.revision();
+        let filter = self.photo_filter;
+        let marks = filter.active().then(|| self.store.annotation_revision());
+        if snapshot.revision == revision
+            && snapshot.filter == filter
+            && snapshot.marks == marks
+            && let Some(uris) = snapshot.uris.upgrade()
+        {
+            return uris;
+        }
+        let uris = Arc::new(self.queue_photos().cloned().collect());
+        *snapshot = QueuePhotos {
+            revision,
+            filter,
+            marks,
+            uris: Arc::downgrade(&uris),
+        };
+        uris
     }
 
     pub(crate) fn local_queue_photos(&self) -> impl Iterator<Item = &Path> {

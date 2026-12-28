@@ -68,13 +68,11 @@ impl AppRig {
     }
 
     pub fn catalog(&self) -> crate::catalog::CatalogController {
-        use iris_core::bookmarks::LocationStore;
         use iris_core::catalog::SidebarMode;
         use iris_core::library::{SortBy, SortOrder};
 
-        crate::catalog::CatalogController::with_stores(
-            LocationStore::load_from(&self.dir.0.join("locations.json")),
-            Store::load_from_dir(&self.dir.0),
+        crate::catalog::CatalogController::load_from_dir(
+            &self.dir.0,
             SidebarMode::Playlist,
             SortBy::Name,
             SortOrder::Asc,

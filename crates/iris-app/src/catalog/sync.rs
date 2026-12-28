@@ -131,8 +131,15 @@ impl LocalRefreshTicket {
 pub fn fav_uri_to_catalog_item((uri, known_title): (MediaUri, Option<String>)) -> CatalogItem {
     let mut name = uri.display_name();
     let (mut size, mut modified_secs) = (0, 0);
+    let mut unavailable = false;
     let kind = if let MediaUri::Local(path) = &uri {
-        let meta = path.metadata().ok();
+        let meta = path.metadata();
+        // A missing file stays in Favorites for restoration or removal, but
+        // must not become a slideshow or autoplay target after a rescan.
+        unavailable = meta
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let meta = meta.ok();
         if archive::is_archive(path) || meta.as_ref().is_some_and(|m| m.is_dir()) {
             CatalogItemKind::Folder { folder_id: None }
         } else {
@@ -153,7 +160,7 @@ pub fn fav_uri_to_catalog_item((uri, known_title): (MediaUri, Option<String>)) -
     CatalogItem {
         uri,
         source_row: None,
-        unavailable: false,
+        unavailable,
         name,
         kind,
         subtitle: None,
@@ -1100,11 +1107,13 @@ impl CatalogController {
             });
         }
 
+        // Distinct favorite keys can point at the same path. Skip every
+        // spelling of the trashed photo in both the visible and captured lists.
+        let neighbors = |pos: usize, len| (pos + 1..len).chain((0..pos).rev());
         if let Some(pos) = self.photo_index(uri) {
-            return self
-                .photos_from(pos + 1)
-                .next()
-                .or_else(|| self.photos_from(pos.checked_sub(1)?).next())
+            return neighbors(pos, self.photos_from(0).len())
+                .filter_map(|i| self.photos_from(i).next())
+                .find(|&candidate| candidate != uri)
                 .cloned();
         }
 
@@ -1117,14 +1126,14 @@ impl CatalogController {
 
         // While browsing elsewhere the captured source can predate the current filter.
         if let Some((_, items, Some(pos))) = self.play_source_view(Some(uri)) {
-            let photo_uri = |item: &CatalogItem| {
-                (item.media_kind() == Some(Kind::Photo)
-                    && self.photo_filter.matches(&item.uri, &self.store))
-                .then(|| item.uri.clone())
-            };
-            return ((pos + 1)..items.len())
-                .find_map(|i| photo_uri(&items[i]))
-                .or_else(|| (0..pos).rev().find_map(|i| photo_uri(&items[i])));
+            return neighbors(pos, items.len())
+                .map(|i| &items[i])
+                .find(|item| {
+                    &item.uri != uri
+                        && item.media_kind() == Some(Kind::Photo)
+                        && self.photo_filter.matches(&item.uri, &self.store)
+                })
+                .map(|item| item.uri.clone());
         }
         None
     }
@@ -1193,19 +1202,20 @@ impl CatalogController {
             catalog_changed = true;
         }
 
-        let without_trashed = |items: &[CatalogItem]| {
-            items
-                .iter()
-                .filter(|item| item.uri != uri)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        if self.favorite_items().iter().any(|item| item.uri == uri) {
-            self.favorite_rows = Arc::new(CatalogRows::new(CatalogItems::new(without_trashed(
-                self.favorite_items(),
-            ))));
-            if self.filter == MediaFilter::FavoritesOnly {
-                self.cache.built_rows_key = None;
+        if self.favorite_uris.contains(&uri) {
+            // A pre-trash scan has the same ordered keys, but obsolete metadata.
+            self.jobs.favorite_scan.invalidate();
+            if !self.favorite_items().is_empty() {
+                let mut items = self.favorite_rows.items.clone();
+                for item in Arc::make_mut(&mut items.all) {
+                    if item.uri == uri {
+                        item.unavailable = true;
+                    }
+                }
+                self.favorite_rows = Arc::new(CatalogRows::new(items));
+                if self.filter == MediaFilter::FavoritesOnly {
+                    self.cache.built_rows_key = None;
+                }
             }
             catalog_changed = true;
         }

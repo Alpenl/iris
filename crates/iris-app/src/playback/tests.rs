@@ -736,30 +736,39 @@ fn photo_repeats_skip_stale_preparation_without_delaying_first_or_mixed_opens() 
         },
         Instant::now(),
     );
-    let next = Path::new("next.heic");
-    let video = Path::new("clip.mp4");
-    assert!(!ctrl.should_coalesce_photo_open(next));
+    let next = MediaUri::Local("next.heic".into());
+    let video = MediaUri::Local("clip.mp4".into());
+    assert!(!ctrl.should_coalesce_photo_uri(&next));
     let first = ctrl.begin_local_load(Some("b.jpg".into()));
-    assert!(ctrl.should_coalesce_photo_open(next));
-    assert!(!ctrl.should_coalesce_photo_open(video));
-    let last = ctrl.begin_local_load(Some(next.to_path_buf()));
-    assert!(ctrl.pending_path_for(first).is_none());
-    assert_eq!(ctrl.pending_path_for(last), Some(next));
+    assert!(ctrl.should_coalesce_photo_uri(&next));
+    assert!(!ctrl.should_coalesce_photo_uri(&video));
+    let last = ctrl.begin_uri_load(Some(next.clone()), super::LocalOpenIntent::Select);
+    assert!(ctrl.pending_uri_for(first).is_none());
+    assert_eq!(ctrl.pending_uri_for(last), Some(&next));
     assert!(!ctrl.accept_prepared_load(first));
-    assert_eq!(ctrl.pending_path_for(last), Some(next));
-    assert!(ctrl.accept_prepared_load(last));
-    assert!(ctrl.pending_path_for(last).is_none());
+    assert_eq!(ctrl.pending_uri_for(last), Some(&next));
+    let page = MediaUri::archive("book.cbz", "page.jpg");
+    assert!(ctrl.should_coalesce_photo_uri(&page));
+    let archive = ctrl.begin_uri_load(Some(page.clone()), super::LocalOpenIntent::Select);
+    assert!(ctrl.pending_uri_for(last).is_none());
+    assert!(ctrl.accept_prepared_local_load(last).is_none());
+    assert_eq!(ctrl.pending_uri_for(archive), Some(&page));
+    assert_eq!(
+        ctrl.accept_prepared_local_load(archive),
+        Some(super::LocalOpenIntent::Select)
+    );
+    assert!(ctrl.pending_uri_for(archive).is_none());
     ctrl.session_mut().loaded = false;
-    assert!(ctrl.should_coalesce_photo_open(next));
-    assert!(!ctrl.should_coalesce_photo_open(video));
+    assert!(ctrl.should_coalesce_photo_uri(&next));
+    assert!(!ctrl.should_coalesce_photo_uri(&video));
     ctrl.session_mut().local_path = None;
-    assert!(!ctrl.should_coalesce_photo_open(next));
+    assert!(!ctrl.should_coalesce_photo_uri(&next));
     ctrl.session_mut().kind = Some(Kind::Video);
-    ctrl.session_mut().local_path = Some(video.to_path_buf());
-    assert!(!ctrl.should_coalesce_photo_open(next));
-    let cancelled = ctrl.begin_local_load(Some(next.to_path_buf()));
+    ctrl.session_mut().local_path = Some(video.as_local_path().unwrap().to_owned());
+    assert!(!ctrl.should_coalesce_photo_uri(&next));
+    let cancelled = ctrl.begin_uri_load(Some(next.clone()), super::LocalOpenIntent::Select);
     assert!(ctrl.cancel_in_flight_load(false));
-    assert!(ctrl.pending_path_for(cancelled).is_none());
+    assert!(ctrl.pending_uri_for(cancelled).is_none());
 }
 
 #[test]

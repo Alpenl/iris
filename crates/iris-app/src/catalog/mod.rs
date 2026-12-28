@@ -70,6 +70,51 @@ pub enum DirParent {
     },
 }
 
+/// Source identity shared by the contact sheet and the slideshow timer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GalleryAlbum {
+    LocalFolder(PathBuf),
+    Archive(PathBuf),
+    Queue,
+    Favorites,
+}
+
+impl GalleryAlbum {
+    pub fn current(catalog: &CatalogController, in_queue: bool) -> Option<Self> {
+        match catalog.visible_source() {
+            _ if in_queue => Some(Self::Queue),
+            None => Some(Self::Favorites),
+            Some(ActiveSource::Archive) => catalog
+                .archive_dir()
+                .map(|d| Self::Archive(d.archive_path().to_owned())),
+            Some(ActiveSource::Local) => catalog
+                .local_dir()
+                .folder()
+                .map(|p| Self::LocalFolder(p.to_owned())),
+            Some(ActiveSource::Plugin(_)) => None,
+        }
+    }
+
+    // Browsing can change the candidate list without changing the displayed photo.
+    // Conversely a manual turn can change the photo while Favorites stays open.
+    pub fn allows_slideshow(
+        &self,
+        catalog: &CatalogController,
+        in_queue: bool,
+        current: Option<&MediaUri>,
+    ) -> bool {
+        Self::current(catalog, in_queue).as_ref() == Some(self)
+            && current.is_some_and(|uri| match self {
+                Self::Queue => true,
+                Self::Favorites => catalog.store().is_favorite(uri),
+                Self::LocalFolder(folder) => {
+                    uri.as_local_path().and_then(|p| p.parent()) == Some(folder.as_path())
+                }
+                Self::Archive(path) => uri.as_archive().is_some_and(|(file, _)| file == path),
+            })
+    }
+}
+
 /// Continuation shared by the visible row and automatic pagination.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CatalogPage {
@@ -302,6 +347,7 @@ struct CatalogRows {
 
 #[derive(Default)]
 struct CatalogRowCache {
+    queue_photos: std::cell::RefCell<photo_filter::QueuePhotos>,
     source: CatalogRows,
     filtered: Option<Arc<CatalogRows>>,
     up_row: Option<DirParent>,
@@ -453,11 +499,16 @@ pub struct CatalogController {
 }
 
 impl CatalogController {
-    /// Loads [`LocationStore`] and [`Store`] from the default application data directory.
-    pub fn load(sidebar_mode: SidebarMode, sort_by: SortBy, sort_order: SortOrder) -> Self {
+    /// Open all catalog stores in one explicit profile, including queue and annotations.
+    pub fn load_from_dir(
+        dir: &Path,
+        sidebar_mode: SidebarMode,
+        sort_by: SortBy,
+        sort_order: SortOrder,
+    ) -> Self {
         Self::with_stores(
-            LocationStore::load(),
-            Store::load(),
+            LocationStore::load_from(&dir.join("locations.json")),
+            Store::load_from_dir(dir),
             sidebar_mode,
             sort_by,
             sort_order,

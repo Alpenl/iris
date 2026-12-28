@@ -429,10 +429,49 @@ pub fn episode_number(title: &str) -> Option<u32> {
     digits(rest)
 }
 
+/// Parsed once per numbered playlist or catalog snapshot. Only narrow by
+/// binary search when the provider's order permits it. In particular, a jump
+/// to a repeated episode must keep choosing the first occurrence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpisodeNumbers {
+    values: Box<[u32]>,
+    ordered: bool,
+}
+
+impl EpisodeNumbers {
+    pub fn new<'a>(titles: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let values: Box<[u32]> = titles
+            .map(|title| episode_number(title).filter(|&n| n > 0))
+            .collect::<Option<_>>()?;
+        Some(Self {
+            ordered: values.is_sorted(),
+            values,
+        })
+    }
+
+    pub fn at(&self, slot: usize) -> u32 {
+        self.values[slot]
+    }
+
+    pub fn slots(&self, first: u32, last: u32) -> impl Iterator<Item = usize> + '_ {
+        let range = if self.ordered {
+            self.values.partition_point(|&n| n < first)..self.values.partition_point(|&n| n <= last)
+        } else {
+            0..self.values.len()
+        };
+        range.filter(move |&i| (first..=last).contains(&self.values[i]))
+    }
+
+    pub fn first_slot(&self, number: u32) -> Option<usize> {
+        self.slots(number, number).next()
+    }
+}
+
 /// One record per contiguous number range in provider order. Two runs may
 /// have the same label, so the first source slot identifies the run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EpisodeGridLayout {
+    pub(crate) numbers: EpisodeNumbers,
     pub(crate) segments: Vec<(usize, usize, usize)>,
     segment_for_slot: Vec<usize>,
 }
@@ -443,12 +482,13 @@ impl EpisodeGridLayout {
         if len <= NUMBER_GRID_MIN_ENTRIES {
             return None;
         }
+        let numbers = EpisodeNumbers::new(titles)?;
         let mut segments = Vec::new();
         let mut segment_for_slot = Vec::with_capacity(len);
         let mut max_number = 0;
-        for (slot, title) in titles.enumerate() {
-            let number = episode_number(title)? as usize;
-            let from = number.checked_sub(1)? / NUMBER_GRID_SEGMENT * NUMBER_GRID_SEGMENT + 1;
+        for (slot, &number) in numbers.values.iter().enumerate() {
+            let number = number as usize;
+            let from = (number - 1) / NUMBER_GRID_SEGMENT * NUMBER_GRID_SEGMENT + 1;
             max_number = max_number.max(number);
             if segments.last().is_none_or(|&(_, start, _)| start != from) {
                 segments.push((slot, from, from.saturating_add(NUMBER_GRID_SEGMENT - 1)));
@@ -459,6 +499,7 @@ impl EpisodeGridLayout {
             *to = (*to).min(max_number);
         }
         Some(Self {
+            numbers,
             segments,
             segment_for_slot,
         })

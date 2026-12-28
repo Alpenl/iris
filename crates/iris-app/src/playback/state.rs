@@ -817,11 +817,6 @@ impl<S> PlaybackOrchestrator<S> {
     }
 
     /// A superseded prepare must not borrow the newer target.
-    pub fn pending_path_for(&self, generation: u64) -> Option<&Path> {
-        self.pending_path()
-            .filter(|_| self.load.generation == generation)
-    }
-
     pub fn pending_uri_for(&self, generation: u64) -> Option<&MediaUri> {
         self.pending_uri()
             .filter(|_| self.load.generation == generation)
@@ -1024,10 +1019,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 .is_some_and(|u| u.as_local_path().is_some() || u.is_archive())
             && (view.photo_decode_pending() || self.pending_uri().is_some_and(Self::uri_is_photo))
             && Self::uri_is_photo(target)
-    }
-
-    pub fn should_coalesce_photo_open(&self, target: &Path) -> bool {
-        self.should_coalesce_photo_uri(&MediaUri::Local(target.to_path_buf()))
     }
 
     /// Target state for the platform display sleep preventer.

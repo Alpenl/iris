@@ -1132,6 +1132,19 @@ fn favorites_queue_uses_the_visible_rows_independent_of_the_underlying_feed() {
         assert!(catalog.queue_visit_metadata(&rig.ctrl, &q.uri).is_none());
     }
     assert_eq!(catalog.queue().items(), expected);
+
+    // A drag started while the file existed, but the latest scan found it missing.
+    let local = expected.iter().find(|q| q.uri.is_local()).unwrap();
+    catalog.clear_queue();
+    std::fs::remove_file(local.uri.as_local_path().unwrap()).unwrap();
+    catalog.invalidate_favorite_items();
+    let scan = catalog.begin_favorite_scan().unwrap().run();
+    assert!(catalog.finish_favorite_scan(scan, None));
+    assert_eq!(
+        catalog.insert_catalog_queue_item(&rig.ctrl, local.clone(), &local.uri, None, true),
+        (0, None)
+    );
+    assert!(catalog.queue().is_empty());
 }
 
 fn reinstall_before_poll(owner: &mut AppRig, observer: &mut AppRig, pid: &str) {

@@ -36,7 +36,7 @@ pub const DEFAULT_SECONDARY_SUB_GAP: i64 = 10;
 pub const MIN_SECONDARY_SUB_GAP: i64 = 0;
 pub const MAX_SECONDARY_SUB_GAP: i64 = 50;
 
-pub const MAX_SUB_FONT_LEN: usize = 128;
+pub const MAX_FONT_NAME_BYTES: usize = 128;
 
 pub const DEFAULT_SUB_BORDER_SIZE: f64 = 3.0;
 pub const MIN_SUB_BORDER_SIZE: f64 = 0.0;

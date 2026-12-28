@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iris_core::library::Kind;
@@ -39,7 +40,8 @@ pub struct SlideshowState {
     generation: u64,
     ready_at: Option<Instant>,
     shuffled: bool,
-    album: Vec<MediaUri>,
+    album: Arc<Vec<MediaUri>>,
+    last_draw: Option<usize>,
     remaining: Vec<usize>,
     unreadable: HashSet<MediaUri>,
 }
@@ -51,14 +53,9 @@ impl SlideshowState {
 
     pub fn with_preferences(interval: SlideshowInterval, shuffled: bool) -> Self {
         Self {
-            active: false,
             interval,
-            generation: 0,
-            ready_at: None,
             shuffled,
-            album: Vec::new(),
-            remaining: Vec::new(),
-            unreadable: HashSet::new(),
+            ..Self::default()
         }
     }
 
@@ -105,7 +102,8 @@ impl SlideshowState {
     }
 
     fn reset_round(&mut self) {
-        self.album.clear();
+        self.album = Arc::default();
+        self.last_draw = None;
         self.remaining.clear();
         self.unreadable.clear();
     }
@@ -114,27 +112,38 @@ impl SlideshowState {
     /// visible queue. A manual turn consumes that item in the current round.
     pub(crate) fn shuffled_target(
         &mut self,
-        photos: &[MediaUri],
+        photos: &Arc<Vec<MediaUri>>,
         current: &MediaUri,
     ) -> Option<MediaUri> {
         if photos.is_empty() || (photos.len() == 1 && &photos[0] == current) {
             return None;
         }
-        let current = photos.iter().position(|p| p == current);
-        let changed = self.album != photos;
-        if changed {
-            self.album = photos.to_vec();
-            self.remaining.clear();
+        // A rebuilt but equal album keeps its round. Adopt the new snapshot
+        // so a normal tick compares neither the list nor the remaining slots.
+        let changed = if Arc::ptr_eq(&self.album, photos) {
+            false
         } else {
-            self.remaining.retain(|i| Some(*i) != current);
-        }
-        if self.remaining.is_empty() {
+            std::mem::replace(&mut self.album, Arc::clone(photos)) != *photos
+        };
+        let current = if let Some(index) = self.last_draw.take()
+            && !changed
+            && &photos[index] == current
+        {
+            Some(index)
+        } else {
+            let index = photos.iter().position(|p| p == current);
+            if !changed {
+                self.remaining.retain(|i| Some(*i) != index);
+            }
+            index
+        };
+        if changed || self.remaining.is_empty() {
             let seed = RandomState::new().hash_one(self.generation);
             self.remaining =
                 iris_core::catalog::build_shuffle_round(photos.len(), seed, current, -1);
-        }
-        if changed {
-            self.remaining.retain(|i| Some(*i) != current);
+            if changed {
+                self.remaining.retain(|i| Some(*i) != current);
+            }
         }
         // A new permutation may start with a file that just failed at the
         // end of the previous round. Keep it for after a successful frame;
@@ -144,6 +153,7 @@ impl SlideshowState {
             .iter()
             .rposition(|&i| Some(i) != current && !self.unreadable.contains(&photos[i]))?;
         let index = self.remaining.swap_remove(slot);
+        self.last_draw = Some(index);
         Some(photos[index].clone())
     }
 
@@ -213,6 +223,7 @@ impl SlideshowState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use iris_core::library::Kind;
@@ -232,9 +243,9 @@ mod tests {
     fn shuffled_rounds_consume_the_open_photo_and_do_not_repeat_at_wrap() {
         use std::collections::HashSet;
         use std::path::PathBuf;
-        let photos: Vec<_> = ["a.png", "b.jpg", "c.webp", "d.gif"]
-            .map(|name| super::MediaUri::Local(PathBuf::from(name)))
-            .into();
+        let photos = ["a.png", "b.jpg", "c.webp", "d.gif"]
+            .map(|name| super::MediaUri::Local(PathBuf::from(name)));
+        let photos = Arc::new(photos.to_vec());
         let mut slides = SlideshowState::new();
         slides.toggle_shuffle();
         slides.toggle();
@@ -254,16 +265,24 @@ mod tests {
             assert!(seen.insert(next.clone()));
             current = next;
         }
-        // Manually picking the final unseen image starts the next round.
-        slides.remaining = vec![2];
-        assert_ne!(
-            slides.shuffled_target(&photos, &photos[2]).unwrap(),
-            photos[2]
+        // A new allocation with the same order keeps the round. Manually
+        // picking the last unseen photo consumes it and starts the next round.
+        let photos = Arc::new(photos.as_ref().clone());
+        for _ in 0..photos.len() - 1 {
+            current = slides.shuffled_target(&photos, &current).unwrap();
+        }
+        assert!(Arc::ptr_eq(&slides.album, &photos));
+        let manual = &photos[slides.remaining[0]];
+        assert_ne!(&slides.shuffled_target(&photos, manual).unwrap(), manual);
+        assert_eq!(slides.remaining.len(), photos.len() - 1);
+        assert!(slides.shuffled_target(&Arc::default(), &current).is_none());
+        assert!(
+            slides
+                .shuffled_target(&Arc::new(photos[1..2].to_vec()), &photos[1])
+                .is_none()
         );
-        assert!(slides.shuffled_target(&[], &current).is_none());
-        assert!(slides.shuffled_target(&photos[1..2], &photos[1]).is_none());
         assert_eq!(
-            slides.shuffled_target(&photos[1..3], &photos[2]),
+            slides.shuffled_target(&Arc::new(photos[1..3].to_vec()), &photos[2]),
             Some(photos[1].clone())
         );
         slides.stop();
@@ -276,12 +295,13 @@ mod tests {
         use std::path::PathBuf;
         let photos = ["good.png", "bad-a.png", "bad-b.png"]
             .map(|name| super::MediaUri::Local(PathBuf::from(name)));
+        let photos = Arc::new(photos.to_vec());
         let mut slides = SlideshowState::new();
         slides.toggle_shuffle();
         slides.toggle();
         // At the round boundary the new draw can lead with the first bad
         // photo, even though it avoids the one currently selected.
-        slides.album = photos.to_vec();
+        slides.album = photos.clone();
         slides.remaining = vec![0, 1];
         assert!(slides.can_advance_to(Some(&photos[1]), Some(&photos[2])));
         let next = slides.shuffled_target(&photos, &photos[2]);
@@ -299,6 +319,7 @@ mod tests {
         use std::path::PathBuf;
         let photos =
             ["a.png", "b.png", "c.png"].map(|name| super::MediaUri::Local(PathBuf::from(name)));
+        let photos = Arc::new(photos.to_vec());
         let mut slides = SlideshowState::new();
         slides.toggle_shuffle();
         slides.toggle();

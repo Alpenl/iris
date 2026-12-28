@@ -246,58 +246,48 @@ pub const fn audio_kind_label(locale: UiLocale) -> &'static str {
     locale.pick("音频", "Audio")
 }
 
-/// Exhaustive localized label for a plugin [`Capability`].
-pub const fn capability_label(locale: UiLocale, cap: Capability) -> &'static str {
-    match cap {
-        Capability::ReadState => locale.pick("读取播放状态", "Read playback state"),
-        Capability::ControlPlayback => locale.pick("控制播放状态", "Control playback"),
-        Capability::MediaSource => locale.pick("提供媒体源", "Provide media sources"),
-        Capability::UrlResolver => locale.pick("解析媒体链接", "Resolve media URLs"),
-        Capability::MediaEnhance => locale.pick("增强字幕与音轨", "Enhance subtitles & tracks"),
-        Capability::Annotations => locale.pick("读写个人标记", "Read & edit annotations"),
-        Capability::Secrets => locale.pick("访问凭据保险库", "Access credential vault"),
-        Capability::Notifications => locale.pick("显示通知提示", "Show notifications"),
-        Capability::UiDockPanel => {
-            locale.pick("提供可停靠和独立显示的面板", "Dockable and detached panels")
+macro_rules! capability_labels {
+    ($($cap:ident => ($zh:literal, $en:literal)),+ $(,)?) => {
+        /// Label shared by plugin consent, the directory and installation details.
+        pub const fn capability_label(locale: UiLocale, cap: Capability) -> &'static str {
+            match cap {
+                $(Capability::$cap => locale.pick($zh, $en),)+
+            }
         }
-        Capability::InsertVideoFrame => {
-            locale.pick("点击后将视频帧插入笔记", "Insert a video frame on click")
-        }
-        Capability::ReadSubtitleCue => {
-            locale.pick("点击后摘录当前字幕", "Quote the current subtitle on click")
-        }
-        Capability::TranscribeAudio => locale.pick(
-            "确认后向指定服务发送音频转写",
-            "Send audio to a confirmed transcription service",
-        ),
-        Capability::ReadMediaAudio => {
-            locale.pick("读取当前影片的声音", "Read audio from the current video")
-        }
-        Capability::ReadLocalFiles => locale.pick(
-            "读取安装时列出的本机文件",
-            "Read the local files listed at installation",
-        ),
-        Capability::UiTextChanges => {
-            locale.pick("自动接收编辑中的文本", "Receive text while you type")
-        }
-        Capability::UiSidebar => locale.pick("扩展侧栏面板", "Sidebar panel"),
-        Capability::UiStatus => locale.pick("扩展状态徽章", "Status badges"),
-        Capability::UiOverlay => locale.pick("叠加画面图层", "Viewport overlay"),
-        Capability::UiToolbar => locale.pick("扩展控制栏按钮", "Toolbar buttons"),
-        Capability::UiModal => locale.pick("显示插件弹窗", "Modal dialogs"),
-        Capability::UiTheme => locale.pick("提供界面主题", "UI theme"),
-        Capability::UploadSelection => locale.pick(
-            "上传你选择并确认的文件",
-            "Upload files you select and confirm",
-        ),
-        Capability::NetHttp => locale.pick("访问 HTTP(S) 网络", "HTTP(S) network access"),
-        Capability::NetWs => locale.pick("访问 WebSocket", "WebSocket network access"),
-        Capability::NetTcp => locale.pick("访问 TCP 网络", "TCP network access"),
-        Capability::ReadChapters => locale.pick("读取章节标记", "Read chapter markers"),
-        Capability::SubtitleTranslate => {
-            locale.pick("宿主中介字幕翻译", "Host-mediated subtitle translation")
-        }
-    }
+
+        #[cfg(test)]
+        const LABELED_CAPABILITIES: &[Capability] = &[$(Capability::$cap),+];
+    };
+}
+
+capability_labels! {
+    ReadState => ("读取播放状态与媒体身份", "Read Playback State & Media Identity"),
+    ControlPlayback => ("控制播放", "Control Playback"),
+    MediaSource => ("媒体数据源", "Media Source"),
+    UrlResolver => ("解析媒体网址", "Resolve Media URLs"),
+    MediaEnhance => ("添加媒体增强", "Media Enhancements"),
+    Annotations => ("编辑已授权的标注", "Edit Authorized Annotations"),
+    Secrets => ("私有凭据", "Private Credentials"),
+    Notifications => ("通知", "Notifications"),
+    UiDockPanel => ("可停靠和独立显示的面板", "Dockable and detached panels"),
+    InsertVideoFrame => ("点击后将视频帧插入笔记", "Insert a video frame on click"),
+    ReadSubtitleCue => ("点击后摘录当前字幕", "Quote the current subtitle on click"),
+    TranscribeAudio => ("确认后向指定服务发送音频转写", "Send audio to a confirmed transcription service"),
+    ReadMediaAudio => ("读取当前影片的声音", "Read audio from the current video"),
+    ReadLocalFiles => ("读取安装时列出的本机文件", "Read the local files listed at installation"),
+    UiTextChanges => ("自动接收编辑中的文本", "Receive text while you type"),
+    UiSidebar => ("侧栏", "Sidebar"),
+    UiStatus => ("状态栏", "Status Bar"),
+    UiOverlay => ("画面叠加", "Video Overlay"),
+    UiToolbar => ("工具栏", "Toolbar"),
+    UiModal => ("插件表单", "Plugin Modals"),
+    UiTheme => ("主题与样式", "Theme & Style"),
+    UploadSelection => ("上传已确认的文件", "Upload Selected Files"),
+    NetHttp => ("HTTP 网络", "HTTP Network"),
+    NetWs => ("WebSocket 网络", "WebSocket Network"),
+    NetTcp => ("TCP 网络", "TCP Network"),
+    ReadChapters => ("读取章节列表", "Read Chapters"),
+    SubtitleTranslate => ("受限字幕翻译", "Scoped Subtitle Translation"),
 }
 
 /// Localized label for a controlled playback state key in ownership arbitration notices.
@@ -491,7 +481,8 @@ mod tests {
         s.chars().any(|c| {
             matches!(
                 c,
-                '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+                '\u{3000}'..='\u{303F}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+                | '\u{F900}'..='\u{FAFF}' | '\u{FF01}'..='\u{FF60}'
             )
         })
     }
@@ -589,6 +580,19 @@ mod tests {
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);
             }
+        }
+    }
+
+    #[test]
+    fn capability_labels_cover_all_variants_bilingually() {
+        for &cap in super::LABELED_CAPABILITIES {
+            let zh = super::capability_label(UiLocale::ZhHans, cap);
+            let en = super::capability_label(UiLocale::En, cap);
+            assert!(
+                !zh.trim().is_empty() && !en.trim().is_empty() && zh != en,
+                "{cap:?}"
+            );
+            assert!(!contains_cjk(en), "{cap:?}: {en}");
         }
     }
 

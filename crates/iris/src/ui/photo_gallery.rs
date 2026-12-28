@@ -2,7 +2,6 @@
 //! GPUI retains the row offset across the trip to a full-size photo.
 
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
@@ -11,6 +10,7 @@ use gpui::{
     StyledImage, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div, img,
     prelude::FluentBuilder, px, uniform_list,
 };
+use iris_app::catalog::GalleryAlbum;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 
@@ -31,13 +31,6 @@ const ROW_HEIGHT: f32 = 144.;
 // the displayed photo and the position where the user pressed it.
 fn gallery_photo_id(uri: &MediaUri, index: usize) -> gpui::ElementId {
     stable_element_id("gallery-photo", (uri, index))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum GalleryAlbum {
-    LocalFolder(PathBuf),
-    Archive(PathBuf),
-    Queue,
 }
 
 #[derive(Default, PartialEq)]
@@ -101,6 +94,20 @@ impl Gallery {
         cell(self.visible.start)..cell(self.visible.end)
     }
 
+    fn reuse_grid(&mut self, album: Option<&GalleryAlbum>, uris: &Arc<Vec<MediaUri>>) -> bool {
+        if self.mode != Mode::Grid || self.album.as_ref() != album {
+            return false;
+        }
+        if !Arc::ptr_eq(&self.uris, uris) {
+            if self.uris.as_ref() != uris.as_ref() {
+                return false;
+            }
+            // Adopt an equal rebuild so the next comparison can use pointer identity.
+            self.uris = Arc::clone(uris);
+        }
+        true
+    }
+
     fn replace(
         &mut self,
         uris: Arc<Vec<MediaUri>>,
@@ -155,24 +162,22 @@ impl Gallery {
     pub(super) fn sync_for_media_open(
         &mut self,
         current: Option<&MediaUri>,
-        can_open_gallery: bool,
-        queue_active: bool,
+        album: Option<&GalleryAlbum>,
     ) {
-        let stays = match (&self.mode, current) {
-            (Mode::Closed, _) => true,
-            (Mode::Viewing, Some(uri)) if queue_active => {
-                self.album == Some(GalleryAlbum::Queue) && self.uris.contains(uri)
-            }
-            (Mode::Viewing, Some(uri)) => {
-                self.album != Some(GalleryAlbum::Queue)
-                    && self
-                        .uris
-                        .get(self.cursor)
-                        .is_some_and(|a| a.same_photo_album(uri))
-            }
-            _ => false,
-        };
-        if !can_open_gallery || !stays {
+        if self.mode == Mode::Closed {
+            return;
+        }
+        let stays = self.mode == Mode::Viewing
+            && self.album.as_ref() == album
+            && current.is_some_and(|uri| match album {
+                Some(GalleryAlbum::Queue | GalleryAlbum::Favorites) => self.uris.contains(uri),
+                Some(_) => self
+                    .uris
+                    .get(self.cursor)
+                    .is_some_and(|a| a.same_photo_album(uri)),
+                None => false,
+            });
+        if !stays {
             self.reset();
         }
     }
@@ -192,9 +197,7 @@ impl WindowShell {
 
     pub(super) fn can_open_gallery(&self) -> bool {
         (self.playback_view().kind() == Some(Kind::Photo) || self.photo_open_failed())
-            && (self.catalog().active_source().is_local()
-                || self.catalog().active_source().is_archive()
-                || self.app.photo_queue_active())
+            && (self.catalog().visible_plugin_source().is_none() || self.app.photo_queue_active())
     }
 
     fn cancel_gallery_drag(&mut self) {
@@ -205,28 +208,9 @@ impl WindowShell {
     }
 
     fn show_gallery(&mut self) -> bool {
-        let grid = &self.catalog_ui.gallery;
-        let queue = (grid.album == Some(GalleryAlbum::Queue)).then_some(&grid.uris);
-        let uris = self.app.filtered_photos(queue);
-        if grid.mode == Mode::Grid && Arc::ptr_eq(&grid.uris, &uris) {
-            return false;
-        }
-        let catalog = self.catalog();
-        let album = match catalog.visible_source() {
-            _ if self.app.photo_queue_active() => Some(GalleryAlbum::Queue),
-            Some(src) if src.is_archive() => catalog
-                .archive_dir()
-                .map(|d| GalleryAlbum::Archive(d.archive_path().to_owned())),
-            Some(_) => catalog
-                .local_dir()
-                .folder()
-                .map(|p| GalleryAlbum::LocalFolder(p.to_owned())),
-            None => None, // Favorites can span multiple folders.
-        };
-        // The queue already checked its contents. An equal directory rebuild
-        // needs to replace the old snapshot to keep the next comparison O(1).
-        if grid.mode == Mode::Grid && queue.is_none() && grid.album == album && grid.uris == uris {
-            self.catalog_ui.gallery.uris = uris;
+        let album = GalleryAlbum::current(self.catalog(), self.app.photo_queue_active());
+        let uris = self.app.filtered_photos();
+        if self.catalog_ui.gallery.reuse_grid(album.as_ref(), &uris) {
             return false;
         }
         let playing = self.playback().photo_selection_uri();
@@ -721,6 +705,23 @@ mod tests {
     use super::{Gallery, GalleryAlbum, moved};
 
     #[test]
+    fn gallery_reuses_equal_snapshots_only_for_the_same_source() {
+        use std::sync::Arc;
+        let mut grid = Gallery::default();
+        let photos = Arc::new(vec![MediaUri::Local("a.jpg".into())]);
+        let album = GalleryAlbum::Queue;
+        grid.replace(Arc::clone(&photos), Some(album.clone()), None);
+        assert!(grid.reuse_grid(Some(&album), &photos));
+        assert!(!grid.reuse_grid(Some(&GalleryAlbum::Favorites), &photos));
+        let rebuilt = Arc::new(photos.as_ref().clone());
+        assert!(grid.reuse_grid(Some(&album), &rebuilt));
+        assert!(Arc::ptr_eq(&grid.uris, &rebuilt));
+        assert!(!grid.reuse_grid(Some(&album), &Arc::default()));
+        grid.enter_viewing();
+        assert!(!grid.reuse_grid(Some(&album), &rebuilt));
+    }
+
+    #[test]
     fn navigation_handles_partial_rows_pages_and_empty_results() {
         for (key, from, to) in [
             ("down", 4, 9),
@@ -790,45 +791,60 @@ mod tests {
             ..Default::default()
         };
         let first = vec![u("/album-a/1.jpg"), u("/album-a/2.jpg")];
-        grid.replace(first.into(), None, None);
+        let folder = GalleryAlbum::LocalFolder("/album-a".into());
+        grid.replace(first.into(), Some(folder.clone()), None);
         grid.enter_viewing();
         assert!(grid.mode == super::Mode::Viewing);
         assert!(grid.filters);
 
         // Navigating to another photo in the same folder preserves Viewing mode.
-        grid.sync_for_media_open(Some(&u("/album-a/2.jpg")), true, false);
+        grid.sync_for_media_open(Some(&u("/album-a/2.jpg")), Some(&folder));
         assert!(grid.mode == super::Mode::Viewing);
         assert!(grid.filters);
 
         // Opening a photo in a different folder resets Viewing mode and stale filters.
-        grid.sync_for_media_open(Some(&u("/album-b/1.jpg")), true, false);
+        grid.sync_for_media_open(Some(&u("/album-b/1.jpg")), Some(&folder));
         assert!(grid.mode == super::Mode::Closed);
         assert!(!grid.filters);
 
         // Switching to a non-local / remote photo or plugin source also resets Viewing mode.
-        grid.replace(vec![u("/album-a/1.jpg")].into(), None, None);
+        grid.replace(vec![u("/album-a/1.jpg")].into(), Some(folder.clone()), None);
         grid.enter_viewing();
-        grid.sync_for_media_open(None, true, false);
+        grid.sync_for_media_open(None, None);
         assert!(grid.mode == super::Mode::Closed);
 
         // Queue viewing stays active only for URIs inside the queue snapshot.
         let mixed = vec![u("/album-a/1.jpg"), u("/album-b/2.jpg")];
         grid.replace(mixed.into(), Some(GalleryAlbum::Queue), None);
         grid.enter_viewing();
-        grid.sync_for_media_open(Some(&u("/album-b/2.jpg")), true, true);
+        grid.sync_for_media_open(Some(&u("/album-b/2.jpg")), Some(&GalleryAlbum::Queue));
         assert!(grid.mode == super::Mode::Viewing);
-        grid.sync_for_media_open(Some(&u("/album-c/3.jpg")), true, true);
+        grid.sync_for_media_open(Some(&u("/album-c/3.jpg")), Some(&GalleryAlbum::Queue));
+        assert!(grid.mode == super::Mode::Closed);
+
+        // Moving between two different folders in Favorites stays in that list.
+        let mixed = vec![u("/album-a/1.jpg"), u("/album-b/2.jpg")];
+        grid.replace(mixed.into(), Some(GalleryAlbum::Favorites), None);
+        grid.enter_viewing();
+        grid.sync_for_media_open(Some(&u("/album-b/2.jpg")), Some(&GalleryAlbum::Favorites));
+        assert!(grid.mode == super::Mode::Viewing);
+        grid.sync_for_media_open(Some(&u("/album-a/1.jpg")), Some(&folder));
         assert!(grid.mode == super::Mode::Closed);
 
         // Archive viewing stays active only within the same archive file.
         let arch_a1 = MediaUri::archive(PathBuf::from("/vol/book.cbz"), "01.jpg");
         let arch_a2 = MediaUri::archive(PathBuf::from("/vol/book.cbz"), "02.jpg");
         let arch_b1 = MediaUri::archive(PathBuf::from("/vol/other.cbz"), "01.jpg");
-        grid.replace(vec![arch_a1.clone(), arch_a2.clone()].into(), None, None);
+        let archive = GalleryAlbum::Archive("/vol/book.cbz".into());
+        grid.replace(
+            vec![arch_a1.clone(), arch_a2.clone()].into(),
+            Some(archive.clone()),
+            None,
+        );
         grid.enter_viewing();
-        grid.sync_for_media_open(Some(&arch_a2), true, false);
+        grid.sync_for_media_open(Some(&arch_a2), Some(&archive));
         assert!(grid.mode == super::Mode::Viewing);
-        grid.sync_for_media_open(Some(&arch_b1), true, false);
+        grid.sync_for_media_open(Some(&arch_b1), Some(&archive));
         assert!(grid.mode == super::Mode::Closed);
     }
 }

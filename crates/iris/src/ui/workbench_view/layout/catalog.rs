@@ -11,7 +11,7 @@ use gpui::{
 };
 use iris_api::v2::source::SourceEntry;
 use iris_api::{CatalogSource, ViewAction, ViewNode};
-use iris_app::sidebar_pages::episode_number;
+use iris_app::sidebar_pages::EpisodeNumbers;
 use std::rc::Rc;
 
 pub(super) fn ensure_fixed(
@@ -354,7 +354,7 @@ const EPISODE_SEGMENT: u32 = 100;
 /// One snapshot per window. Only fully numbered visits group by episode
 /// number; mixed titles keep the provider's order and page by position.
 pub(in crate::ui::workbench_view) struct EpisodeIndex {
-    numbers: Option<Box<[u32]>>,
+    numbers: Option<EpisodeNumbers>,
     groups: Vec<u32>,
     last: u32,
     watched: Option<u32>,
@@ -364,28 +364,23 @@ impl EpisodeIndex {
     fn new<'a>(
         mut rows: impl ExactSizeIterator<Item = (&'a str, Option<f32>)> + Clone + DoubleEndedIterator,
     ) -> Self {
+        let Some(numbers) = EpisodeNumbers::new(rows.clone().map(|(title, _)| title)) else {
+            let last = rows.len() as u32;
+            let watched = rows
+                .rposition(|(_, ratio)| ratio.is_some_and(|r| r > 0.))
+                .map(|i| i as u32 / EPISODE_SEGMENT);
+            return Self {
+                numbers: None,
+                groups: (0..last.div_ceil(EPISODE_SEGMENT)).collect(),
+                last,
+                watched,
+            };
+        };
         let mut groups = Vec::new();
         let mut last = 0;
         let mut watched = None;
-        let mut numbers = Vec::new();
-        for (name, ratio) in rows.clone() {
-            let Some(n) = episode_number(name).filter(|&n| n > 0) else {
-                let last = rows.len() as u32;
-                let watched = rows
-                    .rposition(|(_, ratio)| ratio.is_some_and(|r| r > 0.))
-                    .map(|i| i as u32 / EPISODE_SEGMENT);
-                return Self {
-                    numbers: None,
-                    groups: (0..last.div_ceil(EPISODE_SEGMENT)).collect(),
-                    last,
-                    watched,
-                };
-            };
-            // Skip the numeric table entirely for title-only directories.
-            if numbers.is_empty() {
-                numbers.reserve_exact(rows.len());
-            }
-            numbers.push(n);
+        for (i, (_, ratio)) in rows.enumerate() {
+            let n = numbers.at(i);
             last = last.max(n);
             let group = (n - 1) / EPISODE_SEGMENT;
             if groups.last() != Some(&group) {
@@ -399,7 +394,7 @@ impl EpisodeIndex {
         groups.dedup();
         groups.shrink_to_fit();
         Self {
-            numbers: Some(numbers.into_boxed_slice()),
+            numbers: Some(numbers),
             groups,
             last,
             watched,
@@ -413,7 +408,7 @@ impl EpisodeIndex {
     }
 
     fn segment(&self, i: usize) -> u32 {
-        self.numbers.as_ref().map_or(i as u32, |n| n[i] - 1) / EPISODE_SEGMENT
+        self.numbers.as_ref().map_or(i as u32, |n| n.at(i) - 1) / EPISODE_SEGMENT
     }
 
     fn active(&self, requested: Option<u32>, playing: Option<usize>) -> usize {
@@ -431,14 +426,37 @@ impl EpisodeIndex {
 
     fn visible(&self, active: usize, total: usize) -> impl Iterator<Item = usize> + '_ {
         let group = self.groups.get(active).copied().unwrap_or_default();
-        let range = if self.numbers.is_some() {
-            0..total
-        } else {
-            let start = group as usize * EPISODE_SEGMENT as usize;
-            start..(start + EPISODE_SEGMENT as usize).min(total)
-        };
-        range.filter(move |&i| self.segment(i) == group)
+        let base = group * EPISODE_SEGMENT;
+        let end = base.saturating_add(EPISODE_SEGMENT);
+        let ordinal = self
+            .numbers
+            .is_none()
+            .then_some(base as usize..(end as usize).min(total));
+        self.numbers
+            .iter()
+            .flat_map(move |numbers| numbers.slots(base + 1, end))
+            .chain(ordinal.into_iter().flatten())
     }
+}
+
+// Appending a page keeps the generation, but changes the available jump
+// targets. Render and Enter must use the same live snapshot.
+fn episode_index(shell: &WindowShell, visit: &iris_app::CatalogVisit) -> Rc<EpisodeIndex> {
+    let stamp = (visit.visit_id, visit.page_generation(), visit.entries.len());
+    let mut cache = shell.workbench_ui.episode_index.borrow_mut();
+    if let Some((cached, index)) = cache.as_ref()
+        && *cached == stamp
+    {
+        return index.clone();
+    }
+    let index = Rc::new(EpisodeIndex::new(
+        visit
+            .entries
+            .iter()
+            .map(|e| (e.entry.name.as_str(), e.entry.watched_ratio)),
+    ));
+    *cache = Some((stamp, index.clone()));
+    index
 }
 
 fn episodes(
@@ -484,26 +502,8 @@ fn episodes(
     } else {
         ViewAction::PlayEntry
     };
-    // The last automatic page can cross the fetch limit. Index every loaded
-    // row, and recompute only when replacement or append changes the snapshot.
     let total_entries = v.entries.len();
-    let index = {
-        let stamp = (id, generation, total_entries);
-        let mut cache = shell.workbench_ui.episode_index.borrow_mut();
-        if let Some((cached, index)) = cache.as_ref()
-            && *cached == stamp
-        {
-            index.clone()
-        } else {
-            let index = Rc::new(EpisodeIndex::new(
-                v.entries
-                    .iter()
-                    .map(|e| (e.entry.name.as_str(), e.entry.watched_ratio)),
-            ));
-            *cache = Some((stamp, index.clone()));
-            index
-        }
-    };
+    let index = episode_index(shell, v);
     let mut result = vstack(6.).w_full().min_h_0().flex_1();
     let active = index.active(v.episode_segment, current);
     if index.groups.len() > 1 {
@@ -522,7 +522,7 @@ fn episodes(
                         visit: id,
                         generation,
                         segment: Some(selected.groups[i]),
-                        jump: None,
+                        jump_slot: None,
                     },
                     None,
                     cx,
@@ -539,14 +539,17 @@ fn episodes(
                     let Ok(n) = shell.form_value(&submit).trim().parse::<u32>() else {
                         return;
                     };
-                    let Some(v) = pages.visit(shell).filter(|v| v.visit_id == id) else {
+                    let Some(v) = pages
+                        .visit(shell)
+                        .filter(|v| v.visit_id == id && v.page_generation() == generation)
+                    else {
                         return;
                     };
-                    let Some(row) = v
-                        .entries
-                        .iter()
-                        .find(|e| n != 0 && episode_number(&e.entry.name) == Some(n))
-                    else {
+                    let index = episode_index(shell, v);
+                    let Some(numbers) = &index.numbers else {
+                        return;
+                    };
+                    let Some(slot) = numbers.first_slot(n) else {
                         shell.show_toast(
                             match loc {
                                 iris_core::locale::UiLocale::En => format!("No episode {n}"),
@@ -556,15 +559,15 @@ fn episodes(
                         );
                         return;
                     };
-                    let item = catalog_item(v, row);
-                    let play = v.jump == Some(n);
+                    let item = catalog_item(v, &v.entries[slot]);
+                    let play = v.episode_jump() == Some((n, slot));
                     if !pages.request(
                         shell,
                         Nav::Episode {
                             visit: id,
                             generation,
                             segment: (!play).then_some((n - 1) / EPISODE_SEGMENT),
-                            jump: (!play).then_some(n),
+                            jump_slot: (!play).then_some(slot),
                         },
                         None,
                         cx,
@@ -619,10 +622,11 @@ fn episodes(
         .flex_wrap()
         .content_start()
         .gap(px(5.));
+    let jump = v.episode_jump().map(|(_, slot)| slot);
     for i in index.visible(active, total_entries) {
         let entry = &v.entries[i];
-        let n = index.numbers.as_deref().map(|nums| nums[i]);
-        let selected = current == Some(i) || (n.is_some() && n == v.jump);
+        let n = index.numbers.as_ref().map(|nums| nums.at(i));
+        let selected = current == Some(i) || (n.is_some() && jump == Some(i));
         let label = n.map_or_else(|| entry.entry.name.clone(), |n| n.to_string());
         let pages = pages.clone();
         let target = target.clone();
@@ -641,7 +645,7 @@ fn episodes(
                             visit: id,
                             generation,
                             segment: None,
-                            jump: None,
+                            jump_slot: None,
                         },
                         None,
                         cx,
@@ -718,6 +722,19 @@ mod tests {
         assert_eq!(numbered.active(Some(1), Some(1)), 0);
         assert_eq!(numbered.active(Some(2), Some(1)), 1);
         assert_eq!(numbered.visible(1, 4).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(numbered.numbers.unwrap().first_slot(208), Some(0));
+
+        let sorted = EpisodeIndex::new(
+            ["1", "100", "P101", "第 101 集", "201", "4294967295"]
+                .into_iter()
+                .map(|name| (name, None)),
+        );
+        assert_eq!(sorted.visible(1, 6).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(sorted.visible(3, 6).collect::<Vec<_>>(), [5]);
+        let numbers = sorted.numbers.unwrap();
+        assert_eq!(numbers.first_slot(101), Some(2));
+        assert_eq!(numbers.first_slot(102), None);
+        assert_eq!(numbers.first_slot(u32::MAX), Some(5));
 
         let mixed = EpisodeIndex::new((0..203).map(|i| {
             (
