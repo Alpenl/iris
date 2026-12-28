@@ -10,7 +10,6 @@ pub(super) enum Tab {
     #[default]
     Body,
     Transcript,
-    History,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,7 +78,8 @@ fn active_row(rows: &[TranscriptRow], media: Option<&str>, now: u64) -> Option<u
 
 pub(super) struct Reader {
     tab: Tab,
-    pub more: bool,
+    history_list: ListState,
+    history_query: std::cell::RefCell<String>,
     list: ListState,
     transcript_cache: std::cell::RefCell<TranscriptCache>,
     paused: bool,
@@ -95,7 +95,8 @@ impl Default for Reader {
     fn default() -> Self {
         Self {
             tab: Tab::default(),
-            more: false,
+            history_list: ListState::new(0, ListAlignment::Top, px(100.)),
+            history_query: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(144.)),
             transcript_cache: Default::default(),
             paused: false,
@@ -112,7 +113,6 @@ impl Default for Reader {
 struct Record {
     key: Option<String>,
     title: String,
-    bytes: usize,
     modified: SystemTime,
 }
 
@@ -146,7 +146,7 @@ fn history_matches<'a>(
     )
 }
 
-fn history(root: PathBuf) -> std::io::Result<Vec<Record>> {
+fn history(root: PathBuf, loc: UiLocale) -> std::io::Result<Vec<Record>> {
     let entries = match std::fs::read_dir(root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         other => other?,
@@ -169,7 +169,7 @@ fn history(root: PathBuf) -> std::io::Result<Vec<Record>> {
         }
         let meta = e.metadata()?;
         let title = if name == "notes" {
-            "通用笔记".into()
+            loc.pick("通用笔记", "General notes").into()
         } else {
             fs_util::read_regular_utf8_bounded(&path, iris_api::TEXT_DOCUMENT_BYTES)
                 .ok()
@@ -188,12 +188,13 @@ fn history(root: PathBuf) -> std::io::Result<Vec<Record>> {
                         })
                 })
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("媒体笔记 · {}", &name[..8]))
+                .unwrap_or_else(|| {
+                    format!("{} · {}", loc.pick("媒体笔记", "Media note"), &name[..8])
+                })
         };
         rows.push(Record {
             key: (name != "notes").then(|| name.to_string()),
             title,
-            bytes: meta.len() as usize,
             modified: meta.modified()?,
         });
     }
@@ -204,6 +205,9 @@ fn history(root: PathBuf) -> std::io::Result<Vec<Record>> {
 impl Document {
     pub(super) fn tab(&self) -> Tab {
         self.info.local.as_ref().map_or(Tab::Body, |f| f.reader.tab)
+    }
+    pub(super) fn history_key(&self) -> String {
+        format!("{}:history", self.key)
     }
     pub(super) fn reader_key(&self) -> String {
         format!("{}:reader", self.key)
@@ -216,7 +220,7 @@ impl Document {
             self.notebook.diagnostics(),
             self.tab(),
             reader.map_or(0, |r| r.history.len()),
-            reader.is_some_and(|r| r.more),
+            self.menu.is_some(),
             reader
                 .filter(|r| r.tab == Tab::Transcript)
                 .map_or(0, |r| r.list.item_count()),
@@ -234,62 +238,401 @@ impl WindowShell {
             return;
         };
         if doc.tab() == tab {
+            self.set_note_menu(id, None, cx);
+            return;
+        }
+        if self.text_inputs.form_fields[&doc.key]
+            .marked_range
+            .is_some()
+        {
             return;
         }
         let key = doc.reader_key();
-        let body = &self.text_inputs.form_fields[&doc.key];
-        if body.marked_range.is_some() {
+        if !self.finish_caption_for(id, true, None, cx) {
             return;
         }
-        let mut reader = Reader {
-            tab,
-            ..Default::default()
-        };
-        if tab == Tab::Transcript {
-            let weak = cx.weak_entity();
-            reader.list.set_scroll_handler(move |_, _, cx| {
-                let _ = weak.update(cx, |s, cx| {
-                    if let Some(r) = s.note_reader(id)
-                        && !r.paused
-                    {
-                        r.paused = true;
-                        s.notify_ui(cx);
-                    }
-                });
-            });
-        }
-        if tab == Tab::History {
-            let Some(dir) = fs_util::data_dir() else {
-                return;
-            };
-            reader.loading = Some(cx.spawn(async move |this, cx| {
-                let records = cx
-                    .background_executor()
-                    .spawn(async move { history(dir.join("notes")) })
-                    .await;
-                let _ = this.update(cx, |s, cx| {
-                    if let Some(r) = s.note_reader(id) {
-                        r.failed = records.is_err();
-                        r.history = records.unwrap_or_default().into();
-                        r.loading = None;
-                        s.notify_ui(cx);
-                    }
-                });
-            }));
-        }
         if let Some(r) = self.note_reader(id) {
-            *r = reader;
+            r.tab = tab;
+            if tab == Tab::Transcript {
+                let weak = cx.weak_entity();
+                r.list.set_scroll_handler(move |_, _, cx| {
+                    let _ = weak.update(cx, |s, cx| {
+                        if let Some(r) = s.note_reader(id)
+                            && !r.paused
+                        {
+                            r.paused = true;
+                            s.notify_ui(cx);
+                        }
+                    });
+                });
+            }
         }
-        self.text_inputs.form_fields.insert(key, Default::default());
-        self.drop_hidden_field();
-        self.notify_ui(cx);
+        self.text_inputs.form_fields.entry(key).or_default();
+        self.set_note_menu(id, None, cx);
     }
+
+    pub(in crate::ui::plugin_ui::panels) fn load_history(
+        &mut self,
+        id: Id,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let Some(d) = self.panels.docs.get(&id).filter(|d| d.info.local.is_some()) else {
+            return;
+        };
+        self.text_inputs
+            .form_fields
+            .entry(d.history_key())
+            .or_default();
+        let Some(reader) = self.note_reader(id) else {
+            return;
+        };
+        if reader.loading.is_some() {
+            return;
+        }
+        let Some(dir) = fs_util::data_dir() else {
+            reader.failed = true;
+            return;
+        };
+        reader.failed = false;
+        reader.loading = Some(cx.spawn(async move |this, cx| {
+            let records = cx
+                .background_executor()
+                .spawn(async move { history(dir.join("notes"), loc) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(r) = s.note_reader(id) {
+                    r.failed = records.is_err();
+                    if let Ok(records) = records {
+                        r.history = records.into();
+                        r.history_list.reset(0);
+                    }
+                    r.loading = None;
+                    s.notify_ui(cx);
+                }
+            });
+        }));
+    }
+}
+
+fn modified_label(at: SystemTime, loc: UiLocale) -> String {
+    let hours = at.elapsed().unwrap_or_default().as_secs() / 3600;
+    match hours {
+        0 => loc.pick("最近一小时", "Within the hour").into(),
+        1..=23 if loc.is_zh() => format!("{hours} 小时前"),
+        1..=23 => format!("{hours}h ago"),
+        _ if loc.is_zh() => format!("{} 天前", hours / 24),
+        _ => format!("{}d ago", hours / 24),
+    }
+}
+
+enum NoteChoice {
+    Playing(String),
+    Stored(Option<String>),
+}
+
+fn history_row(
+    model: &Entity<WindowShell>,
+    d: &Document,
+    choice: NoteChoice,
+    title: String,
+    detail: Option<String>,
+    query: &str,
+    cx: &App,
+) -> AnyElement {
+    let t = ThemeTokens::of(cx);
+    let id = d.info.id;
+    let key = match &choice {
+        NoteChoice::Playing(key) => Some(key),
+        NoteChoice::Stored(key) => key.as_ref(),
+    };
+    let current = d
+        .info
+        .local
+        .as_ref()
+        .is_some_and(|f| f.media.as_ref() == key);
+    let text = StyledText::new(title.clone()).with_highlights(
+        iris_app::CaseInsensitiveNeedle::new(query)
+            .match_ranges(&title)
+            .into_iter()
+            .map(|r| {
+                (
+                    r,
+                    HighlightStyle {
+                        background_color: Some(t.selected.into()),
+                        color: Some(t.accent.into()),
+                        ..Default::default()
+                    },
+                )
+            }),
+    );
+    vstack(2.)
+        .id(stable_element_id("note-history", (id.0, &key)))
+        .w_full()
+        .flex_none()
+        .py(px(7.))
+        .px(px(12.))
+        .border_l_2()
+        .border_color(if current { t.accent } else { t.panel })
+        .when(current, |v| v.bg(t.selected))
+        .hover(|v| v.bg(t.hover))
+        .cursor_pointer()
+        .child(div().w_full().truncate().child(text))
+        .when_some(detail, |v, detail| {
+            v.child(text_label(detail, t.text_xs, t.text_muted))
+        })
+        .on_click(model_listener(model, move |s, _, _, cx| {
+            s.set_note_menu(id, None, cx);
+            match &choice {
+                NoteChoice::Playing(key) => {
+                    if s.playback_view()
+                        .current_media_uri()
+                        .is_some_and(|uri| notebook::digest(uri.to_uri_string().as_bytes()) == *key)
+                    {
+                        s.open_notes(true, cx);
+                    }
+                }
+                NoteChoice::Stored(key) => s.open_note_file(title.clone(), key.clone(), cx),
+            }
+        }))
+        .into_any_element()
+}
+
+pub(in crate::ui::plugin_ui) fn history_list(
+    model: &Entity<WindowShell>,
+    d: &Document,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let shell = model.read(cx);
+    let loc = shell.ui_locale();
+    let t = ThemeTokens::of(cx);
+    let id = d.info.id;
+    let reader = &d.info.local.as_ref().unwrap().reader;
+    let key = d.history_key();
+    let query = shell
+        .text_inputs
+        .form_fields
+        .get(&key)
+        .map_or("", |f| f.text().trim())
+        .to_owned();
+    let search = TextFieldSpec::form(key, None, loc.pick("搜索笔记", "Search notes"), false, None);
+    let mut list = vstack(0.)
+        .size_full()
+        .min_h_0()
+        .text_color(t.text)
+        .text_size(t.text_sm)
+        .child(
+            div()
+                .w_full()
+                .flex_none()
+                .p(px(8.))
+                .child(render_text_field(model, search, Some(window), cx)),
+        );
+    let current = shell
+        .playback_view()
+        .current_media_uri()
+        .filter(|_| {
+            shell.playback_view().is_loaded()
+                && !shell.media_load_pending()
+                && !shell.settings().privacy_mode
+        })
+        .map(|uri| {
+            (
+                notebook::digest(uri.to_uri_string().as_bytes()),
+                uri.display_name(),
+            )
+        });
+    let records = reader.history.clone();
+    let needle = iris_app::CaseInsensitiveNeedle::new(&query);
+    let mut scratch = String::new();
+    let mut matches =
+        |title: &str| query.is_empty() || needle.matches_with_scratch(title, &mut scratch);
+    let mut pinned = 0;
+    if let Some((key, name)) = &current {
+        let label = loc.pick("本片笔记", "Media notes");
+        if matches(label) || matches(name) {
+            let page = shell.page_lists_notes(id);
+            let title = if page {
+                name.clone()
+            } else {
+                label.to_string()
+            };
+            let detail = page.then(|| loc.pick("正在播放", "Playing").to_owned());
+            list = list.child(history_row(
+                model,
+                d,
+                NoteChoice::Playing(key.clone()),
+                title,
+                detail,
+                &query,
+                cx,
+            ));
+            pinned += 1;
+        }
+    }
+    let general = loc.pick("通用笔记", "General notes");
+    if matches(general) {
+        list = list.child(history_row(
+            model,
+            d,
+            NoteChoice::Stored(None),
+            general.to_owned(),
+            None,
+            &query,
+            cx,
+        ));
+        pinned += 1;
+    }
+    // Include drafts which have never made it to disk. The disk snapshot
+    // stays shared while scrolling and search only collects row indices.
+    let media = current.as_ref().map(|(key, _)| key.as_str());
+    let open = shell.panels.docs.values().filter_map(|d| {
+        Some((
+            d.info.local.as_ref()?.media.as_deref(),
+            d.info.owner.as_str(),
+        ))
+    });
+    let hits = history_matches(&records, open, &query);
+    let indices = hits
+        .unwrap_or_else(|| (0..records.len()).collect())
+        .into_iter()
+        .filter(|&i| records[i].key.is_some() && records[i].key.as_deref() != media)
+        .collect::<Vec<_>>();
+    let drafts = shell
+        .panels
+        .docs
+        .values()
+        .filter_map(|doc| {
+            let key = doc.info.local.as_ref()?.media.as_ref()?;
+            (Some(key.as_str()) != media
+                && !records.iter().any(|r| r.key.as_ref() == Some(key))
+                && matches(&doc.info.owner))
+            .then(|| (key.clone(), doc.info.owner.clone()))
+        })
+        .collect::<Vec<_>>();
+    let count = indices.len() + drafts.len();
+    if count != reader.history_list.item_count() || *reader.history_query.borrow() != query {
+        reader.history_query.replace(query.clone());
+        reader.history_list.reset(count);
+    }
+    if reader.failed {
+        list = list.child(
+            hstack(4.)
+                .w_full()
+                .flex_wrap()
+                .p(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(loc.pick("读不出以前的笔记", "Couldn’t read previous notes")),
+                )
+                .child(
+                    tool(("retry-history", id.0), loc.pick("重试", "Retry"), false, t).on_click(
+                        model_listener(model, move |s, _, _, cx| s.load_history(id, cx)),
+                    ),
+                ),
+        );
+    }
+    if count > 0 {
+        if query.is_empty() {
+            list = list.child(
+                div()
+                    .text_color(t.text_dim)
+                    .text_size(t.text_xs)
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .child(loc.pick("最近", "Recent")),
+            );
+        }
+        let rows = model.clone();
+        list = list.child(
+            gpui::list(reader.history_list.clone(), move |position, _, cx| {
+                let shell = rows.read(cx);
+                let Some(doc) = shell.panels.docs.get(&id) else {
+                    return div().into_any_element();
+                };
+                if let Some((key, title)) = drafts.get(position) {
+                    return history_row(
+                        &rows,
+                        doc,
+                        NoteChoice::Stored(Some(key.clone())),
+                        title.clone(),
+                        None,
+                        &query,
+                        cx,
+                    );
+                }
+                let Some(record) = indices
+                    .get(position - drafts.len())
+                    .and_then(|&i| records.get(i))
+                else {
+                    return div().into_any_element();
+                };
+                let open = shell
+                    .panels
+                    .docs
+                    .values()
+                    .find(|d| d.info.local.as_ref().is_some_and(|n| n.media == record.key));
+                let title = open.map_or(&record.title, |d| &d.info.owner).clone();
+                history_row(
+                    &rows,
+                    doc,
+                    NoteChoice::Stored(record.key.clone()),
+                    title,
+                    Some(modified_label(record.modified, loc)),
+                    &query,
+                    cx,
+                )
+            })
+            .w_full()
+            .flex_1()
+            .min_h_0(),
+        );
+    } else if pinned == 0 && !query.is_empty() && !reader.failed && reader.loading.is_none() {
+        list = list.child(div().p(px(12.)).child(no_matches(&query, loc)));
+    }
+    list.into_any_element()
+}
+
+fn no_matches(query: &str, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("没有找到「{query}」")
+    } else {
+        format!("No results for “{query}”")
+    }
+}
+
+pub(super) fn back_to_playback(
+    model: &Entity<WindowShell>,
+    d: &Document,
+    cx: &App,
+) -> Option<AnyElement> {
+    let reader = &d.info.local.as_ref()?.reader;
+    let s = model.read(cx);
+    if !reader.paused || !reader.last_query.borrow().is_empty() || reader.list.item_count() == 0 {
+        return None;
+    }
+    let id = d.info.id;
+    let label = format!("{} {}", s.ui_locale().pick("回到", "Back to"), clock(s));
+    Some(
+        Button::ghost(("note-here", id.0), ThemeTokens::of(cx))
+            .px(px(5.))
+            .child(label)
+            .on_click(model_listener(model, move |s, _, _, cx| {
+                if let Some(r) = s.note_reader(id) {
+                    r.paused = false;
+                    r.target.set(None);
+                    s.notify_ui(cx);
+                }
+            })),
+    )
 }
 
 pub(super) fn clock(shell: &WindowShell) -> String {
     time((shell.playback_view().state().time_pos * 1000.) as u64)
 }
-fn time(ms: u64) -> String {
+pub(super) fn time(ms: u64) -> String {
     let s = ms / 1000;
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
@@ -308,33 +651,32 @@ pub(in crate::ui::plugin_ui) fn native_contents(
 ) -> Vec<AnyElement> {
     let t = ThemeTokens::of(cx);
     let id = doc.info.id;
-    let tab = doc.tab();
-    let mut children = vec![];
-    if !doc.focus_mode || tab != Tab::Body {
-        let mut tabs = hstack(3.)
-            .w_full()
-            .flex_none()
-            .h(px(32.))
-            .border_b_1()
-            .border_color(t.line);
-        for (dest, label) in [
-            (Tab::Body, "笔记正文"),
-            (Tab::Transcript, "转写原文"),
-            (Tab::History, "历史笔记"),
-        ] {
-            tabs = tabs.child(
-                tool(format!("note-{}-{dest:?}", id.0), label, tab == dest, t)
-                    .flex_1()
-                    .accent_when_selected(true)
-                    .on_click(model_listener(model, move |s, _, _, cx| {
-                        s.select_note_tab(id, dest, cx)
-                    })),
+    let shell = model.read(cx);
+    let loc = shell.ui_locale();
+    let mut content = vstack(0.).relative().w_full().flex_1().min_h_0();
+    if doc.revision(shell) == 0 {
+        content = content
+            .items_center()
+            .justify_center()
+            .text_color(t.text_muted)
+            .text_size(t.text_sm)
+            .child(loc.pick(
+                "读不出这篇笔记，原文件没有动",
+                "Couldn’t read this note. The file is unchanged.",
+            ))
+            .child(
+                tool(
+                    ("retry-read", id.0),
+                    loc.pick("重新读取", "Reload"),
+                    false,
+                    t,
+                )
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.reload_note(id, 0, cx)
+                })),
             );
-        }
-        children.push(tabs.into_any_element());
-    }
-    if tab == Tab::Body {
-        children.push(text_area(
+    } else if doc.tab() == Tab::Body {
+        content = content.child(text_area(
             model,
             None,
             doc.info.surface,
@@ -343,9 +685,64 @@ pub(in crate::ui::plugin_ui) fn native_contents(
             width,
             cx,
         ));
-        return children;
+    } else {
+        content = content
+            .children(error_bar(model, doc, cx))
+            .children(transcript(model, doc, window, width, cx));
     }
+    vec![
+        content
+            .children(menu::overlay(model, doc, window, cx))
+            .into_any_element(),
+    ]
+}
+
+pub(super) fn add_transcript_button(
+    model: &Entity<WindowShell>,
+    id: Id,
+    line_id: u64,
+    selected: bool,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> AnyElement {
+    let label = loc.pick("加入笔记", "Add to note");
+    div()
+        .id(stable_element_id("insert-transcript", (id.0, line_id)))
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .tab_stop(true)
+        .size(t.control_h_sm)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(!selected, |v| {
+            v.opacity(0.).group_hover("transcript", |v| v.opacity(1.))
+        })
+        .focus_visible(|v| v.opacity(1.).bg(t.selected))
+        .hover(|v| v.bg(t.selected))
+        .tooltip(tip(label, None))
+        .child(icon_px(Icon::Plus, px(15.), t.accent))
+        .on_click(model_listener(model, move |s, _, _, cx| {
+            cx.stop_propagation();
+            s.insert_transcript(id, line_id, cx)
+        }))
+        .into_any_element()
+}
+
+fn transcript(
+    model: &Entity<WindowShell>,
+    doc: &Document,
+    window: &Window,
+    width: f32,
+    cx: &App,
+) -> Vec<AnyElement> {
     let shell = model.read(cx);
+    let loc = shell.ui_locale();
+    let t = ThemeTokens::of(cx);
+    let id = doc.info.id;
+    let mut children = vec![];
     let file = doc.info.local.as_ref().unwrap();
     let reader = &file.reader;
     let key = doc.reader_key();
@@ -358,11 +755,7 @@ pub(in crate::ui::plugin_ui) fn native_contents(
     let search = TextFieldSpec::form(
         key,
         None,
-        if tab == Tab::History {
-            "搜索笔记标题"
-        } else {
-            "搜索原文"
-        },
+        loc.pick("搜索原文", "Search transcript"),
         false,
         None,
     );
@@ -381,100 +774,9 @@ pub(in crate::ui::plugin_ui) fn native_contents(
         .text_size(t.text_sm)
         .text_color(t.text)
         .on_scroll(|_, _, cx| cx.stop_propagation());
-    let empty = |msg: &'static str| {
-        div()
-            .px(px(12.))
-            .py(px(24.))
-            .text_size(t.text_sm)
-            .text_color(t.text_muted)
-            .child(msg)
-    };
-    if tab == Tab::History {
-        // Keep the disk snapshot shared. Only a non-empty search needs an
-        // index, and a draft can match both its open title and the saved one.
-        let records = reader.history.clone();
-        let open_titles = shell.panels.docs.values().filter_map(|doc| {
-            Some((
-                doc.info.local.as_ref()?.media.as_deref(),
-                doc.info.owner.as_str(),
-            ))
-        });
-        let indices = history_matches(&records, open_titles, query);
-        let count = indices.as_ref().map_or(records.len(), Vec::len);
-        if query_changed || count != reader.list.item_count() {
-            reader.list.reset(count);
-        }
-        bar = bar.child(text_label(format!("{count} 篇"), t.text_xs, t.text_dim));
-        let list = if count == 0 {
-            list.child(empty(if reader.loading.is_some() {
-                "正在读取笔记…"
-            } else if reader.failed {
-                "无法读取笔记目录"
-            } else if query.is_empty() {
-                "保存后，笔记会按最近修改时间排列在这里。"
-            } else {
-                "没有匹配的笔记"
-            }))
-        } else {
-            let rows = model.clone();
-            let current = file.media.clone();
-            list.child(
-                gpui::list(reader.list.clone(), move |position, _, cx| {
-                    let Some(record) = indices
-                        .as_ref()
-                        .map_or(Some(position), |hits| hits.get(position).copied())
-                        .and_then(|index| records.get(index))
-                    else {
-                        return div().into_any_element();
-                    };
-                    let shell = rows.read(cx);
-                    let open = shell.panels.docs.values().find(|d| {
-                        d.info
-                            .local
-                            .as_ref()
-                            .is_some_and(|note| note.media == record.key)
-                    });
-                    let title = open.map_or(&record.title, |d| &d.info.owner).clone();
-                    let key = record.key.clone();
-                    let selected = key == current;
-                    let status = if selected {
-                        "当前笔记"
-                    } else if open.is_some_and(|d| d.dirty(shell)) {
-                        "有未保存编辑"
-                    } else if key.is_none() {
-                        "通用笔记"
-                    } else {
-                        "媒体笔记"
-                    };
-                    let item = vstack(5.)
-                        .id(stable_element_id("note-history", (id.0, &key)))
-                        .w_full()
-                        .flex_none()
-                        .p(px(10.))
-                        .rounded(t.radius_sm)
-                        .when(selected, |d| d.bg(t.selected))
-                        .hover(|d| d.bg(t.hover))
-                        .cursor_pointer()
-                        .child(ellipsis_text(title.clone()))
-                        .child(div().text_xs().text_color(t.text_muted).child(format!(
-                            "{status}   ·   {:.1} KB",
-                            record.bytes as f64 / 1024.
-                        )))
-                        .on_click(model_listener(&rows, move |s, _, _, cx| {
-                            s.open_note_file(title.clone(), key.clone(), cx)
-                        }));
-                    div().w_full().pb(px(4.)).child(item).into_any_element()
-                })
-                .size_full(),
-            )
-        };
-        children.push(bar.into_any_element());
-        children.push(list.into_any_element());
-        return children;
-    }
-
     let media = shell.note_media(id);
     let revisions = (doc.notebook.revision, doc.revision(shell));
+    let search_text = query;
     let query = iris_app::CaseInsensitiveNeedle::new(query);
     let (rows, hits) = {
         let mut cache = reader.transcript_cache.borrow_mut();
@@ -527,32 +829,9 @@ pub(in crate::ui::plugin_ui) fn native_contents(
                 offset_in_item: px(0.),
             });
         }
-        if active.is_some() {
-            bar = bar.child(
-                Button::ghost(("note-here", id.0), t)
-                    .text_size(t.text_xs)
-                    .text_color(t.accent)
-                    .child(if reader.paused {
-                        "回到播放".into()
-                    } else {
-                        time(now)
-                    })
-                    .on_click(model_listener(model, move |s, _, _, cx| {
-                        if let Some(r) = s.note_reader(id) {
-                            r.paused = false;
-                            r.target.set(None);
-                            s.notify_ui(cx);
-                        }
-                    })),
-            );
-        }
-    } else {
+    } else if total > 0 {
         bar = bar.child(text_label(
-            if total == 0 {
-                "0 条".to_owned()
-            } else {
-                format!("{}/{total}", current + 1)
-            },
+            format!("{}/{total}", current + 1),
             t.text_xs,
             t.text_muted,
         ));
@@ -579,21 +858,27 @@ pub(in crate::ui::plugin_ui) fn native_contents(
         }
     }
 
-    children.push(bar.into_any_element());
+    if !rows.is_empty() || !query.is_empty() {
+        children.push(bar.into_any_element());
+    }
     if total == 0 {
+        let message = if !query.is_empty() {
+            no_matches(search_text, loc)
+        } else if !shell.playback_view().is_loaded() {
+            loc.pick(
+                "打开视频或音频后可以转写",
+                "Open a video or audio file to transcribe.",
+            )
+            .to_owned()
+        } else {
+            loc.pick("还没有原文\n\n转写一段声音，或者在正文里摘录字幕，都会带着时间出现在这里。","No transcript yet\n\nTranscribe audio or quote a subtitle in the note to see it here with a timestamp.").to_owned()
+        };
         children.push(
-            list.child(empty(if !query.is_empty() {
-                "没有匹配的原文"
-            } else if !shell.playback_view().is_loaded() {
-                "打开媒体后，可在这里转写声音或查看带时间的摘录。"
-            } else {
-                "在正文中摘录字幕，或使用下方的本机转写。点击原文可回放对应片段。"
-            }))
-            .into_any_element(),
+            list.child(div().p(px(14.)).text_color(t.text_muted).child(message))
+                .into_any_element(),
         );
         return children;
     }
-
     let row_model = model.clone();
     let virtual_list = list.child(
         gpui::list(reader.list.clone(), move |position, _, _| {
@@ -610,31 +895,6 @@ pub(in crate::ui::plugin_ui) fn native_contents(
             let selected = !query.is_empty() && position == current;
             let ms = row.ms;
             let row_media = row.media.clone();
-            let mut top = hstack(6.)
-                .w_full()
-                .child(text_label(
-                    time(ms),
-                    t.text_xs,
-                    if playing { t.accent } else { t.text_muted },
-                ))
-                .child(div().flex_1());
-            if let Some(line_id) = row.line {
-                top = top.child(
-                    tool(
-                        stable_element_id("insert-transcript", (id.0, line_id)),
-                        "加入笔记",
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(
-                        &row_model,
-                        move |s, _, _, cx| {
-                            cx.stop_propagation();
-                            s.insert_transcript(id, line_id, cx);
-                        },
-                    )),
-                );
-            }
             let styled = StyledText::new(row.words.clone()).with_highlights(
                 query.match_ranges(&row.words).into_iter().map(|range| {
                     (
@@ -647,35 +907,39 @@ pub(in crate::ui::plugin_ui) fn native_contents(
                     )
                 }),
             );
-            let mut item = vstack(4.)
+            let mut body = vstack(5.).flex_1().min_w_0().child(styled);
+            if let Some(summary) = row.summary.clone() {
+                body = body.child(text_label(summary, t.text_xs, t.text_muted));
+            }
+            let mut item = hstack(8.)
                 .id(stable_element_id(
                     "transcript-row",
                     (id.0, i, row.line, ms, &row.media),
                 ))
+                .group("transcript")
                 .w_full()
+                .items_start()
                 .flex_none()
                 .p(px(9.))
-                .rounded(t.radius_sm)
-                .when(playing, |d| d.bg(t.selected).text_color(t.accent))
-                .when(selected, |d| {
-                    d.border_l_2().border_color(t.accent).bg(t.hover)
-                })
-                .hover(|d| d.bg(t.hover))
+                .border_l_2()
+                .border_color(if playing { t.accent } else { t.panel })
+                .when(selected, |v| v.bg(t.hover))
+                .hover(|v| v.bg(t.hover))
                 .cursor_pointer()
-                .child(top)
-                .child(styled);
-            if let Some(summary) = row.summary.clone() {
-                item = item.child(text_label(summary, t.text_xs, t.text_muted));
+                .child(text_label(
+                    time(ms),
+                    t.text_xs,
+                    if playing { t.accent } else { t.text_muted },
+                ))
+                .child(body);
+            if let Some(line_id) = row.line {
+                let add = add_transcript_button(&row_model, id, line_id, selected, loc, t);
+                item = item.child(add);
             }
-            div()
-                .w_full()
-                .pb(px(4.))
-                .child(
-                    item.on_click(model_listener(&row_model, move |s, _, _, cx| {
-                        s.note_seek(id, ms, row_media.as_deref(), cx)
-                    })),
-                )
-                .into_any_element()
+            item.on_click(model_listener(&row_model, move |s, _, _, cx| {
+                s.note_seek(id, ms, row_media.as_deref(), cx)
+            }))
+            .into_any_element()
         })
         .size_full(),
     );
@@ -697,7 +961,6 @@ mod tests {
         .map(|(key, title)| Record {
             key: key.map(str::to_owned),
             title: title.into(),
-            bytes: 0,
             modified: SystemTime::UNIX_EPOCH,
         });
         let hits = |query| {

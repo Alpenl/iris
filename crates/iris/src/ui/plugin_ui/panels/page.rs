@@ -5,7 +5,9 @@ use super::*;
 use iris_core::{library::Kind, player::TrackKind};
 
 /// Reading width plus the content padding on both sides.
-const BODY_W: f32 = 700.;
+const BODY_W: f32 = 664.;
+const NOTES_W: f32 = 232.;
+const NARROW: f32 = 720.;
 
 #[derive(Default)]
 pub(super) struct Page {
@@ -16,6 +18,12 @@ pub(super) struct Page {
 }
 
 impl Page {
+    pub(super) fn switch_note(&mut self, previous: Id, next: Id) {
+        if self.expanded == Some(previous) {
+            self.expanded = Some(next);
+        }
+    }
+
     pub(super) fn is_set(&self) -> bool {
         self.expanded.is_some()
     }
@@ -33,13 +41,13 @@ pub(in crate::ui) struct Column {
     pub toggle: bool,
 }
 
-fn resolve_column(kind: Option<Kind>, column_hidden: bool, picture_hidden: bool) -> Option<Column> {
-    let kind = kind.filter(|_| !column_hidden)?;
-    let audio = kind == Kind::Audio;
-    Some(Column {
-        picture: !audio && !picture_hidden,
+fn resolve_column(kind: Option<Kind>, picture_hidden: bool) -> Option<Column> {
+    let audio = kind? == Kind::Audio;
+    (audio || !picture_hidden).then_some(Column {
+        picture: !audio,
         name: audio,
-        toggle: !audio,
+        // The page's More menu owns this action.
+        toggle: false,
     })
 }
 
@@ -66,29 +74,28 @@ impl WindowShell {
     }
     pub(in crate::ui) fn page_column(&self) -> Option<Column> {
         self.page_mount()?;
-        let page = &self.panels.page;
-        resolve_column(
-            self.playback_view().kind(),
-            page.column_hidden,
-            page.picture_hidden,
-        )
+        resolve_column(self.playback_view().kind(), self.panels.page.picture_hidden)
     }
-    /// `None` outside the page, or when nothing is loaded and there is no column to show.
-    pub(in crate::ui) fn page_column_open(&self) -> Option<bool> {
+    pub(super) fn page_picture_shown(&self) -> Option<bool> {
         self.page_mount()?;
-        self.playback_view().kind()?;
-        Some(!self.panels.page.column_hidden)
+        (self.playback_view().kind()? != Kind::Audio).then_some(!self.panels.page.picture_hidden)
+    }
+    pub(super) fn page_lists_notes(&self, id: Id) -> bool {
+        self.page_mount() == Some(id) && self.page_column_open() == Some(true)
+    }
+    pub(in crate::ui) fn page_column_open(&self) -> Option<bool> {
+        let mount = self.page_mount()?;
+        if self.panels.mounts[&mount].plugin.is_some() {
+            return None;
+        }
+        Some(!self.panels.page.column_hidden && self.chrome.last_viewport_w >= NARROW)
     }
     /// Whether the area behind the sidebar button is open, and what pressing it does.
     pub(in crate::ui) fn sidebar_toggle(&self) -> (bool, &'static str) {
         let loc = self.ui_locale();
         if self.page_open() {
             let open = self.page_column_open() == Some(true);
-            let label = if open {
-                loc.pick("收起左栏", "Hide Left Column")
-            } else {
-                loc.pick("展开左栏", "Show Left Column")
-            };
+            let label = loc.pick("侧栏", "Sidebar");
             return (open, label);
         }
         let open = self.sidebar_is_visible();
@@ -136,6 +143,7 @@ impl WindowShell {
             expanded: Some(id),
             ..Default::default()
         };
+        self.load_history(id, cx);
         self.page_changed(cx);
     }
     pub(super) fn collapse_page(&mut self, cx: &mut Context<Self>) {
@@ -166,8 +174,24 @@ impl WindowShell {
         }
     }
     pub(in crate::ui) fn toggle_page_column(&mut self, cx: &mut Context<Self>) {
-        if self.page_column_open().is_some() {
-            self.panels.page.column_hidden = !self.panels.page.column_hidden;
+        if let Some(open) = self.page_column_open()
+            && let Some(id) = self.page_mount()
+        {
+            if self.chrome.last_viewport_w < NARROW {
+                let next = self
+                    .panels
+                    .docs
+                    .get(&id)
+                    .filter(|d| d.menu != Some(documents::Menu::Notes))
+                    .map(|_| documents::Menu::Notes);
+                self.set_note_menu(id, next, cx);
+                return;
+            }
+            self.panels.page.column_hidden = open;
+            if !open {
+                self.load_history(id, cx);
+            }
+            self.set_note_menu(id, None, cx);
             self.page_changed(cx);
         }
     }
@@ -240,54 +264,84 @@ pub(in crate::ui) fn note(
     let shell = model.read(cx);
     let mount = shell.page_mount()?;
     let id = Mounted(mount);
-    let body_w = width.min(BODY_W);
+    let loc = shell.ui_locale();
+    let doc = documents::primary(shell, mount);
+    let sidebar = doc.filter(|_| shell.page_lists_notes(mount));
+    let side_w = if sidebar.is_some() {
+        NOTES_W.min(width * 0.34)
+    } else {
+        0.
+    };
+    let body_w = (width - side_w).clamp(1., BODY_W);
+    let native = shell.panels.mounts[&mount].plugin.is_none();
     let mut header = hstack(3.)
         .h(px(40.))
         .flex_none()
         .pl(px(20.))
         .pr(px(8.))
         .text_size(t.text_sm)
-        .child(
-            ellipsis_text(shell.panel_title(id).unwrap_or_default())
-                .flex_1()
-                .text_color(t.text_muted),
-        );
-    if let Some(doc) = documents::primary(shell, mount) {
+        .when(!native, |v| {
+            v.child(
+                ellipsis_text(shell.panel_title(id).unwrap_or_default())
+                    .flex_1()
+                    .text_color(t.text_muted),
+            )
+        })
+        .when(sidebar.is_some(), |v| v.child(div().flex_1()));
+    if let Some(doc) = doc {
         header = documents::document_actions(header, model, doc, body_w - 24., cx);
     }
     let header = header
         .child(
             Button::compact_icon(id.element("side"), Icon::PanelRight, t)
-                .tooltip(tip("收回到侧边", None))
+                .tooltip(tip(loc.pick("收回到侧边", "Return to side"), None))
                 .on_click(model_listener(model, |s, _, _, cx| s.collapse_page(cx))),
         )
         .child(
             Button::compact_icon(id.element("close"), Icon::Close, t)
-                .tooltip(tip("关闭", None))
+                .tooltip(tip(loc.pick("关闭", "Close"), None))
                 .on_click(model_listener(model, move |s, _, _, cx| {
                     s.close_panel_key(id, cx)
                 })),
         );
     let content =
         plugin_ui::render_panel_contents(model, &shell.panels.mounts[&mount], body_w, window, cx);
+    let editor = vstack(0.)
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .bg(t.panel)
+        .text_color(t.text)
+        .child(header)
+        .child(
+            div().flex_1().min_h_0().flex().justify_center().child(
+                div()
+                    .w(px(body_w))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(content),
+            ),
+        );
     Some(
-        vstack(0.)
+        hstack(0.)
             .flex_1()
-            .min_w_0()
             .min_h_0()
-            .bg(t.panel)
-            .text_color(t.text)
-            .child(header)
-            .child(
-                div().flex_1().min_h_0().flex().justify_center().child(
+            .min_w_0()
+            .items_stretch()
+            .when_some(sidebar, |row, d| {
+                row.child(
                     div()
-                        .w(px(body_w))
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(content),
-                ),
-            )
+                        .w(px(side_w))
+                        .min_h_0()
+                        .flex_none()
+                        .bg(t.window_bg)
+                        .border_r_1()
+                        .border_color(t.line)
+                        .child(documents::history_list(model, d, window, cx)),
+                )
+            })
+            .child(editor)
             .into_any_element(),
     )
 }
@@ -297,33 +351,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn column_exists_only_for_loaded_media_and_audio_never_has_a_picture() {
-        assert_eq!(resolve_column(None, false, false), None);
-        assert_eq!(resolve_column(Some(Kind::Video), true, false), None);
-        let video = Column {
-            picture: true,
-            name: false,
-            toggle: true,
-        };
+    fn media_visibility_is_independent_of_the_notebook_sidebar() {
+        assert_eq!(resolve_column(None, false), None);
         for kind in [Kind::Video, Kind::Photo] {
-            assert_eq!(resolve_column(Some(kind), false, false), Some(video));
-            assert_eq!(
-                resolve_column(Some(kind), false, true),
-                Some(Column {
-                    picture: false,
-                    ..video
-                })
-            );
+            assert!(resolve_column(Some(kind), false).unwrap().picture);
+            assert_eq!(resolve_column(Some(kind), true), None);
         }
-        for picture_hidden in [false, true] {
-            assert_eq!(
-                resolve_column(Some(Kind::Audio), false, picture_hidden),
-                Some(Column {
-                    picture: false,
-                    name: true,
-                    toggle: false
-                })
-            );
+        for hidden in [false, true] {
+            let audio = resolve_column(Some(Kind::Audio), hidden).unwrap();
+            assert!(audio.name && !audio.picture && !audio.toggle);
         }
+    }
+    #[test]
+    fn switching_notes_preserves_visibility_and_does_not_replace_another_page() {
+        let mut page = Page {
+            expanded: Some(Id(4)),
+            picture_hidden: true,
+            column_hidden: true,
+        };
+        page.switch_note(Id(5), Id(6));
+        assert_eq!(page.expanded, Some(Id(4)));
+        page.switch_note(Id(4), Id(6));
+        assert_eq!(page.expanded, Some(Id(6)));
+        assert!(page.picture_hidden && page.column_hidden);
     }
 }

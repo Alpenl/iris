@@ -21,6 +21,31 @@ pub(in crate::ui) fn time_link(url: &str) -> Option<(u64, Option<String>)> {
     Some((ms.parse().ok()?, key.map(str::to_owned)))
 }
 
+pub(in crate::ui) fn compact_timestamp(label: &str) -> String {
+    let Some((clock, millis)) = label.split_once('.') else {
+        return label.to_owned();
+    };
+    let Some((hours, rest)) = clock.split_once(':') else {
+        return label.to_owned();
+    };
+    let Some((minutes, seconds)) = rest.split_once(':') else {
+        return label.to_owned();
+    };
+    if hours.len() < 2
+        || minutes.len() != 2
+        || seconds.len() != 2
+        || millis.len() != 3
+        || ![hours, minutes, seconds, millis]
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+        || minutes >= "60"
+        || seconds >= "60"
+    {
+        return label.to_owned();
+    }
+    clock.strip_prefix("00:").unwrap_or(clock).to_owned()
+}
+
 pub(in crate::ui) fn digest(bytes: &[u8]) -> String {
     iris_core::text::hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
@@ -222,7 +247,7 @@ impl Projection {
                     {
                         continue;
                     }
-                    label.to_owned()
+                    compact_timestamp(label)
                 }
                 _ => continue,
             };
@@ -358,27 +383,61 @@ pub(in crate::ui) enum Format {
     Callout,
     Math,
 }
-pub(in crate::ui) const FORMATS: [(&str, Format); 17] = [
-    ("标题", Format::Heading),
-    ("列表", Format::List),
-    ("待办", Format::Task),
-    ("引用", Format::Quote),
-    ("粗体", Format::Bold),
-    ("斜体", Format::Italic),
-    ("代码", Format::Code),
-    ("大标题", Format::Title),
-    ("小标题", Format::Subtitle),
-    ("编号", Format::Numbered),
-    ("删除线", Format::Strike),
-    ("链接", Format::Link),
-    ("代码块", Format::Fence),
-    ("分隔线", Format::Rule),
-    ("表格", Format::Table),
-    ("提示", Format::Callout),
-    ("公式", Format::Math),
+pub(in crate::ui) const FORMATS: [(&str, Format, &str, &str); 12] = [
+    ("#", Format::Title, "大标题", "Heading 1"),
+    ("##", Format::Heading, "标题", "Heading 2"),
+    ("###", Format::Subtitle, "小标题", "Heading 3"),
+    ("[ ]", Format::Task, "待办", "Task"),
+    ("-", Format::List, "列表", "List"),
+    ("1.", Format::Numbered, "编号", "Numbered list"),
+    (">", Format::Quote, "引用", "Quote"),
+    ("|", Format::Table, "表格", "Table"),
+    ("```", Format::Fence, "代码块", "Code block"),
+    ("!", Format::Callout, "提示", "Callout"),
+    ("$", Format::Math, "公式", "Equation"),
+    ("—", Format::Rule, "分隔线", "Divider"),
 ];
 
 impl TextInputState {
+    // A transcript or capture can arrive while the editor is hidden.
+    // Preserve the selected passage and undo back to the original selection.
+    pub(in crate::ui) fn insert_note_after_selection(
+        &mut self,
+        version: (u64, u64),
+        range: Range<usize>,
+        value: &str,
+    ) -> bool {
+        if !self.is_markdown()
+            || self.marked_range.is_some()
+            || self.selected_range != range
+            || version.1 == 0
+            || self
+                .area
+                .as_ref()
+                .is_none_or(|area| area.version() != version || value.len() > area.limit)
+        {
+            return false;
+        }
+        let clean = normalize_text(value, self.multiline_limit(), false);
+        !clean.is_empty() && self.edit(range.end..range.end, &clean, false)
+    }
+
+    // The disk bytes are already validated, and must not go through paste
+    // normalization. Reopening a conflicted note is undoable as one edit.
+    pub(in crate::ui) fn reload_markdown(&mut self, text: &str) -> bool {
+        if !self.is_markdown()
+            || self.marked_range.is_some()
+            || self.area.as_ref().is_none_or(|a| a.revision == u64::MAX)
+            || !self.edit(0..self.content.len(), text, false)
+        {
+            return false;
+        }
+        let area = self.area.as_mut().unwrap();
+        area.revision = area.revision.max(1);
+        area.clear_frame_selection();
+        true
+    }
+
     pub(in crate::ui) fn selected_frame(&self) -> Option<&Frame> {
         if self.selected_range.is_empty() {
             return None;
@@ -886,6 +945,80 @@ mod tests {
         state
     }
     #[test]
+    fn incoming_transcript_never_replaces_hidden_selection_or_edits_a_newer_version() {
+        let mut field = note("中文摘录");
+        field.area.as_mut().unwrap().revision = 1;
+        field.select_all();
+        let selection = field.selected_range.clone();
+        let version = field.area.as_ref().unwrap().version();
+        assert!(!field.insert_note_after_selection(version, 0..0, "new"));
+        assert!(field.insert_note_after_selection(version, selection.clone(), "\n> 原文"));
+        assert_eq!(field.text(), "中文摘录\n> 原文");
+        assert!(field.undo());
+        assert_eq!(field.text(), "中文摘录");
+        assert_eq!(field.selected_range, selection);
+        assert!(!field.insert_note_after_selection(version, selection.clone(), "late"));
+        let version = field.area.as_ref().unwrap().version();
+        field.area.as_mut().unwrap().limit = field.text().len();
+        assert!(!field.insert_note_after_selection(version, selection, "x"));
+        assert_eq!(field.text(), "中文摘录");
+    }
+
+    #[test]
+    fn conflict_reopen_preserves_disk_bytes_and_undo_recovers_the_draft() {
+        let mut field = note("本地草稿");
+        assert!(field.reload_markdown("外部\r\n修改"));
+        assert_eq!(field.text(), "外部\r\n修改");
+        let revision = field.area.as_ref().unwrap().revision;
+        assert!(field.undo());
+        assert!(field.area.as_ref().unwrap().revision > revision);
+        assert_eq!(field.text(), "本地草稿");
+        field.replace_and_mark_utf16(None, "ma", None);
+        assert!(!field.reload_markdown("no"));
+        assert!(field.marked_range.is_some());
+        let mut unreadable = note("");
+        assert!(unreadable.reload_markdown(""));
+        assert_eq!(unreadable.area.as_ref().unwrap().revision, 1);
+    }
+
+    #[test]
+    fn compact_clocks_preserve_source_and_precise_seek_offsets() {
+        let raw = "[00:11:40.250](#t=700250)";
+        let field = note(raw);
+        assert_eq!(field.display_text(), "11:40");
+        assert_eq!(field.timestamp_at(2), Some((700250, None)));
+        assert_eq!(field.text(), raw);
+        assert_eq!(compact_timestamp("01:02:03.432"), "01:02:03");
+        assert_eq!(compact_timestamp("101:02:03.432"), "101:02:03");
+        for label in ["01:02", "00:90:00.123", "00:01:02.3", "00:00:剧.001"] {
+            assert_eq!(compact_timestamp(label), label);
+        }
+    }
+
+    #[test]
+    fn slash_keyboard_and_click_use_the_same_block_actions() {
+        assert_eq!(FORMATS.len(), 12);
+        let mut field = note("/");
+        field.slash_key("up");
+        assert_eq!(field.slash_menu(), Some(FORMATS.len() - 1));
+        field.slash_key("down");
+        assert_eq!(field.slash_menu(), Some(0));
+        for (i, (_, action, _, _)) in FORMATS.iter().enumerate() {
+            let mut typed = note("/");
+            for _ in 0..i {
+                typed.slash_key("down");
+            }
+            typed.slash_key("enter");
+            let mut clicked = note("");
+            clicked.format_markdown(*action);
+            assert_eq!(typed.text(), clicked.text());
+            assert!(typed.undo());
+            assert_eq!(typed.text(), "/");
+        }
+        assert!(note("inline /").slash_menu().is_none());
+    }
+
+    #[test]
     fn multiline_callout_roundtrip() {
         let mut s = note("甲\n乙");
         s.selected_range = 0..s.text().len();
@@ -1200,6 +1333,7 @@ mod tests {
     #[test]
     fn slash_and_continuation() {
         let mut s = note("/");
+        s.slash_key("down");
         s.slash_key("down");
         s.slash_key("down");
         s.slash_key("enter");

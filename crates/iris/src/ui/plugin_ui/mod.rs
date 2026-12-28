@@ -1,6 +1,5 @@
 //! Host-owned renderers for the plugin UI workbench:
 //! - Sidebar plugin panels (`render_plugin_sidebar`)
-//! - Control bar status badge slot (`render_plugin_status_slot`)
 //! - Declarative `PluginModal` built on `kit::modal::modal_shell` with async validation
 
 mod collection;
@@ -15,19 +14,19 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Rgba, SharedString, StatefulInteractiveElement, Styled, Svg, Window, canvas, div,
+    Rgba, SharedString, StatefulInteractiveElement, Styled, Svg, Window, div,
     prelude::FluentBuilder, px, svg,
 };
-use iris_api::{PluginModal, RemoteResource, StatusBadge};
+use iris_api::{PluginModal, RemoteResource};
 
 use super::WindowShell;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::{
     Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, text_label, tip, vstack,
 };
-use super::state::{InlinePluginForm, PopoverKind};
+use super::state::InlinePluginForm;
 use super::views::model_listener;
-use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
 use overlay::resolve_overlay_color;
 use widgets::{WidgetRenderCtx, WidgetSurface, render_plugin_widget};
 
@@ -99,6 +98,12 @@ fn render_widgets_with_thumbs(
     nodes
 }
 
+fn loading_lines(t: ThemeTokens) -> Div {
+    vstack(18.).w_full().p(px(10.)).children(
+        [0.62, 0.42, 0.72].map(|fraction| div().h(px(8.)).w(gpui::relative(fraction)).bg(t.hover)),
+    )
+}
+
 fn render_panel_contents(
     model: &Entity<WindowShell>,
     m: &panels::PanelMount,
@@ -139,7 +144,7 @@ fn render_panel_contents(
     };
     if let Some(doc) = primary {
         let extra = if footer_group { children.pop() } else { None };
-        children.extend(panels::documents::footer(model, doc, extra, cx));
+        children.extend(panels::documents::footer(model, doc, extra, window, cx));
     }
     // A list scrolls itself and leaves the widgets around it in place.
     let lists = m.plugin.is_none()
@@ -161,7 +166,9 @@ fn render_panel_contents(
             }
         })
         .children(children)
-        .when(m.revision.0 == 0, |d| d.child("正在载入…"))
+        .when(m.revision.0 == 0 && m.widgets.is_empty(), |d| {
+            d.child(loading_lines(t))
+        })
         .into_any_element()
 }
 
@@ -179,66 +186,10 @@ fn ensure_svg_frame_budget(model: &Entity<WindowShell>, m: &WindowShell, window:
 pub(in crate::ui) const MAX_VISIBLE_STATUS_BADGES: usize = 2;
 
 const PAD_TIGHT: f32 = 2.;
-const PAD_CRUMB: f32 = 3.;
 const GAP_CHIP: f32 = 5.;
-const DOT_SM: f32 = 5.;
 const PAD_COMPACT: f32 = 6.;
-const PAD_BADGE_X: f32 = 7.;
 const PAD_PANEL: f32 = 10.;
 const GAP_SECTION: f32 = 14.;
-
-/// Scale-aware maximum label width for a plugin status badge (`110px` compact / `136px` regular)
-/// so wide plugin badges never crowd host transport controls or clip `More`/`Fullscreen`.
-fn status_badge_label_max_w(compact: bool, ui_scale: f32) -> f32 {
-    let scale = if ui_scale.is_finite() && ui_scale > 0. {
-        ui_scale
-    } else {
-        iris_core::settings::UiSize::Standard.layout_scale()
-    };
-    let base = if compact { 110. } else { 136. };
-    (base * scale).round()
-}
-
-/// Width-responsive visible status badge budget (`2..=6`) for a 1.0×-normalized dock width.
-pub(in crate::ui) fn visible_status_badge_limit(norm_width: f32) -> usize {
-    let w = if norm_width.is_finite() {
-        norm_width.max(0.)
-    } else {
-        0.
-    };
-    if w >= 1280. {
-        6
-    } else if w >= 1120. {
-        5
-    } else if w >= 960. {
-        4
-    } else if w >= 820. {
-        3
-    } else {
-        MAX_VISIBLE_STATUS_BADGES
-    }
-}
-
-/// Width-responsive visible toolbar button budget (`2` / `4` / `8` / `12`) for a 1.0×-normalized dock width.
-pub(in crate::ui) fn visible_toolbar_limit(norm_width: f32) -> usize {
-    let w = if norm_width.is_finite() {
-        norm_width.max(0.)
-    } else {
-        0.
-    };
-    // A 900-wide dock already carries transport, status, quality, audio, speed, volume,
-    // favorite and More/Fullscreen; four plugin buttons plus `+N` there still pushed
-    // More/Fullscreen off-screen, and eight at 1120 left no slack.
-    if w >= 1760. {
-        12
-    } else if w >= 1440. {
-        8
-    } else if w >= 1120. {
-        4
-    } else {
-        2
-    }
-}
 
 pub(in crate::ui) fn plugin_icon_svg(path: SharedString, size: gpui::Pixels, color: Rgba) -> Svg {
     svg().path(path).size(size).flex_none().text_color(color)
@@ -276,152 +227,6 @@ fn resolve_modal_dimensions(
         540.
     };
     (avail_w.min(target_w), avail_h.min(target_h))
-}
-
-pub(in crate::ui) fn render_plugin_status_slot(
-    model: &Entity<WindowShell>,
-    compact: bool,
-    limit: usize,
-    cx: &App,
-) -> Option<impl IntoElement> {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let badges: Vec<(String, StatusBadge)> = m
-        .visible_status_badges()
-        .into_iter()
-        .map(|(pid, b)| (pid.to_string(), b.clone()))
-        .collect();
-    if badges.is_empty() {
-        m.plugin_ui.status_overflow_anchor.set(None);
-        return None;
-    }
-    let t = ThemeTokens::of(cx);
-    let mono_font = ThemeFonts::of(cx).mono;
-    let total = badges.len();
-    let label_max_w = status_badge_label_max_w(compact, t.ui_scale);
-    let overflow_count = total.saturating_sub(limit);
-    if overflow_count == 0 {
-        m.plugin_ui.status_overflow_anchor.set(None);
-    }
-    let overflow_tip = (overflow_count > 0).then(|| {
-        let preview = badges
-            .iter()
-            .skip(limit)
-            .map(|(pid, b)| format!("{} ({pid})", b.text))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        format!(
-            "{} · {preview}",
-            loc.pick("更多插件状态", "More Plugin Statuses")
-        )
-    });
-    let pop_open = m.overlays.popover == Some(PopoverKind::PluginOverflow);
-    let anchor_slot = m.plugin_ui.status_overflow_anchor.clone();
-    let visible = badges.into_iter().take(limit);
-    Some(
-        hstack(SPACE_XS)
-            .children(visible.map(|(pid, badge)| {
-                let action = badge.action_id.clone();
-                let label = badge.text.clone();
-                let custom_col = badge
-                    .color
-                    .as_ref()
-                    .map(|c| resolve_overlay_color(c, 1.0, t));
-                let dot_col = custom_col.or_else(|| badge.accent.then_some(t.accent));
-                // The dot already marks `accent`; an orange frame too made every badge shout.
-                let border_col = custom_col.unwrap_or(t.line_strong);
-                let text_col =
-                    custom_col.unwrap_or(if badge.accent { t.text } else { t.text_muted });
-                let tip_str = badge.tooltip.clone().unwrap_or_else(|| {
-                    format!(
-                        "{} · {label} ({pid})",
-                        loc.pick("插件状态", "Plugin Status")
-                    )
-                });
-                let status_id = SharedString::from(format!("plugin-st:{pid}:{}", badge.id));
-                let button = div().id(status_id);
-                #[cfg(any(debug_assertions, feature = "devtools"))]
-                let button = button.when_some(action.as_deref(), |button, id| {
-                    button.relative().child(super::chrome::plugin_button_probe(
-                        &m.chrome.probes.status_buttons,
-                        &pid,
-                        &badge.id,
-                        id,
-                    ))
-                });
-                button
-                    .flex_none()
-                    .h(t.control_h_sm)
-                    .px(px(PAD_BADGE_X))
-                    .flex()
-                    .items_center()
-                    .gap(px(GAP_CHIP))
-                    .rounded(t.radius_sm)
-                    .bg(t.panel)
-                    .border_1()
-                    .border_color(border_col)
-                    .font_family(mono_font.clone())
-                    .text_size(t.text_xs)
-                    .text_color(text_col)
-                    .when(action.is_some(), |d| {
-                        d.cursor_pointer().hover(|s| s.bg(t.hover))
-                    })
-                    .tooltip(tip(tip_str, None))
-                    .when_some(action, |d, act| {
-                        d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(model_listener(model, move |this, _, w, cx| {
-                                this.invoke_plugin_action(&pid, &act, w, cx);
-                            }))
-                    })
-                    .when_some(dot_col, |d, col| {
-                        d.child(div().flex_none().size(px(DOT_SM)).rounded_full().bg(col))
-                    })
-                    .child(ellipsis_text(label).max_w(px(label_max_w)))
-            }))
-            .when_some(overflow_tip, |d, tip_str| {
-                let btn = div()
-                    // Keep one identity while the popover toggles. Changing the
-                    // id with `pop_open` leaves GPUI's pending press attached to
-                    // a different element on the next frame.
-                    .id("plugin-st-overflow")
-                    .h(t.control_h_sm)
-                    .px(px(PAD_COMPACT))
-                    .flex()
-                    .items_center()
-                    .rounded(t.radius_sm)
-                    .cursor_pointer()
-                    .bg(if pop_open { t.selected } else { t.panel })
-                    .border_1()
-                    .border_color(if pop_open { t.accent } else { t.line_strong })
-                    .font_family(mono_font.clone())
-                    .text_size(t.text_xs)
-                    .text_color(if pop_open { t.accent } else { t.text_dim })
-                    .hover(|s| s.bg(t.hover).text_color(t.text))
-                    .whitespace_nowrap()
-                    .tooltip(tip(tip_str, None))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        if this.overlays.popover == Some(PopoverKind::PluginOverflow)
-                            && !this.plugin_ui.overflow_from_status
-                        {
-                            this.plugin_ui.overflow_from_status = true;
-                            this.notify_ui(cx);
-                        } else {
-                            this.plugin_ui.overflow_from_status = true;
-                            this.toggle_popover(PopoverKind::PluginOverflow, w, cx);
-                        }
-                    }))
-                    .child(format!("+{overflow_count}"));
-                d.child(
-                    div().relative().flex_none().child(btn).child(
-                        canvas(move |b, _, _| anchor_slot.set(Some(b)), |_, _, _, _| {})
-                            .absolute()
-                            .inset_0()
-                            .size_full(),
-                    ),
-                )
-            }),
-    )
 }
 
 /// Renders `plugin_id`'s sidebar panel as a Browse page body (the breadcrumb above names it).
@@ -569,29 +374,6 @@ pub(in crate::ui) fn render_plugin_sidebar(
                 .flex()
                 .flex_col()
                 .gap(px(GAP_SECTION))
-                .when(panel_el.is_none(), |d| {
-                    d.child(
-                        vstack(SPACE_XS)
-                            .px(px(SPACE_XS))
-                            .py(px(SPACE_SM))
-                            .child(text_label(
-                                loc.pick(
-                                    "该插件当前没有面板内容",
-                                    "This plugin has no panel content right now",
-                                ),
-                                t.text_md,
-                                t.text_dim,
-                            ))
-                            .child(text_label(
-                                loc.pick(
-                                    "在 设置 → 插件 中启用或添加外部插件",
-                                    "Enable or add plugins in Settings → Plugins",
-                                ),
-                                t.text_sm,
-                                t.text_faint,
-                            )),
-                    )
-                })
                 .children(panel_el),
         )
 }
@@ -692,49 +474,31 @@ fn render_inline_form_header(
     model: &Entity<WindowShell>,
     inline: Option<&InlinePluginForm>,
     cancel: ModalCallback<WindowShell>,
-    exclusive: bool,
     hide_dividers: bool,
     loc: iris_core::locale::UiLocale,
     t: ThemeTokens,
 ) -> Div {
-    let mut crumbs = hstack(4.).flex_1().min_w_0().when(!exclusive, |d| {
-        d.child(super::sidebar::home_crumb(model, loc, t))
-    });
+    let mut title = hstack(4.).flex_1().min_w_0().child(
+        Button::ghost("inline-form-back", t)
+            .child("‹")
+            .text_size(t.text_lg)
+            .tooltip(tip(loc.pick("返回", "Back"), None))
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                cancel(this, w, cx)
+            })),
+    );
     if let Some(form) = inline {
-        if let Some((_, source_name)) = &form.editing_source {
-            let name = source_name.clone();
-            crumbs = crumbs
-                .child(
-                    div()
-                        .id("sb-inline-form-crumb-src")
-                        .min_w_0()
-                        .px(px(PAD_CRUMB))
-                        .rounded(t.radius_sm)
-                        .cursor_pointer()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .hover(|s| s.bg(t.hover).text_color(t.text))
-                        .child(ellipsis_text(name))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            cancel(this, w, cx)
-                        })),
-                )
-                .child(text_label("/", t.text_xs, t.text_faint))
-                .child(text_label(loc.pick("编辑", "Edit"), t.text_sm, t.text).flex_none());
+        let label = if let Some((_, name)) = &form.editing_source {
+            format!("{} {name}", loc.pick("编辑", "Edit"))
         } else {
-            crumbs = crumbs
-                .child(
-                    text_label(loc.pick("添加位置", "Add Location"), t.text_sm, t.text_dim)
-                        .flex_none(),
-                )
-                .child(text_label("/", t.text_xs, t.text_faint))
-                .child(
-                    ellipsis_text(form.add_label.clone())
-                        .text_size(t.text_sm)
-                        .text_color(t.text),
-                );
-        }
+            format!("{} {}", loc.pick("添加", "Add"), form.add_label)
+        };
+        title = title.child(
+            ellipsis_text(label)
+                .flex_1()
+                .text_size(t.text_sm)
+                .text_color(t.text),
+        );
     }
 
     div()
@@ -745,7 +509,7 @@ fn render_inline_form_header(
         .flex()
         .items_center()
         .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-        .child(crumbs)
+        .child(title)
 }
 
 struct PreparedPluginModal {
@@ -856,28 +620,12 @@ fn render_inline_form_active_body(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let loc = m.ui_locale();
     let sb_w = m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
     let prep = PreparedPluginModal::prepare(model, m, active, (sb_w, true), window, t, cx);
-    let error_banner = prep.modal_error.map(|err| {
-        hstack(6.)
-            .w_full()
-            .items_start()
-            .p(px(SPACE_SM))
-            .rounded(t.radius_md)
-            .bg(t.card_bg)
-            .border_1()
-            .border_color(t.danger)
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(SPACE_XS))
-                    .size(px(PAD_COMPACT))
-                    .rounded_full()
-                    .bg(t.danger),
-            )
-            .child(text_label(err, t.text_xs, t.danger).flex_1().min_w_0())
-    });
+    // A modal error has no field id. Keep it directly below the inputs.
+    let error_banner = prep
+        .modal_error
+        .map(|err| text_label(err, t.text_sm, t.danger).w_full());
     let status_line = prep.status.map(|(text, color)| {
         div()
             .text_size(t.text_xs)
@@ -893,23 +641,7 @@ fn render_inline_form_active_body(
                 hstack(PAD_COMPACT)
                     .w_full()
                     .flex_wrap()
-                    .child(
-                        Button::text(
-                            "inline-form-submit",
-                            prep.submit_label,
-                            ButtonVariant::Primary,
-                            ButtonSize::Sm,
-                            t,
-                        )
-                        .busy_with_tip(prep.is_submitting, loc.pick("连接中…", "Connecting…"))
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, w, cx| {
-                                submit_cb(this, w, cx);
-                            },
-                        )),
-                    )
-                    .children(prep.secondary_buttons)
+                    .justify_end()
                     .child(
                         Button::text(
                             "inline-form-cancel",
@@ -921,6 +653,23 @@ fn render_inline_form_active_body(
                         .on_click(model_listener(model, move |this, _, w, cx| {
                             cancel(this, w, cx)
                         })),
+                    )
+                    .children(prep.secondary_buttons)
+                    .child(
+                        Button::text(
+                            "inline-form-submit",
+                            prep.submit_label,
+                            ButtonVariant::Primary,
+                            ButtonSize::Sm,
+                            t,
+                        )
+                        .busy(prep.is_submitting)
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                submit_cb(this, w, cx);
+                            },
+                        )),
                     ),
             )
             .children(status_line)
@@ -949,7 +698,7 @@ fn render_inline_form_active_body(
         .into_any_element()
 }
 
-/// Inline sidebar form page (`首页 / 添加位置 / <Provider>` or `首页 / <server> / 编辑`)
+/// Inline sidebar form with a single back action and title,
 /// backed by the active plugin's declarative [`iris_api::PluginModal`].
 pub(in crate::ui) fn render_inline_plugin_form(
     model: &Entity<WindowShell>,
@@ -960,7 +709,6 @@ pub(in crate::ui) fn render_inline_plugin_form(
     ensure_svg_frame_budget(model, m, window);
     let t = ThemeTokens::of(cx);
     let loc = m.ui_locale();
-    let exclusive = m.app.exclusive_sidebar_plugin().is_some();
     let hide_dividers = m.hide_shell_dividers();
     let inline = m.catalog_ui.inline_form.clone();
     let active = m
@@ -973,7 +721,6 @@ pub(in crate::ui) fn render_inline_plugin_form(
         model,
         inline.as_ref(),
         cancel.clone(),
-        exclusive,
         hide_dividers,
         loc,
         t,
@@ -986,25 +733,7 @@ pub(in crate::ui) fn render_inline_plugin_form(
             .w_full()
             .flex_1()
             .p(px(SPACE_MD))
-            .child(text_label(
-                loc.pick("正在加载表单…", "Loading form…"),
-                t.text_sm,
-                t.text_dim,
-            ))
-            .child(
-                div().child(
-                    Button::text(
-                        "inline-form-loading-cancel",
-                        loc.pick("取消", "Cancel"),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        cancel(this, w, cx)
-                    })),
-                ),
-            )
+            .child(loading_lines(t))
             .into_any_element()
     };
 
@@ -1070,10 +799,7 @@ pub(in crate::ui) fn render_plugin_modal(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_VISIBLE_STATUS_BADGES, resolve_modal_dimensions, status_badge_label_max_w,
-        visible_status_badge_limit, visible_toolbar_limit,
-    };
+    use super::resolve_modal_dimensions;
 
     #[test]
     fn modal_clicks_follow_declared_action_identity_across_refresh() {
@@ -1125,35 +851,6 @@ mod tests {
             None
         ));
         assert!(!super::matches_submission(None, 1, None));
-    }
-
-    #[test]
-    fn responsive_status_and_toolbar_limits_scale_across_width_tiers() {
-        assert_eq!(
-            visible_status_badge_limit(f32::NAN),
-            MAX_VISIBLE_STATUS_BADGES
-        );
-        assert_eq!(visible_status_badge_limit(600.), 2);
-        assert_eq!(visible_status_badge_limit(819.9), 2);
-        assert_eq!(visible_status_badge_limit(820.), 3);
-        assert_eq!(visible_status_badge_limit(960.), 4);
-        assert_eq!(visible_status_badge_limit(1120.), 5);
-        assert_eq!(visible_status_badge_limit(1280.), 6);
-        assert_eq!(visible_status_badge_limit(1920.), 6);
-
-        assert_eq!(visible_toolbar_limit(f32::NAN), 2);
-        assert_eq!(visible_toolbar_limit(-100.), 2);
-        assert_eq!(visible_toolbar_limit(893.), 2);
-        assert_eq!(visible_toolbar_limit(1119.9), 2);
-        assert_eq!(visible_toolbar_limit(1120.), 4);
-        assert_eq!(visible_toolbar_limit(1439.9), 4);
-        assert_eq!(visible_toolbar_limit(1440.), 8);
-        assert_eq!(visible_toolbar_limit(1759.9), 8);
-        assert_eq!(visible_toolbar_limit(1760.), 12);
-        assert_eq!(status_badge_label_max_w(true, 1.0), 110.);
-        assert_eq!(status_badge_label_max_w(false, 1.0), 136.);
-        assert_eq!(status_badge_label_max_w(true, 1.35), 149.);
-        assert_eq!(status_badge_label_max_w(false, f32::NAN), 147.);
     }
 
     #[test]

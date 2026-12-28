@@ -14,9 +14,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ui::{
     kit::{
-        form::chip_button,
-        stable_element_id,
+        Button, stable_element_id,
         text_buffer::{TextInputBuffers, text_area_key},
+        tip,
     },
     views::model_listener,
 };
@@ -432,71 +432,67 @@ impl Editor {
         );
     }
 
-    pub(super) fn discard(
+    // Clearing is a normal undoable edit. Confirmed delivery alone may
+    // reset the undo stack. Attachment removal is a separate explicit action.
+    fn clear_text(&self, fields: &mut TextInputBuffers, revision: u64) -> bool {
+        if !fields.owns_text_area(&self.source.pid, self.owner()) {
+            return false;
+        }
+        let Some(current) = fields.form_fields.get_mut(&self.field) else {
+            return false;
+        };
+        if current.marked_range.is_some()
+            || current.is_empty()
+            || current
+                .draft
+                .as_ref()
+                .is_none_or(|d| d.revision != revision)
+        {
+            return false;
+        }
+        current.clear();
+        true
+    }
+
+    pub(super) fn clear(
         &self,
         shell: &mut WindowShell,
         revision: u64,
-        confirm: &str,
         window: &mut Window,
         cx: &mut Context<WindowShell>,
     ) {
         if self.owns_visible_field(shell)
             && !self.busy(shell)
-            && shell.confirm_destructive(confirm.to_owned(), cx)
-            && self.source.clear_editor(&mut shell.text_inputs, revision)
+            && self.clear_text(&mut shell.text_inputs, revision)
         {
-            shell
-                .plugin_ui
-                .content
-                .remove_file(self.owner(), &self.source.target);
+            shell.text_inputs.focus_form(self.field.clone(), window, cx);
             window.notify_text_input_changed(&shell.text_inputs.form_focus);
             shell.notify_ui(cx);
         }
     }
+    pub(super) fn result<'a>(
+        &self,
+        shell: &'a WindowShell,
+        revision: Option<u64>,
+    ) -> Option<&'a iris_plugin_host::ContentReceipt> {
+        shell.plugin_ui.content.results.iter().rev().find(|r| {
+            r.owner == self.source.owner
+                && r.target == self.source.target
+                && r.action_id == self.action
+                && r.revision == revision
+        })
+    }
 
-    pub(super) fn footer(
+    pub(super) fn attachment_button(
         self: Rc<Self>,
         ctx: &WidgetRenderCtx<'_>,
         attachments: bool,
         busy: bool,
-        revision: Option<u64>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let model = ctx.model;
         let shell = model.read(ctx.cx);
         let t = ctx.t;
         let source = &self.source;
-        let message = shell
-            .plugin_ui
-            .content
-            .results
-            .iter()
-            .rev()
-            .find(|r| {
-                r.owner == source.owner
-                    && r.target == source.target
-                    && r.action_id == self.action
-                    && r.revision == revision
-            })
-            .map(|r| {
-                r.message.clone().unwrap_or_else(|| {
-                    let loc = shell.ui_locale();
-                    if r.outcome == ContentOutcome::Rejected {
-                        loc.pick("提交被拒绝，草稿已保留", "Rejected. Draft retained.")
-                    } else {
-                        loc.pick(
-                            "结果未知，请先核对再提交",
-                            "Unknown result. Check before resubmitting.",
-                        )
-                    }
-                    .to_owned()
-                })
-            });
-        let footer = div()
-            .flex()
-            .flex_col()
-            .text_size(t.text_xs)
-            .text_color(t.text_dim)
-            .children(message);
         let file = shell
             .plugin_ui
             .content
@@ -510,12 +506,14 @@ impl Editor {
                 "{} · {} B · {} → {}",
                 file.name(),
                 file.bytes(),
-                source.pid,
+                shell.app.plugins().display_name(&source.pid),
                 file.destination()
             );
-            let remove = chip_button(button_id, loc.pick("移除文件", "Remove file"), false, t)
+            let remove = Button::compact_icon(button_id, crate::assets::Icon::Close, t)
+                .tooltip(tip(loc.pick("移除文件", "Remove file"), None))
+                .disabled(busy)
                 .on_click(model_listener(model, move |shell, _, _, cx| {
-                    if !self.source.visible(shell) {
+                    if !self.source.visible(shell) || self.busy(shell) {
                         return;
                     }
                     shell
@@ -524,12 +522,26 @@ impl Editor {
                         .remove_file(self.owner(), &self.source.target);
                     shell.notify_ui(cx);
                 }));
-            return footer.child(label).child(remove).into_any_element();
+            return Some(
+                super::hstack(4.)
+                    .max_w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_muted)
+                            .child(label),
+                    )
+                    .child(remove)
+                    .into_any_element(),
+            );
         }
         if !attachments {
-            return footer.into_any_element();
+            return None;
         }
-        let add = chip_button(button_id, loc.pick("选择文件", "Select file"), false, t)
+        let add = Button::compact_icon(button_id, crate::assets::Icon::Plus, t)
+            .tooltip(tip(loc.pick("选择文件", "Select file"), None))
             .disabled(busy)
             .on_click(model_listener(model, move |shell, _, window, cx| {
                 if !self.source.visible(shell) || self.busy(shell) {
@@ -571,23 +583,30 @@ impl Editor {
                         if !source.can_attach(shell, &file, revision) {
                             return None;
                         }
-                        let detail = format!(
-                            "{} · {} B\n{} → {}",
-                            file.name(),
-                            file.bytes(),
-                            source.pid,
-                            file.destination()
-                        );
+                        let plugin = shell.app.plugins().display_name(&source.pid);
+                        let name = file.name();
+                        let destination = file.destination();
+                        let bytes = file.bytes();
+                        let (question, detail) = if loc.is_zh() {
+                            (
+                                format!("将 {name} 发送到 {destination}？"),
+                                format!("「{plugin}」会在你提交时上传它，{bytes} B。"),
+                            )
+                        } else {
+                            (
+                                format!("Send {name} to {destination}?"),
+                                format!(
+                                    "{plugin} will upload this file ({bytes} B) when you submit."
+                                ),
+                            )
+                        };
                         Some(window.prompt(
                             PromptLevel::Warning,
-                            loc.pick(
-                                "允许提交时上传此文件？",
-                                "Allow uploading this file when submitted?",
-                            ),
+                            &question,
                             Some(&detail),
                             &[
                                 PromptButton::cancel(loc.pick("取消", "Cancel")),
-                                PromptButton::new(loc.pick("允许", "Allow")),
+                                PromptButton::new(loc.pick("允许上传", "Allow upload")),
                             ],
                             cx,
                         ))
@@ -616,7 +635,7 @@ impl Editor {
                 })
                 .detach();
             }));
-        footer.child(add).into_any_element()
+        Some(add)
     }
 }
 
@@ -678,21 +697,25 @@ impl WindowShell {
             {
                 let loc = self.ui_locale();
                 let fallback = match receipt.outcome {
-                    ContentOutcome::Confirmed => loc.pick("已确认", "Confirmed"),
-                    ContentOutcome::Rejected => loc.pick("操作被拒绝", "Rejected"),
+                    ContentOutcome::Confirmed => loc.pick("已提交", "Submitted"),
+                    ContentOutcome::Rejected => loc.pick("对方没有接受", "Rejected"),
                     ContentOutcome::Unknown => loc.pick(
                         "结果未知，请核对后再试",
                         "Unknown result. Check before retrying.",
                     ),
                 };
-                self.show_toast(
-                    format!(
-                        "{} · {}",
-                        receipt.plugin,
-                        receipt.message.as_deref().unwrap_or(fallback)
-                    ),
-                    cx,
-                );
+                let name = self.app.plugins().display_name(&receipt.plugin);
+                let message = receipt.message.as_deref().unwrap_or(fallback);
+                let label = if loc.is_zh() {
+                    format!("{name}：{message}")
+                } else {
+                    format!("{name} · {message}")
+                };
+                if receipt.outcome == ContentOutcome::Confirmed {
+                    self.show_toast(label, cx);
+                } else {
+                    self.show_error_toast(label, cx);
+                }
             }
         }
     }
@@ -751,7 +774,38 @@ mod tests {
     }
 
     #[test]
-    fn discard_and_receipt_only_clear_the_exact_idle_draft() {
+    fn clearing_one_revision_is_undoable_and_invalidates_its_receipt() {
+        let mut fields = TextInputBuffers::default();
+        let key = text_area_key("test", None, "body", "first");
+        let editor = Editor {
+            field: key.clone(),
+            action: "submit".into(),
+            source: Origin {
+                pid: "test".into(),
+                owner: "live".into(),
+                target: unknown(1).target,
+                panel: None,
+                modal_session: None,
+                media: Id(0),
+            },
+        };
+        fields.bind_text_area_owner("test", "live");
+        assert!(fields.ensure_text_area(&key, "草稿"));
+        let revision = fields.form_fields[&key].draft.as_ref().unwrap().revision;
+        assert!(editor.clear_text(&mut fields, revision));
+        assert!(fields.form_fields[&key].text().is_empty());
+        assert!(fields.form_fields.get_mut(&key).unwrap().undo());
+        assert_eq!(fields.form_fields[&key].text(), "草稿");
+        assert!(!editor.source.clear_editor(&mut fields, revision));
+        assert!(!editor.clear_text(&mut fields, revision));
+        let current = fields.form_fields.get_mut(&key).unwrap();
+        let revision = current.draft.as_ref().unwrap().revision;
+        current.marked_range = Some(0..3);
+        assert!(!editor.clear_text(&mut fields, revision));
+    }
+
+    #[test]
+    fn receipt_only_clears_the_exact_idle_draft() {
         let mut fields = TextInputBuffers::default();
         let mut origin = Origin {
             pid: "test".into(),

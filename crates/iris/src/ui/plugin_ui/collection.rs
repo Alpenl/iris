@@ -383,6 +383,7 @@ impl RenderOnce for Collection {
         let t = ThemeTokens::of(cx);
         let loc = shell.ui_locale();
         let mut container = div()
+            .relative()
             .w_full()
             .min_w_0()
             .flex_1()
@@ -496,7 +497,7 @@ impl RenderOnce for Collection {
             .text_size(t.text_sm)
             .text_color(t.text_dim);
         if let Some((reason, retryable)) = failed {
-            let mut status = status.child(loc.pick("加载失败", "Couldn’t load items"));
+            let mut status = status.child(loc.pick("没加载出来", "Couldn’t load items"));
             if retryable {
                 let weak = model.downgrade();
                 status = status.child(
@@ -514,10 +515,19 @@ impl RenderOnce for Collection {
                 );
             }
             container = container.child(status);
-        } else if loading {
-            container = container.child(status.child(loc.pick("加载中…", "Loading…")));
+        } else if loading && empty {
+            // Leave the measured list viewport intact so even the first read
+            // in a short panel can start.
+            container = container.child(super::loading_lines(t).absolute().top_0().left_0());
         } else if empty {
-            container = container.child(status.child(loc.pick("暂无内容", "No items")));
+            container = container.child(
+                status
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .justify_start()
+                    .child(loc.pick("还没有内容", "No items yet")),
+            );
         }
         container
     }

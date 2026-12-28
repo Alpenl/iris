@@ -12,12 +12,12 @@ use gpui::{
 };
 
 use super::super::super::WindowShell;
-use super::super::super::kit::form::{StepAvailability, checkbox_row, chip_button, stepper_box};
+use super::super::super::kit::form::{StepAvailability, chip_button, stepper_box, toggle};
 use super::super::super::kit::text_buffer::format_slider_value;
 use super::super::super::kit::text_field::{AreaOptions, render_text_area};
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
 use super::super::super::kit::{Button, ButtonSize, ButtonVariant};
-use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, tip, vstack};
+use super::super::super::kit::{hbetween, hstack, tip, vstack};
 use super::super::super::views::model_listener;
 use super::super::content::Editor;
 use super::super::overlay::resolve_overlay_color;
@@ -27,7 +27,10 @@ use super::{
     text_label, trunc_txt, widget_element_id,
 };
 use iris_api::SelectOption;
-use iris_api::{Widget, content::SubmitKeys};
+use iris_api::{
+    Widget,
+    content::{ContentOutcome, SubmitKeys},
+};
 use iris_core::locale::UiLocale;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -36,12 +39,8 @@ use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeFonts};
 
 const SLIDER_TRACK_PAD_X: f32 = 5.;
 const SLIDER_BAR_TOP: f32 = 6.;
-const SLIDER_PILL_RADIUS: f32 = 99.;
-const TOGGLE_MODAL_PAD_X: f32 = 10.;
 const LIST_THUMB_W: f32 = 40.;
 const LIST_THUMB_H: f32 = 26.;
-const LIST_BADGE_PAD_X: f32 = 5.;
-const LIST_BADGE_PAD_Y: f32 = 1.;
 const LIST_ROW_PAD_Y: f32 = 6.;
 
 /// Active plugin slider drag state owned by `PluginUiState` and driven by `#root`
@@ -227,11 +226,7 @@ impl WidgetCx<'_> {
         let probe_bounds = track_bounds.clone();
         let track_dispatch = dispatch_val;
         let scope_down = self.scope.clone();
-        let (thumb_sz, thumb_top, thumb_ml) = if is_dragging {
-            (12., 2., -6.)
-        } else {
-            (10., 3., -5.)
-        };
+        let thumb_w = if is_dragging { 5. } else { 3. };
         let track = div()
             .id(widget_element_id("pl-sldr-trk", &self.scope, None))
             .w_full()
@@ -290,8 +285,7 @@ impl WidgetCx<'_> {
                             .left_0()
                             .right_0()
                             .h(px(SPACE_XS))
-                            .rounded(px(SLIDER_PILL_RADIUS))
-                            .bg(t.line),
+                            .bg(t.line_strong),
                     )
                     .child(
                         div()
@@ -300,21 +294,17 @@ impl WidgetCx<'_> {
                             .left_0()
                             .h(px(SPACE_XS))
                             .w(relative(ratio))
-                            .rounded(px(SLIDER_PILL_RADIUS))
-                            .bg(t.accent),
+                            .bg(t.text_muted),
                     )
                     .child(
                         div()
                             .absolute()
-                            .top(px(thumb_top))
+                            .top_0()
                             .left(relative(ratio))
-                            .ml(px(thumb_ml))
-                            .w(px(thumb_sz))
-                            .h(px(thumb_sz))
-                            .rounded(px(SLIDER_PILL_RADIUS))
-                            .bg(t.accent)
-                            .border_1()
-                            .border_color(t.window_bg),
+                            .ml(px(-thumb_w / 2.))
+                            .w(px(thumb_w))
+                            .h_full()
+                            .bg(if is_dragging { t.accent } else { t.text }),
                     ),
             );
         let lbl_col = if self.modal_id.is_some() {
@@ -394,9 +384,39 @@ impl WidgetCx<'_> {
             rctx.surface.window(),
             self.cx,
         );
+        let receipt = editor.result(shell, draft.map(|d| d.revision));
+        let message = receipt.map(|r| {
+            let fallback = match r.outcome {
+                ContentOutcome::Rejected => loc.pick(
+                    "没提交成功，内容还在",
+                    "Couldn’t submit. Your draft is here.",
+                ),
+                ContentOutcome::Unknown => loc.pick(
+                    "不确定是否成功，先核对再试",
+                    "Unknown result. Check before retrying.",
+                ),
+                ContentOutcome::Confirmed => loc.pick("已提交", "Submitted"),
+            };
+            text_label(
+                r.message.clone().unwrap_or_else(|| fallback.to_owned()),
+                t.text_xs,
+                if r.outcome == ContentOutcome::Confirmed {
+                    t.text_muted
+                } else {
+                    t.danger
+                },
+            )
+        });
+        let submit_label = if busy {
+            loc.pick("提交中", "Submitting")
+        } else if receipt.is_some_and(|r| r.outcome != ContentOutcome::Confirmed) {
+            loc.pick("再次提交", "Resubmit")
+        } else {
+            loc.pick("提交", "Submit")
+        };
         let button = Button::text(
             widget_element_id("area-submit", &self.scope, Some(owner)),
-            loc.pick("提交", "Submit"),
+            submit_label,
             ButtonVariant::Primary,
             ButtonSize::Sm,
             t,
@@ -414,87 +434,32 @@ impl WidgetCx<'_> {
             format!("{count}/{limit}")
         };
         let mut actions = hstack(4.).flex_wrap().min_w_0();
-        if shell.text_inputs.active_form_key() == Some(key) && state.is_some() {
-            for insertion in [Some("👍"), Some("❤️"), Some("😂"), None] {
-                // GPUI 0.3 implements show_character_palette only on macOS.
-                if insertion.is_none() && !crate::platform::IS_MACOS {
-                    continue;
-                }
-                let editor = editor.clone();
-                let symbol = insertion.unwrap_or("…");
-                let label = if insertion.is_none() {
-                    loc.pick("更多表情", "More emoji")
-                } else {
-                    loc.pick("插入表情", "Insert emoji")
-                };
-                actions = actions.child(
-                    Button::text(
-                        widget_element_id(
-                            "area-emoji",
-                            &self.scope,
-                            Some(&format!("{owner}:{symbol}")),
-                        ),
-                        symbol,
-                        ButtonVariant::Chip,
-                        ButtonSize::Xs,
-                        t,
-                    )
-                    .disabled(composing)
-                    .tooltip(tip(label, None))
-                    .on_click(model_listener(
-                        self.model,
-                        move |shell, _, window, cx| {
-                            if !editor.owns_visible_field(shell)
-                                || shell.text_inputs.active_form_key() != Some(&editor.field)
-                            {
-                                return;
-                            }
-                            let Some(current) =
-                                shell.text_inputs.form_fields.get_mut(&editor.field)
-                            else {
-                                return;
-                            };
-                            if current.marked_range.is_some() {
-                                return;
-                            }
-                            if let Some(emoji) = insertion {
-                                current.insert_paste(emoji);
-                                window.notify_text_input_changed(&shell.text_inputs.form_focus);
-                            }
-                            shell.text_inputs.focus_active_form(window, cx);
-                            shell.notify_ui(cx);
-                            if insertion.is_none() {
-                                window.show_character_palette();
-                            }
-                        },
-                    )),
-                );
-            }
-        }
-        if let Some(draft) = draft.filter(|d| d.dirty) {
+        if let Some(draft) = draft.filter(|_| !text.is_empty()) {
             let revision = draft.revision;
-            let confirm = format!("discard-draft:{revision}");
             let editor = editor.clone();
-            let label = if shell.is_confirming(&confirm) {
-                loc.pick("确认放弃", "Confirm")
-            } else {
-                loc.pick("放弃", "Discard")
-            };
             actions = actions.child(
                 Button::text(
-                    widget_element_id("area-discard", &self.scope, Some(&confirm)),
-                    label,
-                    ButtonVariant::Chip,
-                    ButtonSize::Xs,
+                    widget_element_id("area-clear", &self.scope, Some(&revision.to_string())),
+                    loc.pick("清空", "Clear"),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
                     t,
                 )
                 .disabled(busy || composing)
-                .on_click(model_listener(
-                    self.model,
-                    move |shell, _, window, cx| {
-                        editor.discard(shell, revision, &confirm, window, cx);
-                    },
-                )),
+                .tooltip(tip(
+                    loc.pick("清空后可撤销", "Undo to restore"),
+                    Some(
+                        if crate::platform::IS_MACOS {
+                            "⌘Z"
+                        } else {
+                            "Ctrl+Z"
+                        }
+                        .into(),
+                    ),
+                ))
+                .on_click(model_listener(self.model, move |shell, _, window, cx| {
+                    editor.clear(shell, revision, window, cx)
+                })),
             );
         }
         vstack(5.)
@@ -502,11 +467,12 @@ impl WidgetCx<'_> {
             .min_w_0()
             .flex_none()
             .child(field)
-            .child(editor.footer(rctx, attachments.is_some(), busy, draft.map(|d| d.revision)))
+            .children(message)
             .child(
-                hbetween(5.)
+                hstack(5.)
                     .w_full()
                     .flex_wrap()
+                    .children(editor.attachment_button(rctx, attachments.is_some(), busy))
                     .child(text_label(
                         counter,
                         t.text_xs,
@@ -516,6 +482,7 @@ impl WidgetCx<'_> {
                             t.text_dim
                         },
                     ))
+                    .child(div().flex_1())
                     .child(actions.child(button)),
             )
             .into_any_element()
@@ -622,38 +589,36 @@ impl WidgetCx<'_> {
         let cur = self
             .form_text(mk.as_deref())
             .map_or(checked, |s| s == "true");
-        let border = match (cur, is_modal) {
-            (true, _) => t.accent,
-            (_, true) => t.line_strong,
-            _ => t.line,
-        };
-        let lbl_col = if cur || is_modal {
-            t.text
-        } else {
-            t.text_muted
-        };
-        let lbl_size = if is_modal { t.text_md } else { t.text_sm };
-        let lbl = trunc_txt(label, lbl_size, lbl_col).flex_1();
+        let label = trunc_txt(label, if is_modal { t.text_md } else { t.text_sm }, t.text).flex_1();
         let pid_owned = self.target.clone();
         let row_id = widget_element_id("pl-tgl", &self.scope, Some(&id));
-        let row = row_box(row_id, self.rest_bg, border, t)
-            .h(self.control_h())
-            .px(px(if is_modal {
-                TOGGLE_MODAL_PAD_X
-            } else {
-                SPACE_SM
-            }))
-            .child(lbl);
-        checkbox_row(
-            row,
-            cur,
-            t,
-            model_listener(self.model, move |this, &next: &bool, w, cx| {
-                let target = (&pid_owned, &id[..], action_id.as_deref(), mk.as_deref());
-                dispatch_widget_value(this, target, next.to_string(), w, cx);
-            }),
-        )
-        .into_any_element()
+        let label_id = widget_element_id("toggle-label", &self.scope, Some(&id));
+        let change: ValCallback<bool> = Rc::new(move |this, next, w, cx| {
+            let target = (&pid_owned, &id[..], action_id.as_deref(), mk.as_deref());
+            dispatch_widget_value(this, target, next.to_string(), w, cx);
+        });
+        let toggle_change = change.clone();
+        hbetween(8.)
+            .w_full()
+            .min_h(self.control_h())
+            .child(
+                label
+                    .id(label_id)
+                    .cursor_pointer()
+                    .on_click(model_listener(self.model, move |s, _, w, cx| {
+                        change(s, !cur, w, cx)
+                    })),
+            )
+            .child(toggle(
+                row_id,
+                cur,
+                t,
+                None,
+                model_listener(self.model, move |s, &next, w, cx| {
+                    toggle_change(s, next, w, cx)
+                }),
+            ))
+            .into_any_element()
     }
 
     pub(super) fn select(
@@ -677,23 +642,34 @@ impl WidgetCx<'_> {
             let (cb, val) = (on_sel.clone(), opt.value);
             // The host enforces distinct option values, even across reordering.
             let sid = widget_element_id("pl-sel", &self.scope, Some(&val));
-            chip_button(sid, opt.label, val == cur_sel, t)
+            let active = val == cur_sel;
+            Button::ghost(sid, t)
+                .child(opt.label)
+                .selected(active)
+                .px(px(9.))
+                .text_size(t.text_sm)
                 .h(chip_h)
                 .on_click(model_listener(self.model, move |this, _, w, cx| {
-                    cb(this, val.clone(), w, cx);
+                    if !active {
+                        cb(this, val.clone(), w, cx);
+                    }
                 }))
         });
-        let (lbl_size, lbl_col) = if self.modal_id.is_some() {
-            (t.text_sm, t.text_muted)
-        } else {
-            (t.text_xs, t.text_dim)
-        };
-        vstack(4.)
+        hbetween(5.)
             .w_full()
-            .when_some(label.filter(|l| !l.is_empty()), |d, l| {
-                d.child(text_label(l, lbl_size, lbl_col))
+            .flex_wrap()
+            .when_some(label.filter(|l| !l.is_empty()), |v, label| {
+                v.child(text_label(label, t.text_sm, t.text))
             })
-            .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(chips))
+            .child(
+                hstack(0.)
+                    .max_w_full()
+                    .flex_wrap()
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(t.line_strong)
+                    .children(chips),
+            )
             .into_any_element()
     }
 
@@ -748,24 +724,13 @@ impl WidgetCx<'_> {
                 )
             });
         let badge_el = badge.filter(|b| !b.is_empty()).map(|b| {
-            if let Some(bc) = badge_color.as_ref() {
-                let col = resolve_overlay_color(bc, 1.0, t);
-                div()
-                    .flex_none()
-                    .px(px(LIST_BADGE_PAD_X))
-                    .py(px(LIST_BADGE_PAD_Y))
-                    .rounded(t.radius_sm)
-                    .border_1()
-                    .border_color(col)
-                    .bg(if active { t.selected } else { t.window_bg })
-                    .font_family(ThemeFonts::of(self.cx).mono)
-                    .text_size(t.text_xs)
-                    .text_color(col)
-                    .whitespace_nowrap()
-                    .child(b)
-            } else {
-                badge_pill(b, active, t, self.cx)
-            }
+            let color = badge_color
+                .as_ref()
+                .map(|c| resolve_overlay_color(c, 1., t))
+                .unwrap_or(if active { t.accent } else { t.text_dim });
+            text_label(b, t.text_xs, color)
+                .flex_none()
+                .font_family(ThemeFonts::of(self.cx).mono)
         });
         let secondary_el = secondary_action.map(|sec| {
             self.render_plugin_button_item(
@@ -775,14 +740,9 @@ impl WidgetCx<'_> {
                 },
             )
         });
-        let (bg, border) = if active {
-            (t.selected, t.accent)
-        } else {
-            (self.rest_bg, t.line)
-        };
         let pid_owned = self.target.clone();
         let rid = widget_element_id("pl-li", &self.scope, Some(&id));
-        row_box(rid, bg, border, t)
+        row_box(rid, active, t)
             .px(px(SPACE_SM))
             .py(px(LIST_ROW_PAD_Y))
             .on_click(model_listener(self.model, move |this, _, w, cx| {
@@ -805,7 +765,17 @@ impl WidgetCx<'_> {
         let t = self.t;
         let mono = ThemeFonts::of(self.cx).mono;
         let copy_url = url.clone();
-        let host_label = extract_url_host(&url).unwrap_or("").to_string();
+        let target = url::Url::parse(&url)
+            .ok()
+            .filter(|target| matches!(target.scheme(), "https" | "http") && target.has_host());
+        let host_label = target
+            .as_ref()
+            .map(|target| target[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
+            .unwrap_or_default();
+        let display = target.as_ref().map_or_else(
+            || url.clone(),
+            |target| target[url::Position::BeforeHost..].to_owned(),
+        );
         let can_open = !host_label.is_empty();
         let confirm_key = format!("open-link:{}:{url}", self.scope);
         let confirming = can_open && self.model.read(self.cx).is_confirming(&confirm_key);
@@ -816,7 +786,7 @@ impl WidgetCx<'_> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(loc.pick("打开链接", "Open Link"))
+                .unwrap_or(loc.pick("用浏览器打开", "Open in browser"))
                 .to_string()
         };
         let link_pill = |kind: &'static str,
@@ -839,7 +809,9 @@ impl WidgetCx<'_> {
                 loc,
             )
         };
-        let open_url = url.clone();
+        let open_url = target
+            .as_ref()
+            .map_or_else(|| url.clone(), ToString::to_string);
         let open_host = host_label;
         let open_btn = can_open.then(|| {
             let open_tip = open_lbl.clone();
@@ -859,12 +831,6 @@ impl WidgetCx<'_> {
                         UiLocale::En => format!("Opened {open_host} in browser"),
                     };
                     this.show_toast(msg, cx);
-                } else {
-                    let msg = match loc {
-                        UiLocale::ZhHans => format!("再次点击以确认打开外部域名：{open_host}"),
-                        UiLocale::En => format!("Click again to open external host: {open_host}"),
-                    };
-                    this.show_toast(msg, cx);
                 }
             }))
         });
@@ -872,7 +838,7 @@ impl WidgetCx<'_> {
         // Keep external browser and copy actions available on all platforms.
         let actions = hstack(6.).w_full().flex_wrap();
         let actions = if let Some(open_web_window) = crate::platform::WEB_WINDOW
-            && let Ok(target) = url::Url::parse(&url)
+            && let Some(target) = target
             && target.scheme() == "https"
             && target.domain().is_some()
             && target.port().is_none()
@@ -888,7 +854,7 @@ impl WidgetCx<'_> {
                 loc.pick("在 Iris 内打开", "Open in Iris").to_owned()
             };
             actions.child(
-                link_pill("pl-lnk-embedded", title.into(), None, true).on_click(model_listener(
+                link_pill("pl-lnk-embedded", title.into(), None, active).on_click(model_listener(
                     self.model,
                     move |this, _, _, cx| {
                         if this.confirm_destructive(key.clone(), cx) {
@@ -905,41 +871,39 @@ impl WidgetCx<'_> {
         } else {
             actions
         };
-        let copy_btn = link_pill(
-            "pl-lnk-copy",
-            loc.pick("复制链接", "Copy Link").into(),
-            None,
-            false,
+        let copy_btn = Button::compact_icon(
+            widget_element_id("pl-lnk-copy", &self.scope, None),
+            Icon::Link,
+            t,
         )
+        .tooltip(tip(loc.pick("复制链接", "Copy link"), None))
         .on_click(model_listener(self.model, move |this, _, _, cx| {
             let loc = this.ui_locale();
             cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
             this.show_toast(feedback::link_copied(loc), cx);
         }));
-        surface_card(6., t)
+        vstack(6.)
             .w_full()
             .when(!label.is_empty(), |d| {
                 d.child(text_label(label, t.text_sm, t.text_muted))
             })
             .child(
                 hstack(0.).w_full().child(
-                    trunc_txt(url, t.text_xs, t.text_dim)
+                    trunc_txt(display, t.text_xs, t.text_dim)
                         .flex_1()
                         .font_family(mono),
                 ),
             )
             .child(actions.children(open_btn).child(copy_btn))
+            .when(confirming, |v| {
+                v.child(text_label(
+                    loc.pick("再点一次就离开 Iris", "Click again to leave Iris"),
+                    t.text_xs,
+                    t.text_dim,
+                ))
+            })
             .into_any_element()
     }
-}
-
-fn extract_url_host(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    (!host_port.is_empty()).then_some(host_port)
 }
 
 #[cfg(test)]

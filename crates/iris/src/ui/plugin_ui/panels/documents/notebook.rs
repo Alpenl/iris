@@ -91,12 +91,38 @@ fn quote(s: &str) -> String {
 #[derive(Default)]
 pub(super) struct Notebook {
     job: Option<Job>,
-    consent: Option<Clip>,
+    consent: Option<Rc<Clip>>,
     pub(super) lines: Vec<(u64, Line)>,
     pub(super) revision: u64,
-    message: Option<&'static str>,
+    failure: Option<(bool, SpeechFailure)>,
+}
+#[derive(Clone, Copy)]
+enum SpeechFailure {
+    Expired,
+    Changed,
+    Decode,
+    Service,
+}
+impl SpeechFailure {
+    fn label(self, loc: UiLocale) -> &'static str {
+        match self {
+            Self::Expired => loc.pick("授权已到期，请重新开始", "Permission expired. Start again."),
+            Self::Changed => loc.pick("视频换了，重新开始转写", "Media changed. Start again."),
+            Self::Decode => loc.pick("这里没有声音可以转写", "Couldn’t decode audio here"),
+            Self::Service => loc.pick(
+                "转写没成功，检查服务和模型",
+                "Check the transcription service and model",
+            ),
+        }
+    }
 }
 impl Notebook {
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some() || self.consent.is_some()
+    }
+    fn take_consent(&mut self, expected: &Rc<Clip>) -> Option<Rc<Clip>> {
+        self.consent.take_if(|offer| Rc::ptr_eq(offer, expected))
+    }
     // Clicks can outlive the front of the rolling buffer, or even the media.
     // The revision that introduced a line remains its key until eviction.
     fn push_line(&mut self, line: Line) {
@@ -166,14 +192,15 @@ pub(super) struct Line {
     pub(super) summary: Option<String>,
 }
 struct Cursor {
-    revision: u64,
+    version: (u64, u64),
     range: Range<usize>,
 }
 
 impl WindowShell {
-    fn note_access(&self, id: Id, cap: Capability) -> Option<MarkdownOptions> {
+    pub(super) fn note_access(&self, id: Id, cap: Capability) -> Option<MarkdownOptions> {
         let d = self.panels.docs.get(&id)?;
-        if self.visible_document_panel(d).is_none()
+        if d.revision(self) == 0
+            || self.visible_document_panel(d).is_none()
             || self.settings().privacy_mode
             || !self.playback_view().is_loaded()
             || self.media_load_pending()
@@ -259,7 +286,13 @@ impl WindowShell {
             || !self.workbench_seekable()
             || seconds > st.duration
         {
-            self.show_error_toast("无法跳转，请确认已打开对应视频且允许定位", cx);
+            self.show_error_toast(
+                self.ui_locale().pick(
+                    "先打开笔记对应的视频，并确认允许跳转",
+                    "Open the matching media and allow seeking",
+                ),
+                cx,
+            );
             return;
         }
         self.commit_workbench_seek(seconds, cx);
@@ -267,12 +300,13 @@ impl WindowShell {
     fn note_cursor(&self, id: Id) -> Option<Cursor> {
         let d = self.panels.docs.get(&id)?;
         let field = self.text_inputs.form_fields.get(&d.key)?;
-        let revision = d.revision(self);
-        (revision != 0
+        let version = field.area.as_ref()?.version();
+        (version.1 != 0
+            && d.caption_target.is_none()
             && field.marked_range.is_none()
             && matches!(d.info.content, Content::Editor { .. }))
         .then(|| Cursor {
-            revision,
+            version,
             range: field.selected_range.clone(),
         })
     }
@@ -289,7 +323,7 @@ impl WindowShell {
             let Some(field) = self.text_inputs.form_fields.get_mut(&d.key) else {
                 return false;
             };
-            let value = if field.text().get(..c.range.start).is_some_and(|prefix| {
+            let value = if field.text().get(..c.range.end).is_some_and(|prefix| {
                 prefix.is_empty()
                     || prefix.strip_suffix('\n').is_some_and(|s| {
                         !s.rsplit('\n').next().unwrap_or_default().starts_with("> ")
@@ -299,13 +333,19 @@ impl WindowShell {
             } else {
                 value
             };
-            insert_selection(field, c.revision, &c.range, value).is_ok()
+            field.insert_note_after_selection(c.version, c.range, value)
         });
         if applied {
             self.update_limits();
             self.schedule_change(id, cx);
         } else {
-            self.show_error_toast("未插入，选区、文档或可用容量已变化", cx);
+            self.show_error_toast(
+                self.ui_locale().pick(
+                    "没有插入，请检查选区和笔记长度",
+                    "Check the selection and note length",
+                ),
+                cx,
+            );
         }
         self.notify_ui(cx);
     }
@@ -327,16 +367,16 @@ impl WindowShell {
         };
         let link = anchor((seconds * 1000.).round() as u64, &media);
         let label = self.ui_locale().pick("高能片段", "Highlight");
-        let Some(mut cursor) = self.note_cursor(id) else {
-            return;
-        };
-        cursor.range = cursor.range.end..cursor.range.end;
-        self.insert_note(id, Some(cursor), &format!("\n{link} {label} "), cx);
+        self.insert_note(id, self.note_cursor(id), &format!("\n{link} {label} "), cx);
     }
 
     fn note_timestamp(&mut self, id: Id, subtitle: bool, cx: &mut Context<Self>) {
         let Some(media) = self.note_media(id) else {
-            self.show_error_toast("请先打开媒体", cx);
+            self.show_error_toast(
+                self.ui_locale()
+                    .pick("先打开视频或音频", "Open a video or audio file first"),
+                cx,
+            );
             return;
         };
         let view = self.playback_view();
@@ -349,7 +389,11 @@ impl WindowShell {
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && s.len() <= 8192)
             else {
-                self.show_error_toast("当前没有可摘录的文字字幕", cx);
+                self.show_error_toast(
+                    self.ui_locale()
+                        .pick("这会儿没有可摘录的文字字幕", "No text subtitle here"),
+                    cx,
+                );
                 return;
             };
             value = format!("\n{value}\n{}\n\n", quote(cue));
@@ -365,9 +409,16 @@ impl WindowShell {
             asset_dir(self, doc),
             self.note_cursor(id),
         ) else {
-            self.show_error_toast("当前画面或笔记不可用", cx);
+            self.show_error_toast(
+                self.ui_locale()
+                    .pick("当前画面或笔记不可用", "Frame or note unavailable"),
+                cx,
+            );
             return;
         };
+        if self.panels.docs.values().any(|d| d.notebook.job.is_some()) {
+            return;
+        }
         let capture = self.playback().frame_capture();
         let cancel = CancelToken::default();
         let signal = cancel.clone();
@@ -398,9 +449,12 @@ impl WindowShell {
                         );
                         shell.insert_note(id, Some(cursor), &text, cx);
                     }
-                    Err(_) => {
-                        shell.show_error_toast("无法保存画面，请暂停后重试或检查附件空间", cx)
-                    }
+                    Err(_) => shell.show_error_toast(
+                        shell
+                            .ui_locale()
+                            .pick("没截到图，暂停后再试", "Pause and try capturing again"),
+                        cx,
+                    ),
                 }
             });
         });
@@ -410,7 +464,7 @@ impl WindowShell {
                 cancel,
                 _task: task,
             });
-            d.notebook.message = None;
+            d.notebook.failure = None;
         }
         self.notify_ui(cx);
     }
@@ -432,7 +486,13 @@ impl WindowShell {
                 .and_then(|mount| self.panels.mounts.get(&mount))
                 .and_then(|m| m.spec.speech.clone()),
         ) else {
-            self.show_error_toast("请选择本地视频的内置音轨，并关闭隐私模式", cx);
+            self.show_error_toast(
+                self.ui_locale().pick(
+                    "请选择本地媒体自带的音轨，并关闭隐私模式",
+                    "Select an internal audio track of a local file and turn off private mode",
+                ),
+                cx,
+            );
             return;
         };
         let start = st.time_pos;
@@ -445,35 +505,58 @@ impl WindowShell {
             || start < 0.
             || end - start < 0.1
         {
-            self.show_error_toast("当前媒体没有可转写的片段", cx);
+            self.show_error_toast(
+                self.ui_locale()
+                    .pick("这里没有声音可以转写", "No audio to transcribe here"),
+                cx,
+            );
             return;
         }
         if let Some(d) = self.panels.docs.get_mut(&id) {
-            d.notebook.consent = Some(Clip {
+            d.notebook.consent = Some(Rc::new(Clip {
                 source,
                 path,
                 service,
                 start,
                 end,
                 follow,
-            });
-            d.notebook.message = None;
+            }));
+            d.notebook.failure = None;
         }
         self.notify_ui(cx);
     }
-    fn begin_transcription(&mut self, id: Id, cx: &mut Context<Self>) {
+    fn clip_current(&self, id: Id, clip: &Clip) -> bool {
+        self.same_source(id, &clip.source)
+            && self
+                .panels
+                .docs
+                .get(&id)
+                .and_then(Document::mount)
+                .and_then(|m| self.panels.mounts.get(&m))
+                .and_then(|m| m.spec.speech.as_ref())
+                .is_some_and(|s| {
+                    s.endpoint == clip.service.endpoint && s.model == clip.service.model
+                })
+    }
+    fn begin_transcription(&mut self, id: Id, expected: &Rc<Clip>, cx: &mut Context<Self>) {
         let Some(clip) = self
             .panels
             .docs
             .get_mut(&id)
-            .and_then(|d| d.notebook.consent.take())
+            .and_then(|d| d.notebook.take_consent(expected))
         else {
             return;
         };
-        if !self.same_source(id, &clip.source)
+        if !self.clip_current(id, &clip)
             || self.panels.docs.values().any(|d| d.notebook.job.is_some())
         {
-            self.show_error_toast("音轨或会话已变化，或有其他任务正在进行", cx);
+            self.show_error_toast(
+                self.ui_locale().pick(
+                    "音轨、服务或会话已变化，或有其他任务正在进行",
+                    "Track, service or session changed, or another task is running",
+                ),
+                cx,
+            );
             return;
         }
         let Some(track) = clip.source.track else {
@@ -484,21 +567,21 @@ impl WindowShell {
         let signal = cancel.clone();
         let task = cx.spawn(async move |this, cx| {
             let mut pos = clip.start;
-            let mut message = "转写完成";
+            let mut failure = None;
             let deadline = Instant::now() + Duration::from_secs(15 * 60);
             while pos + 0.02 < clip.end && !signal.is_cancelled() {
                 if Instant::now() > deadline {
-                    message = "授权已到期，请重新开始";
+                    failure = Some(SpeechFailure::Expired);
                     break;
                 }
                 let next = (pos + BLOCK).min(clip.end);
                 let Ok(Some((clock, paused))) = this.update(cx, |shell, _| {
                     let st = shell.playback_view().state();
                     shell
-                        .same_source(id, &clip.source)
+                        .clip_current(id, &clip)
                         .then_some((st.time_pos, st.paused))
                 }) else {
-                    message = "媒体或授权已变化";
+                    failure = Some(SpeechFailure::Changed);
                     break;
                 };
                 if clip.follow && (clock + 0.05 < next || paused) {
@@ -516,15 +599,15 @@ impl WindowShell {
                     })
                     .await;
                 let Ok(pcm) = pcm else {
-                    message = "音轨解码失败";
+                    failure = Some(SpeechFailure::Decode);
                     break;
                 };
                 if !this
-                    .update(cx, |shell, _| shell.same_source(id, &clip.source))
+                    .update(cx, |shell, _| shell.clip_current(id, &clip))
                     .unwrap_or(false)
                     || signal.is_cancelled()
                 {
-                    message = "媒体或授权已变化";
+                    failure = Some(SpeechFailure::Changed);
                     break;
                 }
                 let token = signal.clone();
@@ -536,12 +619,12 @@ impl WindowShell {
                     )
                     .await;
                 let Ok(result) = response else {
-                    message = "转写失败，请检查服务和模型";
+                    failure = Some(SpeechFailure::Service);
                     break;
                 };
                 let applied = this
                     .update(cx, |shell, cx| {
-                        if signal.is_cancelled() || !shell.same_source(id, &clip.source) {
+                        if signal.is_cancelled() || !shell.clip_current(id, &clip) {
                             return false;
                         }
                         let Some(d) = shell.panels.docs.get_mut(&id) else {
@@ -560,7 +643,7 @@ impl WindowShell {
                     })
                     .unwrap_or(false);
                 if !applied {
-                    message = "媒体或授权已变化";
+                    failure = Some(SpeechFailure::Changed);
                     break;
                 }
                 pos = next;
@@ -570,7 +653,7 @@ impl WindowShell {
                     && !signal.is_cancelled()
                 {
                     d.notebook.job = None;
-                    d.notebook.message = Some(message);
+                    d.notebook.failure = failure.map(|error| (clip.follow, error));
                     shell.notify_ui(cx);
                 }
             });
@@ -588,7 +671,7 @@ impl WindowShell {
         if let Some(d) = self.panels.docs.get_mut(&id) {
             d.notebook.job = None;
             d.notebook.consent = None;
-            d.notebook.message = Some("已停止");
+            d.notebook.failure = None;
             self.notify_ui(cx);
         }
     }
@@ -600,12 +683,13 @@ impl WindowShell {
             if note.job.is_some() || note.consent.is_some() {
                 note.job = None;
                 note.consent = None;
-                note.message = Some("已停止");
+                note.failure = None;
                 cx.notify();
             }
         }
     }
     pub(in crate::ui) fn reconcile_note_jobs(&mut self, cx: &mut Context<Self>) {
+        self.refresh_note_titles();
         let stale = self
             .panels
             .docs
@@ -649,7 +733,7 @@ impl WindowShell {
             quote(&line.text)
         );
         if let Some(summary) = &line.summary {
-            text += &format!("**摘要**\n\n{}\n\n", quote(summary));
+            text += &format!("{}\n\n", quote(summary));
         }
         let revision = self.panels.docs[&id].revision(self);
         self.insert_note(id, self.note_cursor(id), &text, cx);
@@ -661,207 +745,280 @@ impl WindowShell {
     }
 }
 
-pub(super) fn tools(
+fn consent_card(
     model: &Entity<WindowShell>,
     d: &Document,
-    extra: Option<AnyElement>,
+    clip: &Rc<Clip>,
     cx: &App,
-) -> Option<AnyElement> {
-    let options = d.info.markdown?;
-    if !options.time_links || !matches!(d.info.content, Content::Editor { .. }) {
-        return extra;
-    }
+) -> AnyElement {
+    let s = model.read(cx);
     let t = ThemeTokens::of(cx);
+    let loc = s.ui_locale();
+    let id = d.info.id;
+    let question = if clip.follow {
+        loc.pick("每 8 秒发送一段声音？", "Send a clip every 8 seconds?")
+            .to_owned()
+    } else {
+        let duration = clip.end - clip.start;
+        if loc.is_zh() {
+            format!("把 {duration:.1} 秒声音发给转写服务？")
+        } else {
+            format!("Send {duration:.1} seconds of audio for transcription?")
+        }
+    };
+    let start = stamp((clip.start * 1000.) as u64);
+    let end = stamp((clip.end * 1000.) as u64);
+    let track = clip.source.track.unwrap_or_default();
+    let range = if clip.follow {
+        loc.pick("最多 5 分钟", "Up to 5 minutes")
+    } else {
+        ""
+    };
+    let cancel = clip.clone();
+    let confirm = clip.clone();
+    let label = if clip.follow {
+        loc.pick("开始", "Start")
+    } else {
+        loc.pick("发送", "Send")
+    };
+    vstack(7.)
+        .w_full()
+        .p(px(10.))
+        .text_size(t.text_sm)
+        .text_color(t.text)
+        .child(div().font_weight(gpui::FontWeight::BOLD).child(question))
+        .when(d.info.local.is_none(), |v| {
+            v.child(s.app.plugins().display_name(&d.info.owner))
+        })
+        .child(format!(
+            "{}  {track} · {start} – {end} {range}",
+            loc.pick("音轨", "Track")
+        ))
+        .child(format!(
+            "{}  {}",
+            loc.pick("模型", "Model"),
+            clip.service.model
+        ))
+        .child(
+            div()
+                .id(("speech-endpoint", id.0))
+                .w_full()
+                .overflow_x_scroll()
+                .whitespace_nowrap()
+                .child(format!(
+                    "{}  {}",
+                    loc.pick("发到", "Send to"),
+                    clip.service.endpoint
+                )),
+        )
+        .child(div().text_color(t.text_muted).child(loc.pick(
+            "只发这条音轨的声音。发出后不能撤回。",
+            "Only this audio track is sent. Sent clips cannot be recalled.",
+        )))
+        .child(
+            hstack(6.)
+                .w_full()
+                .justify_end()
+                .child(
+                    Button::text(
+                        ("note-deny", id.0),
+                        loc.pick("取消", "Cancel"),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        if s.panels
+                            .docs
+                            .get(&id)
+                            .and_then(|d| d.notebook.consent.as_ref())
+                            .is_some_and(|c| Rc::ptr_eq(c, &cancel))
+                        {
+                            s.stop_note_job(id, cx)
+                        }
+                    })),
+                )
+                .child(
+                    Button::text(
+                        ("note-confirm", id.0),
+                        label,
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        t,
+                    )
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        s.begin_transcription(id, &confirm, cx)
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(super) fn tools(model: &Entity<WindowShell>, d: &Document, cx: &App) -> Option<AnyElement> {
+    let options = d.info.markdown?;
+    if !matches!(d.info.content, Content::Editor { .. }) {
+        return None;
+    }
+    let shell = model.read(cx);
+    let t = ThemeTokens::of(cx);
+    let loc = shell.ui_locale();
     let id = d.info.id;
     let n = &d.notebook;
     let native = d.info.local.is_some();
-    let shell = model.read(cx);
+    let body = d.tab() == reading::Tab::Body;
     let available = shell.note_access(id, Capability::ControlPlayback).is_some();
-    if (d.focus_mode || (native && (d.tab() == reading::Tab::History || !available)))
-        && n.job.is_none()
-        && n.consent.is_none()
-    {
+    if (d.caption_target.is_some() || body && d.focus_mode || !body && !available) && !n.busy() {
         return None;
     }
     let mut section = vstack(4.)
-        .text_size(t.text_sm)
-        .text_color(t.text_muted)
         .w_full()
         .flex_none()
         .pt(px(4.))
         .border_t_1()
-        .border_color(t.line);
-    let mut row = hstack(1.).w_full().flex_wrap().justify_center();
-    let button =
-        |key: &str, label: &'static str| tool(format!("note-{}-{key}", id.0), label, false, t);
-    let action = |key: &str, icon: Icon, hint: &'static str| {
-        Button::compact_icon(format!("note-{}-{key}", id.0), icon, t).tooltip(tip(hint, None))
+        .border_color(t.line)
+        .text_size(t.text_sm)
+        .text_color(t.text_muted);
+    let mut row = hstack(3.).w_full().flex_wrap();
+    let action = |key: &str, icon: Icon, label: String, hint: &'static str| {
+        Button::ghost(format!("note-{}-{key}", id.0), t)
+            .min_w_0()
+            .h(t.control_h_sm)
+            .px(px(5.))
+            .gap(px(4.))
+            .tooltip(tip(hint, None))
+            .child(icon_px(icon, px(14.), t.text_muted))
+            .child(label)
     };
     if let Some(clip) = &n.consent {
-        let mode = if clip.follow {
-            "跟播转写，每 8 秒发送一次"
+        return Some(consent_card(model, d, clip, cx));
+    }
+    if let Some(job) = &n.job {
+        let status = if job.source.track.is_some() {
+            loc.pick("转写中，保持播放", "Transcribing. Keep playing.")
         } else {
-            "发送一个音频片段"
+            loc.pick("正在截图", "Capturing frame")
         };
-        section = section.child(
-            vstack(4.)
-                .p(px(8.))
-                .w_full()
-                .bg(t.selected)
-                .rounded(t.radius_sm)
-                .child(format!("{} · {mode}", d.info.owner))
-                .child(format!(
-                    "音轨 {}   {} – {}",
-                    clip.source.track.unwrap_or_default(),
-                    stamp((clip.start * 1000.) as u64),
-                    stamp((clip.end * 1000.) as u64)
-                ))
-                .child(format!("模型   {}", clip.service.model))
-                .child(
-                    div()
-                        .id(("speech-endpoint", id.0))
-                        .w_full()
-                        .overflow_x_scroll()
-                        .whitespace_nowrap()
-                        .child(clip.service.endpoint.clone()),
+        row = row
+            .child(div().size(px(6.)).bg(t.accent))
+            .child(div().flex_1().child(status))
+            .child(
+                Button::text(
+                    ("note-stop", id.0),
+                    loc.pick("停止", "Stop"),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    t,
                 )
-                .child("仅发送选中音轨的声音。停止后无法撤回已发出的片段。"),
-        );
-        row = row
-            .child(
-                button("deny", "取消").on_click(model_listener(model, move |s, _, _, cx| {
-                    s.stop_note_job(id, cx)
-                })),
-            )
-            .child(
-                button("confirm", "确认发送")
-                    .on_click(model_listener(model, move |s, _, _, cx| {
-                        s.begin_transcription(id, cx)
-                    })),
-            );
-    } else if let Some(job) = &n.job {
-        row = row
-            .child(if job.source.track.is_some() {
-                "转写中 · 跟播时请播放视频"
-            } else {
-                "正在截取画面"
-            })
-            .child(
-                button("stop", "停止").on_click(model_listener(model, move |s, _, _, cx| {
+                .on_click(model_listener(model, move |s, _, _, cx| {
                     s.stop_note_job(id, cx)
                 })),
             );
     } else {
-        if native && d.tab() == reading::Tab::Body {
+        if available && body {
             row = row.child(
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_muted)
-                    .px(px(5.))
-                    .child(reading::clock(shell)),
+                action(
+                    "time",
+                    Icon::Bookmark,
+                    reading::clock(shell),
+                    loc.pick("记下现在的时间", "Insert current time"),
+                )
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.note_timestamp(id, false, cx)
+                })),
             );
-        }
-        if d.tab() == reading::Tab::Body {
-            row = row.child(action("time", Icon::Bookmark, "插入当前时间").on_click(
-                model_listener(model, move |s, _, _, cx| s.note_timestamp(id, false, cx)),
-            ));
-            let audio =
-                model.read(cx).playback_view().kind() == Some(iris_core::library::Kind::Audio);
-            if options.video_frame && !audio {
+            if options.video_frame
+                && shell.playback_view().kind() != Some(iris_core::library::Kind::Audio)
+            {
                 row = row.child(
-                    action("frame", Icon::Camera, "插入帧")
-                        .on_click(model_listener(model, move |s, _, _, cx| {
-                            s.note_capture(id, cx)
-                        })),
+                    action(
+                        "frame",
+                        Icon::Camera,
+                        loc.pick("截图", "Frame").into(),
+                        loc.pick("截一张图放进笔记", "Insert a frame"),
+                    )
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        s.note_capture(id, cx)
+                    })),
                 );
             }
             if options.subtitle_cue {
-                row = row.child(action("cue", Icon::Subtitles, "摘录字幕").on_click(
-                    model_listener(model, move |s, _, _, cx| s.note_timestamp(id, true, cx)),
-                ));
-            }
-        }
-        if options.transcription && (!native || d.tab() == reading::Tab::Transcript) {
-            if native {
-                row = row
-                    .child(
-                        button("clip", "转写 8 秒")
-                            .on_click(model_listener(model, move |s, _, _, cx| {
-                                s.ask_transcription(id, false, cx)
-                            })),
+                row = row.child(
+                    action(
+                        "cue",
+                        Icon::Subtitles,
+                        loc.pick("字幕", "Subtitle").into(),
+                        loc.pick("摘录这句字幕", "Quote current subtitle"),
                     )
-                    .child(
-                        button("follow", "跟播转写")
-                            .on_click(model_listener(model, move |s, _, _, cx| {
-                                s.ask_transcription(id, true, cx)
-                            })),
-                    );
-            } else {
-                row = row
-                    .child(
-                        action("clip", Icon::Audio, "转写 8 秒")
-                            .on_click(model_listener(model, move |s, _, _, cx| {
-                                s.ask_transcription(id, false, cx)
-                            })),
-                    )
-                    .child(
-                        action("follow", Icon::Repeat, "跟播")
-                            .on_click(model_listener(model, move |s, _, _, cx| {
-                                s.ask_transcription(id, true, cx)
-                            })),
-                    );
-            }
-        }
-    }
-    if n.consent.is_none() {
-        if native && d.tab() == reading::Tab::Body && n.job.is_none() {
-            let expanded = d.info.local.as_ref().unwrap().reader.more;
-            row = row.child(
-                action("more", Icon::More, "逐帧和字幕定位")
-                    .selected(expanded)
                     .on_click(model_listener(model, move |s, _, _, cx| {
-                        if let Some(reader) = s.note_reader(id) {
-                            reader.more = !reader.more;
-                            s.notify_ui(cx);
-                        }
+                        s.note_timestamp(id, true, cx)
                     })),
-            );
-            if expanded {
-                let mut navigation = hstack(1.).flex_wrap();
-                for (key, label, frame, forward) in [
-                    ("back", "上一帧", true, false),
-                    ("forward", "下一帧", true, true),
-                    ("prev", "上一句", false, false),
-                    ("next", "下一句", false, true),
-                ] {
-                    navigation = navigation.child(
-                        button(key, label)
-                            .border_0()
-                            .px(px(4.))
-                            .text_size(t.text_xs)
-                            .on_click(model_listener(model, move |s, _, _, cx| {
-                                if s.note_access(id, Capability::ControlPlayback).is_none() {
-                                    return;
-                                }
-                                let out = if frame {
-                                    s.app.frame_step(forward)
-                                } else {
-                                    s.app.seek_subtitle_cue(forward)
-                                };
-                                s.apply_playback_action(out, cx);
-                            })),
-                    );
-                }
-                section = section.child(navigation.justify_center());
+                );
             }
         }
-        row = row.children(extra);
+        if options.transcription && available && (!body || !native) {
+            if let Some((follow, failure)) = n.failure {
+                row =
+                    row.child(div().size(px(6.)).bg(t.danger))
+                        .child(div().flex_1().child(failure.label(loc)))
+                        .child(
+                            tool(("retry-speech", id.0), loc.pick("重试", "Retry"), false, t)
+                                .on_click(model_listener(model, move |s, _, _, cx| {
+                                    s.ask_transcription(id, follow, cx)
+                                })),
+                        )
+                        .child(
+                            Button::compact_icon(("dismiss-speech", id.0), Icon::Close, t)
+                                .tooltip(tip(loc.pick("关闭", "Dismiss"), None))
+                                .on_click(model_listener(model, move |s, _, _, cx| {
+                                    s.stop_note_job(id, cx)
+                                })),
+                        );
+            } else {
+                for (key, icon, label, follow) in [
+                    (
+                        "clip",
+                        Icon::Audio,
+                        loc.pick("转写 8 秒", "Transcribe 8s"),
+                        false,
+                    ),
+                    (
+                        "follow",
+                        Icon::Repeat,
+                        loc.pick("跟着播放转写", "Follow playback"),
+                        true,
+                    ),
+                ] {
+                    row = row.child(action(key, icon, label.to_string(), label).on_click(
+                        model_listener(model, move |s, _, _, cx| {
+                            s.ask_transcription(id, follow, cx)
+                        }),
+                    ));
+                }
+            }
+        }
+        if body {
+            let selected = d.menu == Some(Menu::Formats);
+            row = row.child(div().flex_1()).child(
+                tool(
+                    ("note-format", id.0),
+                    loc.pick("/  格式", "/  Format"),
+                    selected,
+                    t,
+                )
+                .stop_mouse_down(MouseButton::Left)
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.set_note_menu(id, (!selected).then_some(Menu::Formats), cx)
+                })),
+            );
+        }
     }
-    if let Some(text) = n.message {
-        section = section.child(div().text_color(t.text_dim).child(text));
+    if !body && available {
+        row = row
+            .child(div().flex_1())
+            .children(reading::back_to_playback(model, d, cx));
     }
     if !native && !n.lines.is_empty() {
-        let mut transcript = vstack(6.)
+        let mut transcript = vstack(4.)
             .id(("asr", id.0))
             .w_full()
             .max_h(px(138.))
@@ -871,38 +1028,31 @@ pub(super) fn tools(
             let ms = line.ms;
             let media = line.media.clone();
             transcript = transcript.child(
-                vstack(3.)
+                hstack(4.)
+                    .id(format!("speech-line-{}-{line_id}", id.0))
+                    .group("transcript")
                     .w_full()
                     .flex_none()
-                    .p(px(6.))
-                    .bg(t.hover)
-                    .rounded(px(6.))
                     .child(
-                        hstack(6.)
-                            .child(
-                                Button::ghost(format!("note-at-{}-{line_id}", id.0), t)
-                                    .h(t.control_h_sm)
-                                    .px(px(7.))
-                                    .text_color(t.accent)
-                                    .child(stamp(ms))
-                                    .on_click(model_listener(model, move |s, _, _, cx| {
-                                        s.note_seek(id, ms, Some(&media), cx)
-                                    })),
-                            )
-                            .child(button(&format!("add-{line_id}"), "加入笔记").on_click(
-                                model_listener(model, move |s, _, _, cx| {
-                                    s.insert_transcript(id, line_id, cx)
-                                }),
-                            )),
+                        Button::ghost(format!("note-at-{}-{line_id}", id.0), t)
+                            .text_color(t.accent)
+                            .child(reading::time(ms))
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                s.note_seek(id, ms, Some(&media), cx)
+                            })),
                     )
-                    .child(line.text.clone())
-                    .when_some(line.summary.clone(), |v, text| {
-                        v.child(
-                            div()
-                                .text_color(t.text_muted)
-                                .child(format!("摘要  {text}")),
-                        )
-                    }),
+                    .child(
+                        vstack(3.)
+                            .flex_1()
+                            .min_w_0()
+                            .child(line.text.clone())
+                            .when_some(line.summary.clone(), |v, text| {
+                                v.child(div().text_color(t.text_dim).child(text))
+                            }),
+                    )
+                    .child(reading::add_transcript_button(
+                        model, id, line_id, false, loc, t,
+                    )),
             );
         }
         section = section.child(transcript);
@@ -913,6 +1063,38 @@ pub(super) fn tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_displayed_offer_can_start_one_transcription() {
+        let offer = Rc::new(Clip {
+            source: Source {
+                generation: None,
+                load: 4,
+                track: Some(2),
+                media: "one".into(),
+            },
+            path: PathBuf::from("clip"),
+            service: SpeechService {
+                endpoint: "http://localhost/transcribe".into(),
+                model: "model".into(),
+            },
+            start: 2.,
+            end: 10.,
+            follow: false,
+        });
+        let mut book = Notebook {
+            consent: Some(offer.clone()),
+            ..Default::default()
+        };
+        let retry = Rc::new((*offer).clone());
+        assert!(book.take_consent(&retry).is_none());
+        assert!(book.take_consent(&offer).is_some());
+        assert!(book.take_consent(&offer).is_none());
+        book.consent = Some(retry.clone());
+        assert!(book.take_consent(&offer).is_none());
+        book.reset_media();
+        assert!(book.take_consent(&retry).is_none());
+    }
 
     #[test]
     fn transcript_clicks_follow_the_same_line_across_eviction_and_expire_on_reset() {
@@ -950,13 +1132,13 @@ mod tests {
             text: "Media A transcript".into(),
             summary: Some("A".into()),
         });
-        nb.message = Some("转写完成");
+        nb.failure = Some((false, SpeechFailure::Service));
         let media_a_rev = nb.revision;
         assert_eq!(media_a_rev, 1);
 
         nb.reset_media();
         assert!(nb.lines.is_empty());
-        assert!(nb.message.is_none());
+        assert!(nb.failure.is_none());
         assert!(nb.job.is_none());
         assert!(nb.consent.is_none());
         assert_eq!(nb.revision, 2);
