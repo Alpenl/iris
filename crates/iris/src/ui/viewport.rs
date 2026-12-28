@@ -17,7 +17,7 @@ use iris_core::geometry::{ImageView, RectF64};
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
 use iris_core::library::Kind;
 use iris_core::player::SubtitleSlot;
-use iris_core::settings::{FullscreenClock, Side};
+use iris_core::settings::FullscreenClock;
 
 use super::chrome::FloatingDockGeometry;
 use super::context_menu::ContextTarget;
@@ -580,13 +580,6 @@ impl WindowShell {
                 .is_actual_size(viewport, media, scale_factor)
     }
 
-    pub(super) fn photo_zoom_edges(&self, scale_factor: f64) -> (bool, bool) {
-        let (viewport, media) = self.image_geometry();
-        let [min, max] = ImageView::photo_zoom_limits(viewport, media, scale_factor);
-        let zoom = self.active().image.zoom;
-        (zoom <= min, zoom >= max)
-    }
-
     pub(super) fn photo_pinch_allowed(&self, point: Point<Pixels>, cx: &App) -> bool {
         if !self.photo_interactive() {
             return false;
@@ -940,51 +933,28 @@ fn clock_text(mode: FullscreenClock, (h, m, s): (u32, u32, u32)) -> String {
     }
 }
 
-/// Fullscreen file-name chip, pinned to the side opposite the directory panel.
-fn fullscreen_name_chip(
-    name: String,
-    info: Option<String>,
-    dir_side: Side,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    let mono_font = ThemeFonts::of(cx).mono;
-    let chip = div()
-        .max_w_full()
-        .min_w(px(0.))
-        .h(t.control_h_md)
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .rounded(t.radius_lg)
-        .bg(t.overlay)
-        .border_1()
-        .border_color(t.line)
-        .child(ellipsis_text(name).flex_1().text_size(t.text_md))
-        .when_some(info, |d, info| {
-            d.child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .font_family(mono_font)
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(info),
-            )
-        });
-    let wrap = div().max_w(px(520.)).min_w(px(0.)).flex().child(chip);
-    let container = div()
+/// Leave room for the clock even when the name is long.
+fn fullscreen_name_chip(name: String, has_clock: bool, t: ThemeTokens) -> Div {
+    div()
         .absolute()
         .top(px(FLOAT_GAP))
         .left(px(FLOAT_GAP))
-        .right(px(FLOAT_GAP))
-        .flex();
-    if dir_side == Side::Left {
-        container.justify_end().child(wrap)
-    } else {
-        container.justify_start().child(wrap)
-    }
+        .right(px(FLOAT_GAP + if has_clock { 96. * t.ui_scale } else { 0. }))
+        .flex()
+        .child(
+            div()
+                .min_w_0()
+                .max_w(px(520.))
+                .h(t.control_h_md)
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(t.radius_lg)
+                .bg(t.overlay)
+                .border_1()
+                .border_color(t.line)
+                .child(ellipsis_text(name).text_size(t.text_md)),
+        )
 }
 
 /// Flex-docked playback bar mounted as a sibling below `#video` when `DockStyle::Standard`
@@ -1164,7 +1134,6 @@ pub(in crate::ui) fn render_viewport(
     let failed_photo = m.photo_open_failed() && !m.media_load_pending();
     let gallery = m.gallery_open();
     let show_filmstrip = m.photo_filmstrip_visible();
-    let dir_side = m.settings().directory_side;
     // The page places both over the note, where they fit.
     let info_open = m.overlays.info_open && !m.page_open();
     let stats_hud_open = m.overlays.stats_hud_open && !m.page_open();
@@ -1185,21 +1154,14 @@ pub(in crate::ui) fn render_viewport(
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .or_else(|| session.current_title().map(str::to_string))?;
-            Some((name, m.playback().media_info()))
+            Some(name)
         })
         .flatten();
     let clock = m.fullscreen_clock(window).map(|mode| {
-        let right = stats_hud_open || info_open;
-        let below_chip = fs_chip_data.is_some() && right == (dir_side == Side::Left);
         div()
             .absolute()
-            .top(if below_chip {
-                t.control_h_md + px(2. * FLOAT_GAP)
-            } else {
-                px(FLOAT_GAP)
-            })
-            .when(right, |d| d.right(px(FLOAT_GAP)))
-            .when(!right, |d| d.left(px(FLOAT_GAP)))
+            .top(px(FLOAT_GAP))
+            .right(px(FLOAT_GAP))
             .px(px(10.))
             .h(t.control_h_md)
             .flex()
@@ -1275,8 +1237,31 @@ pub(in crate::ui) fn render_viewport(
             )
         })
         .when_some(m.photo_compare_labels(), |d, names| {
-            let top = pres.inspector_top(m.is_fullscreen(), &t);
+            let generation = m.playback().load_generation();
+            let loc = m.ui_locale();
             d.child(
+                div()
+                    .absolute()
+                    .right(px(12.))
+                    .top(px(pres.inspector_top(m.is_fullscreen(), &t)))
+                    .rounded(t.radius_md)
+                    .bg(t.overlay)
+                    .child(
+                        super::kit::Button::icon("exit-comparison", crate::assets::Icon::Close, t)
+                            .tooltip(
+                                m.act_tip(loc.pick("结束比较", "Stop Comparing"), "photo_compare"),
+                            )
+                            .stop_mouse_down(MouseButton::Left)
+                            .on_click_in_row(model_listener(model, move |this, _, _, cx| {
+                                if this.photos.comparing()
+                                    && this.playback().load_generation() == generation
+                                {
+                                    this.toggle_photo_compare(cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
                 div()
                     .absolute()
                     .left(gpui::relative(0.5))
@@ -1289,11 +1274,10 @@ pub(in crate::ui) fn render_viewport(
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(top))
+                    .bottom(px(card_bottom_clearance + FLOAT_GAP))
                     .w_full()
                     .flex()
                     .children(names.into_iter().enumerate().map(|(i, name)| {
-                        let mark = if i == 0 { "A" } else { "B" };
                         div()
                             .flex_1()
                             .min_w_0()
@@ -1311,12 +1295,15 @@ pub(in crate::ui) fn render_viewport(
                                     .rounded(t.radius_md)
                                     .px(px(10.))
                                     .h(t.control_h_md)
-                                    .child(
-                                        div()
-                                            .text_color(if i == 0 { t.text_dim } else { t.accent })
-                                            .text_size(t.text_sm)
-                                            .child(mark),
-                                    )
+                                    .when(i == 0, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(t.text_sm)
+                                                .text_color(t.text_dim)
+                                                .child(loc.pick("参考", "Reference")),
+                                        )
+                                    })
                                     .child(ellipsis_text(name).text_size(t.text_sm)),
                             )
                     })),
@@ -1334,10 +1321,10 @@ pub(in crate::ui) fn render_viewport(
         .when(gallery, |d| {
             d.child(super::photo_gallery::render(model, window, t, cx))
         })
-        .children(clock)
-        .when_some(fs_chip_data, |d, (name, info)| {
-            d.child(fullscreen_name_chip(name, info, dir_side, t, cx))
+        .when_some(fs_chip_data, |d, name| {
+            d.child(fullscreen_name_chip(name, clock.is_some(), t))
         })
+        .children(clock)
         .when(info_open && has_media && !gallery && !failed_photo, |d| {
             d.child(super::info::render_info_overlay(
                 model, fullscreen, window, cx,

@@ -21,7 +21,9 @@ use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 /// Plugin buttons beyond this count, and every plugin status, live in the plugin panel.
-pub(in crate::ui) const MAX_TOOLBAR_BUTTONS: usize = 2;
+const MAX_TOOLBAR_BUTTONS: usize = 2;
+// Largest label (88), icon (16), padding (14), inner & outer gaps (8), rounding.
+const TOOLBAR_SLOT_W: f32 = 132.;
 
 /// Controls that move into the More panel when the control bar is too narrow for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +52,7 @@ pub(in crate::ui) struct DockVisibility {
     pub(in crate::ui) volume_slider_on_hover: bool,
     /// Plugin buttons mounted on the control bar; the rest belong to the plugin panel.
     pub(in crate::ui) toolbar_inline: usize,
+    pub(super) show_photo_labels: bool,
     pub(in crate::ui) show_photo_zoom: bool,
     pub(in crate::ui) show_photo_rotate: bool,
     pub(in crate::ui) show_photo_filmstrip: bool,
@@ -62,6 +65,7 @@ impl DockVisibility {
         kind: Kind,
         toolbar_buttons: usize,
         precision_controls: bool,
+        ab_active: bool,
     ) -> Self {
         let scale = if ui_scale.is_finite() && ui_scale > 0. {
             ui_scale
@@ -75,24 +79,46 @@ impl DockVisibility {
         };
         let photo = kind == Kind::Photo;
         let av = !photo;
+        // Keep More and Fullscreen reachable even when a boosted slider slides out,
+        // A–B timestamps grow to hours, and both plugin buttons use text labels.
+        let show_ab_range = av && ab_active && w >= 680.;
+        let show_idle_ab_loop =
+            precision_controls && !ab_active && kind == Kind::Video && w >= 620.;
+        let ab_width = if show_ab_range {
+            176.
+        } else if show_idle_ab_loop {
+            56.
+        } else {
+            0.
+        };
+        let show_frame_step =
+            precision_controls && kind == Kind::Video && w >= (ab_width + 604.0_f32).max(680.);
+        let reserved = if photo {
+            // Includes the filter, slideshow and animation actions. The counter can shrink.
+            584.
+        } else {
+            492. + ab_width + if show_frame_step { 112. } else { 0. }
+        };
+        let slots = ((w - reserved).max(0.) / TOOLBAR_SLOT_W).floor() as usize;
         Self {
-            show_frame_step: precision_controls && kind == Kind::Video && w >= 680.,
-            show_idle_ab_loop: precision_controls && av && w >= 620.,
-            show_ab_range: av && w >= 680.,
+            show_frame_step,
+            show_idle_ab_loop,
+            show_ab_range,
             show_subtitles: kind == Kind::Video && w >= 460.,
             show_audio_track: av && w >= 540.,
             show_speed: av && w >= 600.,
             show_volume_slider: av && w >= 760.,
             volume_slider_on_hover: av && (600. ..760.).contains(&w),
-            toolbar_inline: if w >= 620. {
-                toolbar_buttons.min(MAX_TOOLBAR_BUTTONS)
-            } else {
-                0
-            },
-            show_photo_zoom: photo && w >= 460.,
-            show_photo_rotate: photo && w >= 540.,
-            show_photo_filmstrip: photo && w >= 600.,
+            toolbar_inline: toolbar_buttons.min(MAX_TOOLBAR_BUTTONS).min(slots),
+            show_photo_labels: photo && w >= 600.,
+            show_photo_zoom: photo && w >= 340.,
+            show_photo_rotate: photo && w >= 420.,
+            show_photo_filmstrip: photo && w >= 320.,
         }
+    }
+
+    pub(in crate::ui) fn volume_inline(self) -> bool {
+        self.show_volume_slider || self.volume_slider_on_hover
     }
 
     /// Controls the More panel lists first because the control bar has no room for them.
@@ -103,20 +129,14 @@ impl DockVisibility {
                 (self.show_subtitles, Subtitles),
                 (self.show_audio_track, AudioTrack),
                 (self.show_speed, Speed),
-                (
-                    self.show_volume_slider || self.volume_slider_on_hover,
-                    Volume,
-                ),
+                (self.volume_inline(), Volume),
             ],
             Kind::Audio => &[
                 // Lyrics tracks are rare enough on audio that they never take a button.
                 (false, Subtitles),
                 (self.show_audio_track, AudioTrack),
                 (self.show_speed, Speed),
-                (
-                    self.show_volume_slider || self.volume_slider_on_hover,
-                    Volume,
-                ),
+                (self.volume_inline(), Volume),
             ],
             Kind::Photo => &[
                 (self.show_photo_zoom, PhotoZoom),
@@ -274,8 +294,11 @@ pub(super) fn render_more_button(
     m: &WindowShell,
     t: ThemeTokens,
 ) -> AnyElement {
+    let open = m.overlays.popover == Some(PopoverKind::More) || m.overlays.popover_view.from_more;
     let btn = Button::icon("more", Icon::More, t)
-        .selected(m.overlays.popover == Some(PopoverKind::More))
+        .aria_label(m.ui_locale().pick("更多", "More"))
+        .aria_expanded(open)
+        .selected(open)
         .tooltip(tip(m.ui_locale().pick("更多", "More"), None))
         .on_click(model_listener(model, |this, _, w, cx| {
             this.toggle_popover(PopoverKind::More, w, cx);
@@ -315,7 +338,48 @@ pub(super) fn render_fullscreen_button(
 
 #[cfg(test)]
 mod tests {
-    use super::timestamp_min_w;
+    use super::{DockOverflowControl::*, DockVisibility, timestamp_min_w};
+    use iris_core::library::Kind;
+
+    #[test]
+    fn narrow_controls_have_a_single_home_at_each_breakpoint() {
+        for scale in [1., 1.25, 1.5] {
+            let layout = |width, kind| {
+                DockVisibility::for_width(width * scale, scale, kind, 0, false, false)
+            };
+            let video = |width| layout(width, Kind::Video).overflow_controls(Kind::Video);
+            assert_eq!(video(459.), [Subtitles, AudioTrack, Speed, Volume]);
+            assert_eq!(video(460.), [AudioTrack, Speed, Volume]);
+            assert_eq!(video(540.), [Speed, Volume]);
+            assert!(video(600.).is_empty());
+            assert!(layout(759., Kind::Video).volume_slider_on_hover);
+            let wide = layout(760., Kind::Video);
+            assert!(wide.show_volume_slider && !wide.volume_slider_on_hover);
+            assert_eq!(
+                layout(760., Kind::Audio).overflow_controls(Kind::Audio),
+                [Subtitles]
+            );
+            let photos = |width| layout(width, Kind::Photo).overflow_controls(Kind::Photo);
+            assert_eq!(photos(300.), [PhotoZoom, PhotoRotateCw, PhotoFilmstrip]);
+            assert_eq!(photos(360.), [PhotoRotateCw]);
+            assert!(photos(440.).is_empty());
+        }
+    }
+
+    #[test]
+    fn precision_and_plugin_controls_share_the_space_after_transport() {
+        let video =
+            |width, active| DockVisibility::for_width(width, 1., Kind::Video, 8, true, active);
+        let active = video(700., true);
+        assert!(active.show_ab_range && !active.show_frame_step && !active.show_idle_ab_loop);
+        assert_eq!(active.toolbar_inline, 0);
+        let idle = video(700., false);
+        assert!(idle.show_frame_step && idle.show_idle_ab_loop);
+        let wide = video(1200., true);
+        assert!(wide.show_frame_step && wide.show_ab_range);
+        assert_eq!(wide.toolbar_inline, 2);
+        assert_eq!(video(f32::NAN, false).toolbar_inline, 0);
+    }
 
     #[test]
     fn timestamp_min_w_scales_by_duration_format_minus_sign_and_font_size() {

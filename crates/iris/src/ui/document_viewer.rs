@@ -9,22 +9,32 @@ use super::WindowShell;
 use super::actions::ContentIntent;
 use super::content_control::{Content, ContentControl};
 use super::kit::{
-    Button, ButtonSize, ButtonVariant, hstack,
+    Button,
+    form::chip_button,
+    hstack,
     text_field::{TextFieldSpec, render_text_field},
+    text_label, tip, vstack,
 };
 use super::state::DOCUMENT_PAGE_FIELD;
 use super::views::model_listener;
 use gpui::{
-    App, Context, Entity, InteractiveElement, ObjectFit, ParentElement, ScrollEvent, SharedString,
+    App, Context, Entity, InteractiveElement, MouseButton, ObjectFit, ParentElement, ScrollEvent,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder, px,
 };
 use iris_base::rt::CancelToken;
 use iris_core::document::{DocumentError, PreparedDocument};
 
-use crate::platform;
+use crate::{assets::Icon, platform};
+use iris_core::locale::UiLocale;
 
-// Start at 5 seconds and cycle through the choices in order.
-const PAGE_INTERVAL_CHOICES: [u64; 5] = [5, 10, 15, 30, 3];
+const PAGE_INTERVAL_CHOICES: [u64; 5] = [3, 5, 10, 15, 30];
+
+fn page_delay_label(seconds: u64, loc: UiLocale) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("{seconds} 秒"),
+        UiLocale::En => format!("{seconds}s"),
+    }
+}
 
 struct Page {
     pdf: Arc<PreparedDocument>,
@@ -40,7 +50,8 @@ pub(super) struct DocumentViewerState {
     loading: bool,
     error: Option<DocumentError>,
     pub(super) controls_hidden: bool,
-    interval: usize,
+    interval: Option<u64>,
+    more: bool,
     cancel: CancelToken,
     autoplay: Option<gpui::Task<()>>,
 }
@@ -101,12 +112,8 @@ impl DocumentViewerState {
         self.autoplay = None;
     }
 
-    fn cycle_interval(&mut self) {
-        self.interval = (self.interval + 1) % PAGE_INTERVAL_CHOICES.len();
-    }
-
     fn interval_secs(&self) -> u64 {
-        PAGE_INTERVAL_CHOICES[self.interval]
+        self.interval.unwrap_or(5)
     }
 }
 
@@ -182,6 +189,7 @@ impl WindowShell {
 
     pub(super) fn select_document_page(&mut self, index: usize, cx: &mut Context<Self>) {
         let doc = &mut self.document_viewer;
+        doc.more = false;
         doc.pause();
         if index < doc.count() && index != doc.index() && !doc.loading {
             self.load_document_page(index, cx);
@@ -195,6 +203,11 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.document_viewer.more && !self.document_viewer.controls_hidden {
+            self.document_viewer.more = false;
+            self.notify_ui(cx);
+            return true;
+        }
         if self.text_inputs.active_form_key() != Some(DOCUMENT_PAGE_FIELD)
             || !self.text_inputs.form_focused_here(window)
         {
@@ -211,32 +224,37 @@ impl WindowShell {
     }
 
     fn jump_document_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.document_viewer.page_field_visible() {
+            return;
+        }
         let count = self.document_viewer.count();
-        let target = page_target(self.form_value(DOCUMENT_PAGE_FIELD), count);
-        self.cancel_document_jump(window, cx);
-        if let Some(index) = target {
+        if let Some(index) = page_target(self.form_value(DOCUMENT_PAGE_FIELD), count) {
+            self.document_viewer.more = false;
+            self.cancel_document_jump(window, cx);
             self.select_document_page(index, cx);
         } else {
-            let msg = match self.ui_locale() {
-                iris_core::locale::UiLocale::ZhHans => format!("请输入 1–{count} 之间的页码"),
-                iris_core::locale::UiLocale::En => {
-                    format!("Enter a page number between 1 and {count}")
-                }
-            };
-            self.show_media_toast(msg, false, cx);
+            // Keep focus and the draft so the user can correct it inline.
+            self.notify_ui(cx);
         }
     }
 
-    fn cycle_document_interval(&mut self, cx: &mut Context<Self>) {
+    fn set_document_interval(&mut self, seconds: u64, cx: &mut Context<Self>) {
         let doc = &mut self.document_viewer;
-        doc.cycle_interval();
-        if doc.autoplay.is_some() {
+        if !doc.is_open()
+            || !PAGE_INTERVAL_CHOICES.contains(&seconds)
+            || seconds == doc.interval_secs()
+        {
+            return;
+        }
+        doc.interval = Some(seconds);
+        if doc.playing() && !doc.loading {
             self.schedule_document_turn(cx);
         }
         self.notify_ui(cx);
     }
 
     fn toggle_document_controls(&mut self, cx: &mut Context<Self>) {
+        self.document_viewer.more = false;
         self.document_viewer.controls_hidden = !self.document_viewer.controls_hidden;
         self.notify_ui(cx);
     }
@@ -305,7 +323,11 @@ impl WindowShell {
 
     pub(super) fn toggle_document_playback(&mut self, cx: &mut Context<Self>) {
         let doc = &mut self.document_viewer;
+        doc.more = false;
         if doc.autoplay.take().is_none() {
+            if doc.loading || doc.count() < 2 {
+                return;
+            }
             if doc.index() + 1 == doc.count() {
                 self.load_document_page(0, cx);
             }
@@ -342,48 +364,44 @@ pub(super) fn render_overlay(
     window: &Window,
     cx: &App,
 ) -> impl gpui::IntoElement {
-    use ButtonVariant::{Chip, Primary, Secondary};
-
     let document = &shell.document_viewer;
     let locale = shell.ui_locale();
-    let title = document.title().unwrap_or_default();
     let previous = shell.content_step(-1);
     let next = shell.content_step(1);
     let play = shell.content_control(ContentIntent::Pause);
     let count = document.count();
     let loading = document.loading;
-    let playing = !play.paused(shell);
+    let playing = document.playing();
     let controls_hidden = document.controls_hidden;
-    type Action = fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>);
-    let button = |id: &'static str, label: SharedString, variant, disabled, action: Action| {
-        Button::text(id, label, variant, ButtonSize::Sm, theme)
-            .disabled(disabled)
+    let more = document.more && !controls_hidden;
+    let field = shell.form_value(DOCUMENT_PAGE_FIELD);
+    let invalid = document.page_field_visible() && page_target(field, count).is_none();
+    let fullscreen = window.is_fullscreen();
+    let control_button = |id, label: &'static str, icon, control: ContentControl| {
+        Button::icon(control.element_id(id), icon, theme)
+            .disabled(!control.enabled())
+            .aria_label(label)
+            .tooltip(shell.act_tip(label, control.hint_id()))
             .on_click(model_listener(model, move |this, _, window, cx| {
-                action(this, window, cx)
+                this.activate_control(control, window, true, cx);
             }))
     };
-    let control_button = |id, label: &'static str, variant, control: ContentControl| {
-        Button::text(
-            control.element_id(id),
-            label,
-            variant,
-            ButtonSize::Sm,
-            theme,
-        )
-        .disabled(!control.enabled())
-        .tooltip(shell.act_tip(label, control.hint_id()))
-        .on_click(model_listener(model, move |this, _, window, cx| {
-            this.activate_control(control, window, true, cx);
-        }))
-    };
-    let show_hide = |label: &'static str| {
-        button(
-            "document-toggle-controls",
-            label.into(),
-            Secondary,
-            false,
-            |this, _, cx| this.toggle_document_controls(cx),
-        )
+    let menu_item = |id: &'static str,
+                     label: &'static str,
+                     disabled,
+                     action: fn(&mut WindowShell, &mut Context<WindowShell>)| {
+        let cancel = document.cancel.clone();
+        Button::ghost(id, theme)
+            .child(label)
+            .w_full()
+            .justify_start()
+            .disabled(disabled)
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if !cancel.is_cancelled() && this.document_viewer.more {
+                    this.document_viewer.more = false;
+                    action(this, cx);
+                }
+            }))
     };
     div()
         .id("document-viewer-overlay")
@@ -394,155 +412,199 @@ pub(super) fn render_overlay(
         .flex()
         .flex_col()
         .bg(theme.window_bg)
+        .when(!controls_hidden, |d| d.pt(px(controls_top)))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    div()
+                        .id(next.element_id("document-page"))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(16.))
+                        .py(px(10.))
+                        .on_click(model_listener(model, move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.activate_control(next, window, true, cx);
+                        }))
+                        .on_scroll(model_listener(
+                            model,
+                            move |this, ev: &ScrollEvent, window, cx| {
+                                let delta = ev.delta.pixel_delta(px(20.)).y;
+                                if delta < px(0.) {
+                                    this.activate_control(next, window, true, cx);
+                                } else if delta > px(0.) {
+                                    this.activate_control(previous, window, true, cx);
+                                }
+                                cx.stop_propagation();
+                            },
+                        ))
+                        .relative()
+                        .when_some(document.image().cloned(), |d, image| {
+                            d.child(img(image).size_full().object_fit(ObjectFit::Contain))
+                        })
+                        .when(loading, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .bg(theme.overlay)
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .text_color(theme.text_dim)
+                                    .text_size(theme.text_md)
+                                    .child(locale.pick("正在加载", "Loading")),
+                            )
+                        })
+                        .when_some(document.error, |d, error| {
+                            d.child(
+                                div()
+                                    .max_w(px(720.))
+                                    .px(px(18.))
+                                    .py(px(14.))
+                                    .rounded(theme.radius_lg)
+                                    .bg(theme.overlay)
+                                    .text_color(theme.text)
+                                    .child(error.message(locale)),
+                            )
+                        }),
+                )
+                .when(more, |d| {
+                    d.child(
+                        super::kit::modal::menu_backdrop(
+                            "document-options-scrim",
+                            model,
+                            |this, _, cx| {
+                                this.document_viewer.more = false;
+                                this.notify_ui(cx);
+                            },
+                        )
+                        .occlude()
+                        .child(
+                            div()
+                                .id("document-options")
+                                .absolute()
+                                .right(px(12.))
+                                .bottom_0()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .w(px(320.))
+                                .max_w_full()
+                                .max_h(gpui::relative(1.))
+                                .overflow_y_scroll()
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line)
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    vstack(6.)
+                                        .p(px(10.))
+                                        .w_full()
+                                        .when(count > 1, |d| {
+                                            d.child(text_label(
+                                                locale.pick(
+                                                    "自动翻页，每页停留",
+                                                    "Auto-advance delay",
+                                                ),
+                                                theme.text_sm,
+                                                theme.text_dim,
+                                            ))
+                                            .child(
+                                                hstack(3.).flex_wrap().children(
+                                                    PAGE_INTERVAL_CHOICES.map(|seconds| {
+                                                        let cancel = document.cancel.clone();
+                                                        chip_button(
+                                                            ("document-delay", seconds),
+                                                            page_delay_label(seconds, locale),
+                                                            seconds == document.interval_secs(),
+                                                            theme,
+                                                        )
+                                                        .on_click(model_listener(
+                                                            model,
+                                                            move |this, _, _, cx| {
+                                                                if !cancel.is_cancelled()
+                                                                    && this.document_viewer.more
+                                                                {
+                                                                    this.set_document_interval(
+                                                                        seconds, cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ))
+                                                    }),
+                                                ),
+                                            )
+                                        })
+                                        .when(count > 0, |d| {
+                                            d.child(menu_item(
+                                                "document-first",
+                                                locale.pick("第一页", "First page"),
+                                                !previous.enabled(),
+                                                WindowShell::first_document_page,
+                                            ))
+                                            .child(
+                                                menu_item(
+                                                    "document-last",
+                                                    locale.pick("最后一页", "Last page"),
+                                                    !next.enabled(),
+                                                    WindowShell::last_document_page,
+                                                ),
+                                            )
+                                        })
+                                        .child(menu_item(
+                                            "document-hide",
+                                            locale.pick("隐藏控制栏", "Hide controls"),
+                                            false,
+                                            WindowShell::toggle_document_controls,
+                                        )),
+                                ),
+                        ),
+                    )
+                }),
+        )
         .when(!controls_hidden, |d| {
-            let fullscreen = if window.is_fullscreen() {
+            let play_label = if playing {
+                locale.pick("暂停自动翻页", "Pause auto-advance")
+            } else {
+                locale.pick("自动翻页", "Auto-advance")
+            };
+            let more_label = locale.pick("更多", "More");
+            let full_label = if fullscreen {
                 locale.pick("退出全屏", "Exit fullscreen")
             } else {
                 locale.pick("全屏", "Fullscreen")
             };
-            d.pt(px(controls_top)).child(
-                div()
-                    .flex_wrap()
-                    .py(px(8.))
-                    .px(px(18.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(theme.line)
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .flex_1()
-                            .text_size(theme.text_md)
-                            .text_color(theme.text)
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        hstack(8.)
-                            .child(show_hide(locale.pick("隐藏控制栏", "Hide controls")))
-                            .child(button(
-                                "document-fullscreen",
-                                fullscreen.into(),
-                                Secondary,
-                                false,
-                                WindowShell::toggle_fullscreen,
-                            ))
-                            .child(button(
-                                "document-close",
-                                locale.pick("关闭", "Close").into(),
-                                Secondary,
-                                false,
-                                |this, _, cx| this.close_document(cx),
-                            )),
-                    ),
-            )
-        })
-        .child(
-            div()
-                .id(next.element_id("document-page"))
-                .flex_1()
-                .min_h(px(0.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(16.))
-                .py(px(10.))
-                .on_click(model_listener(model, move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.activate_control(next, window, true, cx);
-                }))
-                .on_scroll(model_listener(
-                    model,
-                    move |this, ev: &ScrollEvent, window, cx| {
-                        let delta = ev.delta.pixel_delta(px(20.)).y;
-                        if delta < px(0.) {
-                            this.activate_control(next, window, true, cx);
-                        } else if delta > px(0.) {
-                            this.activate_control(previous, window, true, cx);
-                        }
-                        cx.stop_propagation();
-                    },
-                ))
-                .when_some(document.image().cloned(), |d, image| {
-                    d.child(img(image).size_full().object_fit(ObjectFit::Contain))
-                })
-                .when(loading && document.page.is_none(), |d| {
-                    d.child(
-                        div()
-                            .text_color(theme.text_dim)
-                            .text_size(theme.text_md)
-                            .child(locale.pick("正在加载页面…", "Loading page…")),
-                    )
-                })
-                .when_some(document.error, |d, error| {
-                    d.child(
-                        div()
-                            .max_w(px(720.))
-                            .px(px(18.))
-                            .py(px(14.))
-                            .rounded(theme.radius_lg)
-                            .bg(theme.overlay)
-                            .text_color(theme.text)
-                            .child(error.message(locale)),
-                    )
-                }),
-        )
-        .when(!controls_hidden && count > 0, |d| {
-            let first = !previous.enabled();
-            let last = !next.enabled();
-            let play_label = if playing {
-                locale.pick("暂停", "Pause")
-            } else {
-                locale.pick("播放", "Play")
-            };
+            let close_label = locale.pick("关闭", "Close");
             d.child(
-                hstack(8.)
+                hstack(4.)
+                    .w_full()
+                    .flex_none()
                     .flex_wrap()
-                    .py(px(8.))
+                    .py(px(7.))
                     .px(px(12.))
-                    .justify_center()
+                    .bg(theme.panel)
                     .border_t_1()
                     .border_color(theme.line)
-                    .child(button(
-                        "document-first",
-                        locale.pick("首页", "First").into(),
-                        Secondary,
-                        first,
-                        |this, _, cx| this.first_document_page(cx),
-                    ))
-                    .child(control_button(
-                        "document-previous",
-                        locale.pick("上一页", "Previous"),
-                        Secondary,
-                        previous,
-                    ))
-                    .child(control_button("document-play", play_label, Primary, play))
-                    .child(control_button(
-                        "document-next",
-                        locale.pick("下一页", "Next"),
-                        Secondary,
-                        next,
-                    ))
-                    .child(button(
-                        "document-last",
-                        locale.pick("末页", "Last").into(),
-                        Secondary,
-                        last,
-                        |this, _, cx| this.last_document_page(cx),
-                    ))
-                    .child(button(
-                        "document-interval",
-                        format!("{}s", document.interval_secs()).into(),
-                        Chip,
-                        count < 2,
-                        |this, _, cx| this.cycle_document_interval(cx),
-                    ))
-                    .child(
-                        div()
-                            .w(px(112.))
-                            .when(document.page_field_visible(), |field| {
+                    .when(count > 0, |d| {
+                        d.child(control_button(
+                            "document-previous",
+                            previous.step_label(locale),
+                            Icon::Prev,
+                            previous,
+                        ))
+                        .child(control_button(
+                            "document-next",
+                            next.step_label(locale),
+                            Icon::Next,
+                            next,
+                        ))
+                        .child(div().w(px(68.)).map(|field| {
+                            if document.page_field_visible() {
                                 field.child(render_text_field(
                                     model,
                                     TextFieldSpec::form(
@@ -555,21 +617,87 @@ pub(super) fn render_overlay(
                                     Some(window),
                                     cx,
                                 ))
-                            }),
-                    )
-                    .child(button(
-                        "document-jump",
-                        locale.pick("跳转", "Go").into(),
-                        Secondary,
-                        loading,
-                        WindowShell::jump_document_page,
-                    ))
+                            } else {
+                                field.child(text_label(
+                                    (document.index() + 1).to_string(),
+                                    theme.text_sm,
+                                    theme.text_dim,
+                                ))
+                            }
+                        }))
+                        .child(text_label(
+                            format!("/ {count}"),
+                            theme.text_sm,
+                            theme.text_dim,
+                        ))
+                        .when(invalid, |d| {
+                            d.child(text_label(
+                                match locale {
+                                    UiLocale::ZhHans => format!("请输入 1–{count}"),
+                                    UiLocale::En => format!("Enter 1–{count}"),
+                                },
+                                theme.text_sm,
+                                theme.danger,
+                            ))
+                        })
+                    })
+                    .child(div().flex_1())
+                    .when(playing, |d| {
+                        d.child(text_label(
+                            match locale {
+                                UiLocale::ZhHans => format!("每页 {} 秒", document.interval_secs()),
+                                UiLocale::En => format!("{}s per page", document.interval_secs()),
+                            },
+                            theme.text_sm,
+                            theme.text_dim,
+                        ))
+                    })
+                    .when(count > 1, |d| {
+                        d.child(control_button(
+                            "document-play",
+                            play_label,
+                            if playing { Icon::Pause } else { Icon::Play },
+                            play,
+                        ))
+                    })
                     .child(
-                        div()
-                            .min_w(px(74.))
-                            .text_size(theme.text_sm)
-                            .text_color(theme.text_dim)
-                            .child(document.position_label().unwrap_or_default()),
+                        Button::icon("document-more", Icon::More, theme)
+                            .selected(more)
+                            .aria_expanded(more)
+                            .aria_label(more_label)
+                            .tooltip(tip(more_label, None))
+                            .on_click(model_listener(model, |this, _, _, cx| {
+                                this.document_viewer.more = !this.document_viewer.more;
+                                this.notify_ui(cx);
+                            })),
+                    )
+                    .child(
+                        Button::icon(
+                            "document-fullscreen",
+                            if fullscreen {
+                                Icon::FullscreenExit
+                            } else {
+                                Icon::Fullscreen
+                            },
+                            theme,
+                        )
+                        .aria_label(full_label)
+                        .tooltip(tip(full_label, None))
+                        .on_click(model_listener(
+                            model,
+                            |this, _, w, cx| {
+                                this.document_viewer.more = false;
+                                this.toggle_fullscreen(w, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::icon("document-close", Icon::Close, theme)
+                            .aria_label(close_label)
+                            .tooltip(tip(close_label, Some("Esc".into())))
+                            .on_click(model_listener(model, |this, _, _, cx| {
+                                this.close_document(cx)
+                            })),
                     ),
             )
         })
@@ -579,7 +707,17 @@ pub(super) fn render_overlay(
                     .absolute()
                     .top(px(controls_top.max(16.)))
                     .right(px(16.))
-                    .child(show_hide(locale.pick("显示控制栏", "Show controls"))),
+                    .child(
+                        chip_button(
+                            "document-toggle-controls",
+                            locale.pick("显示控制栏", "Show controls"),
+                            false,
+                            theme,
+                        )
+                        .on_click(model_listener(model, |this, _, _, cx| {
+                            this.toggle_document_controls(cx)
+                        })),
+                    ),
             )
         })
 }
@@ -615,11 +753,17 @@ mod tests {
     }
 
     #[test]
-    fn page_interval_defaults_to_five_seconds_and_cycles() {
+    fn page_interval_defaults_to_five_seconds_and_resets_for_new_documents() {
         let mut state = DocumentViewerState::default();
-        for expected in [5, 10, 15, 30, 3, 5] {
-            assert_eq!(state.interval_secs(), expected);
-            state.cycle_interval();
+        assert_eq!(state.interval_secs(), 5);
+        for delay in PAGE_INTERVAL_CHOICES {
+            state.interval = Some(delay);
+            assert_eq!(state.interval_secs(), delay);
+            assert_eq!(page_delay_label(delay, UiLocale::En), format!("{delay}s"));
         }
+        state.more = true;
+        state.reset();
+        assert_eq!(state.interval_secs(), 5);
+        assert!(!state.more);
     }
 }

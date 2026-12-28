@@ -34,10 +34,8 @@ use iris_core::player::{SeekStatus, format_time};
 use super::IrisWindow;
 use super::actions::{CONTENT_ACTIONS, ContentIntent};
 use super::kit::list_row::{drag_scrollbar, interactive_scrollbar};
-use super::kit::{
-    Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, text_label, tip, vstack,
-};
-use super::volume::{VOLUME_BAR_COUNT, volume_filled_bars, volume_from_bar_ratio};
+use super::kit::{Button, ellipsis_text, hstack, text_button, text_label, tip};
+use super::volume::{volume_from_bar_ratio, volume_to_bar_ratio};
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
@@ -258,15 +256,12 @@ fn presenter_playlist(
         .overflow_hidden()
         .px(px(SPACE_SM))
         .when(count == 0, |d| {
-            d.child(
+            d.flex().items_center().justify_center().child(
                 div()
                     .p(px(SPACE_SM))
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
-                    .child(loc.pick(
-                        "播放列表为空，可在当前目录中选择文件",
-                        "Playlist empty. Choose a file in Directory.",
-                    )),
+                    .child(loc.pick("播放列表是空的", "The playlist is empty.")),
             )
         })
         .when(count > 0, |d| {
@@ -277,55 +272,88 @@ fn presenter_playlist(
                     };
                     let view = model.read(cx).app.playlist_view();
                     range
-                        .filter_map(|slot| {
-                            let (key, title, active) = if view.queue_is_empty() {
-                                (
-                                    view.row_key(PlaylistVirtualRow::Source {
-                                        source_index: slot,
-                                    })?,
-                                    view.source_title_at(slot)?,
-                                    view.anchor() == Some(slot),
+                            .filter_map(|slot| {
+                                let (key, title, active) = if view.queue_is_empty() {
+                                    (
+                                        view.row_key(PlaylistVirtualRow::Source {
+                                            source_index: slot,
+                                        })?,
+                                        view.source_title_at(slot)?,
+                                        view.anchor() == Some(slot),
+                                    )
+                                } else {
+                                    let ix = view.queue_index(slot)?;
+                                    (
+                                        view.queue_key_at_slot(slot)?,
+                                        view.queue_item_by_index(ix)?.title.as_str(),
+                                        view.current_queue_index() == Some(ix),
+                                    )
+                                };
+                                let shell = model.read(cx);
+                                let duration = if active
+                                    && shell.playback_view().current_media_uri().as_ref()
+                                        == Some(key.uri())
+                                {
+                                    Some(shell.playback_view().state().duration)
+                                } else if view.queue_is_empty()
+                                    && let Some(iris_app::sidebar_pages::PlaylistTarget::Catalog(
+                                        item,
+                                    )) = view.source_target(&key)
+                                {
+                                    item.duration
+                                } else {
+                                    None
+                                };
+                                Some(
+                                    hstack(SPACE_SM)
+                                        .id(super::kit::stable_element_id(
+                                            "presenter-queue-row",
+                                            &key,
+                                        ))
+                                        .w_full()
+                                        .h(px(30.))
+                                        .px(px(SPACE_SM))
+                                        .rounded(t.radius_sm)
+                                        .cursor_pointer()
+                                        .text_size(t.text_sm)
+                                        .text_color(t.text)
+                                        .when(active, |d| d.bg(t.selected))
+                                        .hover(|s| s.bg(t.hover))
+                                        .child(
+                                            div()
+                                                .w(px(2.))
+                                                .h(px(16.))
+                                                .when(active, |d| d.bg(t.accent)),
+                                        )
+                                        .child(ellipsis_text(title.to_owned()).flex_1())
+                                        .when_some(
+                                            duration.filter(|d| d.is_finite() && *d > 0.),
+                                            |row, d| {
+                                                row.child(text_label(
+                                                    format_time(d),
+                                                    t.text_xs,
+                                                    t.text_dim,
+                                                ))
+                                            },
+                                        )
+                                        .on_click(super::views::model_listener(
+                                            &model,
+                                            move |shell, _, _, cx| {
+                                                if shell.chrome.presenter_origin_display.is_some()
+                                                    && !shell.has_active_modal()
+                                                    && shell.activate_playlist_row(
+                                                        &key,
+                                                        PlaylistEdit::Play,
+                                                        cx,
+                                                    )
+                                                {
+                                                    shell.notify_ui(cx);
+                                                }
+                                            },
+                                        )),
                                 )
-                            } else {
-                                let ix = view.queue_index(slot)?;
-                                (
-                                    view.queue_key_at_slot(slot)?,
-                                    view.queue_item_by_index(ix)?.title.as_str(),
-                                    view.current_queue_index() == Some(ix),
-                                )
-                            };
-                            Some(
-                                hstack(SPACE_SM)
-                                    .id(super::kit::stable_element_id("presenter-queue-row", &key))
-                                    .w_full()
-                                    .h(px(30.))
-                                    .px(px(SPACE_SM))
-                                    .rounded(t.radius_sm)
-                                    .cursor_pointer()
-                                    .text_size(t.text_sm)
-                                    .text_color(t.text)
-                                    .when(active, |d| d.bg(t.selected).text_color(t.accent))
-                                    .hover(|s| s.bg(t.hover))
-                                    .child((slot + 1).to_string())
-                                    .child(ellipsis_text(title.to_owned()).flex_1())
-                                    .on_click(super::views::model_listener(
-                                        &model,
-                                        move |shell, _, _, cx| {
-                                            if shell.chrome.presenter_origin_display.is_some()
-                                                && !shell.has_active_modal()
-                                                && shell.activate_playlist_row(
-                                                    &key,
-                                                    PlaylistEdit::Play,
-                                                    cx,
-                                                )
-                                            {
-                                                shell.notify_ui(cx);
-                                            }
-                                        },
-                                    )),
-                            )
-                        })
-                        .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
                 })
                 .track_scroll(scroll)
                 .size_full(),
@@ -684,7 +712,7 @@ impl Render for PresenterControlWindow {
             generation,
             loc,
             title,
-            media_meta,
+            page_position,
             paused,
             duration,
             time_pos,
@@ -692,7 +720,6 @@ impl Render for PresenterControlWindow {
             muted,
             max_vol,
             speed,
-            seek_step,
             is_timed,
             current_uri,
             playable_items,
@@ -700,6 +727,7 @@ impl Render for PresenterControlWindow {
             (previous, prev_hint),
             (next, next_hint),
             (play, play_hint),
+            mute_hint,
         ) = {
             let shell = shell_entity.read(cx);
             let loc = shell.ui_locale();
@@ -715,12 +743,10 @@ impl Render for PresenterControlWindow {
                         .map(|n| n.to_string_lossy().into_owned())
                 })
                 .or_else(|| view.current_title().map(str::to_string))
-                .unwrap_or_else(|| loc.pick("未打开媒体", "No Media").to_string());
-            let media_meta = shell
-                .document_viewer
-                .position_label()
-                .or_else(|| shell.playback().media_info());
-            let is_timed = matches!(view.kind(), Some(Kind::Video | Kind::Audio));
+                .unwrap_or_else(|| loc.pick("还没打开文件", "No file open").to_string());
+            let page_position = shell.document_viewer.position_label();
+            let is_timed = !shell.document_viewer.is_open()
+                && matches!(view.kind(), Some(Kind::Video | Kind::Audio));
             let current_uri = view.current_media_uri();
             let playable_items: Vec<_> = if self.show_directory {
                 shell
@@ -745,7 +771,7 @@ impl Render for PresenterControlWindow {
                 shell.playback().committed_generation(),
                 loc,
                 title,
-                media_meta,
+                page_position,
                 play.paused(shell),
                 st.duration,
                 st.time_pos,
@@ -753,7 +779,6 @@ impl Render for PresenterControlWindow {
                 st.muted,
                 shell.settings().max_volume(),
                 st.speed,
-                shell.settings().seek_step,
                 is_timed,
                 current_uri,
                 playable_items,
@@ -761,6 +786,7 @@ impl Render for PresenterControlWindow {
                 (previous, shell.key_hint(previous.hint_id())),
                 (next, shell.key_hint(next.hint_id())),
                 (play, shell.key_hint(play.hint_id())),
+                shell.key_hint("toggle_mute"),
             )
         };
 
@@ -785,97 +811,61 @@ impl Render for PresenterControlWindow {
         } else {
             time_pos.max(0.)
         };
-        let remaining = if has_duration {
-            (duration - shown_pos).max(0.)
-        } else {
-            0.
-        };
-        let step_label_num = if seek_step.fract() == 0. {
-            format!("{seek_step:.0}")
-        } else {
-            format!("{seek_step:.1}")
-        };
-
         let display_badge = match loc {
-            iris_core::locale::UiLocale::ZhHans => format!("投屏 · 显示器 {target_display_num}"),
-            iris_core::locale::UiLocale::En => format!("Presenting · Display {target_display_num}"),
+            iris_core::locale::UiLocale::ZhHans => format!("在显示器 {target_display_num} 播放"),
+            iris_core::locale::UiLocale::En => format!("Playing on display {target_display_num}"),
         };
-        let exit_btn = Button::text(
-            "presenter-exit-fs",
-            loc.pick("退出全屏", "Exit Fullscreen"),
-            ButtonVariant::Secondary,
-            ButtonSize::Sm,
-            t,
-        )
-        .tooltip(tip(
-            loc.pick(
-                "退出投屏全屏并回到本屏",
-                "Exit fullscreen and return player here",
-            ),
-            Some("Esc".into()),
-        ))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.exit_parent_fullscreen(cx);
-        }));
+        let exit_btn = Button::icon("presenter-exit-fs", Icon::FullscreenExit, t)
+            .tooltip(tip(
+                loc.pick(
+                    "退出投屏全屏并回到本屏",
+                    "Exit fullscreen and return player here",
+                ),
+                Some("Esc".into()),
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.exit_parent_fullscreen(cx);
+            }));
 
-        // Header strip
-        let header = div()
+        let header = hstack(SPACE_SM)
             .w_full()
             .flex_none()
             .px(px(SPACE_MD))
-            .py(px(10.))
-            .bg(t.panel)
-            .border_b_1()
-            .border_color(t.line)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_SM))
+            .py(px(6.))
             .child(
-                vstack(2.)
+                ellipsis_text(title)
                     .flex_1()
-                    .min_w_0()
-                    .child(
-                        hstack(SPACE_SM)
-                            .min_w_0()
-                            .child(div().size(px(6.)).flex_none().bg(t.accent))
-                            .child(
-                                ellipsis_text(title)
-                                    .flex_1()
-                                    .text_size(t.text_md)
-                                    .text_color(t.text),
-                            ),
-                    )
-                    .child(
-                        hstack(8.)
-                            .min_w_0()
-                            .child(text_label(display_badge, t.text_xs, t.accent).flex_none())
-                            .when_some(media_meta, |d, meta| {
-                                d.child(
-                                    ellipsis_text(meta)
-                                        .flex_1()
-                                        .font_family(mono_font.clone())
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_dim),
-                                )
-                            }),
+                    .text_size(t.text_md)
+                    .text_color(t.text),
+            )
+            .when_some(page_position, |d, page| {
+                d.child(text_label(page, t.text_sm, t.text_dim))
+            })
+            .child(text_label(display_badge, t.text_sm, t.text_dim))
+            .child(
+                Button::icon("presenter-open", Icon::FolderOpen, t)
+                    .tooltip(tip(loc.pick("打开文件", "Open file"), None))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_file_into_parent(window, cx)),
                     ),
             )
             .child(exit_btn);
 
         // Timeline bar + timecode
         let progress_slot = self.progress_bounds.clone();
-        let timeline_section = vstack(4.)
+        let timeline_section = hstack(8.)
             .w_full()
             .flex_none()
             .px(px(SPACE_MD))
-            .pt(px(12.))
-            .pb(px(6.))
+            .pb(px(4.))
+            .font_family(mono_font.clone())
+            .child(text_label(format_time(shown_pos), t.text_sm, t.text))
             .child(
                 div()
                     .id("presenter-timeline")
                     .relative()
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .h(px(22.))
                     .flex()
                     .items_center()
@@ -921,33 +911,8 @@ impl Render for PresenterControlWindow {
                             .size_full(),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .font_family(mono_font.clone())
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(if has_duration {
-                        format!("{} / {}", format_time(shown_pos), format_time(duration))
-                    } else {
-                        loc.pick("无进度条", "No timeline").to_string()
-                    })
-                    .child(if has_duration {
-                        let state_text = if paused {
-                            loc.pick("已暂停", "Paused")
-                        } else {
-                            loc.pick("播放中", "Playing")
-                        };
-                        format!("{state_text} · -{}", format_time(remaining))
-                    } else {
-                        String::new()
-                    }),
-            );
+            .child(text_label(format_time(duration), t.text_sm, t.text_dim));
 
-        // Transport + Volume + Speed + Open
         let prev_btn = Button::icon(previous.element_id("presenter-prev"), Icon::Prev, t)
             .disabled(!previous.enabled())
             .tooltip(tip(previous.step_label(loc), prev_hint))
@@ -956,19 +921,6 @@ impl Render for PresenterControlWindow {
                     shell.activate_control(previous, window, false, cx)
                 });
             }));
-        let seek_back_btn = Button::text(
-            "presenter-seek-back",
-            format!("-{step_label_num}s"),
-            ButtonVariant::Chip,
-            ButtonSize::Xs,
-            t,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.with_parent_shell(cx, |shell, cx| {
-                let out = shell.app.seek_relative_step(false);
-                shell.apply_playback_action_silent(out, cx);
-            });
-        }));
         let play_btn = Button::icon(
             play.play_id("presenter-play-pause", paused),
             if paused { Icon::Play } else { Icon::Pause },
@@ -988,19 +940,6 @@ impl Render for PresenterControlWindow {
         .on_click(cx.listener(move |this, _, window, cx| {
             this.with_parent_shell(cx, |shell, cx| {
                 shell.activate_control(play, window, false, cx)
-            });
-        }));
-        let seek_fwd_btn = Button::text(
-            "presenter-seek-fwd",
-            format!("+{step_label_num}s"),
-            ButtonVariant::Chip,
-            ButtonSize::Xs,
-            t,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.with_parent_shell(cx, |shell, cx| {
-                let out = shell.app.seek_relative_step(true);
-                shell.apply_playback_action_silent(out, cx);
             });
         }));
         let next_btn = Button::icon(next.element_id("presenter-next"), Icon::Next, t)
@@ -1027,7 +966,7 @@ impl Render for PresenterControlWindow {
             } else {
                 loc.pick("静音", "Mute")
             },
-            Some("M".into()),
+            mute_hint,
         ))
         .on_click(cx.listener(|this, _, _, cx| {
             this.with_parent_shell(cx, |shell, cx| {
@@ -1036,9 +975,13 @@ impl Render for PresenterControlWindow {
             });
         }));
 
-        let filled_bars = volume_filled_bars(volume, muted, max_vol);
+        let fill = if muted {
+            0.
+        } else {
+            volume_to_bar_ratio(volume, max_vol) as f32
+        };
         let vol_slot = self.vol_bounds.clone();
-        let vol_bars = div()
+        let volume_slider = div()
             .id("presenter-vol-bar")
             .relative()
             .w(px(74.))
@@ -1056,91 +999,51 @@ impl Render for PresenterControlWindow {
                     cx.notify();
                 }),
             )
-            .children((0..VOLUME_BAR_COUNT).map(|i| {
-                let lit = i < filled_bars;
-                div().flex_1().h(px(12.)).rounded(px(1.)).bg(if lit {
-                    t.accent
-                } else {
-                    t.line_strong
-                })
-            }))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .bg(t.line_strong)
+                    .child(div().h_full().w(gpui::relative(fill)).bg(t.text_muted)),
+            )
             .child(
                 canvas(move |b, _, _| vol_slot.set(Some(b)), |_, _, _, _| {})
                     .absolute()
                     .inset_0()
                     .size_full(),
             );
-        let vol_text = div()
-            .w(px(34.))
-            .text_right()
-            .font_family(mono_font.clone())
-            .text_size(t.text_xs)
-            .text_color(if muted { t.text_faint } else { t.text_dim })
-            .child(if muted {
-                "0%".to_string()
-            } else {
-                format!("{}%", volume.round() as i64)
-            });
-
-        let speed_label = format!("{speed:.2}×");
-        let speed_btn = Button::text(
+        let speed_btn = text_button(
             "presenter-speed",
-            speed_label,
-            ButtonVariant::Chip,
-            ButtonSize::Xs,
+            super::controls::speed_label(speed),
             t,
+            cx,
         )
         .tooltip(tip(
             loc.pick("点击切换倍速", "Click to cycle playback speed"),
             None,
         ))
         .on_click(cx.listener(move |this, _, _, cx| {
-            let next = next_presenter_speed(speed);
             this.with_parent_shell(cx, |shell, cx| {
+                let next = next_presenter_speed(shell.playback_view().state().speed);
                 let (out, wb) = shell.app.set_speed(next);
                 shell.apply_remembered_playback_action_silent(out, wb, cx);
             });
         }));
 
-        let open_btn = Button::icon("presenter-open", Icon::FolderOpen, t)
-            .tooltip(tip(
-                loc.pick(
-                    "打开文件并直接投屏播放",
-                    "Open file directly on presenter screen",
-                ),
-                None,
-            ))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_file_into_parent(window, cx);
-            }));
-
-        let controls_row = div()
+        let controls_row = hstack(4.)
             .w_full()
             .flex_none()
             .px(px(SPACE_MD))
-            .pb(px(10.))
+            .pb(px(7.))
             .border_b_1()
             .border_color(t.line)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_SM))
-            .child(
-                hstack(4.)
-                    .child(prev_btn)
-                    .child(seek_back_btn)
-                    .child(play_btn)
-                    .child(seek_fwd_btn)
-                    .child(next_btn),
-            )
-            .child(
-                hstack(6.)
-                    .child(mute_btn)
-                    .child(vol_bars)
-                    .child(vol_text)
-                    .child(speed_btn)
-                    .child(open_btn),
-            );
+            .child(prev_btn)
+            .child(play_btn)
+            .child(next_btn)
+            .child(div().w(px(10.)))
+            .when(is_timed, |d| d.child(mute_btn).child(volume_slider))
+            .child(div().flex_1())
+            .when(is_timed, |d| d.child(speed_btn));
 
         // The playlist belongs to the projected player. Browsing its directory is a separate action.
         let list_section = div()
@@ -1160,105 +1063,127 @@ impl Render for PresenterControlWindow {
                     .justify_between()
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
-                    .child(hstack(SPACE_MD).children([
-                        (false, loc.pick("播放列表", "Playlist")),
-                        (true, loc.pick("当前目录", "Directory")),
-                    ].into_iter().map(|(directory, label)| {
-                        div().id(("presenter-list", usize::from(directory)))
-                            .cursor_pointer().py(px(SPACE_XS))
-                            .text_color(if self.show_directory == directory { t.accent } else { t.text_muted })
-                            .hover(|s| s.text_color(t.text))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_directory = directory;
-                                cx.notify();
-                            })).child(label)
-                    })))
-                    .child(if self.show_directory { playable_items.len() } else { presenter_list_len(&shell_entity.read(cx).app.playlist_view()) }.to_string()),
+                    .child(
+                        hstack(SPACE_MD).children(
+                            [
+                                (false, loc.pick("播放列表", "Playlist")),
+                                (true, loc.pick("文件", "Files")),
+                            ]
+                            .into_iter()
+                            .map(|(directory, label)| {
+                                div()
+                                    .id(("presenter-list", usize::from(directory)))
+                                    .cursor_pointer()
+                                    .py(px(SPACE_XS))
+                                    .text_color(if self.show_directory == directory {
+                                        t.text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .border_b_2()
+                                    .border_color(if self.show_directory == directory {
+                                        t.accent
+                                    } else {
+                                        t.window_bg
+                                    })
+                                    .hover(|s| s.text_color(t.text))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.show_directory = directory;
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            }),
+                        ),
+                    ),
             )
-            .when(!self.show_directory, |d| d.child(presenter_playlist(&shell_entity, self, window, cx)))
-            .when(self.show_directory, |d| d.child(
-                div()
-                    .id("presenter-directory-scroll")
-                    .track_scroll(&self.list_scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(SPACE_SM))
-                    .pb(px(SPACE_SM))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .when(playable_items.is_empty(), |d| {
-                        d.child(
+            .when(!self.show_directory, |d| {
+                d.child(presenter_playlist(&shell_entity, self, window, cx))
+            })
+            .when(self.show_directory, |d| {
+                d.child(
+                    div()
+                        .id("presenter-directory-scroll")
+                        .track_scroll(&self.list_scroll)
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(SPACE_SM))
+                        .pb(px(SPACE_SM))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .when(playable_items.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px(px(SPACE_SM))
+                                    .py(px(12.))
+                                    .text_size(t.text_sm)
+                                    .text_color(t.text_faint)
+                                    .child(loc.pick(
+                                        "这个文件夹里没有能播放的文件",
+                                        "No playable files in this folder.",
+                                    )),
+                            )
+                        })
+                        .children(playable_items.into_iter().enumerate().map(|(ix, item)| {
+                            let active = current_uri.as_ref().is_some_and(|u| u == &item.uri);
+                            let duration_str = item
+                                .duration
+                                .filter(|d| d.is_finite() && *d > 0.)
+                                .map(format_time);
+                            let item_for_click = item.clone();
                             div()
+                                .id(super::kit::stable_element_id(
+                                    "presenter-item",
+                                    (item.row_uri(), ix),
+                                ))
+                                .w_full()
                                 .px(px(SPACE_SM))
-                                .py(px(12.))
-                                .text_size(t.text_sm)
-                                .text_color(t.text_faint)
-                                .child(loc.pick(
-                                    "点击上方文件夹按钮切换投屏文件，悬停在控制按钮上可查看快捷键",
-                                    "Open files with the folder button above. Hover over a control to see its shortcut.",
-                                )),
-                        )
-                    })
-                    .children(playable_items.into_iter().enumerate().map(|(ix, item)| {
-                        let active = current_uri.as_ref().is_some_and(|u| u == &item.uri);
-                        let duration_str = item
-                            .duration
-                            .filter(|d| d.is_finite() && *d > 0.)
-                            .map(format_time);
-                        let item_for_click = item.clone();
-                        div()
-                            .id(("presenter-item", ix))
-                            .w_full()
-                            .px(px(SPACE_SM))
-                            .py(px(SPACE_XS))
-                            .rounded(t.radius_sm)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_SM))
-                            .when(active, |d| d.bg(t.selected))
-                            .hover(|s| s.bg(t.hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let chosen = item_for_click.clone();
-                                this.with_parent_shell(cx, |shell, cx| {
-                                    shell.open_catalog_item(chosen, cx);
-                                });
-                            }))
-                            .child(
-                                hstack(8.)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
+                                .py(px(SPACE_XS))
+                                .rounded(t.radius_sm)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_SM))
+                                .when(active, |d| d.bg(t.selected))
+                                .hover(|s| s.bg(t.hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let chosen = item_for_click.clone();
+                                    this.with_parent_shell(cx, |shell, cx| {
+                                        shell.open_catalog_item(chosen, cx);
+                                    });
+                                }))
+                                .child(
+                                    hstack(8.)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .w(px(2.))
+                                                .h(px(16.))
+                                                .when(active, |d| d.bg(t.accent)),
+                                        )
+                                        .child(
+                                            ellipsis_text(item.name)
+                                                .flex_1()
+                                                .text_size(t.text_sm)
+                                                .text_color(if active { t.accent } else { t.text }),
+                                        ),
+                                )
+                                .when_some(duration_str, |d, dur| {
+                                    d.child(
                                         div()
-                                            .w(px(24.))
                                             .flex_none()
                                             .font_family(mono_font.clone())
                                             .text_size(t.text_xs)
-                                            .text_color(if active { t.accent } else { t.text_faint })
-                                            .child(format!("{:02}", ix + 1)),
+                                            .text_color(t.text_dim)
+                                            .child(dur),
                                     )
-                                    .child(
-                                        ellipsis_text(item.name)
-                                            .flex_1()
-                                            .text_size(t.text_sm)
-                                            .text_color(if active { t.accent } else { t.text }),
-                                    ),
-                            )
-                            .when_some(duration_str, |d, dur| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .font_family(mono_font.clone())
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_dim)
-                                        .child(dur),
-                                )
-                            })
-                    })),
-            ));
+                                })
+                        })),
+                )
+            });
 
         div()
             .id("presenter-control-root")
@@ -1288,7 +1213,7 @@ impl Render for PresenterControlWindow {
                 this.on_key_down(ev, cx);
             }))
             .child(header)
-            .child(timeline_section)
+            .when(has_duration, |d| d.child(timeline_section))
             .child(controls_row)
             .child(list_section)
             .into_any_element()

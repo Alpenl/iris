@@ -6,7 +6,8 @@ use std::mem::discriminant;
 
 use iris_api::v2::ErrorCode;
 use iris_base::net::http_client::HttpCancel;
-use iris_core::library::Kind;
+use iris_core::catalog::MediaFilter;
+use iris_core::library::{Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{AnnotationEdit, AnnotationSnapshot, PhotoMarkChange, Store};
 
@@ -185,6 +186,38 @@ impl<S: SessionPort> AppModel<S> {
         let current = self.playback.session().current_media_uri();
         self.catalog.set_photo_filter(filter, current.as_ref());
         true
+    }
+
+    pub fn can_sort_gallery_by(&self, by: SortBy) -> bool {
+        let Some(source) = self.catalog.visible_source() else {
+            return false;
+        };
+        if self.photo_queue_active() || !(source.is_local() || source.is_archive()) {
+            return false;
+        }
+        by != SortBy::DateTaken
+            || (source.is_local()
+                && self.catalog.local_dir().folder().is_some()
+                && self.catalog.counts().photo > 0
+                && matches!(self.catalog.filter(), MediaFilter::All | MediaFilter::Photo))
+    }
+
+    /// Gallery sorting changes the same local directory preference as Files.
+    /// A queue owns its order and must never be reordered by a folder control.
+    pub fn set_gallery_sort(
+        &mut self,
+        by: SortBy,
+        order: SortOrder,
+    ) -> Option<crate::WorkbenchDomainChanges> {
+        if !self.can_sort_gallery_by(by) || self.catalog.active_sort() == Some((by, order)) {
+            return None;
+        }
+        self.photo_edits.cancel_advance();
+        let player = self.playback.session();
+        let uri = player.current_media_uri();
+        self.catalog
+            .set_sort(by, order, &self.plugins, uri.as_ref(), player.current());
+        Some(self.workbench.set_sort_preference(by, order))
     }
 
     pub fn matching_photo_count(&self) -> usize {

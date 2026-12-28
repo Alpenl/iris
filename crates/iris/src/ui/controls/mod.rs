@@ -16,7 +16,7 @@ use gpui::{
 use iris_core::library::Kind;
 use iris_core::settings::DEFAULT_MAX_VOLUME;
 
-pub(in crate::ui) use dock::{DockOverflowControl, DockVisibility, MAX_TOOLBAR_BUTTONS};
+pub(in crate::ui) use dock::{DockOverflowControl, DockVisibility};
 pub(in crate::ui) use fields::{playback_mode_icon, speed_label};
 
 use super::WindowShell;
@@ -103,6 +103,7 @@ impl WindowShell {
             kind,
             self.visible_toolbar_buttons().len(),
             self.settings().dock_precision_controls,
+            self.playback_view().state().ab_start.is_some(),
         )
     }
 

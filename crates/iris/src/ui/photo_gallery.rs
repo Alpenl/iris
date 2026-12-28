@@ -5,18 +5,22 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::plugin_runtime::annotations::{COLOR_LABELS, photo_button};
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ObjectFit, ParentElement, Pixels, Point, ScrollStrategy, StatefulInteractiveElement, Styled,
     StyledImage, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div, img,
     prelude::FluentBuilder, px, uniform_list,
 };
-use iris_core::library::Kind;
+use iris_app::{PhotoColorFilter as Color, PhotoFilter, PhotoRatingFilter as Rating, UiLocale};
+use iris_core::library::{Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 
 use super::kit::list_row::interactive_scrollbar;
 use super::kit::{
-    IconSize, bordered_button, ellipsis_text, hstack, icon, stable_element_id, text_label, tip,
+    Button, bordered_button, ellipsis_text,
+    form::{chip_button, toggle},
+    hstack, stable_element_id, text_label, tip, vstack,
 };
 use super::state::ScrollbarTarget;
 use super::views::model_listener;
@@ -48,6 +52,14 @@ enum Mode {
     Viewing,
 }
 
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum GalleryMenu {
+    #[default]
+    Closed,
+    Filter,
+    Sort,
+}
+
 #[derive(Default)]
 pub(super) struct Gallery {
     mode: Mode,
@@ -58,7 +70,7 @@ pub(super) struct Gallery {
     columns: usize,
     visible: Range<usize>,
     loaded_at: Option<u64>,
-    filters: bool,
+    menu: GalleryMenu,
     revision: u64,
     pub(super) scroll: UniformListScrollHandle,
 }
@@ -269,9 +281,9 @@ impl WindowShell {
         let available = self.can_open_gallery();
         if available
             && self.catalog_ui.gallery.mode == Mode::Grid
-            && self.catalog_ui.gallery.filters
+            && self.catalog_ui.gallery.menu != GalleryMenu::Closed
         {
-            self.catalog_ui.gallery.filters = false;
+            self.catalog_ui.gallery.menu = GalleryMenu::Closed;
             self.notify_ui(cx);
         } else {
             self.toggle_gallery(cx);
@@ -463,9 +475,7 @@ fn gallery_row(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(thumb.is_none(), |d| {
-                                d.child(icon(Icon::Photo, IconSize::Sm, t.text_faint, t))
-                            })
+                            .bg(t.panel)
                             .when_some(thumb, |d, image| {
                                 d.child(img(image).size_full().object_fit(ObjectFit::Contain))
                             })
@@ -478,11 +488,280 @@ fn gallery_row(
                             .h(px(25.))
                             .px(px(6.))
                             .text_size(t.text_sm)
-                            .text_color(if selected { t.accent } else { t.text })
+                            .text_color(if selected { t.text } else { t.text_dim })
                             .child(ellipsis_text(name)),
                     ),
             )
         }))
+}
+
+fn filter_stars(rating: Rating) -> u8 {
+    match rating {
+        Rating::Exact(n) | Rating::AtLeast(n) => n,
+        _ => 0,
+    }
+}
+
+fn select_stars(rating: Rating, stars: u8) -> Rating {
+    if filter_stars(rating) == stars {
+        Rating::Any
+    } else if matches!(rating, Rating::Exact(_)) {
+        Rating::Exact(stars)
+    } else {
+        Rating::AtLeast(stars)
+    }
+}
+
+fn clear_filter(model: &Entity<WindowShell>, m: &WindowShell, t: ThemeTokens) -> AnyElement {
+    let label = m.ui_locale().pick("清除筛选", "Clear filters");
+    photo_button(
+        m,
+        "clear-filter",
+        0,
+        chip_button("gallery-clear", label, false, t),
+    )
+    .on_click(model_listener(model, |this, _, _, cx| {
+        if this.gallery_open() {
+            this.change_photo_filter(PhotoFilter::default(), cx);
+        }
+    }))
+}
+
+fn gallery_filters(model: &Entity<WindowShell>, m: &WindowShell, t: ThemeTokens) -> gpui::Div {
+    let loc = m.ui_locale();
+    let generation = m.playback().load_generation();
+    let current = m.catalog().photo_filter();
+    let stars = filter_stars(current.rating);
+    let change = |next: PhotoFilter| {
+        model_listener(model, move |this, _: &gpui::ClickEvent, _, cx| {
+            if this.gallery_open()
+                && this.playback().load_generation() == generation
+                && this.catalog().photo_filter() == current
+            {
+                this.change_photo_filter(next, cx);
+            }
+        })
+    };
+    let row = || hstack(5.).w_full().flex_wrap().justify_between();
+    let count = if m.can_export_photos() {
+        m.app.iter_filtered_local_photos().count()
+    } else {
+        0
+    };
+    vstack(8.)
+        .w_full()
+        .p(px(10.))
+        .when(m.app.can_cull_photos(), |panel| {
+            panel
+                .child(
+                    row()
+                        .child(text_label(loc.pick("评分", "Rating"), t.text_sm, t.text))
+                        .child(hstack(2.).flex_wrap().children((1..=5u8).map(|n| {
+                            let label = match loc {
+                                UiLocale::ZhHans => format!("{n} 星"),
+                                UiLocale::En => format!("{n} stars"),
+                            };
+                            let button = Button::icon(
+                                ("filter-stars", usize::from(n)),
+                                if n <= stars {
+                                    Icon::StarFill
+                                } else {
+                                    Icon::Star
+                                },
+                                t,
+                            )
+                            .selected(n <= stars)
+                            .accent_when_selected(true)
+                            .aria_label(label.clone())
+                            .tooltip(tip(label, None));
+                            photo_button(m, "rating-filter", usize::from(n), button).on_click(
+                                change(PhotoFilter {
+                                    rating: select_stars(current.rating, n),
+                                    ..current
+                                }),
+                            )
+                        }))),
+                )
+                .child(
+                    row()
+                        .child(text_label(loc.pick("范围", "Match"), t.text_sm, t.text))
+                        .child(
+                            hstack(2.).flex_wrap().children(
+                                [
+                                    (loc.pick("以上", "At least"), Rating::AtLeast(stars.max(1))),
+                                    (loc.pick("正好", "Exactly"), Rating::Exact(stars.max(1))),
+                                    (loc.pick("未评分", "Unrated"), Rating::Unrated),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (label, rating))| {
+                                    let selected = current.rating == rating;
+                                    chip_button(("gallery-rating-range", i), label, selected, t)
+                                        .on_click(change(PhotoFilter {
+                                            rating: if selected { Rating::Any } else { rating },
+                                            ..current
+                                        }))
+                                }),
+                            ),
+                        ),
+                )
+                .child(text_label(loc.pick("颜色", "Color"), t.text_sm, t.text))
+                .child(hstack(3.).w_full().flex_wrap().children(
+                    COLOR_LABELS.iter().copied().enumerate().map(|(i, label)| {
+                        let color = label.map_or(Color::Unlabelled, Color::Label);
+                        let selected = current.color == color;
+                        photo_button(
+                            m,
+                            "color-filter",
+                            i,
+                            super::info::color_button(
+                                ("gallery-color", i),
+                                label,
+                                selected,
+                                loc,
+                                t,
+                            ),
+                        )
+                        .on_click(change(PhotoFilter {
+                            color: if selected { Color::Any } else { color },
+                            ..current
+                        }))
+                    }),
+                ))
+                .child(
+                    row()
+                        .child(text_label(
+                            loc.pick("隐藏已淘汰", "Hide rejected"),
+                            t.text_sm,
+                            t.text,
+                        ))
+                        .child(photo_button(
+                            m,
+                            "hide-rejected",
+                            0,
+                            toggle(
+                                "gallery-hide-rejected",
+                                current.hide_rejected,
+                                t,
+                                None,
+                                model_listener(model, move |this, &hide_rejected, _, cx| {
+                                    if this.gallery_open()
+                                        && this.playback().load_generation() == generation
+                                    {
+                                        this.change_photo_filter(
+                                            PhotoFilter {
+                                                hide_rejected,
+                                                ..this.catalog().photo_filter()
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            ),
+                        )),
+                )
+        })
+        .when(
+            !m.photo_transfer.exporting() && m.can_export_photos(),
+            |panel| {
+                panel.child(
+                    row()
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(t.line)
+                        .child(text_label(
+                            match loc {
+                                UiLocale::ZhHans => format!("复制这 {count} 张到文件夹"),
+                                UiLocale::En => format!("Copy {count} to a folder"),
+                            },
+                            t.text_sm,
+                            t.text,
+                        ))
+                        .child(
+                            bordered_button(
+                                "gallery-export",
+                                loc.pick("选择文件夹", "Choose folder"),
+                                false,
+                                t,
+                            )
+                            .disabled(count == 0)
+                            .on_click(model_listener(
+                                model,
+                                move |this, _, _, cx| {
+                                    if this.gallery_open()
+                                        && this.playback().load_generation() == generation
+                                        && this.catalog().photo_filter() == current
+                                        && !this.photo_transfer.exporting()
+                                    {
+                                        this.catalog_ui.gallery.menu = GalleryMenu::Closed;
+                                        this.export_filtered_photos(cx);
+                                    }
+                                },
+                            )),
+                        ),
+                )
+            },
+        )
+        .when(current.active(), |panel| {
+            panel.child(hstack(0.).justify_end().child(clear_filter(model, m, t)))
+        })
+}
+
+fn gallery_sort(model: &Entity<WindowShell>, m: &WindowShell, t: ThemeTokens) -> gpui::Div {
+    let loc = m.ui_locale();
+    let (by, order) = m
+        .catalog()
+        .active_sort()
+        .unwrap_or((SortBy::Name, SortOrder::Asc));
+    let descending = order == SortOrder::Desc;
+    let reverse = if descending {
+        SortOrder::Asc
+    } else {
+        SortOrder::Desc
+    };
+    let revision = m.catalog_ui.gallery.revision;
+    vstack(2.).w_full().p(px(6.)).children(
+        [
+            (loc.pick("名称", "Name"), SortBy::Name, order),
+            (loc.pick("修改时间", "Modified"), SortBy::Modified, order),
+            (loc.pick("文件大小", "File size"), SortBy::Size, order),
+            (loc.pick("拍摄时间", "Date taken"), SortBy::DateTaken, order),
+            (loc.pick("倒序", "Descending"), by, reverse),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, field, _))| m.app.can_sort_gallery_by(*field))
+        .map(|(i, (label, field, direction))| {
+            let invert = direction != order;
+            let selected = if invert { descending } else { field == by };
+            Button::ghost(("gallery-sort-field", i), t)
+                .when(invert, |b| b.border_t_1().border_color(t.line))
+                .w_full()
+                .px(px(8.))
+                .justify_between()
+                .selected(selected)
+                .child(label)
+                .when(selected, |b| b.child("✓"))
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    if !this.catalog_ui.gallery.current(revision)
+                        || this.catalog_ui.gallery.menu != GalleryMenu::Sort
+                        || this.catalog().active_sort() != Some((by, order))
+                    {
+                        return;
+                    }
+                    this.catalog_ui.gallery.menu = GalleryMenu::Closed;
+                    if let Some(changes) = this.app.set_gallery_sort(field, direction) {
+                        this.catalog_ui.dir_focus = None;
+                        if !this.catalog().is_favorite_scan_in_flight() {
+                            this.catalog_ui.favorite_scan = None;
+                        }
+                        this.ensure_filmstrip_thumbnails(cx);
+                        this.apply_workbench_changes(changes, None, cx);
+                    }
+                    this.notify_ui(cx);
+                }))
+        }),
+    )
 }
 
 pub(super) fn render(
@@ -536,65 +815,126 @@ pub(super) fn render(
             });
         },
     );
-    let can_filter = m.app.can_cull_photos();
+    let can_filter =
+        m.app.can_cull_photos() || m.can_export_photos() || m.catalog().photo_filter().active();
+    let can_sort = m.app.can_sort_gallery_by(SortBy::Name);
     let filter_active = m.catalog().photo_filter().active();
-    let position = if count == 0 { 0 } else { grid.cursor + 1 };
-    let heading = format!("{}  {position} / {count}", loc.pick("图库", "Gallery"));
+    let total = if !filter_active {
+        count
+    } else if m.app.photo_queue_active() {
+        m.catalog()
+            .queue()
+            .items()
+            .iter()
+            .filter(|item| {
+                item.kind == Kind::Photo
+                    && (item.uri.as_local_path().is_some() || item.uri.is_archive())
+            })
+            .count()
+    } else if m.catalog().visible_source().is_none() {
+        m.catalog()
+            .favorite_items()
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    iris_core::catalog::CatalogItemKind::Media(Kind::Photo)
+                )
+            })
+            .count()
+    } else {
+        m.catalog().counts().photo
+    };
+    let heading = match (loc, filter_active) {
+        (UiLocale::ZhHans, true) => format!("{count} 张，共 {total} 张"),
+        (UiLocale::ZhHans, false) => format!("{count} 张"),
+        (UiLocale::En, true) => format!("{count} of {total} photos"),
+        (UiLocale::En, false) => format!("{count} photos"),
+    };
+    let menu_button = |id: &'static str, label: &'static str, menu: GalleryMenu| {
+        let selected = grid.menu == menu || (menu == GalleryMenu::Filter && filter_active);
+        photo_button(
+            m,
+            id,
+            0,
+            Button::ghost(id, t)
+                .px(px(6.))
+                .selected(selected)
+                .aria_expanded(grid.menu == menu)
+                .child(label),
+        )
+        .on_click(model_listener(model, move |this, _, _, cx| {
+            if this.gallery_open() {
+                let current = &mut this.catalog_ui.gallery.menu;
+                *current = if *current == menu {
+                    GalleryMenu::Closed
+                } else {
+                    menu
+                };
+                this.notify_ui(cx);
+            }
+        }))
+    };
     let bar = hstack(8.)
+        .flex_none()
         .w_full()
         .flex_wrap()
         .py(px(8.))
-        .child(text_label(heading, t.text_md, t.text))
+        .child(text_label(loc.pick("图库", "Gallery"), t.text_lg, t.text))
+        .child(text_label(heading, t.text_sm, t.text_dim))
         .child(div().flex_1())
-        .when(can_filter, |d| {
-            d.child(
-                super::plugin_runtime::annotations::photo_button(
-                    m,
-                    "gallery-filter",
-                    0,
-                    bordered_button(
-                        "gallery-filter",
-                        loc.pick("筛选", "Filter"),
-                        grid.filters || filter_active,
-                        t,
-                    ),
-                )
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    let filters = &mut this.catalog_ui.gallery.filters;
-                    *filters = !*filters;
-                    this.notify_ui(cx);
-                })),
-            )
-        })
-        .when(
-            m.photo_transfer.exporting() || (count > 0 && m.can_export_photos()),
-            |d| {
-                let exporting = m.photo_transfer.exporting();
-                let cancelling = m.photo_transfer.export_cancelling();
-                let label = if cancelling {
-                    loc.pick("正在取消…", "Cancelling…")
-                } else if exporting {
-                    loc.pick("取消复制", "Cancel Copy")
+        .when(m.photo_transfer.exporting(), |d| {
+            let cancelling = m.photo_transfer.export_cancelling();
+            d.child(text_label(
+                if cancelling {
+                    super::strings::feedback::cancelling_copy(loc)
                 } else {
-                    loc.pick("复制到…", "Copy to…")
-                };
-                d.child(bordered_button("gallery-export", label, false, t).on_click(
-                    model_listener(model, move |this, _, _, cx| {
-                        if this.photo_transfer.exporting() {
+                    super::strings::feedback::copying_photos(loc)
+                },
+                t.text_sm,
+                t.text_dim,
+            ))
+            .when(!cancelling, |d| {
+                d.child(
+                    chip_button("gallery-cancel", loc.pick("取消", "Cancel"), false, t).on_click(
+                        model_listener(model, |this, _, _, cx| {
                             if this.photo_transfer.cancel_export() {
                                 this.notify_ui(cx);
                             }
-                        } else {
-                            this.export_filtered_photos(cx);
-                        }
-                    }),
-                ))
-            },
-        )
+                        }),
+                    ),
+                )
+            })
+        })
+        .when(can_filter, |d| {
+            d.child(menu_button(
+                "gallery-filter",
+                if filter_active {
+                    loc.pick("筛选中", "Filtered")
+                } else {
+                    loc.pick("筛选", "Filter")
+                },
+                GalleryMenu::Filter,
+            ))
+        })
+        .when(can_sort, |d| {
+            d.child(menu_button(
+                "gallery-sort",
+                loc.pick("排序", "Sort"),
+                GalleryMenu::Sort,
+            ))
+        })
         .child(
-            bordered_button("gallery-close", loc.pick("返回", "Back"), false, t).on_click(
-                model_listener(model, |this, _, _, cx| this.toggle_gallery(cx)),
-            ),
+            Button::icon("gallery-close", Icon::Close, t)
+                .tooltip(tip(
+                    loc.pick("关闭图库", "Close gallery"),
+                    Some("Esc".into()),
+                ))
+                .on_click(model_listener(model, |this, _, _, cx| {
+                    if this.gallery_open() {
+                        this.toggle_gallery(cx)
+                    }
+                })),
         );
     let scroll = grid.scroll.clone();
     div()
@@ -631,18 +971,6 @@ pub(super) fn render(
             cx.stop_propagation();
         })
         .child(bar)
-        .when(grid.filters && can_filter, |d| {
-            d.child(
-                div()
-                    .pb(px(8.))
-                    .max_h(gpui::relative(0.5))
-                    .id("gallery-filters")
-                    .overflow_y_scroll()
-                    .child(super::plugin_runtime::annotations::photo_filters(
-                        model, t, cx,
-                    )),
-            )
-        })
         .child(
             div()
                 .flex_1()
@@ -654,9 +982,59 @@ pub(super) fn render(
                         .items_center()
                         .justify_center()
                         .text_color(t.text_dim)
-                        .child(loc.pick("没有匹配的本地照片", "No matching local photos"))
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(loc.pick("没有符合条件的照片", "No matching photos"))
+                        .when(filter_active && grid.menu != GalleryMenu::Filter, |d| {
+                            d.child(clear_filter(model, m, t))
+                        })
                 })
-                .when(count > 0, |d| d.child(list).child(scrollbar)),
+                .when(count > 0, |d| d.child(list).child(scrollbar))
+                .when(
+                    (grid.menu == GalleryMenu::Filter && can_filter)
+                        || (grid.menu == GalleryMenu::Sort && can_sort),
+                    |d| {
+                        let filter = grid.menu == GalleryMenu::Filter;
+                        d.child(
+                            super::kit::modal::menu_backdrop(
+                                "gallery-menu-scrim",
+                                model,
+                                |this, _, cx| {
+                                    this.catalog_ui.gallery.menu = GalleryMenu::Closed;
+                                    this.notify_ui(cx);
+                                },
+                            )
+                            .occlude()
+                            .child(
+                                div()
+                                    .id("gallery-menu")
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                    .max_w_full()
+                                    .w(px(if filter { 320. } else { 200. }))
+                                    .max_h(gpui::relative(1.))
+                                    .overflow_y_scroll()
+                                    .bg(t.panel)
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .child(if filter {
+                                        gallery_filters(model, m, t)
+                                    } else {
+                                        gallery_sort(model, m, t)
+                                    }),
+                            ),
+                        )
+                    },
+                ),
         )
 }
 
@@ -697,7 +1075,7 @@ impl WindowShell {
             f32::from(bounds.origin.y),
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
-            grid.filters,
+            grid.menu == GalleryMenu::Filter,
             self.photo_filmstrip_visible()
         )
     }
@@ -708,6 +1086,16 @@ mod tests {
     use super::gallery_photo_id;
     use iris_core::media_uri::MediaUri;
     use std::path::PathBuf;
+
+    #[test]
+    fn one_star_row_preserves_match_mode_and_allows_clearing() {
+        use super::{Rating::*, select_stars};
+        assert_eq!(select_stars(Any, 4), AtLeast(4));
+        assert_eq!(select_stars(Exact(2), 4), Exact(4));
+        assert_eq!(select_stars(Exact(4), 4), Any);
+        assert_eq!(select_stars(AtLeast(4), 4), Any);
+        assert_eq!(select_stars(Unrated, 1), AtLeast(1));
+    }
 
     #[test]
     fn gallery_photo_identity_follows_path_across_filter_rebuilds() {
@@ -786,24 +1174,24 @@ mod tests {
     fn viewing_mode_resets_across_folders_queue_switches_and_non_local_opens() {
         let u = |s: &str| MediaUri::Local(PathBuf::from(s));
         let mut grid = Gallery {
-            filters: true,
+            menu: super::GalleryMenu::Filter,
             ..Default::default()
         };
         let first = vec![u("/album-a/1.jpg"), u("/album-a/2.jpg")];
         grid.replace(first.into(), None, None);
         grid.enter_viewing();
         assert!(grid.mode == super::Mode::Viewing);
-        assert!(grid.filters);
+        assert!(grid.menu == super::GalleryMenu::Filter);
 
         // Navigating to another photo in the same folder preserves Viewing mode.
         grid.sync_for_media_open(Some(&u("/album-a/2.jpg")), true, false);
         assert!(grid.mode == super::Mode::Viewing);
-        assert!(grid.filters);
+        assert!(grid.menu == super::GalleryMenu::Filter);
 
         // Opening a photo in a different folder resets Viewing mode and stale filters.
         grid.sync_for_media_open(Some(&u("/album-b/1.jpg")), true, false);
         assert!(grid.mode == super::Mode::Closed);
-        assert!(!grid.filters);
+        assert!(grid.menu == super::GalleryMenu::Closed);
 
         // Switching to a non-local / remote photo or plugin source also resets Viewing mode.
         grid.replace(vec![u("/album-a/1.jpg")].into(), None, None);

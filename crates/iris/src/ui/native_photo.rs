@@ -856,17 +856,13 @@ impl WindowShell {
         let plane = self.photo_plane()?;
         let reference = self.reference_plane(&plane);
         let loc = self.ui_locale();
-        if plane.pixels.embedded_preview()
-            || reference
-                .as_ref()
-                .is_some_and(|p| p.pixels.embedded_preview())
-        {
-            return Some(loc.pick("内嵌预览", "Embedded preview"));
+        if self.photos.upgrade.in_flight {
+            return Some(loc.pick("正在加载原图", "Loading original"));
         }
         let scale = self.photo_backing_scale();
-        (!self.photos.upgrade.in_flight
-            && (!covers_view(&plane, scale) || reference.is_some_and(|p| !covers_view(&p, scale))))
-        .then_some(loc.pick("预览分辨率", "Preview resolution"))
+        let preview = |p: &PhotoPlane| p.pixels.embedded_preview() || !covers_view(p, scale);
+        (preview(&plane) || reference.as_ref().is_some_and(preview))
+            .then_some(loc.pick("预览图", "Preview"))
     }
 
     pub(super) fn sync_native_photo(&mut self, cx: &mut Context<Self>) {
