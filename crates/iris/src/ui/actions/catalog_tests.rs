@@ -81,6 +81,7 @@ fn profile(id: &str) -> (u8, ShortcutTrigger) {
         | "new_window"
         | "ui_size_reset"
         | "toggle_window_frame"
+        | "toggle_portrait_window"
         | "open_palette"
         | "open_settings"
         | "cycle_preset"

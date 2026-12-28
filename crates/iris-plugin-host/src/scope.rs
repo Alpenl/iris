@@ -228,6 +228,7 @@ pub(crate) fn event_scope<T>(event: &HostEvent<T>) -> EventScope {
         | HostEvent::SelectionGranted { .. }
         | HostEvent::AnnotationResult { .. }
         | HostEvent::MediaOpened { .. }
+        | HostEvent::VideoPreloaded { .. }
         | HostEvent::StreamStatus { .. } => EventScope::MediaScoped,
 
         HostEvent::Window { .. }

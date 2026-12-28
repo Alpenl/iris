@@ -73,6 +73,10 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct NetworkExecutor(Arc<Inner>);
 impl NetworkExecutor {
+    pub(crate) fn grant(&self) -> &NetworkGrant {
+        &self.0.grant
+    }
+
     pub(crate) fn new(
         grant: NetworkGrant,
         ledger: Ledger,
@@ -236,6 +240,17 @@ impl NetworkExecutor {
     }
 }
 
+// Return a bounded in-memory result through the normal completion mailbox.
+// The guest is never called inline. Only already-resident video ranges qualify.
+fn cached_operation(
+    work: impl FnOnce() -> Result<IoOutcome, ErrorCode> + Send + 'static,
+) -> Operation {
+    Operation::deferred(move |done| {
+        done(work());
+        Ok(())
+    })
+}
+
 impl Executor for NetworkExecutor {
     fn is_quiescent(&self) -> bool {
         self.0.activity.is_idle()
@@ -346,15 +361,10 @@ impl Executor for NetworkExecutor {
                 };
                 let this = self.clone();
                 let activity = self.0.activity.start();
-                Ok(Operation::blocking(move || {
+                let cancel = context.cancel.clone();
+                let control = context.role == Role::Control;
+                let opened = move |state: RawState| {
                     let _activity = activity;
-                    let state = raw::open(
-                        request,
-                        body.as_ref().map(|b| b.bytes.as_slice()),
-                        stream_body,
-                        grant,
-                        context.cancel.clone(),
-                    )?;
                     let id = next_id()?;
                     let result = metadata(id, &state)?;
                     let weak = Arc::downgrade(&this.0);
@@ -395,6 +405,26 @@ impl Executor for NetworkExecutor {
                     handles.http.insert(id, handle);
                     drop(handles);
                     Ok(this.opened(id, result))
+                };
+                if control
+                    && !stream_body
+                    && body.is_none()
+                    && !grant.preload_only()
+                    && let Some(state) = raw::cached_video(&request, &grant, &cancel)?
+                {
+                    return Ok(cached_operation(move || {
+                        grant.check_live()?;
+                        opened(state)
+                    }));
+                }
+                Ok(Operation::blocking(move || {
+                    opened(raw::open(
+                        request,
+                        body.as_ref().map(|b| b.bytes.as_slice()),
+                        stream_body,
+                        grant,
+                        cancel,
+                    )?)
                 }))
             }
             Task::HttpRead { handle, len } => {
@@ -407,7 +437,13 @@ impl Executor for NetworkExecutor {
                     &[(Resource::HostBytes, u64::from(len))],
                 )?;
                 let activity = self.0.activity.start();
-                Ok(Operation::blocking(move || {
+                // BusyGuard keeps the response exclusive until delivery. A
+                // resident VideoSlice can only copy bytes, never read a socket.
+                let cached = context.role == Role::Control
+                    && handle.state.try_lock().is_ok_and(|state| {
+                        matches!(&*state, RawState::Response(response) if response.is_preloaded())
+                    });
+                let read = move || {
                     let _activity = activity;
                     let _scratch = scratch;
                     let mut bytes = vec![0; len as usize];
@@ -424,7 +460,12 @@ impl Executor for NetworkExecutor {
                     let mut outcome = IoOutcome::new(serde_json::json!({"eof":n==0}), Some(blob));
                     outcome.pending = Some(Box::new(busy));
                     Ok(outcome)
-                }))
+                };
+                Ok(if cached {
+                    cached_operation(read)
+                } else {
+                    Operation::blocking(read)
+                })
             }
             Task::HttpWrite {
                 handle,
@@ -478,6 +519,11 @@ impl Executor for NetworkExecutor {
         Ok(())
     }
     fn stop(&self) {
+        if self.0.http_context_scoped
+            && let Some(videos) = self.0.grant.videos()
+        {
+            videos.clear();
+        }
         let (stop_cancel, sockets, handles) = {
             let mut handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
             let stop_cancel = handles.scope.stop();
@@ -496,6 +542,11 @@ impl Executor for NetworkExecutor {
         }
     }
     fn generation_changed(&self, generation: Generation) {
+        if self.0.http_context_scoped
+            && let Some(videos) = self.0.grant.videos()
+        {
+            videos.advance(generation);
+        }
         let (sockets, old) = {
             let mut handles = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
             let context_changed = handles

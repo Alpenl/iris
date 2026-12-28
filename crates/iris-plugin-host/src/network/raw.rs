@@ -57,15 +57,25 @@ pub(crate) struct Response {
     pub status: u16,
     pub url: Url,
     pub headers: Headers,
-    body: HttpBody,
+    body: ResponseBody,
     grant: Arc<RequestGrant>,
     cancel: HttpCancel,
     _registration: Option<SocketRegistration>,
     keep_alive: Option<PoolMeta>,
 }
+enum ResponseBody {
+    Network(HttpBody),
+    Video(super::video::VideoSlice),
+}
 impl Response {
+    pub(crate) fn is_preloaded(&self) -> bool {
+        matches!(self.body, ResponseBody::Video(_))
+    }
     fn maybe_recycle(&mut self) {
-        if !self.body.is_eof() {
+        let ResponseBody::Network(body) = &mut self.body else {
+            return;
+        };
+        if !body.is_eof() {
             return;
         }
         let Some(meta) = self.keep_alive.take() else {
@@ -74,7 +84,7 @@ impl Response {
         if self.grant.check_live().is_err() || self.cancel.is_cancelled() {
             return;
         }
-        let Some(transport) = self.body.try_into_reusable_transport() else {
+        let Some(transport) = body.try_into_reusable_transport() else {
             return;
         };
         // Detach from this completed request's cancel token before pooling so
@@ -97,6 +107,35 @@ pub(super) enum ReceiveError {
 
 fn is_idempotent(method: &str) -> bool {
     matches!(method, "GET" | "HEAD")
+}
+
+/// A validated, bodyless, non-streaming request. Only the isolated
+/// preview reader may wait on an incomplete prefix, always on an I/O worker.
+pub(super) fn cached_video(
+    request: &RawRequest,
+    grant: &Arc<RequestGrant>,
+    cancel: &HttpCancel,
+) -> Result<Option<RawState>, ErrorCode> {
+    if request.method == "GET"
+        && let Some(videos) = grant.videos()
+        && let Some((slice, headers)) = videos.lookup(request)
+    {
+        grant.check_live()?;
+        if cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        return Ok(Some(RawState::Response(Response {
+            status: 206,
+            url: request.url.clone(),
+            headers,
+            body: ResponseBody::Video(slice),
+            grant: grant.clone(),
+            cancel: cancel.clone(),
+            _registration: None,
+            keep_alive: None,
+        })));
+    }
+    Ok(None)
 }
 
 pub(crate) fn open(
@@ -125,6 +164,11 @@ pub(crate) fn open(
             deadline,
         }))
     } else {
+        if body.is_none()
+            && let Some(state) = cached_video(&request, &grant, &cancel)?
+        {
+            return Ok(state);
+        }
         follow(request, body, grant, cancel, deadline).map(RawState::Response)
     }
 }
@@ -138,6 +182,9 @@ fn begin(
     cancel: HttpCancel,
     deadline: Instant,
 ) -> Result<Connection, (ErrorCode, bool)> {
+    if grant.preload_only() {
+        return Err((ErrorCode::Unsupported, false));
+    }
     grant.check_live().map_err(|e| (e, false))?;
     grant
         .check_credentials(&request.url, &request.headers)
@@ -488,19 +535,23 @@ impl RawState {
         };
         response.grant.check_live()?;
         crate::check_cancelled(&response.cancel)?;
-        response
-            .body
-            .set_body_deadline(Some(deadline))
-            .map_err(|e| io_error(e, &response.grant, &response.cancel))?;
-        let n = response
-            .body
-            .read(out)
-            .map_err(|e| io_error(e, &response.grant, &response.cancel))?;
+        let n = match &mut response.body {
+            ResponseBody::Network(body) => {
+                body.set_body_deadline(Some(deadline))
+                    .map_err(|e| io_error(e, &response.grant, &response.cancel))?;
+                body.read(out)
+                    .map_err(|e| io_error(e, &response.grant, &response.cancel))?
+            }
+            ResponseBody::Video(slice) => {
+                if Instant::now() >= deadline {
+                    return Err(ErrorCode::Timeout);
+                }
+                slice.read(out)
+            }
+        };
         response.grant.check_live()?;
         crate::check_cancelled(&response.cancel)?;
-        if response.body.is_eof() {
-            response.maybe_recycle();
-        }
+        response.maybe_recycle();
         Ok(n)
     }
 }
@@ -638,6 +689,34 @@ pub(super) fn parse_content_length_headers(
         }
     }
     Ok((parsed, count > 1))
+}
+
+pub(crate) fn content_range(value: &str) -> Result<(u64, u64, Option<u64>), ErrorCode> {
+    let decimal =
+        |n: &str| iris_base::net::range::parse_decimal_u64(n).map_err(|_| ErrorCode::RangeInvalid);
+    let value = trim_http_ows(value);
+    let (range, total) = value
+        .strip_prefix("bytes ")
+        .and_then(|v| v.split_once('/'))
+        .ok_or(ErrorCode::RangeInvalid)?;
+    let (start, end) = range.split_once('-').ok_or(ErrorCode::RangeInvalid)?;
+    let start = decimal(start)?;
+    let end = decimal(end)?;
+    let total = if total == "*" {
+        None
+    } else {
+        Some(decimal(total)?)
+    };
+    if total.is_some_and(|n| end >= n) {
+        return Err(ErrorCode::RangeInvalid);
+    }
+    Ok((
+        start,
+        end.checked_sub(start)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ErrorCode::RangeInvalid)?,
+        total,
+    ))
 }
 
 pub(crate) fn content_length(headers: &[(String, String)]) -> Result<Option<u64>, ErrorCode> {

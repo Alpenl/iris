@@ -856,6 +856,14 @@ impl DisplayWorkBounds {
 
     /// Returns the usable screen work rectangle excluding system bars (menu bar / Dock / taskbar).
     pub(crate) fn usable_work_rect(self) -> iris_app::WorkRect {
+        let mut work = self.visible_work_rect();
+        work.w = work.w.max(iris_app::MIN_WINDOW_SIZE.0);
+        work.h = work.h.max(iris_app::MIN_WINDOW_SIZE.1);
+        work
+    }
+
+    /// Actual available space, before imposing the normal player's size floor.
+    pub(crate) fn visible_work_rect(self) -> iris_app::WorkRect {
         let display = self.sanitized();
         let left = display.left_inset;
         let top = display.top_inset;
@@ -870,8 +878,8 @@ impl DisplayWorkBounds {
             // crosses displays. Never let the inset arithmetic turn those into infinity.
             x: if x.is_finite() { x } else { display.x },
             y: if y.is_finite() { y } else { display.y },
-            w: usable_w.max(iris_app::MIN_WINDOW_SIZE.0),
-            h: usable_h.max(iris_app::MIN_WINDOW_SIZE.1),
+            w: usable_w.max(0.),
+            h: usable_h.max(0.),
         }
     }
 }
@@ -879,6 +887,8 @@ impl DisplayWorkBounds {
 /// Interactive window resize aspect-ratio constraint for fit-to-video windowed playback.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WindowAspectLock {
+    /// Logical client width floor for this presentation, independent of the media ratio.
+    pub(crate) min_width: f32,
     /// Effective displayed video aspect ratio (`width / height`, strictly positive & finite).
     pub(crate) aspect: f32,
     /// Non-video horizontal chrome width in logical points (e.g. docked sidebar).

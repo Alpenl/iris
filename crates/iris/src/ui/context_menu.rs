@@ -686,6 +686,15 @@ fn viewport_context_entries(
             ));
         }
     }
+    if kind == Some(Kind::Video) && !m.is_fullscreen() && !m.page_open() {
+        out.push(ContextEntry::item(
+            Some(Icon::Aspect),
+            m.portrait_label(),
+            m.key_hint("toggle_portrait_window"),
+            m.is_portrait_window(),
+            ContextAction::Action("toggle_portrait_window"),
+        ));
+    }
     if m.can_set_desktop_background() {
         out.push(ContextEntry::item(
             Some(Icon::Fullscreen),

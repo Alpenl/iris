@@ -604,6 +604,12 @@ impl WindowShell {
                 });
                 flags.dirty = true;
             }
+            PluginSideEffect::SetPortraitWindow { enabled } => {
+                self.on_player_window(window.as_deref_mut(), cx, move |this, w, cx| {
+                    this.set_portrait_window(enabled, w, cx)
+                });
+                flags.dirty = true;
+            }
             PluginSideEffect::ToggleFullscreen => {
                 self.on_player_window(window.as_deref_mut(), cx, WindowShell::toggle_fullscreen);
                 flags.dirty = true;

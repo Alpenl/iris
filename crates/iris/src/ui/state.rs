@@ -1411,6 +1411,7 @@ pub(in crate::ui) struct VideoPreviewUiState {
     hover_latest: Option<Arc<RenderImage>>,
     hover_latest_rev: u64,
     first_frame_images: BoundedImageCache<PathBuf>,
+    swipe_images: BoundedImageCache<u64>,
     first_frame_failed: HashSet<PathBuf>,
     first_frame_photo_inflight: Option<PathBuf>,
     thumb_images: BoundedImageCache<PathBuf>,
@@ -1452,6 +1453,7 @@ impl VideoPreviewUiState {
         self.hover_images
             .image_revision()
             .wrapping_add(self.first_frame_images.image_revision())
+            .wrapping_add(self.swipe_images.image_revision())
             .wrapping_add(self.thumb_images.image_revision())
             .wrapping_add(self.hover_latest_rev)
     }
@@ -1543,6 +1545,7 @@ impl VideoPreviewUiState {
         self.hover_path = None;
         self.clear_hover_storage();
         self.first_frame_images.clear();
+        self.swipe_images.clear();
         self.first_frame_failed.clear();
         self.first_frame_photo_inflight = None;
         self.thumb_images.clear();
@@ -1572,6 +1575,18 @@ impl VideoPreviewUiState {
                 .service
                 .as_ref()
                 .is_some_and(|svc| svc.is_first_frame_loading(path))
+    }
+
+    pub(in crate::ui) fn swipe_image(
+        &mut self,
+        (id, frame): (iris_api::v2::Id, Arc<iris_core::player::PreviewFrame>),
+    ) -> Option<Arc<RenderImage>> {
+        if let Some(image) = self.swipe_images.touch(&id.0) {
+            return Some(image.clone());
+        }
+        let image = preview_frame_to_render_image(frame)?;
+        self.swipe_images.insert_bounded(id.0, image.clone(), 2);
+        Some(image)
     }
 
     pub(in crate::ui) fn insert_first_frame_image(&mut self, path: PathBuf, img: Arc<RenderImage>) {
@@ -1710,6 +1725,7 @@ impl LiveImageSet for VideoPreviewUiState {
     fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
         self.hover_images.for_each_live_image(f);
         self.first_frame_images.for_each_live_image(f);
+        self.swipe_images.for_each_live_image(f);
         self.thumb_images.for_each_live_image(f);
         if let Some(latest) = self.hover_latest.as_ref() {
             f(latest);

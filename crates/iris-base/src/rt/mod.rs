@@ -44,6 +44,8 @@ pub mod budget {
     pub const PLUGIN_CONTROL_IO_WORKERS: usize = 4;
     pub const PLUGIN_STREAM_IO_WORKERS: usize = 8;
     pub const PLUGIN_PACKAGE_IO_WORKERS: usize = 2;
+    pub const PLUGIN_VIDEO_PRELOAD_WORKERS: usize = 1;
+    pub const PLUGIN_VIDEO_PREVIEW_WORKERS: usize = 1;
     pub const PLUGIN_SETUP_IO_WORKERS: usize = 2;
 
     pub const PLUGIN_AUTH_CALLBACKS_PER_PLUGIN: u64 = 1;

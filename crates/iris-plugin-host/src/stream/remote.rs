@@ -1,6 +1,7 @@
 //! Host-fetched resources reuse the same request grant as guest networking.
 //! Fallback bytes are verified against a fixed chunk-hash map before exposure.
 mod document;
+use crate::network::raw::content_range;
 mod stream;
 use super::reader::{OpenedStream, Reader, check_read};
 use crate::{
@@ -33,6 +34,7 @@ pub(crate) struct RemoteFactory {
     ledger: Ledger,
     cookies: Arc<CookieJar>,
     activity: Activity,
+    pub(super) io: Option<crate::pool::IoPool>,
 }
 impl RemoteFactory {
     pub(crate) fn new(grant: NetworkGrant, ledger: Ledger) -> Result<Self, ErrorCode> {
@@ -42,8 +44,32 @@ impl RemoteFactory {
             ledger,
             cookies,
             activity: Activity::default(),
+            io: None,
         })
     }
+    pub(crate) fn video_preloads(&self) -> Option<&crate::network::video::VideoPreloads> {
+        self.grant.videos()
+    }
+    pub(crate) fn preload_videos(
+        &self,
+        videos: crate::network::video::Targets<'_>,
+        generation: iris_api::v2::Generation,
+        cancel: &HttpCancel,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        if let Some(io) = &self.io {
+            crate::network::video::VideoPreloads::replace(
+                &self.grant,
+                &self.ledger,
+                io,
+                videos,
+                generation,
+                cancel,
+                wake,
+            );
+        }
+    }
+
     pub(crate) fn owner(&self) -> &str {
         self.grant.owner()
     }
@@ -640,31 +666,6 @@ fn identity_encoding(headers: &[(String, String)]) -> Result<(), ErrorCode> {
         return Err(ErrorCode::Unsupported);
     }
     Ok(())
-}
-fn content_range(value: &str) -> Result<(u64, u64, Option<u64>), ErrorCode> {
-    let value = raw::trim_http_ows(value);
-    let (range, total) = value
-        .strip_prefix("bytes ")
-        .and_then(|v| v.split_once('/'))
-        .ok_or(ErrorCode::RangeInvalid)?;
-    let (start, end) = range.split_once('-').ok_or(ErrorCode::RangeInvalid)?;
-    let start = super::range::decimal(start)?;
-    let end = super::range::decimal(end)?;
-    let total = if total == "*" {
-        None
-    } else {
-        Some(super::range::decimal(total)?)
-    };
-    if total.is_some_and(|n| end >= n) {
-        return Err(ErrorCode::RangeInvalid);
-    }
-    Ok((
-        start,
-        end.checked_sub(start)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(ErrorCode::RangeInvalid)?,
-        total,
-    ))
 }
 
 #[cfg(test)]

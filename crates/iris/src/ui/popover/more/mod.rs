@@ -162,6 +162,33 @@ pub(super) fn build_more_model(
     let layout = compute_more_layout(m, window);
     let mut nodes: Vec<ScrollNode<MoreStatic, MoreAction>> = Vec::new();
 
+    if layout.is_video && !m.page_open() && !m.is_fullscreen() {
+        nodes.push(ScrollNode::Action {
+            label: m.portrait_label().into(),
+            action: PopoverAction::TogglePortraitWindow,
+            row: MoreAction::Action(MoreActionRow {
+                id: "more-portrait".into(),
+                icon: Some(Icon::Aspect),
+                hint: m.key_hint("toggle_portrait_window"),
+                active: m.is_portrait_window(),
+                pad_x: 6.,
+            }),
+        });
+    }
+
+    if m.is_portrait_window() && !m.is_fullscreen() {
+        nodes.push(ScrollNode::Action {
+            label: loc.pick("全屏", "Fullscreen").into(),
+            action: PopoverAction::Fullscreen,
+            row: MoreAction::Action(MoreActionRow {
+                id: "more-fullscreen".into(),
+                icon: Some(Icon::Fullscreen),
+                hint: m.key_hint("toggle_fullscreen"),
+                active: false,
+                pad_x: 6.,
+            }),
+        });
+    }
     if layout.has_overflow_rows {
         let ov_nodes = build_overflow_nodes(m, &layout.overflow, window);
         if !ov_nodes.is_empty() {

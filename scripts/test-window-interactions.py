@@ -2283,7 +2283,77 @@ def check_workbench_dial(session, package, movie):
     return report
 
 
-def make_movie(movie, source, *, chapters=0):
+def check_portrait_window(session, movie):
+    """Drive native presentation and temporary panel geometry with real media."""
+    def size():
+        return ui["normalize_window_size"](session.query_ui_json()["window"])
+
+    def full_picture():
+        return wait(lambda: video_rect(session),
+                    lambda r: r and all(abs(a - b) <= 1 for a, b in zip(r, (0, 0, *size()))),
+                    "edge-to-edge portrait video viewport")
+
+    def enter():
+        key(session, f"{MOD}-p")
+        for letter in "shuping":
+            key(session, letter)
+        key(session, "enter")
+        return wait(size, lambda s: s == (360, 640), "portrait window")
+
+    focus_test_window(session)
+    session.resize(900, 600)
+    original = size()
+    generation = interaction(session)["committed_generation"]
+    position = session.get_prop("time-pos")
+    entered = enter()
+    full_picture()
+    check(interaction(session)["committed_generation"] == generation, "switch reloaded the clip")
+    check(session.get_prop("pause") == "yes" and session.get_prop("time-pos") == position,
+          "switch changed the paused position")
+
+    vertical = movie.with_name("vertical.mp4")
+    make_movie(vertical, "testsrc2=", size="144x256")
+    session.open_and_wait(vertical)
+    session.pause_playback()
+    check(size() == entered, "media aspect changed the window")
+    full_picture()
+    # A portrait local clip has no source command binding. A precise gesture
+    # must not turn into a playlist step or leave a translated video surface.
+    local_generation = interaction(session)["committed_generation"]
+    for phase, dy in [("start", 0), ("move", -128), ("end", 0)]:
+        session.scroll_pixels(phase, 140, 330, 0, dy)
+    check(interaction(session)["committed_generation"] == local_generation,
+          "unbound swipe changed the local clip")
+    check(float(session.get_prop("video-pan-y")) == 0, "unbound swipe moved local video")
+    dock = session.reveal_dock()["bounds"]
+    # The first transport button mirrors More across the dock center.
+    more = dock["more_menu"]
+    left = 2 * dock["dock"]["x"] + dock["dock"]["w"] - more["x"] - more["w"]
+    click(session, {**more, "x": left})
+    drawer = wait(lambda: video_rect(session), lambda r: r and 0 < r[3] < entered[1] * 0.5,
+                  "picture above the episode drawer")
+    check(size() == entered, "drawer resized the window")
+    key(session, "escape")
+    full_picture()
+    check(size() == entered, "first Escape closed portrait mode")
+    for width, height in [(320, 569), (405, 720)]:
+        session.resize(width, height)
+        check(size() == (width, height), "narrow resize was rejected")
+        bounds = session.reveal_dock()["bounds"]["more_menu"]
+        check(bounds and bounds["x"] + bounds["w"] <= width, "More clipped in narrow mode")
+    session.open_and_wait(movie)
+    session.pause_playback()
+    full_picture()
+    check(size() == (405, 720), "landscape playback changed the portrait window")
+    key(session, "escape")
+    restored = wait(size, lambda s: s == original, "restored normal window")
+    enter()
+    close_last_window(session, "quit in portrait mode")
+    return {"entered": entered, "drawer_video": drawer, "restored": restored,
+            "unchanged_generation": generation}
+
+
+def make_movie(movie, source, *, chapters=0, size="256x144"):
     metadata = None
     if chapters:
         metadata = ";FFMETADATA1\n" + "".join(
@@ -2291,7 +2361,7 @@ def make_movie(movie, source, *, chapters=0):
             for i in range(chapters))
     subprocess.run([
         "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
-        f"{source}duration={DURATION}:size=256x144:rate=4",
+        f"{source}duration={DURATION}:size={size}:rate=4",
         *(["-f", "ffmetadata", "-i", "pipe:0", "-map_chapters", "1"] if chapters else []),
         "-an", "-c:v", "libx264",
         "-g", "4", "-crf", "28", "-preset", "veryfast", "-pix_fmt", "yuv420p",
@@ -3730,6 +3800,7 @@ def parse_args(argv=None):
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--playlist-drop", action="store_true", help="Drop local files into the playlist after keyboard input")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
+    mode.add_argument("--portrait", action="store_true")
     mode.add_argument("--catalog-navigation", type=Path, metavar="VIRTUAL_AUDIO",
                       help="Check catalog history, keyboard focus and independent player windows")
     mode.add_argument("--preset-guard", type=Path, metavar="VIRTUAL_AUDIO", help="Confirm only disclosed streaming sources")
@@ -3754,6 +3825,23 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
+    if args.portrait:
+        profile = tempfile.TemporaryDirectory(prefix="iris-window-")
+        with profile as folder:
+            movie = Path(folder) / "media" / "horizontal.mp4"
+            movie.parent.mkdir()
+            make_movie(movie, "testsrc2=")
+            with IrisHarnessSession(args.bin.resolve(), profile=profile, log_path=log) as session:
+                session.open_and_wait(movie)
+                check(session.pause_playback(), "pause failed")
+                wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
+                report = check_portrait_window(session, movie)
+            with IrisHarnessSession(args.bin.resolve(), profile=profile) as session:
+                report["reopened"] = wait(
+                    lambda: ui["normalize_window_size"](session.query_ui_json()["window"]),
+                    lambda s: s == report["restored"], "normal size after restart",
+                )
+        return write_report(report, args.output_report)
     if args.catalog_navigation:
         return write_report(check_catalog_navigation(
             args.bin.resolve(), args.catalog_navigation.resolve(), log), args.output_report)

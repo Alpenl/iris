@@ -592,6 +592,7 @@ fn wat_stream_role_abi_replies_and_fails_cleanly() {
             new_session_id().unwrap(),
             &context,
             Arc::new(Blob::new(&ledger, "wat-stream", vec![0x5a]).unwrap()),
+            None,
         )
         .unwrap(),
     );

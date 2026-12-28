@@ -641,6 +641,20 @@ impl WindowManager {
             });
             return DebugControlOutcome::None;
         }
+        if trimmed.starts_with("scroll-px ") {
+            // Unlike wheel notches, precise scrolls carry a touch lifecycle. Dispatch
+            // through GPUI hit testing so panels and controls can consume the event.
+            let Some(event) = parse_pixel_scroll(trimmed) else {
+                eprintln!("[iris/control] scroll-px invalid");
+                return DebugControlOutcome::None;
+            };
+            let result = cx.update_window(mru.handle.into(), |_, window, cx| {
+                window.dispatch_event(gpui::PlatformInput::Scroll(event), cx);
+            });
+            let status = if result.is_ok() { "ok" } else { "failed" };
+            eprintln!("[iris/control] scroll-px {status}");
+            return DebugControlOutcome::None;
+        }
         if let Some((action, x, y)) = parse_mouse_command(trimmed) {
             return Self::handle_debug_mouse_command(mru, trimmed, action, x, y, cx);
         }
@@ -731,6 +745,60 @@ mod tests {
             "bogus 0 1",
         ] {
             assert!(parse_mouse_command(invalid).is_none());
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+fn parse_pixel_scroll(line: &str) -> Option<gpui::ScrollEvent> {
+    use gpui::{ScrollDelta, ScrollSource, TouchPhase, point, px};
+    let mut args = line.strip_prefix("scroll-px ")?.split_whitespace();
+    let touch_phase = match args.next()? {
+        "start" => TouchPhase::Started,
+        "move" => TouchPhase::Moved,
+        "end" => TouchPhase::Ended,
+        "cancel" => TouchPhase::Cancelled,
+        _ => return None,
+    };
+    let mut value = || {
+        args.next()?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(px)
+    };
+    let position = point(value()?, value()?);
+    let delta = ScrollDelta::Pixels(point(value()?, value()?));
+    args.next().is_none().then_some(gpui::ScrollEvent {
+        position,
+        delta,
+        touch_phase,
+        // scroll-px supplies finger displacement directly. It is dispatched
+        // outside AppKit and must not inherit a previous wheel event's sign.
+        source: ScrollSource::Touch,
+        modifiers: Default::default(),
+    })
+}
+
+#[cfg(test)]
+mod pixel_scroll_tests {
+    #[test]
+    fn precise_scroll_requires_a_phase_position_and_finite_pixel_delta() {
+        use super::parse_pixel_scroll;
+        let event = parse_pixel_scroll("scroll-px move 80 190 1 -95.5").unwrap();
+        assert_eq!(event.touch_phase, gpui::TouchPhase::Moved);
+        assert_eq!(event.source, gpui::ScrollSource::Touch);
+        let gpui::ScrollDelta::Pixels(delta) = event.delta else {
+            panic!("expected precise scrolling");
+        };
+        assert_eq!(delta, gpui::point(gpui::px(1.), gpui::px(-95.5)));
+        for command in [
+            "scroll-px hold 1 2 3 4",
+            "scroll-px start 1 2 0",
+            "scroll-px end 1 2 nan 4",
+            "scroll-px cancel 1 2 0 0 extra",
+        ] {
+            assert!(parse_pixel_scroll(command).is_none(), "{command}");
         }
     }
 }

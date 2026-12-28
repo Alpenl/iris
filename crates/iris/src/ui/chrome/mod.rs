@@ -664,6 +664,9 @@ pub(super) struct LayoutProbes {
     pub(super) photo_sort: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) portrait_rail: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) portrait_buttons: PluginButtonProbes,
     pub(super) filmstrip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) info_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     popover_anchors: [Rc<Cell<Option<Bounds<Pixels>>>>; 9],
@@ -688,6 +691,7 @@ impl LayoutProbes {
         self.preview_painted.set(None);
         self.vol_bounds.set(None);
         self.dock_bounds.set(None);
+        self.portrait_rail.set(None);
         self.filmstrip_bounds.set(None);
         self.info_bounds.set(None);
         for slot in &self.popover_anchors {
@@ -700,6 +704,7 @@ impl LayoutProbes {
             self.add_source.set(None);
             self.photo_sort.set(None);
             self.dialog_submit.set(None);
+            self.portrait_buttons.borrow_mut().clear();
             self.toolbar_buttons.borrow_mut().clear();
             self.toolbar_overflow_buttons.borrow_mut().clear();
             self.status_buttons.borrow_mut().clear();
@@ -1160,6 +1165,14 @@ impl WindowShell {
         Some(window.mouse_position())
     }
 
+    pub(in crate::ui) fn pointer_near_portrait_rail(&self, window: &Window) -> bool {
+        let viewport = window.viewport_size();
+        self.chrome.mouse_pos.is_some_and(|pos| {
+            Bounds::new(Point::default(), viewport).contains(&pos)
+                && pos.x >= viewport.width * (2. / 3.)
+        })
+    }
+
     pub(super) fn cursor_pointer_zone(
         &self,
         window: &Window,
@@ -1167,10 +1180,15 @@ impl WindowShell {
         pointer_inside: bool,
         pointer_pos: Option<Point<Pixels>>,
     ) -> CursorPointerZoneInput {
-        let over_dock = match (pointer_pos, self.chrome.probes.dock_bounds.get()) {
-            (Some(p), Some(b)) => b.contains(&p),
-            _ => false,
-        };
+        let over_dock = pointer_pos.is_some_and(|p| {
+            [
+                self.chrome.probes.dock_bounds.get(),
+                self.chrome.probes.portrait_rail.get(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|b| b.contains(&p))
+        });
         let over_filmstrip = match (pointer_pos, self.chrome.probes.filmstrip_bounds.get()) {
             (Some(p), Some(b)) => b.contains(&p),
             _ => false,
@@ -1424,7 +1442,8 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn resizable_video_size(&self, window: &Window) -> Option<(f32, f32)> {
-        if !is_normal_window(window)
+        if self.is_portrait_window()
+            || !is_normal_window(window)
             || self.app.active_custom_workbench().is_some()
             || self.document_viewer.is_open()
             || self.media_load_pending()
@@ -1571,7 +1590,113 @@ impl WindowShell {
         );
     }
 
+    pub(in crate::ui) fn is_portrait_window(&self) -> bool {
+        self.chrome.geometry.portrait_restore().is_some()
+    }
+
+    pub(in crate::ui) fn portrait_label(&self) -> &'static str {
+        if self.is_portrait_window() {
+            self.ui_locale().pick("还原窗口", "Restore Window")
+        } else {
+            self.ui_locale().pick("竖屏小窗", "Portrait Window")
+        }
+    }
+
+    pub(in crate::ui) fn set_portrait_window(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if enabled == self.is_portrait_window() || self.has_active_modal() {
+            return;
+        }
+        self.overlays.close_menus();
+        let loc = self.ui_locale();
+        if !is_normal_window(window) || platform::is_window_resizing(window) {
+            self.show_toast(
+                loc.pick("请先回到普通窗口", "Return to a normal window first"),
+                cx,
+            );
+            return;
+        }
+        if enabled {
+            if self.app.active_custom_workbench().is_some()
+                || self.page_open()
+                || self.playback_view().kind() != Some(Kind::Video)
+            {
+                self.show_toast(
+                    loc.pick("请先在播放器中打开视频", "Open a video in the player first"),
+                    cx,
+                );
+                return;
+            }
+            let Some(target) = self.chrome.geometry.enter_portrait(
+                bounds_to_window_rect(window.bounds()),
+                active_display_work_bounds(window, cx).visible_work_rect(),
+            ) else {
+                self.show_toast(loc.pick("当前屏幕空间不足", "Not enough screen space"), cx);
+                return;
+            };
+            self.cancel_all_pointer_drags(cx);
+            self.overlays.dir_popup = super::state::DirectoryPopup::Hidden;
+            self.on_sidebar_hidden(Some(window), cx);
+            self.catalog_ui.sidebar_kb_active = false;
+            self.schedule_set_window_bounds(window, BoundsRequest::Explicit(target), cx);
+            self.reveal_dock(cx);
+        } else {
+            self.restore_portrait_window(window, cx);
+        }
+        self.reconcile_input_focus(window, cx);
+        self.sync_view_timer(cx);
+        self.sync_viewport_effects(cx);
+        self.wake_cursor(cx);
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn restore_portrait_window(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut restore) = self.chrome.geometry.leave_portrait() else {
+            return;
+        };
+        self.overlays.dir_popup = super::state::DirectoryPopup::Hidden;
+        self.panels.portrait_panel = None;
+        if window.is_fullscreen() {
+            platform::exit_fullscreen_unmaximized(window);
+            return;
+        }
+        let work = active_display_work_bounds(window, cx).usable_work_rect();
+        restore.w = restore.w.min(work.w);
+        restore.h = restore.h.min(work.h);
+        restore.x = restore
+            .x
+            .clamp(work.x, work.x + (work.w - restore.w).max(0.));
+        restore.y = restore
+            .y
+            .clamp(work.y, work.y + (work.h - restore.h).max(0.));
+        let (_, chrome_h) = self.fit_insets_resolver(cx)(restore.w, restore.h);
+        self.chrome.geometry.restored_portrait_bounds(
+            self.active_video_with_key(),
+            self.loaded_video_generation(),
+            chrome_h,
+            self.fit_window_to_video_active(),
+        );
+        self.schedule_set_window_bounds(window, BoundsRequest::Explicit(restore), cx);
+        self.notify_ui(cx);
+    }
+
     pub(in crate::ui) fn sync_window_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.is_portrait_window()
+            && is_normal_window(window)
+            && !self.media_load_pending()
+            && matches!(self.playback_view().kind(), Some(Kind::Audio | Kind::Photo))
+        {
+            self.restore_portrait_window(window, cx);
+            return;
+        }
         // Native live resizing owns each intermediate frame. A fit-to-video
         // correction would compete with AppKit/Win32 while the border is still
         // moving, so wait for the settled resize event before planning bounds.
@@ -1876,6 +2001,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_portrait_window() {
+            self.toggle_fullscreen(window, cx);
+            return;
+        }
         if self.has_blocking_overlay() {
             return;
         }

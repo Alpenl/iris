@@ -341,6 +341,13 @@ impl WindowShell {
         self.panels
             .mounts
             .extend(mounts.into_iter().map(|m| (m.mount_id, m.into())));
+        if self
+            .panels
+            .portrait_panel
+            .is_some_and(|id| !self.panels.mounts.contains_key(&id))
+        {
+            self.panels.portrait_panel = None;
+        }
         self.panels.prune_unmounted();
         self.text_inputs.form_fields.retain(|k, _| {
             !k.starts_with("dock:")

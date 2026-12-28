@@ -940,6 +940,7 @@ impl Worker {
                 .api_version
                 .as_deref()
                 .and_then(iris_api::ApiVersion::parse);
+            let portrait_api = api.is_some_and(|v| v.supports(iris_api::PORTRAIT_PLAYBACK_API));
             let playback_api = api.is_some_and(|version| version.supports(iris_api::PLAYBACK_API));
             for (index, command) in update.commands.iter().enumerate() {
                 let source_cancel = origin_source.as_ref().and_then(|(id, cancel)| {
@@ -953,6 +954,53 @@ impl Worker {
                         .or_else(|| update.modal_scope())
                 };
                 let result = match command {
+                    HostCommand::PredecodeVideo {
+                        preload_id,
+                        gesture,
+                        source,
+                    } => {
+                        if !portrait_api
+                            || !binding.manifest.viewport_gestures.contains_key(gesture)
+                        {
+                            Err(ErrorCode::Unsupported)
+                        } else if !exact_gen {
+                            Err(ErrorCode::StaleHandle)
+                        } else {
+                            self.plugins
+                                .get(plugin)
+                                .and_then(Plugin::control)
+                                .ok_or(ErrorCode::StaleHandle)
+                                .and_then(|control| {
+                                    control.playback_permit(window, update.generation, false)
+                                })
+                                .and_then(|permit| {
+                                    permit.predecode(
+                                        &self.preview_pool,
+                                        update.clone(),
+                                        *preload_id,
+                                        *gesture,
+                                        source.clone(),
+                                    )
+                                })
+                        }
+                    }
+                    HostCommand::PreloadVideos { swipe_targets, .. }
+                        if !portrait_api
+                            || swipe_targets
+                                .keys()
+                                .any(|g| !binding.manifest.viewport_gestures.contains_key(g)) =>
+                    {
+                        Err(ErrorCode::Unsupported)
+                    }
+                    HostCommand::SetToolbar { buttons }
+                        if !portrait_api && buttons.iter().any(|b| b.portrait_rail) =>
+                    {
+                        Err(ErrorCode::Unsupported)
+                    }
+                    HostCommand::SetPortraitWindow { .. } if !portrait_api => {
+                        Err(ErrorCode::Unsupported)
+                    }
+
                     _ if (matches!(
                         command,
                         HostCommand::CheckDependency { .. }

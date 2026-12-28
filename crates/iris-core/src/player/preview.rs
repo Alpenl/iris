@@ -30,6 +30,8 @@ const MAX_THUMB_FAILED: usize = 128;
 const MAX_READY_EVENTS: usize = 64;
 /// Maximum permitted dimension (width or height) for a decoded preview frame.
 const MAX_PREVIEW_SIDE: u32 = 240;
+/// Long edge of a predecoded swipe frame, independent of the local thumbnail cache.
+pub const SWIPE_FRAME_SIDE: u32 = 960;
 /// Strict per-frame byte budget (`240 * 240 * 4` = 230_400 bytes, <= 512 KiB).
 const MAX_PREVIEW_FRAME_BYTES: usize =
     (MAX_PREVIEW_SIDE as usize) * (MAX_PREVIEW_SIDE as usize) * 4;
@@ -81,15 +83,19 @@ impl From<RawFrame> for PreviewFrame {
 }
 
 fn validate_preview_frame(raw: RawFrame) -> Option<PreviewFrame> {
+    validate_frame_size(raw, MAX_PREVIEW_SIDE, MAX_PREVIEW_FRAME_BYTES)
+}
+
+fn validate_frame_size(raw: RawFrame, max_side: u32, max_bytes: usize) -> Option<PreviewFrame> {
     let row_bytes = (raw.width as usize).checked_mul(4);
     let expected_bytes = row_bytes.and_then(|row| row.checked_mul(raw.height as usize));
     if raw.width == 0
         || raw.height == 0
-        || raw.width > MAX_PREVIEW_SIDE
-        || raw.height > MAX_PREVIEW_SIDE
+        || raw.width > max_side
+        || raw.height > max_side
         || raw.stride != row_bytes.unwrap_or(usize::MAX)
         || expected_bytes != Some(raw.bgra.len())
-        || raw.bgra.len() > MAX_PREVIEW_FRAME_BYTES
+        || raw.bgra.len() > max_bytes
     {
         log::warn!(
             "dropping oversized video preview frame ({}x{}, {} bytes)",
@@ -668,8 +674,24 @@ impl Drop for VideoPreviewService {
     }
 }
 
-fn create_preview_mpv() -> Result<Mpv> {
+enum PreviewSource {
+    Local,
+    SwipeMp4,
+}
+
+fn create_preview_mpv(source: PreviewSource) -> Result<Mpv> {
     let mut mpv = Mpv::create()?;
+    let side = match source {
+        PreviewSource::Local => MAX_PREVIEW_SIDE,
+        PreviewSource::SwipeMp4 => {
+            mpv.set_option("demuxer", "lavf")?;
+            mpv.set_option("demuxer-lavf-format", "mov")?;
+            mpv.set_option("cache", "no")?;
+            SWIPE_FRAME_SIDE
+        }
+    };
+    let scale =
+        format!("scale=w={side}:h={side}:force_original_aspect_ratio=decrease:flags=fast_bilinear");
     for (k, v) in [
         ("vo", "null"),
         ("ao", "null"),
@@ -682,10 +704,7 @@ fn create_preview_mpv() -> Result<Mpv> {
         ("config", "no"),
         ("access-references", "no"),
         ("hr-seek", "no"),
-        (
-            "vf",
-            "scale=w=240:h=240:force_original_aspect_ratio=decrease:flags=fast_bilinear",
-        ),
+        ("vf", scale.as_str()),
         ("idle", "yes"),
         ("keep-open", "yes"),
         ("pause", "yes"),
@@ -750,7 +769,7 @@ fn worker_loop(shared: Arc<PreviewShared>) {
         };
 
         if mpv.is_none() {
-            match create_preview_mpv() {
+            match create_preview_mpv(PreviewSource::Local) {
                 Ok(instance) => {
                     let instance = Arc::new(instance);
                     if shared.cancel.is_cancelled() {
@@ -848,6 +867,18 @@ fn load_file_paused(
     if !path.is_file() {
         return false;
     }
+    load_paused(mpv, path_str, start_sec, cancel, is_superseded)
+}
+
+// Both local previews and isolated, in-memory video prefixes must wait for
+// PlaybackRestart of the exact loadfile entry, never a previous decoder frame.
+fn load_paused(
+    mpv: &Mpv,
+    path_str: &str,
+    start_sec: Option<f64>,
+    cancel: &CancelToken,
+    is_superseded: &dyn Fn() -> bool,
+) -> bool {
     drain_pending_events(mpv);
     let start_str = start_sec
         .filter(|s| s.is_finite() && *s > 0.0)
@@ -887,6 +918,38 @@ fn load_file_paused(
         }
     }
     false
+}
+
+/// Decode a single frame on an existing background worker. The source is a
+/// host-owned loopback relay limited to already buffered MP4 bytes.
+pub fn decode_swipe_frame(
+    stream: &dyn super::ScopedStream,
+    cancel: &CancelToken,
+) -> Option<PreviewFrame> {
+    let address = url::Url::parse(&stream.root_url().ok()?).ok()?;
+    if address.scheme() != "http"
+        || address.host_str() != Some("127.0.0.1")
+        || address.port().is_none()
+        || cancel.is_cancelled()
+        || stream.is_cancelled()
+    {
+        return None;
+    }
+    let mpv = create_preview_mpv(PreviewSource::SwipeMp4).ok()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let stopped = || stream.is_cancelled() || Instant::now() >= deadline;
+    if !load_paused(&mpv, address.as_str(), None, cancel, &stopped)
+        || cancel.is_cancelled()
+        || stopped()
+    {
+        return None;
+    }
+    let frame = mpv.screenshot_raw_video().ok()?;
+    validate_frame_size(
+        frame,
+        SWIPE_FRAME_SIDE,
+        (SWIPE_FRAME_SIDE as usize).pow(2) * 4,
+    )
 }
 
 fn seek_and_wait(

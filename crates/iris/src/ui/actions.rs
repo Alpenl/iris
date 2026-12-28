@@ -152,6 +152,7 @@ unit_keymap_actions! {
     "toggle_directory" => ToggleDirectory: |this, w, cx| this.toggle_directory_with_kb(true, w, cx),
     "toggle_search" => ToggleSearch: |this, w, cx| this.toggle_search(w, cx),
     "refresh_directory" => RefreshDirectory: |this, _, cx| this.refresh_directory(cx),
+    "toggle_portrait_window" => TogglePortraitWindow: |this, w, cx| this.toggle_portrait_window(w, cx),
     "toggle_fullscreen" => ToggleFullscreen: |this, w, cx| this.toggle_fullscreen(w, cx),
     "fullscreen_display_1" => FullscreenDisplay1: |this, w, cx| this.fullscreen_on_display(0, w, cx),
     "fullscreen_display_2" => FullscreenDisplay2: |this, w, cx| this.fullscreen_on_display(1, w, cx),

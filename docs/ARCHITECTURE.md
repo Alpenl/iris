@@ -364,6 +364,12 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 两边的约束来源不同：宿主中继受 `Session` 与 libmpv 加载时序约束，插件中继受每插件配额和 Guest 取消语义约束。只有当两边**再次为同一原因一起改动**时，才把监听、预算或回收抽成共享助手；不新建统一的 `RelayEngine`。
 
+### 竖屏播放的预读与首帧
+
+[视频预加载](PLUGINS.md#视频预加载接口-0010)由当前播放来源提交。在安装实例与窗口内，控制端和流端共用同一份 `VideoPreloads`，不会沿用到其他窗口。宿主核对当前来源、事件代次与授权后，把有序列表作为一个任务提交到每个宿主的 `preload` 队列。队列最多等待 8 项，按插件轮转，由一名按需启动的工作线程串行读取，独立于控制与播放流 I/O。任务占用 HTTP 和内存配额，随播放会话取消。收到前 512 KiB 后允许预览，继续读取至最多 1.5 MiB。前台只使用完整命中的范围，不等待后台。控制端无请求体的非流式 GET 命中公开缓存后，打开和读取在内存中完成，经原任务邮箱投递。每次读取仍有配额、授权、取消和独占检查，最多复制 1 MiB。未命中和可等待后续字节的离线预览仍走 I/O 工作线程。插件提供方向时，最后一次提交的滑动方向优先。当前列表的读取权限只跨一次换片交接。替换列表后，最近三份完整有效的公开前缀仅在相同上下文中等待重新授权，沿用原到期时间。空列表、关闭窗口或更换上下文时清空。已经取到切片的读取方持有内存配额直到读取结束，仍须通过授权与取消检查。
+
+[首帧预解码](PLUGINS.md#滑动首帧预解码接口-0010)复用同一个预加载条目。宿主向当前来源发送一次就绪事件，插件将条目标识与已声明的滑动方向绑定。同时提供两个方向且能沿用上次滑动方向时，从收到列表起优先通知该方向。反向候选仍按顺序预读数据，在 240 毫秒后由窗口轮询定时器放行通知。手指反向拖动或首选预读失败会提前放行，不改变提交方向。方向预览先尝试读取 192 KiB 逻辑数据，首帧不足时在同一缓存范围内至多扩大一次。只有插件重新确认目标、来源及流上下文相同时才复用首帧，保留内容摘要，无需保存上下文原文。每个宿主的 `preview` 队列最多等待 8 项，由一名按需启动的 `PluginPoolWorker` 串行处理，避免占满正式播放的控制任务名额。发起同一来源的正式解析时，取消还未完成的预览，保留已读字节供正式播放使用。直接 MP4 使用缓存字节，插件随机访问流在只读该条目缓存的独立实例中生成可播放文件头。两者均经 `MemoryReader` 和受取消令牌约束的本地 `BoundRelay` 送到独立的静音 libmpv，限定 MOV/MP4 解复用器。预览不占用主播放器，不发布媒体打开事件。UI 只取当前窗口、来源和媒体的首帧，松手后由过渡动画持有该图直到新画面就绪或过渡结束。
+
 ## 6. 并发模型、线程清单与预算
 
 所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn`、`std::thread::Builder` 或 `std::thread::scope`；Issue #269（API `0.0.3`）**未新增任何 OS 线程**（`ThreadRole::COUNT = 22` 保持不变：安全模式只读盘查零后台线程，懒激活/待机回收/宿主中介字幕翻译均复用既有受管 `PluginCoordinator` 与 `PluginPoolWorker`）。下表按 `AGENTS.md` §2 同步记录全部 22 类受管线程的名称、预算与回收所有权：
@@ -383,7 +389,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | `ArtifactCleanup` | `iris-artifact-cleanup` | 1 / `PluginHost` | `PluginHost` 数 | 起线程失败回退调用方同步清理；删除失败保留 `Ledger` 额度 | 按需懒启动；宿主关闭时有界排空并有界等待 `join`，晚到产物原地同步清理 |
 | `PluginCoordinator` | `iris-plugin-coordinator` | 1 / `PluginHost` | `PluginHost` 数 | 起线程失败 `PluginHost::new` 返回 `Internal` | `PluginHost` 释放后置 `shutdown`，待在途作业与退役实例归零后退出 |
 | `PluginStoreActor` | `iris-plugin-` (`Control` / `Stream`) | Control 1/插件、Stream 2/插件 | Control 64、Stream 8 | `Ledger` 预留失败返回 `QuotaExceeded` | `Actor::stop` 触发 `CancelToken` 与唤醒，`is_quiescent` 确认 `done && outstanding == 0` |
-| `PluginPoolWorker` | `iris-plugin-` (`{control,stream,package,setup}-io-{id}`) | 按宿主分片公平轮转 | 4 + 8 + 2 + 2 = 16 | 队列满返回 `Backpressure`；空闲 30s 自动缩容 | 按需懒启动，`Dispatcher::drop` 唤醒全部工作线程退出 |
+| `PluginPoolWorker` | `iris-plugin-` (`{control,stream,package,setup,preload,preview}-io-{id}`) | 按宿主分片公平轮转 | 4 + 8 + 2 + 2 + 1 + 1 = 18 | 队列满返回 `Backpressure`；空闲 30s 自动缩容 | 按需懒启动，`Dispatcher::drop` 唤醒全部工作线程退出 |
 | `PluginAuthCallback` | `iris-plugin-auth` | 1 / 插件 | 4 | `Ledger` `Resource::Auth` 超限拒绝 | 单次 OAuth 回调或 `Deadline` 到期/`CancelToken` 取消后退出，`Activity` 追踪归零 |
 | `PluginOriginDns` | `iris-origin-dns` | 6 / 插件 | 16 | `Ledger` `Resource::Dns` 超限拒绝 | 10s `Deadline` 与 `CancelToken` 双重约束，持槽至底层解析返回后释放 |
 | `PluginSocketPump` | `iris-plugin-socket` | 每类 4 / 插件 | 每类 16（WS + TCP 共 32） | `Ledger` 超限拒绝；读写槽单路互斥 | `Socket::close` / `NetworkGrant` 吊销触发 `CancelToken` + `mio::Waker`，`Activity` 归零 |

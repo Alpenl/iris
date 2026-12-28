@@ -222,7 +222,27 @@ pub(super) fn render_settings_button(
             this.open_settings(w, cx);
         }
     }));
-    anchor_wrap(m.chrome.probes.anchor_settings.clone(), btn)
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let btn = anchor_wrap(m.chrome.probes.anchor_settings.clone(), btn);
+    btn
+}
+
+pub(super) fn render_restore_button(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    title_button(
+        "win-restore-portrait",
+        Icon::Restore,
+        false,
+        m,
+        t,
+        m.act_tip(m.portrait_label(), "toggle_portrait_window"),
+    )
+    .on_click(model_listener(model, |this, _, w, cx| {
+        this.set_portrait_window(false, w, cx)
+    }))
 }
 
 pub(super) fn render_frameless_button(

@@ -301,6 +301,7 @@ fn random_access_relay_refresh_preserves_inflight_context_and_cancellation() {
             id,
             &context,
             Arc::new(Blob::new(&ledger, "stream-context", vec![0xa5]).unwrap()),
+            None,
         )
         .unwrap(),
     );

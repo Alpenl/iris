@@ -58,7 +58,11 @@ impl Control {
         };
         Ok(PlaybackPermit {
             preparation: Preparation {
-                network: self.network.clone(),
+                network: self
+                    .services
+                    .window_network_context(Some(window), state.generation)?
+                    .grant()
+                    .clone(),
                 ledger: self.setup.resources.ledger.clone(),
                 generation,
                 guest,
@@ -71,6 +75,40 @@ impl Control {
     }
 }
 impl PlaybackPermit {
+    pub(crate) fn predecode(
+        self,
+        pool: &crate::pool::WorkPool,
+        update: Arc<crate::actor::Update>,
+        preload_id: Id,
+        gesture: iris_api::v2::ViewportGesture,
+        source: Option<Box<iris_api::v2::stream::StreamSource>>,
+    ) -> Result<(), ErrorCode> {
+        let cache = self
+            .preparation
+            .network
+            .videos()
+            .ok_or(ErrorCode::StaleHandle)?;
+        let entry = cache.claim(preload_id, update.generation, gesture)?;
+        let owner = self.preparation.network.owner().to_owned();
+        pool.submit(
+            &owner,
+            Box::new(move || {
+                let Ok(_admission) = self.standby_gate.try_begin_admission() else {
+                    return;
+                };
+                if update.is_cancelled() || self.preparing_media.is_cancelled() {
+                    return;
+                }
+                if let Err(code) =
+                    self.preparation
+                        .decode_frame(entry, source.as_deref(), &update.blobs)
+                {
+                    log::debug!("video frame skipped code={code:?}");
+                }
+            }),
+        )
+    }
+
     /// Background worker only. Task cancellation ends with preparation; the
     /// ready relay remains bound to installation/window/media lifetime.
     pub(crate) fn prepare(

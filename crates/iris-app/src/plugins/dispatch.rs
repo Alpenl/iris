@@ -491,6 +491,10 @@ impl PluginController {
                 out.effects
                     .push(PluginSideEffect::TakeScreenshot { allow_clipboard });
             }
+            ActionKind::SetPortraitWindow { enabled } => {
+                out.effects
+                    .push(PluginSideEffect::SetPortraitWindow { enabled });
+            }
             ActionKind::ToggleFullscreen => {
                 out.effects.push(PluginSideEffect::ToggleFullscreen);
             }

@@ -3,6 +3,8 @@
 
 mod dock;
 mod fields;
+mod portrait;
+pub(in crate::ui) use portrait::render_portrait_rail;
 mod timeline;
 
 use std::cell::Cell;

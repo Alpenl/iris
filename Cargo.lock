@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -2488,7 +2488,7 @@ version = "0.0.67"
 
 [[package]]
 name = "iris-plugin-guides"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "iris-plugin-sdk",
 ]
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "iris-api",
  "serde",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-webdav"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

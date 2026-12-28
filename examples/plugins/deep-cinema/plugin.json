@@ -2,7 +2,7 @@
   "id": "example.deep-cinema",
   "name": "深海影院",
   "version": "0.0.1",
-  "api_version": "0.0.9",
+  "api_version": "0.0.10",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",

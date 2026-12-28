@@ -178,7 +178,14 @@ impl StreamSlice for RemoteStream {
                 Ok(0) => {
                     if self.exact_length && self.remaining.is_some_and(|left| left > 0) {
                         if self.can_resume() {
-                            self.resume_upstream("premature_eof")?;
+                            let preloaded = self.response.as_ref().is_some_and(|resp| {
+                                matches!(&resp.state, RawState::Response(raw) if raw.is_preloaded())
+                            });
+                            self.resume_upstream(if preloaded {
+                                "preloaded_prefix"
+                            } else {
+                                "premature_eof"
+                            })?;
                             continue;
                         }
                         return Err(ErrorCode::IoError);
@@ -327,7 +334,14 @@ impl RemoteReader {
             (Some(size), None) => Some(size - offset),
             (None, req) => req,
         };
-        let range = match target_len {
+        // A cached prefix can be stashed with the probe. After these bytes
+        // the relay resumes at the exact next offset using its normal checks.
+        let probe_len = probe.as_ref().and_then(|_| {
+            self.target
+                .grant
+                .video_probe_len(&self.target.url, &self.target.resource.headers)
+        });
+        let range = match probe_len.or(target_len) {
             Some(0) => return Ok(empty_stream(known)),
             Some(l) => {
                 let end = offset.checked_add(l - 1).ok_or(ErrorCode::RangeInvalid)?;
@@ -386,7 +400,12 @@ impl RemoteReader {
             {
                 return Err(ErrorCode::RangeInvalid);
             }
-            (Some(count), total, true)
+            let expected = if probe_len.is_some() && raw.is_preloaded() {
+                total
+            } else {
+                Some(count)
+            };
+            (expected, total, true)
         } else if raw.status == 200 && offset == 0 {
             if unique(&raw.headers, "content-range")?.is_some() {
                 return Err(ErrorCode::RangeInvalid);

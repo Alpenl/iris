@@ -436,6 +436,7 @@ impl PluginController {
             .iter()
             .map(|intent| intent.created_at + PENDING_INTENT_TTL)
             .chain(self.window.component_deadline())
+            .chain(self.window.video_preload_deadline())
             .min()
     }
 

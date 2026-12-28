@@ -47,6 +47,7 @@ impl Drop for Dispatcher {
 pub(crate) struct IoPool {
     control: Arc<Dispatcher>,
     stream: Arc<Dispatcher>,
+    pub(crate) preload: WorkPool,
 }
 
 /// Filesystem/JIT admission is separate from live plugin I/O. Dropping the last
@@ -67,6 +68,7 @@ impl IoPool {
         Ok(Self {
             control: workers("control", budget::PLUGIN_CONTROL_IO_WORKERS, 96, 32, 2),
             stream: workers("stream", budget::PLUGIN_STREAM_IO_WORKERS, 32, 16, 4),
+            preload: WorkPool::new("preload", budget::PLUGIN_VIDEO_PRELOAD_WORKERS, 8)?,
         })
     }
     pub(crate) fn submit(&self, role: Role, owner: &str, job: Job) -> Result<(), ErrorCode> {
@@ -370,6 +372,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "other");
+        let preload = started.clone();
+        pool.preload
+            .submit(
+                "busy",
+                Box::new(move || {
+                    preload.send("preload").unwrap();
+                }),
+            )
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "preload");
         pool.submit(
             Role::Stream,
             "busy",

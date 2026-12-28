@@ -1599,6 +1599,7 @@ mod tests {
         stream_plugin
             .event(
                 HostEvent::StreamInit {
+                    preview_bytes: None,
                     session: Id(1),
                     generation: gen1,
                     context_blob: Id(99),

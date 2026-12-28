@@ -652,7 +652,50 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         CloseModal { id } => opt_id(id.as_deref()),
         SetTheme { theme: value } => value.as_deref().map_or(Ok(()), theme),
         SetPreset { preset: value } => value.as_deref().map_or(Ok(()), preset),
-        ActivatePreset { .. } => Ok(()),
+        PredecodeVideo {
+            gesture, source, ..
+        } => {
+            use iris_api::v2::{ViewportGesture::*, stream::StreamSource};
+            if !matches!(gesture, SwipeUp | SwipeDown) {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            match source.as_deref() {
+                None => Ok(()),
+                Some(StreamSource::RandomAccess {
+                    resource_id,
+                    context,
+                    ..
+                }) if context.origin_grants.is_empty()
+                    && context
+                        .transports
+                        .iter()
+                        .all(|c| *c == iris_api::v2::Capability::NetHttp) =>
+                {
+                    text(resource_id, 1024)
+                }
+                _ => Err(ErrorCode::Unsupported),
+            }
+        }
+        PreloadVideos {
+            videos,
+            swipe_targets,
+        } => {
+            use iris_api::v2::ViewportGesture::{SwipeDown, SwipeUp};
+            if videos.len() > 2 {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            if (!swipe_targets.is_empty() && swipe_targets.len() != videos.len())
+                || swipe_targets.iter().any(|(direction, index)| {
+                    !matches!(direction, SwipeUp | SwipeDown) || usize::from(*index) >= videos.len()
+                })
+                || (swipe_targets.len() == 2
+                    && swipe_targets.get(&SwipeUp) == swipe_targets.get(&SwipeDown))
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            videos.iter().try_for_each(remote)
+        }
+        ActivatePreset { .. } | SetPortraitWindow { .. } => Ok(()),
         SetWorkbenchRegion {
             region_id, nodes, ..
         } => {

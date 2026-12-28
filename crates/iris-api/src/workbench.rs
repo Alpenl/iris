@@ -808,6 +808,9 @@ pub struct StatusBadge {
 #[serde(deny_unknown_fields)]
 pub struct ToolbarButton {
     pub id: String,
+    /// Prefer the right edge in the owning stream's portrait window, in toolbar order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub portrait_rail: bool,
     pub label: String,
     #[serde(default)]
     pub icon: Option<String>,

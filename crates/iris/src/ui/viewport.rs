@@ -1162,6 +1162,7 @@ pub(in crate::ui) fn render_viewport(
     let dir_popup = m.overlays.dir_popup;
     let floating_sidebar_open = m.floating_sidebar_open();
     let bottom_drawer_open = m.bottom_drawer_open();
+    let dim_drawer_background = !m.is_portrait_window() || fullscreen;
     let focus = m.focus.clone();
 
     let document = m.document_viewer.is_open().then(|| {
@@ -1395,13 +1396,14 @@ pub(in crate::ui) fn render_viewport(
                         .id("sidebar-drawer-scrim")
                         .absolute()
                         .inset_0()
-                        .bg(t.scrim)
+                        .when(dim_drawer_background, |d| d.bg(t.scrim))
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, model_listener(model, dismiss))
                         .on_mouse_down(MouseButton::Right, model_listener(model, dismiss)),
                 )
             },
         )
+        .children(super::controls::render_portrait_rail(model, t, window, cx))
         .when_some(overlay_dock_kind, |d, kind| {
             d.child(floating_dock_bar(
                 floating_geom,

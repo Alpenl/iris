@@ -571,7 +571,9 @@ impl WindowShell {
             return;
         }
         let opening = !self.sidebar_is_visible();
-        if opening {
+        if opening && self.is_portrait_window() {
+            self.panels.portrait_panel = None;
+        } else if opening {
             self.app.apply_default_sidebar_mode_on_open();
         } else {
             self.on_sidebar_hidden(Some(window), cx);
@@ -579,6 +581,7 @@ impl WindowShell {
 
         self.cancel_edge_hover_dwell();
         let changes = if self.is_fullscreen()
+            || self.is_portrait_window()
             || (self.opens_sidebar_as_overlay() && !self.settings().directory_open)
         {
             self.overlays.dir_popup = if opening {
@@ -757,6 +760,10 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    pub(super) fn toggle_portrait_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_portrait_window(!self.is_portrait_window(), window, cx);
+    }
+
     pub(super) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlays.close_menus();
         self.cancel_panel_drag();
@@ -904,6 +911,12 @@ impl WindowShell {
                     self.focus.focus(window, cx);
                     self.wake_cursor(cx);
                     self.notify_ui(cx);
+                } else if self.panels.portrait_panel.take().is_some() {
+                    self.reconcile_input_focus(window, cx);
+                    self.sync_viewport_effects(cx);
+                    self.notify_ui(cx);
+                } else if self.is_portrait_window() {
+                    self.set_portrait_window(false, window, cx);
                 } else if self.document_viewer.is_open() {
                     self.close_document(cx);
                 }
