@@ -1175,6 +1175,195 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
 }
 
 #[test]
+fn restart_keeps_the_manual_list_but_only_current_arrangements_interrupt_the_source() {
+    for order in [
+        QueueOrder::Sequential,
+        QueueOrder::RepeatAll,
+        QueueOrder::Shuffle,
+    ] {
+        let mut rig = CatalogRig::new("queue-activity");
+        let folder = rig.dir.0.join("series");
+        std::fs::create_dir_all(&folder).unwrap();
+        let [anchor, next] = ["first.mp4", "second.mp4"].map(|name| {
+            let path = folder.join(name);
+            std::fs::write(&path, b"fixture").unwrap();
+            MediaUri::Local(path)
+        });
+        let row = |uri| QueueItem::new(uri, "Same title", Kind::Video);
+        let other = MediaUri::Local(rig.dir.0.join("first.mp4"));
+        let saved = [row(anchor.clone()), row(other.clone())];
+        rig.catalog
+            .extend_queue_with_idle_check(saved.to_vec(), false);
+        rig.catalog.set_queue_order(order);
+        assert_eq!(rig.catalog.save_queue(), Ok(true));
+        let file = rig.data_dir().join("queue.json");
+        let bytes = std::fs::read(&file).unwrap();
+        rig.catalog = super::open_catalog(&rig.locations_file(), &rig.data_dir());
+        let entries = library::scan_local_or_share(&folder).entries;
+        rig.show_directory(folder, entries, Some(&anchor), anchor.as_local_path());
+
+        // The very same URI can continue the saved queue or start the directory.
+        rig.catalog.select_manual_queue();
+        assert!(matches!(rig.step(Some(&anchor), WRAP_NEXT),
+            StepAction::OpenMediaUri { uri, .. } if uri == other));
+        rig.catalog.select_playlist_source(anchor.clone());
+        rig.catalog.set_search_query("first", Some(&anchor));
+        assert!(
+            !rig.catalog
+                .can_step_media(&rig.plugins, Some(&anchor), 1, false)
+        );
+        assert!(matches!(
+            rig.step(Some(&anchor), NEXT),
+            StepAction::EndOfList
+        ));
+        rig.catalog.clear_search_query(Some(&anchor));
+        assert!(matches!(rig.step(Some(&anchor), NEXT),
+            StepAction::OpenCatalogItem(item) if item.uri == next));
+        assert!(!rig.catalog.push_queue_item(row(other.clone())));
+        assert_eq!(rig.catalog.save_queue(), Ok(false));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        // The saved rows can be interleaved with insertions, including in a
+        // shuffle round. Move one insertion past both saved rows.
+        let [a, b] = ["a", "b"].map(|id| MediaUri::HttpUrl(format!("https://example.org/{id}")));
+        let added = rig.catalog.insert_queue_items(
+            vec![row(a.clone()), row(other.clone()), row(b.clone())],
+            Some(&other),
+            false,
+        );
+        assert_eq!(added, (2, None));
+        let slot = rig.catalog.queue().slot_of(1).unwrap();
+        assert!(rig.catalog.move_queue_slot(slot, 3));
+        let previous = StepOptions { delta: -1, ..NEXT };
+        for (cur, opts, expected) in [(&anchor, NEXT, &b), (&b, NEXT, &a), (&a, previous, &b)] {
+            assert!(matches!(confirmed_queue_step(&mut rig, cur, opts),
+                StepAction::OpenMediaUri { uri, .. } if &uri == expected));
+        }
+        assert!(matches!(rig.step(Some(&b), previous),
+            StepAction::OpenCatalogItem(item) if item.uri == anchor));
+        for (cur, expected) in [(&anchor, &b), (&b, &a)] {
+            assert!(matches!(confirmed_queue_step(&mut rig, cur, NEXT),
+                StepAction::OpenMediaUri { uri, .. } if &uri == expected));
+        }
+        assert!(matches!(rig.step(Some(&a), NEXT),
+            StepAction::OpenCatalogItem(item) if item.uri == next));
+        assert_eq!(rig.catalog.queue().items(), saved);
+        assert_eq!(rig.catalog.queue_order(), order);
+        assert_eq!(rig.catalog.save_queue(), Ok(false));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        // An explicit Play Next can reassign a saved occurrence, even if
+        // moving it to the head happens not to change its base position.
+        rig.catalog
+            .insert_queue_next(Some(&anchor), row(other.clone()));
+        assert!(matches!(confirmed_queue_step(&mut rig, &anchor, NEXT),
+            StepAction::OpenMediaUri { uri, .. } if uri == other));
+        assert!(matches!(rig.step(Some(&other), NEXT),
+            StepAction::OpenCatalogItem(item) if item.uri == next));
+        assert_eq!(rig.catalog.queue().items(), &saved[..1]);
+    }
+}
+
+#[test]
+fn private_arrangements_do_not_reauthorize_saved_public_rows() {
+    let mut rig = CatalogRig::new("private-queue-scope");
+    let item = |name: &str| {
+        QueueItem::new(
+            MediaUri::HttpUrl(format!("https://example.org/{name}")),
+            "Same",
+            Kind::Audio,
+        )
+    };
+    let [old, public, private, anchor] = ["old", "new", "secret", "source"].map(item);
+    rig.catalog.push_queue_item(old.clone());
+    assert_eq!(rig.catalog.save_queue(), Ok(true));
+    rig.catalog = super::open_catalog(&rig.locations_file(), &rig.data_dir());
+    rig.catalog.push_queue_item(public.clone());
+    assert_eq!(rig.catalog.save_queue(), Ok(true));
+    let file = rig.data_dir().join("queue.json");
+    let saved = std::fs::read(&file).unwrap();
+    assert!(rig.catalog.sync_queue_privacy(true));
+    rig.catalog
+        .insert_queue_next(Some(&anchor.uri), old.clone());
+    rig.catalog
+        .insert_queue_next(Some(&anchor.uri), private.clone());
+    assert!(matches!(confirmed_queue_step(&mut rig, &anchor.uri, NEXT),
+        StepAction::OpenMediaUri { uri, .. } if uri == private.uri));
+    assert!(rig.catalog.sync_queue_privacy(false));
+    assert!(rig.catalog.queue_return_anchor().is_none());
+    assert!(matches!(confirmed_queue_step(&mut rig, &anchor.uri, NEXT),
+        StepAction::OpenMediaUri { uri, .. } if uri == public.uri));
+    assert!(matches!(
+        rig.step(Some(&public.uri), NEXT),
+        StepAction::EndOfList
+    ));
+    assert_eq!(rig.catalog.queue().items(), &[old]);
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+}
+
+#[test]
+fn native_source_admission_cannot_steal_an_interruption_until_loaded() {
+    use iris_core::player::SessionEvent;
+
+    let (_dir, data, _, mut app) = CatalogRig::new_app_model("queue-selection-load");
+    let now = Instant::now();
+    let source = MediaUri::Local(data.join("source.mp4"));
+    let cut = MediaUri::Local(data.join("cut.mp4"));
+    let tail = MediaUri::Local(data.join("tail.mp4"));
+    // Queueing before the first source is confirmed is still an explicit edit.
+    for uri in [&cut, &tail] {
+        assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Same", Kind::Video)));
+    }
+    app.playback.session_mut().uri = Some(source.clone());
+    app.finish_media_open();
+    assert!(matches!(app.step_media(1, false, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == cut));
+    app.playback.session_mut().uri = Some(cut.clone());
+    app.finish_media_open();
+    let path = data.join("queue.json");
+    let bytes = std::fs::read(&path).unwrap();
+    for attempt in 0..3 {
+        let generation = app.begin_local_uri_open(cut.clone(), crate::LocalOpenIntent::Select);
+        app.catalog.prepare_native_source(cut.clone());
+        assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+        if attempt == 0 {
+            assert!(app.cancel_in_flight_media_loads());
+            assert!(
+                app.playback
+                    .accept_prepared_local_load(generation)
+                    .is_none()
+            );
+            continue;
+        }
+        assert!(
+            app.playback
+                .accept_prepared_local_load(generation)
+                .is_some()
+        );
+        app.playback.session_mut().loaded = false;
+        app.finish_media_open();
+        assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+        if attempt == 1 {
+            app.process_session_updates(vec![SessionEvent::Error(-13)], false, now);
+            assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+            assert!(app.catalog.is_queue_active(Some(&cut)));
+        } else {
+            app.playback.session_mut().simulate_loaded();
+            app.process_session_updates(vec![SessionEvent::Loaded], false, now);
+        }
+    }
+    assert_eq!(app.catalog.queue_return_anchor(), None);
+    assert!(!app.catalog.is_queue_active(Some(&cut)));
+    assert!(!app.can_step_media(1));
+    assert!(matches!(app.step_media(1, false, now), StepAction::Noop));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    app.select_manual_queue();
+    assert!(matches!(app.step_media(1, false, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == tail));
+    app.shutdown_plugins();
+}
+
+#[test]
 fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_current() {
     let mut rig = CatalogRig::new("catalog-loop-modes");
     let single_dir = rig.dir.0.join("Single");

@@ -252,9 +252,10 @@ impl CatalogController {
         self.store
             .suppress_playback_progress(private || self.current_media_private);
         if private {
-            self.queue_before_privacy = Some(self.queue.clone());
+            self.queue_before_privacy = Some((self.queue.clone(), self.cut_ins.clone()));
             self.queue.invalidate_rows();
-        } else if let Some(queue) = self.queue_before_privacy.take() {
+        } else if let Some((queue, cut_ins)) = self.queue_before_privacy.take() {
+            self.cut_ins = cut_ins;
             self.queue.replace(queue);
             // Previous / Next must not reinsert a private cut-in or playlist.
             self.queue_played.clear();
@@ -289,6 +290,7 @@ impl CatalogController {
             self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
         }
         self.reset_queue_context();
+        self.schedule_queue_rows(0, count);
         Ok(count)
     }
 
@@ -613,7 +615,7 @@ impl CatalogController {
             self.queue_store = queue_store;
             self.jobs.flush.queue_sync = None;
             if self.queue_before_privacy.is_some() {
-                self.queue_before_privacy = Some(loaded_queue);
+                self.queue_before_privacy = Some((loaded_queue, Default::default()));
             } else {
                 self.queue.replace(loaded_queue);
                 self.reset_queue_context();

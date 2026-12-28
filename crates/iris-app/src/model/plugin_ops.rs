@@ -311,7 +311,7 @@ impl<S: SessionPort> AppModel<S> {
                 (None, np)
             }
             PluginSideEffect::PlaybackStopped => {
-                self.opening_native_queue = None;
+                self.opening_native = None;
                 self.catalog.prepare_native_queue_item(None);
                 self.queue_pause_after_each = false;
                 self.playback.on_media_stopped();
@@ -453,7 +453,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(super) fn finish_cancelled_opening_group(&mut self) {
-        self.opening_native_queue = None;
+        self.opening_native = None;
         self.catalog.prepare_native_queue_item(None);
         self.playback.on_media_stopped();
         self.plugins

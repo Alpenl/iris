@@ -957,6 +957,29 @@ fn confirmed_group_takes_ownership_from_cut_in_after_retry_even_with_the_same_ur
     assert!(!catalog.is_queue_active(Some(&queued)));
     assert_eq!(rig.ctrl.playlist_position(Some(&queued)), Some((PLUGIN, 2)));
     assert_eq!(catalog.queue().len(), 1);
+
+    // The two occurrences share their URI with the retained manual row.
+    // Following the group must resolve the other occurrence, not consume it.
+    let saved = catalog.queue_items_snapshot();
+    let action = catalog.step(
+        &mut rig.ctrl,
+        &mut rig.player,
+        &rig.settings,
+        Some(&queued),
+        crate::StepOptions {
+            delta: 1,
+            wrap: true,
+            shuffle: false,
+        },
+        Instant::now(),
+    );
+    assert!(matches!(action, crate::StepAction::PluginPlaylist(_)));
+    opened(&mut rig);
+    assert!(rig.confirm_loaded());
+    assert_eq!(rig.player.uri.as_ref(), Some(&queued));
+    assert_eq!(rig.ctrl.playlist_position(Some(&queued)), Some((PLUGIN, 0)));
+    assert_eq!(catalog.queue().items(), saved);
+    assert!(catalog.queue_return_anchor().is_none());
 }
 
 #[test]
