@@ -173,6 +173,17 @@ impl Plugin {
         referer: String,
         media_id: Option<String>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let referer = match parser::normalize_share_url(&referer) {
+            Ok(value) => value,
+            Err(message) => {
+                return Ok(vec![source_error(
+                    request_id,
+                    message,
+                    SourceErrorKind::Config,
+                    None,
+                )]);
+            }
+        };
         let (post_id, _) = match parser::extract_post_identity(&referer) {
             Ok(value) => value,
             Err(message) => {
@@ -203,6 +214,17 @@ impl Plugin {
         request_id: Id,
         referer: String,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let referer = match parser::normalize_share_url(&referer) {
+            Ok(value) => value,
+            Err(_) => {
+                return Ok(vec![HostCommand::ProvideSourcePage {
+                    request_id,
+                    page: Box::new(build_prompt_page_with_hint(
+                        "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
+                    )),
+                }]);
+            }
+        };
         let (post_id, mid) = match parser::extract_post_identity(&referer) {
             Ok(value) => value,
             Err(_) => {
