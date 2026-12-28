@@ -2403,6 +2403,61 @@ mod tests {
     }
 
     #[test]
+    fn fixed_window_resize_survives_pending_load_and_replacement() {
+        let now = Instant::now();
+        let bounds = rect(120., 100., 960., 540.);
+        // Preparing another item leaves the previous session's dimensions visible.
+        let video = media(7, 1280., 720.);
+        let loading = BoundsApplyInput {
+            frame: WindowSnapshotInput {
+                active_video: Some(video.size),
+                ..snapshot_at(bounds)
+            },
+            generation: None,
+            media: None,
+            scale: 1.,
+            dragging: false,
+        };
+        let replaced = BoundsApplyInput {
+            generation: Some(8),
+            media: Some(media(8, 1280., 720.)),
+            ..loading
+        };
+        for (desired, minimum) in [
+            ((320., 200.), (240., 120.)),
+            ((800., 500.), MIN_WINDOW_SIZE),
+        ] {
+            let mut geom = WindowGeometryState::new(1., initial_normal(), false);
+            let plan = geom.plan_window_resize_with_min(
+                PresetResizeInput {
+                    desired,
+                    fullscreen: false,
+                    maximized: false,
+                    bounds,
+                    raw_display: macos_desktop_display(),
+                    fit_enabled: false,
+                    active_video: Some(video),
+                    chrome_insets: (0., 0.),
+                },
+                minimum,
+                now,
+            );
+            let request = plan.schedule_bounds.expect("fixed size requested");
+            assert_eq!((request.rect().w, request.rect().h), desired);
+            assert!(
+                loading.can_apply(request, Some(loading)),
+                "pending load cancelled {request:?}"
+            );
+            assert!(loading.can_apply(request, Some(replaced)));
+            assert!(loading.receipt(request, Some(replaced)).is_none());
+            let seq = geom.register_bounds_apply_target(request);
+            geom.plan_window_fit(fit_at(bounds), macos_desktop_display, None, now);
+            assert!(geom.claim_bounds_apply(seq));
+            assert!(!geom.claim_bounds_apply(seq));
+        }
+    }
+
+    #[test]
     fn idle_fit_preserves_window_resizes_but_revokes_video_scaling() {
         let now = Instant::now();
         let bounds = rect(120., 100., 960., 540.);
