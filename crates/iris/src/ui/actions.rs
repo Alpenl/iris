@@ -13,10 +13,20 @@ use iris_core::locale::UiLocale;
 use iris_core::player::SubtitleSlot;
 
 use super::WindowShell;
+use super::content_control::ContentIntent;
 use super::views::model_listener;
 use crate::platform;
 
 macro_rules! unit_keymap_actions {
+    (content { $( $id:literal => $action:ident : $intent:expr ),+ $(,)? } $($rest:tt)*) => {
+        // GPUI, palette availability and the companion's live keymap share this mapping.
+        pub(super) const CONTENT_ACTIONS: &[(&str, ContentIntent)] = &[$(($id, $intent)),+];
+
+        unit_keymap_actions! {
+            $( $id => $action : |this, _, cx| this.run_content($intent, true, cx), )+
+            $($rest)*
+        }
+    };
     ($( $id:literal => $action:ident : |$this:ident, $w:pat_param, $cx:ident| $body:expr ),+ $(,)?) => {
         actions!(iris, [ $( $action ),+ ]);
 
@@ -68,7 +78,15 @@ macro_rules! unit_keymap_actions {
 }
 
 unit_keymap_actions! {
-    "toggle_pause" => TogglePause: |this, _, cx| this.toggle_pause(cx),
+    content {
+        "toggle_pause" => TogglePause: ContentIntent::Pause,
+        "open_prev" => OpenPreviousMedia: ContentIntent::StepMedia(-1),
+        "open_next" => OpenNextMedia: ContentIntent::StepMedia(1),
+        "photo_prev" => PreviousPhoto: ContentIntent::StepPhoto(-1),
+        "photo_next" => NextPhoto: ContentIntent::StepPhoto(1),
+        "photo_advance" => AdvancePhoto: ContentIntent::PhotoAdvance,
+        "toggle_slideshow" => ToggleSlideshow: ContentIntent::Slideshow,
+    }
     "seek_back" => SeekBackwardExact: |this, _, cx| this.seek_relative_step(false, cx),
     "seek_back_large" => SeekBackwardLarge: |this, _, cx| this.seek_relative_large(false, cx),
     "seek_forward_large" => SeekForwardLarge: |this, _, cx| this.seek_relative_large(true, cx),
@@ -122,7 +140,6 @@ unit_keymap_actions! {
     "prev_time_marker" => PrevTimeMarker: |this, _, cx| this.step_time_marker(false, cx),
     "next_time_marker" => NextTimeMarker: |this, _, cx| this.step_time_marker(true, cx),
     "toggle_image_size" => ToggleImageSize: |this, w, cx| this.toggle_image_size_at(None, w, cx),
-    "photo_advance" => AdvancePhoto: |this, _, cx| this.advance_photo(cx),
     "fit_image" => FitImage: |this, _, cx| this.fit_image(cx),
     "zoom_in" => ZoomIn: |this, w, cx| this.zoom_by_key(0.25, w, cx),
     "zoom_out" => ZoomOut: |this, w, cx| this.zoom_by_key(-0.25, w, cx),
@@ -131,11 +148,6 @@ unit_keymap_actions! {
     "toggle_hflip" => ToggleHFlip: |this, _, cx| this.flip_display_axis(true, cx),
     "toggle_vflip" => ToggleVFlip: |this, _, cx| this.flip_display_axis(false, cx),
     "toggle_filmstrip" => ToggleFilmstrip: |this, _, cx| this.toggle_filmstrip(cx),
-    "toggle_slideshow" => ToggleSlideshow: |this, _, cx| this.toggle_slideshow(cx),
-    "open_next" => OpenNextMedia: |this, _, cx| this.next_item(cx),
-    "open_prev" => OpenPreviousMedia: |this, _, cx| this.prev_item(cx),
-    "photo_next" => NextPhoto: |this, _, cx| this.step_photo(1, cx),
-    "photo_prev" => PreviousPhoto: |this, _, cx| this.step_photo(-1, cx),
     "photo_compare" => ComparePhotos: |this, _, cx| this.toggle_photo_compare(cx),
     "photo_gallery" => PhotoGallery: |this, _, cx| this.toggle_gallery(cx),
     "photo_shuffle" => ShuffleSlideshow: |this, _, cx| this.toggle_slideshow_shuffle(cx),
@@ -589,13 +601,13 @@ pub(super) fn media_shortcut_scope(kind: Option<iris_core::library::Kind>) -> u8
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PhotoPrimaryAction {
+pub(super) enum PhotoPrimaryAction {
     StopSlideshow,
     ToggleAnimation,
     Next,
 }
 
-fn photo_primary_action(slideshow: bool, animated: bool) -> PhotoPrimaryAction {
+pub(super) fn photo_primary_action(slideshow: bool, animated: bool) -> PhotoPrimaryAction {
     if slideshow {
         PhotoPrimaryAction::StopSlideshow
     } else if animated {
@@ -730,16 +742,11 @@ impl WindowShell {
         }
     }
 
-    fn photo_primary_action(&self) -> PhotoPrimaryAction {
-        photo_primary_action(
-            self.catalog_ui.slideshow.is_active(),
-            self.photo_animated() && self.photo_ready(),
-        )
-    }
-
     pub(super) fn hint_target<'a>(&self, id: &'a str, scope: u8) -> Option<&'a str> {
         if id == "toggle_pause" && scope == keymap::SCOPE_IMAGE {
-            return (self.photo_primary_action() == PhotoPrimaryAction::ToggleAnimation)
+            return self
+                .content_control(ContentIntent::PhotoAdvance)
+                .plays_animation()
                 .then_some("photo_advance");
         }
         Some(id)
@@ -751,19 +758,6 @@ impl WindowShell {
         self.live_keymap()
             .key_hint_string(id, scope, platform::IS_MACOS)
             .map(SharedString::from)
-    }
-
-    fn advance_photo(&mut self, cx: &mut Context<Self>) {
-        if self.shortcut_scope() != keymap::SCOPE_IMAGE {
-            return;
-        }
-        match self.photo_primary_action() {
-            PhotoPrimaryAction::StopSlideshow => self.toggle_slideshow(cx),
-            PhotoPrimaryAction::ToggleAnimation => self.toggle_photo_animation(cx),
-            PhotoPrimaryAction::Next => {
-                self.step_photo(1, cx);
-            }
-        }
     }
 
     fn step_ui_size(&mut self, delta: i32, cx: &mut Context<Self>) {
@@ -1163,6 +1157,25 @@ mod tests {
             assert!(km.reset_binding("frame_forward"));
             check(&km, &TogglePause);
         });
+    }
+
+    #[test]
+    fn document_content_commands_obey_live_bindings_and_the_input_firewall() {
+        let mut km = Keymap::default();
+        km.import_json(
+            r#"{
+            "scheme":"iris_default",
+            "overrides":{"toggle_pause":"f8","open_next":"alt-n","toggle_info":"left"},
+            "extra_bindings":{"toggle_pause":["alt-p"]}
+        }"#,
+        )
+        .unwrap();
+        let bindings = crate::with_test_app(|cx| runtime_bindings(&km, cx));
+        assert_viewport_key(&bindings, "alt-n", None, true, &OpenNextMedia);
+        assert_viewport_key(&bindings, "pageup", None, true, &OpenPreviousMedia);
+        assert_viewport_key(&bindings, "f8", None, true, &TogglePause);
+        assert_viewport_key(&bindings, "alt-p", None, true, &TogglePause);
+        assert_viewport_key(&bindings, "left", None, true, &ToggleInfo);
     }
 
     #[test]

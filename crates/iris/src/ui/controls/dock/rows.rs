@@ -8,6 +8,7 @@ use iris_core::library::Kind;
 use iris_core::player::{TrackKind, format_time};
 
 use super::super::super::WindowShell;
+use super::super::super::content_control::ContentIntent;
 use super::super::super::kit::{Button, hstack, icon_on_ghost, text_button, tip};
 use super::super::super::plugin_ui::render_plugin_status_slot;
 use super::super::super::state::PopoverKind;
@@ -75,17 +76,20 @@ fn build_av_tokens(
     toks.push(DockToken::Item(
         step_button(model, "prev", -1, t, cx).into_any_element(),
     ));
-    let (play_glyph, play_lbl) = if state.paused {
+    let play = m.content_control(ContentIntent::Pause);
+    let paused = play.paused(m);
+    let (play_glyph, play_lbl) = if paused {
         (Icon::Play, loc.pick("播放", "Play"))
     } else {
         (Icon::Pause, loc.pick("暂停", "Pause"))
     };
     toks.push(DockToken::Item(
-        Button::ghost(("play", usize::from(state.paused)), t)
+        Button::ghost(play.play_id("play", paused), t)
             .child(icon_on_ghost(play_glyph, t.text, t))
-            .tooltip(m.act_tip(play_lbl, "toggle_pause"))
-            .on_click(model_listener(model, |this, _, _, cx| {
-                this.toggle_pause(cx)
+            .disabled(!play.enabled())
+            .tooltip(m.act_tip(play_lbl, play.hint_id()))
+            .on_click(model_listener(model, move |this, _, window, cx| {
+                this.activate_control(play, window, true, cx);
             })),
     ));
     toks.push(DockToken::Item(
@@ -359,23 +363,24 @@ fn build_photo_tokens(
         step_button(model, "next", 1, t, cx).into_any_element(),
     ));
 
-    let playing = m.catalog_ui.slideshow.is_active();
-    if m.photo_animated() && m.photo_ready() {
-        let paused = m.photo_animation_paused();
+    let play = m.content_control(ContentIntent::Pause);
+    let paused = play.paused(m);
+    if play.plays_animation() {
         let (icon, label) = if paused {
             (Icon::Play, loc.pick("播放动图", "Play Animation"))
         } else {
             (Icon::Pause, loc.pick("暂停动图", "Pause Animation"))
         };
         toks.push(DockToken::Item(
-            Button::icon(("photo-animation", usize::from(paused)), icon, t)
+            Button::icon(play.play_id("photo-animation", paused), icon, t)
                 .selected(!paused)
-                .tooltip(m.act_tip(label, "toggle_pause"))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.toggle_photo_animation(cx);
+                .tooltip(m.act_tip(label, play.hint_id()))
+                .on_click(model_listener(model, move |this, _, window, cx| {
+                    this.activate_control(play, window, true, cx);
                 })),
         ));
-    } else if vis.show_photo_slideshow && (playing || m.can_step_photo(1)) {
+    } else if vis.show_photo_slideshow && play.enabled() {
+        let playing = !paused;
         let (glyph, label) = if playing {
             (Icon::Pause, loc.pick("暂停幻灯片", "Pause Slideshow"))
         } else {
@@ -383,14 +388,14 @@ fn build_photo_tokens(
         };
         let interval = m.catalog_ui.slideshow.interval().label(loc);
         toks.push(DockToken::Item(
-            Button::icon(("photo-slideshow", usize::from(playing)), glyph, t)
+            Button::icon(play.play_id("photo-slideshow", paused), glyph, t)
                 .selected(playing)
                 .tooltip(tip(
                     format!("{label} · {interval}"),
-                    m.key_hint("toggle_slideshow"),
+                    m.key_hint(play.hint_id()),
                 ))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.toggle_slideshow(cx)
+                .on_click(model_listener(model, move |this, _, window, cx| {
+                    this.activate_control(play, window, true, cx);
                 })),
         ));
     }
