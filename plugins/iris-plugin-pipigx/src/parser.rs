@@ -25,8 +25,52 @@ pub struct ParsedPost {
     pub media: Vec<MediaItem>,
 }
 
+pub fn normalize_share_url(raw: &str) -> Result<String, String> {
+    // Clipboard/share sheets may add invisible direction marks, whitespace,
+    // Markdown wrappers, or escaped ampersands around an otherwise valid URL.
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !matches!(
+            *ch,
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{200E}' | '\u{200F}'
+                | '\u{202A}' | '\u{202B}' | '\u{202C}' | '\u{202D}' | '\u{202E}'
+                | '\u{2066}' | '\u{2067}' | '\u{2068}' | '\u{2069}' | '\u{FEFF}'
+        ))
+        .collect();
+    let cleaned = cleaned.trim();
+    let start = cleaned
+        .find("https://")
+        .or_else(|| cleaned.find("http://"))
+        .unwrap_or(0);
+    let mut candidate = &cleaned[start..];
+    let end = candidate
+        .char_indices()
+        .find(|(_, ch)| {
+            ch.is_whitespace()
+                || matches!(*ch, '"' | '\'' | '<' | '>' | '`' | '[' | ']')
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(candidate.len());
+    candidate = &candidate[..end];
+    candidate = candidate.trim_end_matches(|ch: char| {
+        matches!(ch, ')' | '}' | '，' | '。' | ',' | ';' | '；' | '!' | '！')
+    });
+    let normalized = candidate.replace("\\&", "&");
+    let normalized = if normalized.starts_with("h5.ippzone.com/")
+        || normalized.starts_with("share.ippzone.com/")
+        || normalized.starts_with("h5.pipigx.com/")
+    {
+        format!("https://{normalized}")
+    } else {
+        normalized
+    };
+    let parsed = Url::parse(&normalized).map_err(|_| "分享链接格式无效".to_owned())?;
+    Ok(parsed.to_string())
+}
+
 pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>), String> {
-    let parsed = Url::parse(shared_url).map_err(|_| "分享链接格式无效".to_owned())?;
+    let normalized = normalize_share_url(shared_url)?;
+    let parsed = Url::parse(&normalized).map_err(|_| "分享链接格式无效".to_owned())?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("分享链接协议无效".to_owned());
     }
@@ -235,6 +279,23 @@ fn validate_media_url(raw: &str) -> Result<(), String> {
 mod tests {
     use super::{MediaKind, extract_post_identity, parse_share_response};
     use iris_plugin_sdk::serde_json::json;
+
+    #[test]
+    fn parses_the_real_pipi_spacey_share_link_even_with_clipboard_wrappers() {
+        let url = "https://h5.ippzone.com/spacey/post/905870230587?zy_to=copy_link&share_count=1&m=7b4b8f51f7611342c100eebab2e45211&app=&type=post&did=bc0131d83ec3eceb&mid=8281720543066&pid=905870230587";
+        assert_eq!(
+            extract_post_identity(url).unwrap(),
+            ("905870230587".to_owned(), Some("8281720543066".to_owned()))
+        );
+        assert_eq!(
+            extract_post_identity(&format!("  \\u{FEFF}<{url}>\\u{200B}  ")).unwrap(),
+            ("905870230587".to_owned(), Some("8281720543066".to_owned()))
+        );
+        assert_eq!(
+            extract_post_identity(&format!("[{url}]({url})")).unwrap(),
+            ("905870230587".to_owned(), Some("8281720543066".to_owned()))
+        );
+    }
 
     #[test]
     fn parses_old_and_new_share_urls() {
