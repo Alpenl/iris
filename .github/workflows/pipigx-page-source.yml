@@ -31,7 +31,12 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p review
-          for spec in             'd1.a:d1-a'             'e1.a:e1-a'             'yt.g:yt-g'             'cn.xiaochuankeji.zuiyouLite.data.navtag.NavigatorTag:NavigatorTag'; do
+          for spec in             'd1.a:d1-a'             'e1.a:e1-a'             'yt.g:yt-g'             'cn.xiaochuankeji.zuiyouLite.data.navtag.NavigatorTag:NavigatorTag' \
+            'cn.xiaochuan.report.cache.PageSourceBean:PageSourceBean' \
+            'wx.f:wx-f' \
+            'tv.b:tv-b' \
+            'rf.c:rf-c' \
+            'com.thefrodo.leak.canary.v:channel-provider'; do
             cls="${spec%%:*}"
             out="${spec##*:}"
             jadx/bin/jadx -r -j 8 --single-class "$cls" --single-class-output "review/$out.java" pipigx.apk || true
