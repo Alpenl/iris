@@ -99,6 +99,11 @@ jobs:
                               if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature)) {
                                   return baseVm.resolveClass("android/content/Context");
                               }
+                              if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
+                                  String className = ((DvmClass) object).getName();
+                                  int separator = className.lastIndexOf('/');
+                                  return new StringObject(baseVm, separator >= 0 ? className.substring(separator + 1) : className);
+                              }
                               if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
                                   return baseVm.resolveClass("android/content/pm/PackageManager").newObject(null);
                               }
@@ -114,6 +119,11 @@ jobs:
                               }
                               if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature)) {
                                   return baseVm.resolveClass("android/content/Context");
+                              }
+                              if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
+                                  String className = ((DvmClass) object).getName();
+                                  int separator = className.lastIndexOf('/');
+                                  return new StringObject(baseVm, separator >= 0 ? className.substring(separator + 1) : className);
                               }
                               if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
                                   return baseVm.resolveClass("android/content/pm/PackageManager").newObject(null);
