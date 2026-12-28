@@ -188,16 +188,71 @@ def video_rect(session):
 
 
 def check_playlist_end(session, x, last, queue, expected):
-    # Double-click plays the last row while the source is active. Let the file reach EOF
-    # naturally, then verify the manual queue did not become a cut-in.
-    reply(session, f"double-click {x} 256")
-    wait(lambda: session.media_is_ready(last), bool, "manual queue double-click playback")
-    check(reply(session, "mpv seek 99 absolute+exact").endswith(" ok"), "seek near end")
+    """Observe one loaded row from the paused seek through natural keep-open EOF."""
+    saved = json.loads(queue.read_text(encoding="utf-8"))
+    check([item["title"] for item in saved["items"]] == expected, "unexpected manual queue before playback")
+    before = interaction(session)
+
+    def opened():
+        state = interaction(session)
+        check(state["window_id"] == before["window_id"], "wrong window opening the last row")
+        if state["committed_generation"] != before["committed_generation"] and session.media_is_ready(last):
+            return state["committed_generation"]
+        return None
+
+    check(reply(session, f"double-click {x} 256") != "failed", "double-click last row")
+    generation = wait(opened, lambda g: g is not None, "new load of last queue row")
+
+    def same_row():
+        state = interaction(session)
+        check(state["window_id"] == before["window_id"], "queue playback changed window")
+        check(state["committed_generation"] == generation, "queue playback changed generation")
+        check(state["media_ready"], "queue playback lost readiness")
+        check(at_path(session, last), "queue playback changed path")
+
+    def sample():
+        # Property reads are separate round trips. Reject a mixed observation.
+        same_row()
+        point = dict(pause=session.get_prop("pause"), seeking=session.get_prop("seeking"),
+                     pos=number(session, "time-pos"), eof=session.get_prop("eof-reached"))
+        same_row()
+        return point
+
+    def paused(point):
+        check(point["eof"] != "yes", "EOF before resume")
+        return point["pause"] == "yes" and point["eof"] == "no"
+
+    same_row()
+    check(session.pause_playback(), "pause last row")
+    wait(sample, paused, "pause baseline")
+    # At 4 fps leave twelve frames to observe playback after seek completion.
+    target = DURATION - 3
+    check(reply(session, f"mpv seek {target} absolute+exact").endswith(" ok"), "seek near end")
+    landed = wait(sample, lambda p: paused(p) and p["seeking"] == "no" and p["pos"] is not None
+                  and abs(p["pos"] - target) <= 0.25, "settled seek before EOF")["pos"]
     check(reply(session, "mpv set pause no").endswith(" ok"), "resume queue playback")
-    wait(lambda: session.get_prop("eof-reached"), lambda value: value == "yes", "natural queue end")
-    wait(lambda: session.query_ui_line(), lambda line: f"queue={len(expected)} " in line, "preserved manual queue")
-    check([item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]] == expected,
-          "last row removed at EOF")
+    playing = []
+
+    def finished(point):
+        pos = point["pos"]
+        if point["eof"] == "yes":
+            check(playing, "EOF without observed resume")
+            check(len(playing) >= 2 and playing[-2] > landed, "EOF without clock progression")
+            return (point["pause"] == "yes" and point["seeking"] == "no" and pos is not None
+                    and DURATION - 0.5 <= pos <= DURATION + 0.25
+                    and " paused=true " in reply(session, "state"))
+        if point["eof"] == "no" and point["pause"] == point["seeking"] == "no" and pos is not None:
+            check(pos >= (playing[-1] if playing else landed), "queue playback clock reversed")
+            if not playing or pos > playing[-1]:
+                playing.append(pos)
+        return False
+
+    end = wait(sample, finished, "playing clock and natural queue end")
+    check(f"queue={len(expected)} " in session.query_ui_line(), "manual queue length changed at EOF")
+    check(json.loads(queue.read_text(encoding="utf-8")) == saved, "manual queue changed at EOF")
+    check(finished(sample()), "last row left EOF during queue checks")
+    return dict(window=before["window_id"], generation=generation, landed_s=landed,
+                samples=len(playing), playing_s=[playing[0], playing[-1]], eof_s=end["pos"])
 
 
 def check_playlist_drop(session, movie):
@@ -300,7 +355,7 @@ def check_playlist_drop(session, movie):
          lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
          "selection advanced after delete")
     last = session.private_dir / expected[-1]
-    check_playlist_end(session, x, last, queue, expected)
+    completion = check_playlist_end(session, x, last, queue, expected)
     # Deleting the currently playing last row works cleanly and retreats selection to the previous item.
     # NowPlaying section collapses once the manual queue owns playback, so row 1 ("third clip.mp4") is at y=192.
     reply(session, f"click {x} 192")
@@ -314,7 +369,7 @@ def check_playlist_drop(session, movie):
     wait(lambda: interaction(session),
          lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
          "selection retreated to previous row after deleting last row")
-    return {"queue": expected, "windows": 1, "manual_eof": True, "single_click_preview": True,
+    return {"queue": expected, "windows": 1, "manual_eof": completion, "single_click_preview": True,
             "multiselect": True, "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
 
 

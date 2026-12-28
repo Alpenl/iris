@@ -57,7 +57,9 @@ class Clip:
                          photo_native=False, media_ready=not (self.finished and self.fault == "loading"))
             return 0, prefix + json.dumps(state)
         if self.command == "state":
-            return 0, prefix + f"pos=99.75 dur=100.00 paused={str(self.finished).lower()} vol=50"
+            # The host can observe the automatic pause after the backend does.
+            paused = self.elapsed > 100 - self.landing and self.fault != "host playing"
+            return 0, prefix + f"pos=99.75 dur=100.00 paused={str(paused).lower()} vol=50"
         return 0, "[iris/control] " + self.command + " ok"
 
     @property
@@ -67,6 +69,10 @@ class Clip:
     def get_prop(self, prop):
         path = "other.mp4" if self.finished and self.fault == "wrong clip" else str(self.path)
         position = self.landing if self.fault == "stalled" else min(99.75, self.landing + self.elapsed)
+        if self.fault == "one step" and not self.finished:
+            position = min(position, self.landing + 0.25)
+        if self.fault == "replay" and self.elapsed >= 1:
+            position = 0
         return {"path": path, "video-params/w": "256", "duration": "100",
                 "pause": "yes" if self.paused or self.finished else "no",
                 "eof-reached": "yes" if self.finished else "no",
@@ -86,12 +92,20 @@ class PlaylistEndTests(unittest.TestCase):
         clip = Clip(directory / expected[-1], queue, fault)
         with patch.dict(check_end.__globals__, time=clip):
             report = check_end(clip, 100, clip.path, queue, expected)
+        self.assertEqual(clip.commands.count("double-click 100 256"), 1)
+        self.assertEqual(clip.commands.count("mpv set pause yes"), 1)
         self.assertEqual(clip.commands.count("mpv set pause no"), 1)
         self.assertEqual(sum(c.startswith("mpv seek ") for c in clip.commands), 1)
         return report
 
     def test_progress_to_the_last_frame(self):
-        self.observe()
+        report = self.observe()
+        self.assertEqual((report["window"], report["generation"]), (1, 2))
+        self.assertGreaterEqual(report["samples"], 2)
+        self.assertLess(*report["playing_s"])
+        self.assertGreater(report["playing_s"][-1], report["landed_s"])
+        self.assertEqual(report["eof_s"], 99.75)
+        self.assertNotIn("mp4", json.dumps(report))
 
     def test_command_acknowledgements_cannot_confirm_completion(self):
         for fault, reason in [
@@ -99,7 +113,8 @@ class PlaylistEndTests(unittest.TestCase):
             ("resume ignored", "resume"), ("seek ignored", "settled seek"), ("seeking", "settled seek"),
             ("stalled", "clock progression"), ("old load", "new load"), ("reopened", "generation"),
             ("wrong clip", "path"), ("wrong window", "window"), ("loading", "readiness"),
-            ("changed queue", "manual queue"),
+            ("changed queue", "manual queue"), ("one step", "clock progression"),
+            ("replay", "clock reversed"), ("host playing", "natural queue end"),
         ]:
             with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, reason):
                 self.observe(fault)
