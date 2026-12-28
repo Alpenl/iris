@@ -40,20 +40,30 @@ pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>
     }
 
     let path_parts: Vec<_> = parsed.path_segments().map(|parts| parts.collect()).unwrap_or_default();
-    if let Some(pos) = path_parts.iter().position(|part| *part == "post") {
-        if pos == 0 || !matches!(path_parts[pos - 1], "pp" | "spacey") {
-            return Err("这不是皮皮搞笑分享链接".to_owned());
+    let post_pos = path_parts.iter().position(|part| *part == "post")
+        .ok_or_else(|| "这不是皮皮搞笑分享链接".to_owned())?;
+    if post_pos == 0
+        || !matches!(path_parts[post_pos - 1], "pp" | "spacey")
+        || path_parts.len() != post_pos + 2
+    {
+        return Err("这不是皮皮搞笑分享链接".to_owned());
+    }
+    let path_pid = path_parts.get(post_pos + 1)
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .cloned()
+        .ok_or_else(|| "分享链接中找不到有效的帖子 ID".to_owned())?;
+    let query_pid = parsed.query_pairs().find_map(|(key, value)| {
+        (key == "pid").then(|| value.into_owned())
+    });
+    if let Some(query_pid) = query_pid {
+        if query_pid.is_empty()
+            || !query_pid.bytes().all(|byte| byte.is_ascii_digit())
+            || query_pid != path_pid
+        {
+            return Err("分享链接中的帖子 ID 不一致".to_owned());
         }
     }
-    let path_pid = path_parts.iter().position(|part| *part == "post")
-        .and_then(|pos| path_parts.get(pos + 1).map(|value| (*value).to_owned()))
-        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()));
-
-    let query_pid = parsed.query_pairs().find_map(|(k, v)| {
-        (k == "pid" && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| v.into_owned())
-    });
-    let pid = query_pid.or(path_pid).ok_or_else(|| "分享链接中找不到帖子 ID".to_owned())?;
+    let pid = path_pid;
 
     let mid = parsed.query_pairs().find_map(|(k, v)| {
         (k == "mid" && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
@@ -237,6 +247,9 @@ mod tests {
             ("456".to_owned(), Some("789".to_owned()))
         );
         assert!(extract_post_identity("https://h5.ippzone.com/user/post/456?pid=456").is_err());
+        assert!(extract_post_identity("https://h5.ippzone.com/pp/post/123?pid=456").is_err());
+        assert!(extract_post_identity("https://h5.ippzone.com/not-a-post?pid=123").is_err());
+        assert!(extract_post_identity("https://h5.ippzone.com/pp/post/123/extra?pid=123").is_err());
     }
 
     #[test]
