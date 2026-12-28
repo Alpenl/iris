@@ -5,7 +5,7 @@
 
 mod sections;
 
-use crate::ui::content_control::ContentIntent;
+use crate::ui::actions::ContentIntent;
 use std::time::Instant;
 
 use crate::ui::kit::IconSize;

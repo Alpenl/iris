@@ -9,7 +9,7 @@ use iris_app::{CatalogController, DirRow};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
-use super::content_control::ContentIntent;
+use super::actions::ContentIntent;
 use super::kit::list_row::drag_scrollbar;
 use super::kit::text_field::TextFieldKind;
 use super::sidebar::{PlaylistNavKey, initial_playlist_focus, step_playlist_focus};

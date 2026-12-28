@@ -32,8 +32,7 @@ use iris_core::library::Kind;
 use iris_core::player::{SeekStatus, format_time};
 
 use super::IrisWindow;
-use super::actions::CONTENT_ACTIONS;
-use super::content_control::ContentIntent;
+use super::actions::{CONTENT_ACTIONS, ContentIntent};
 use super::kit::list_row::{drag_scrollbar, interactive_scrollbar};
 use super::kit::{
     Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, text_label, tip, vstack,
@@ -1298,8 +1297,8 @@ impl Render for PresenterControlWindow {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::actions::ContentIntent::{Pause, PhotoAdvance, StepMedia, StepPhoto};
     use crate::ui::actions::media_shortcut_scope;
-    use crate::ui::content_control::ContentIntent::{Pause, PhotoAdvance, StepMedia, StepPhoto};
     use gpui::{Bounds, DisplayId, Keystroke, point, px, size};
     use iris_core::keymap::{Keymap, KeymapScheme};
     use iris_core::library::Kind;

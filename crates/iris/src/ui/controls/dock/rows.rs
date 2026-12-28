@@ -8,7 +8,7 @@ use iris_core::library::Kind;
 use iris_core::player::{TrackKind, format_time};
 
 use super::super::super::WindowShell;
-use super::super::super::content_control::ContentIntent;
+use super::super::super::actions::ContentIntent;
 use super::super::super::kit::{Button, hstack, icon_on_ghost, text_button, tip};
 use super::super::super::plugin_ui::render_plugin_status_slot;
 use super::super::super::state::PopoverKind;

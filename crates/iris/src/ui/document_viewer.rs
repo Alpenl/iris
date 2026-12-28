@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::WindowShell;
-use super::content_control::{Content, ContentControl, ContentIntent};
+use super::actions::ContentIntent;
+use super::content_control::{Content, ContentControl};
 use super::kit::{
     Button, ButtonSize, ButtonVariant, hstack,
     text_field::{TextFieldSpec, render_text_field},
