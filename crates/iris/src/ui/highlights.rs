@@ -4,26 +4,52 @@ use gpui::Context;
 use iris_api::v2::enhance::ActivitySample;
 use iris_core::player::{CURVE_POINTS, smooth_curve};
 
-pub(super) fn density(activity: &[ActivitySample], duration: f64) -> Option<Vec<f32>> {
+#[derive(Clone)]
+pub(super) struct AudienceCurve {
+    pub samples: std::sync::Arc<[f32]>,
+    pub complete: bool,
+}
+
+impl AudienceCurve {
+    pub(super) fn new(samples: Vec<f32>, covered: f64) -> Self {
+        // Ignore rounding gaps and small holes totalling less than 1/32
+        // of the timeline. A burst at the start can't cover the ending.
+        Self {
+            complete: covered > CURVE_POINTS as f64 * 31. / 32.,
+            samples: samples.into(),
+        }
+    }
+}
+
+pub(super) fn density(activity: &[ActivitySample], duration: f64) -> Option<AudienceCurve> {
     if activity.is_empty() || !duration.is_finite() || duration <= 0. {
         return None;
     }
-    let mut levels = vec![0_f32; CURVE_POINTS];
+    // A comment is a discrete event. Pad both edges of the five-tap filter
+    // with zeros so the same comment carries the same weight at 00:00.
+    let mut levels = [0_f32; CURVE_POINTS + 4];
     for s in activity {
         let bin = (s.start_ms.0 as f64 / (1000. * duration) * CURVE_POINTS as f64) as usize;
-        if let Some(v) = levels.get_mut(bin) {
-            *v += s.count as f32 + (s.likes as f32).ln_1p();
+        if bin < CURVE_POINTS {
+            levels[bin + 2] += s.count as f32 + (s.likes as f32).ln_1p();
         }
     }
-    let mut levels = smooth_curve(&levels);
+    let mut levels = smooth_curve(&levels)[2..CURVE_POINTS + 2].to_vec();
     let max = levels.iter().copied().fold(0., f32::max);
     if max <= 0. {
         return None;
     }
+    // Don't promote a single comment to the strongest possible highlight.
+    // Above three weighted events per smoothed bin keep relative contrast.
+    let scale = max.max(3.);
+    // A single event spread over five bins by the filter still contributes
+    // only one bin of coverage. Cap dense bursts before summing in time.
+    let mut covered = 0.;
     for v in &mut levels {
-        *v = (*v / max).sqrt()
+        covered += f64::from(v.min(1.));
+        *v = (*v / scale).sqrt();
     }
-    Some(levels)
+    Some(AudienceCurve::new(levels, covered))
 }
 
 pub(super) fn peaks(curve: &[f32], duration: f64) -> Vec<f64> {
@@ -65,21 +91,18 @@ pub(super) fn peaks(curve: &[f32], duration: f64) -> Vec<f64> {
 #[derive(Default)]
 pub(super) struct Highlights {
     pub generation: u64,
-    pub audio: Vec<f32>,
     clips: std::collections::VecDeque<(f64, f64)>,
     waiting: bool,
 }
 
 impl WindowShell {
-    pub(super) fn wants_stream_levels(&mut self) -> bool {
-        let duration = self.playback_view().state().duration;
+    pub(super) fn wants_stream_levels(&self) -> bool {
         self.settings().timeline_curve
             && self.workbench_seekable()
             && !self.settings().privacy_mode
             && self.playback_view().current().is_none()
             && self.timeline_curve.needs_live_levels()
             && self.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never
-            && self.plugin_timeline_curve(duration).is_none()
     }
 
     pub(super) fn sample_stream_levels(&mut self) {
@@ -97,13 +120,8 @@ impl WindowShell {
         let v = frame.levels.iter().map(|v| v.rms_db).fold(-72., f32::max);
         let i = (st.time_pos / st.duration * CURVE_POINTS as f64) as usize;
         if v > -72. && i < CURVE_POINTS {
-            let levels = &mut self.highlights.audio;
-            levels.resize(CURVE_POINTS, 0.);
             let value = ((v + 72.) / 72.).clamp(0., 1.);
-            if value > levels[i] {
-                levels[i] = value;
-                self.timeline_curve.stream_levels(levels);
-            }
+            self.timeline_curve.record_stream_level(i, value);
         }
     }
 
@@ -263,6 +281,45 @@ pub(super) enum HighlightAction {
 mod tests {
     use super::*;
     #[test]
+    fn an_isolated_comment_is_subtle_and_has_equal_weight_at_both_edges() {
+        let comment = |bin: u64| ActivitySample {
+            start_ms: iris_api::v2::WireU64(bin * 1000),
+            count: 1,
+            likes: 0,
+            preview: String::new(),
+        };
+        let levels = density(&[comment(0), comment(128), comment(255)], 256.)
+            .unwrap()
+            .samples;
+        assert_eq!(levels[0], levels[128]);
+        assert_eq!(levels[0], levels[255]);
+        assert!(levels[0] > 0. && levels[0] < 0.4);
+        assert_eq!(levels[3], 0.);
+        assert!(density(&[comment(256)], 256.).is_none());
+    }
+
+    #[test]
+    fn evenly_spaced_isolated_comments_still_need_audio_but_dense_activity_does_not() {
+        let mut samples: Vec<_> = (0..128_u64)
+            .map(|i| ActivitySample {
+                start_ms: iris_api::v2::WireU64(i * 2000),
+                count: 1,
+                likes: 0,
+                preview: String::new(),
+            })
+            .collect();
+        let sparse = density(&samples, 256.).unwrap();
+        assert!(sparse.samples.iter().all(|&v| v > 0.));
+        assert!(!sparse.complete);
+        for s in &mut samples {
+            s.count = 12;
+        }
+        assert!(density(&samples, 256.).unwrap().complete);
+        samples.truncate(30);
+        assert!(!density(&samples, 256.).unwrap().complete);
+    }
+
+    #[test]
     fn distinct_peaks_respect_likes_and_skip_flat_curves() {
         let sample = |ms, likes| ActivitySample {
             start_ms: iris_api::v2::WireU64(ms),
@@ -270,7 +327,9 @@ mod tests {
             likes,
             preview: String::new(),
         };
-        let curve = density(&[sample(25000, 0), sample(75000, 10)], 100.).unwrap();
+        let curve = density(&[sample(25000, 0), sample(75000, 10)], 100.)
+            .unwrap()
+            .samples;
         assert!(curve[192] > curve[64]);
         let peaks = peaks(&curve, 100.);
         assert_eq!(peaks.len(), 2);

@@ -549,6 +549,12 @@ fn render_hover_preview_bubble(
     let marker_label = annotations.and_then(|a| {
         nearest_time_marker_label(a.markers.values(), hover_t, geom.duration, width, loc)
     });
+    // Keep time, annotations and highlights first. On a slow connection the
+    // empty portion is still being analysed, so don't imply that it is silent.
+    let chapter_title = chapter_title.or_else(|| {
+        (marker_label.is_none() && m.timeline_curve.analyzing_stream())
+            .then(|| loc.pick("正在分析音轨…", "Analyzing audio…").to_string())
+    });
     let preview_image = (session.kind() == Some(Kind::Video))
         .then(|| session.current())
         .flatten()

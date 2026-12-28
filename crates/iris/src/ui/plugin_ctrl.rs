@@ -269,6 +269,12 @@ impl WindowShell {
             }
         }
 
+        if combined_domain.timeline_changed || combined_domain.stream_meta_cleared {
+            // Platform heat and comments may arrive in either order, even
+            // while paused. Re-evaluate playback analysis on both transitions.
+            self.sync_timeline_curve(cx);
+            self.sync_media_views(cx);
+        }
         if combined_slots.panels || status_changed {
             self.sync_panels(cx);
         }

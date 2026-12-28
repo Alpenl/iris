@@ -4,6 +4,14 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+### 高能进度条
+
+- 弹幕只集中在少数片段时，Iris 会用当前音轨的响度补全曲线，保留弹幕峰值。支持预读的点播视频超过 15 分钟也可以看到片尾起伏，暂停时同样生效。预读会消耗额外流量，大文件采用分段采样。隐私模式下不分析网络音轨。
+
+### English
+
+- Highlights fills gaps in sparse viewer activity with the selected track’s loudness. Supported on-demand streams now show peaks beyond 15 minutes, even while paused. Analysis uses extra data and samples large files in short ranges. Privacy mode disables network audio analysis.
+
 ## [v0.0.67] — 2026-12-28
 
 ### 播放与队列

@@ -597,43 +597,88 @@ fn relay_and_prepare_reject_whitespace_padded_adaptive_manifests_at_64_and_4096_
     assert_eq!(ledger.used(None, Resource::RelayWorker), 0);
 }
 
+// Generate only the requested WAV ranges. Even the large-file case should
+// exercise the actual relay, demuxer and selected audio track without a fixture.
+struct TestAudio {
+    header: Vec<u8>,
+    bytes: u64,
+    transferred: std::sync::atomic::AtomicU64,
+    ledger: Ledger,
+}
+
+impl TestAudio {
+    fn new(secs: u32, rate: u32, ledger: Ledger) -> Self {
+        let data = secs * rate * 2;
+        let mut header = Vec::from(*b"RIFF");
+        header.extend((36 + data).to_le_bytes());
+        header.extend(b"WAVEfmt ");
+        header.extend(16_u32.to_le_bytes());
+        header.extend([1, 0, 1, 0]);
+        header.extend(rate.to_le_bytes());
+        header.extend((rate * 2).to_le_bytes());
+        header.extend([2, 0, 16, 0]);
+        header.extend(b"data");
+        header.extend(data.to_le_bytes());
+        Self {
+            bytes: u64::from(data) + header.len() as u64,
+            header,
+            ledger,
+            transferred: 0.into(),
+        }
+    }
+}
+
+impl Reader for TestAudio {
+    fn size(&self, _: &HttpCancel) -> Result<Option<u64>, ErrorCode> {
+        Ok(Some(self.bytes))
+    }
+
+    fn read_at(&self, offset: u64, len: u32, cancel: &HttpCancel) -> Result<ReadResult, ErrorCode> {
+        crate::check_cancelled(cancel)?;
+        if offset > self.bytes {
+            return Err(ErrorCode::RangeInvalid);
+        }
+        let end = self.bytes.min(offset + u64::from(len));
+        let mut data = vec![0; (end - offset) as usize];
+        if offset < self.header.len() as u64 {
+            let header = &self.header[offset as usize..self.header.len().min(end as usize)];
+            data[..header.len()].copy_from_slice(header);
+        }
+        // Silent first half, square wave in the second half.
+        let mut pos = offset.max(self.bytes.div_ceil(2));
+        while pos < end {
+            let next = (pos + 40 - pos % 40).min(end);
+            let value = if pos % 80 < 40 { 0x20 } else { 0xe0 };
+            data[(pos - offset) as usize..(next - offset) as usize].fill(value);
+            pos = next;
+        }
+        self.transferred.fetch_add(end - offset, Ordering::Relaxed);
+        Ok(ReadResult {
+            blob: Arc::new(crate::instance::Blob::new(
+                &self.ledger,
+                "stream-tests",
+                data,
+            )?),
+            eof: end == self.bytes,
+        })
+    }
+}
+
 #[test]
 fn full_timeline_reads_root_and_selected_audio_attachment_before_playback() {
     let (factory, _grant, ledger) = factory();
     let bound = BoundRelay::bind().unwrap();
     let session = session(factory, bound.authority().unwrap());
-    let samples = (0..96_000_u32).map(|i| match i {
-        0..48_000 => 0_i16,
-        _ if (i / 20) % 2 == 0 => 8_000,
-        _ => -8_000,
-    });
-    let data: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
-    let mut wav = Vec::from(*b"RIFF");
-    wav.extend((36 + data.len() as u32).to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16_u32.to_le_bytes());
-    for half in [1_u16, 1] {
-        wav.extend(half.to_le_bytes());
-    }
-    for word in [16_000_u32, 32_000] {
-        wav.extend(word.to_le_bytes());
-    }
-    for half in [2_u16, 16] {
-        wav.extend(half.to_le_bytes());
-    }
-    wav.extend(b"data");
-    wav.extend((data.len() as u32).to_le_bytes());
-    wav.extend(data);
-
-    let reader = Arc::new(MemoryReader::new(wav, "stream-tests", &ledger).unwrap());
+    let reader = Arc::new(TestAudio::new(6, 16_000, ledger.clone()));
     session
-        .commit(session.prepare_reader(reader.clone()).unwrap())
+        .commit(session.prepare_reader(reader).unwrap())
         .unwrap();
-    let audio = session.add_attachment("audio_test", "bin", reader).unwrap();
+    let long = Arc::new(TestAudio::new(1643, 8_000, ledger));
+    let audio = session.add_attachment("audio_test", "bin", long).unwrap();
     let relay = bound.start(session.clone()).unwrap();
     let cancel = iris_base::rt::CancelToken::default();
-    for (url, aid) in [(None, 1), (Some(audio.as_str()), 3)] {
-        let curve = session.loudness_curve(url, aid, 6., &cancel).unwrap();
+    for (url, aid, duration) in [(None, 1, 6.), (Some(audio.as_str()), 3, 1643.)] {
+        let curve = session.loudness_curve(url, aid, duration, &cancel).unwrap();
         assert!(curve[30] < 0.01 && curve[230] > 0.9);
     }
     assert!(
@@ -641,7 +686,71 @@ fn full_timeline_reads_root_and_selected_audio_attachment_before_playback() {
             .loudness_curve(Some("file:///not-admitted"), 1, 6., &cancel)
             .is_none()
     );
+    session.remove_attachment("audio_test").unwrap();
+    assert!(
+        session
+            .loudness_curve(Some(&audio), 3, 1643., &cancel)
+            .is_none()
+    );
     cancel.cancel();
     assert!(session.loudness_curve(None, 1, 6., &cancel).is_none());
+    relay.stop();
+}
+
+#[test]
+fn large_timeline_samples_the_tail_without_copying_the_whole_resource() {
+    let (factory, _grant, ledger) = factory();
+    let bound = BoundRelay::bind().unwrap();
+    let session = session(factory, bound.authority().unwrap());
+    let reader = Arc::new(TestAudio::new(7200, 48_000, ledger));
+    session
+        .commit(session.prepare_reader(reader.clone()).unwrap())
+        .unwrap();
+    let relay = bound.start(session.clone()).unwrap();
+    let cancel = iris_base::rt::CancelToken::default();
+    let curve = session.loudness_curve(None, 1, 7200., &cancel);
+    let bytes = reader.transferred.load(Ordering::Relaxed);
+    let curve = curve.unwrap();
+    assert!(curve[30] < 0.01 && curve[230] > 0.9);
+    assert!(bytes <= 64 << 20, "read {bytes} bytes");
+    relay.stop();
+}
+
+#[test]
+fn cancelling_a_timeline_scan_aborts_an_inflight_read_and_keeps_playback_alive() {
+    let (factory, _grant, ledger) = factory();
+    let bound = BoundRelay::bind().unwrap();
+    let session = session(factory, bound.authority().unwrap());
+    let main = Arc::new(TestAudio::new(6, 16_000, ledger));
+    session
+        .commit(session.prepare_reader(main).unwrap())
+        .unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let slow = Arc::new(Slow {
+        started: started.clone(),
+        cancelled: cancelled.clone(),
+    });
+    let audio = session.add_attachment("audio_test", "bin", slow).unwrap();
+    let playback = session.open(&path(&audio), &HttpCancel::default()).unwrap();
+    let relay = bound.start(session.clone()).unwrap();
+    let cancel = HttpCancel::default();
+    std::thread::scope(|scope| {
+        let scan = scope.spawn(|| session.loudness_curve(Some(&audio), 1, 1643., &cancel));
+        until(|| started.load(Ordering::Acquire));
+        cancel.cancel();
+        until(|| cancelled.load(Ordering::Acquire));
+        assert!(scan.join().unwrap().is_none());
+    });
+    assert!(!playback.cancel.is_cancelled());
+    assert!(session.open(&path(&audio), &HttpCancel::default()).is_ok());
+    drop(playback);
+    let root = session.root_url().unwrap();
+    assert!(request(&root, "GET", "Range: bytes=0-3\r\n").ends_with(b"RIFF"));
+    assert!(
+        session
+            .loudness_curve(None, 1, 6., &HttpCancel::default())
+            .is_some()
+    );
     relay.stop();
 }
