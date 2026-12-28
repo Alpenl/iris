@@ -8,6 +8,26 @@ use crate::parser::{self, MediaKind};
 
 pub const RECOMMEND_SOURCE_ID: &str = "recommend";
 pub const TOPICS_FOLDER_ID: &str = "topics";
+/// Public member profile request; Android sends mid, c_types, pid and scenes_type=8.
+pub fn user_profile_request(member_id: &str, source_post_id: &str) -> String {
+    iris_plugin_sdk::serde_json::json!({
+        "mid": member_id.parse::<u64>().unwrap_or(0),
+        "c_types": [0, 101, 103, 104, 211, 213, 111],
+        "pid": source_post_id.parse::<u64>().unwrap_or(0),
+        "scenes_type": 8
+    }).to_string()
+}
+
+/// Public user-post feed. The t value is the numeric continuation from PostListInfo.time.
+pub fn user_posts_request(member_id: &str, cursor: Option<&str>) -> String {
+    iris_plugin_sdk::serde_json::json!({
+        "mid": member_id.parse::<u64>().unwrap_or(0),
+        "t": cursor.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0),
+        "c_types": [0, 101, 103, 104, 211, 213, 111],
+        "tag_type": 0
+    }).to_string()
+}
+
 
 pub fn topics_request(cursor: Option<&str>) -> String {
     iris_plugin_sdk::serde_json::json!({
@@ -150,6 +170,149 @@ pub fn parse_recommend_page(raw: &Value, cursor: Option<&str>) -> Result<SourceP
     })
 }
 
+
+/// Parse the public member profile returned by /user/profile.
+pub fn parse_user_profile_page(
+    raw: &Value,
+    member_id: &str,
+    folder_id: &str,
+) -> Result<SourcePage, String> {
+    check_api_code(raw, "用户主页")?;
+    let data = raw.get("data").unwrap_or(raw);
+    let profile = data.get("profile")
+        .or_else(|| data.get("memberDetail"))
+        .or_else(|| data.get("member_detail"))
+        .unwrap_or(data);
+    let member = profile.get("memberInfoBean")
+        .or_else(|| profile.get("member_info"))
+        .or_else(|| profile.get("member"))
+        .unwrap_or(profile);
+
+    let nickname = first_text(member, &["nickName", "nick_name", "nickname", "name"]);
+    let nickname = if nickname.is_empty() { format!("用户 {member_id}") } else { nickname };
+    let signature = first_text(member, &["userSign", "user_sign", "signature", "intro"]);
+    let gender = match member.get("gender").and_then(Value::as_i64) {
+        Some(1) => Some("男"),
+        Some(2) => Some("女"),
+        _ => None,
+    };
+    let fans = number_text(member.get("fansCount").or_else(|| member.get("fans_count")));
+    let follows = number_text(member.get("followCount").or_else(|| member.get("follow_count")));
+    let likes = number_text(member.get("likeCount").or_else(|| member.get("like_count")));
+    let mut summary = Vec::new();
+    if let Some(value) = gender { summary.push(value.to_owned()); }
+    if let Some(value) = fans { summary.push(format!("{value} 粉丝")); }
+    if let Some(value) = follows { summary.push(format!("{value} 关注")); }
+    if let Some(value) = likes { summary.push(format!("{value} 获赞")); }
+    if !signature.is_empty() { summary.push(clip(&signature, 120)); }
+
+    let posts_folder = format!("userposts:{member_id}");
+    let mut entries = vec![SourceEntry {
+        playback_id: None,
+        details: None,
+        id: posts_folder,
+        name: "公开帖子".to_owned(),
+        kind: SourceEntryKind::Folder,
+        size: profile.pointer("/postListInfo/total")
+            .or_else(|| profile.pointer("/post_list_info/total"))
+            .and_then(Value::as_u64),
+        modified_secs: None,
+        duration: None,
+        subtitle: Some("查看该用户发布的帖子".to_owned()),
+        variants: Vec::new(),
+        thumbnail: None,
+        badge: Some("帖子".to_owned()),
+        description: Some("仅显示公开可访问内容。".to_owned()),
+        watched_ratio: None,
+        actions: Vec::new(),
+        playable_folder: false,
+    }];
+
+    let inline_posts = profile.pointer("/postListInfo/postList")
+        .or_else(|| profile.pointer("/post_list_info/post_list"))
+        .or_else(|| profile.get("postList").or_else(|| profile.get("posts")))
+        .and_then(Value::as_array);
+    if let Some(posts) = inline_posts {
+        for item in posts.iter().take(20) {
+            let card = item.get("post").or_else(|| item.get("data")).unwrap_or(item);
+            if let Some(entry) = parse_post_card(card) {
+                entries.push(entry);
+            }
+        }
+    }
+
+    Ok(SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: RECOMMEND_SOURCE_ID.to_owned(),
+        folder_id: Some(folder_id.to_owned()),
+        parent_id: None,
+        title: format!("{nickname} 的主页"),
+        entries,
+        next_page: None,
+        authenticated: false,
+        auth_hint: Some(if summary.is_empty() {
+            "匿名查看公开主页资料。".to_owned()
+        } else {
+            format!("公开资料：{}", summary.join(" · "))
+        }),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    })
+}
+
+/// Parse a user's public post list returned by /user/posts.
+pub fn parse_user_posts_page(
+    raw: &Value,
+    member_id: &str,
+    folder_id: &str,
+) -> Result<SourcePage, String> {
+    check_api_code(raw, "用户帖子")?;
+    let data = raw.get("data").unwrap_or(raw);
+    let list_info = data.get("postListInfo")
+        .or_else(|| data.get("post_list_info"))
+        .unwrap_or(data);
+    let posts = list_info.get("postList")
+        .or_else(|| list_info.get("post_list"))
+        .or_else(|| list_info.get("jsonArray"))
+        .or_else(|| list_info.get("list"))
+        .or_else(|| data.get("jsonArray"))
+        .or_else(|| data.get("list"))
+        .or_else(|| data.get("posts"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "用户帖子接口返回的数据结构暂未识别（缺少帖子列表）".to_owned())?;
+
+    let entries = posts.iter().take(60).filter_map(|item| {
+        let card = item.get("post").or_else(|| item.get("data")).unwrap_or(item);
+        parse_post_card(card)
+    }).collect();
+
+    let more = list_info.get("more")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| data.get("more").and_then(Value::as_i64).unwrap_or(0));
+    let time = list_info.get("time")
+        .or_else(|| list_info.get("next_t"))
+        .or_else(|| data.get("time"))
+        .or_else(|| data.get("next_t"))
+        .and_then(|value| value.as_u64().map(|n| n.to_string()).or_else(|| value.as_str().map(str::to_owned)))
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()));
+    let next_page = if more > 0 { time } else { None };
+
+    Ok(SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: RECOMMEND_SOURCE_ID.to_owned(),
+        folder_id: Some(folder_id.to_owned()),
+        parent_id: None,
+        title: format!("用户 {member_id} · 公开帖子"),
+        entries,
+        next_page,
+        authenticated: false,
+        auth_hint: Some("匿名浏览该用户公开发布的帖子。".to_owned()),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
+    })
+}
 
 /// Parse the public topic-square response from /topic/tab_square.
 pub fn parse_topics_page(raw: &Value, folder_id: &str) -> Result<SourcePage, String> {
@@ -326,6 +489,28 @@ pub fn parse_post_detail_page(
         });
     }
 
+    let member_id = folder_mid(folder_id);
+    if !member_id.is_empty() && member_id.bytes().all(|b| b.is_ascii_digit()) {
+        entries.push(SourceEntry {
+            playback_id: None,
+            details: None,
+            id: format!("user:{member_id}:{}", post.id),
+            name: "作者主页".to_owned(),
+            kind: SourceEntryKind::Folder,
+            size: None,
+            modified_secs: None,
+            duration: None,
+            subtitle: post.author.clone(),
+            variants: Vec::new(),
+            thumbnail: None,
+            badge: Some("作者".to_owned()),
+            description: Some("查看作者公开资料和发布的帖子。".to_owned()),
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
+        });
+    }
+
     entries.push(SourceEntry {
         playback_id: None,
         details: None,
@@ -484,8 +669,9 @@ fn clip(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::{
         parse_post_detail_page, parse_recommend_page, parse_search_page, parse_topics_page,
-        parse_topic_posts_page, recommend_request, search_request, topic_posts_request,
-        topics_request, TOPICS_FOLDER_ID,
+        parse_topic_posts_page, parse_user_profile_page, parse_user_posts_page,
+        recommend_request, search_request, topic_posts_request, topics_request,
+        user_profile_request, user_posts_request, TOPICS_FOLDER_ID,
     };
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
 
@@ -593,6 +779,71 @@ mod tests {
         assert_eq!(page.entries[1].name, "测试推荐帖子");
         assert_eq!(page.next_page.as_deref(), Some("down:opaque-cursor"));
         assert_eq!(page.entries[1].kind, iris_plugin_sdk::api::SourceEntryKind::Folder);
+    }
+
+    #[test]
+    fn builds_user_profile_and_public_posts_requests() {
+        let profile = user_profile_request("42", "123");
+        let value: serde_json::Value = serde_json::from_str(&profile).unwrap();
+        assert_eq!(value["mid"], 42);
+        assert_eq!(value["pid"], 123);
+        assert_eq!(value["scenes_type"], 8);
+        assert_eq!(value["c_types"][0], 0);
+
+        let first = user_posts_request("42", None);
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(value["mid"], 42);
+        assert_eq!(value["t"], 0);
+        assert_eq!(value["tag_type"], 0);
+
+        let next = user_posts_request("42", Some("1700000000"));
+        let value: serde_json::Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(value["t"], 1_700_000_000);
+    }
+
+    #[test]
+    fn parses_public_user_profile_and_user_posts() {
+        let profile = json!({
+            "code": 0,
+            "data": {
+                "memberInfoBean": {
+                    "id": 42,
+                    "nickName": "皮友甲",
+                    "gender": 1,
+                    "fansCount": 12000,
+                    "followCount": 33,
+                    "likeCount": 456,
+                    "userSign": "分享日常"
+                },
+                "postListInfo": { "total": 88 }
+            }
+        });
+        let page = parse_user_profile_page(&profile, "42", "user:42:123").unwrap();
+        assert_eq!(page.title, "皮友甲 的主页");
+        assert!(page.auth_hint.as_deref().unwrap().contains("1.2万 粉丝"));
+        assert_eq!(page.entries[0].id, "userposts:42");
+
+        let posts = json!({
+            "code": 0,
+            "data": {
+                "postListInfo": {
+                    "postList": [{
+                        "id": 123,
+                        "mid": 42,
+                        "content": "用户公开帖子",
+                        "member": { "id": 42, "nick_name": "皮友甲" },
+                        "imgs": [],
+                        "videos": {}
+                    }],
+                    "more": 1,
+                    "time": 1700000000
+                }
+            }
+        });
+        let page = parse_user_posts_page(&posts, "42", "userposts:42").unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, "post:123:42");
+        assert_eq!(page.next_page.as_deref(), Some("1700000000"));
     }
 
     #[test]
