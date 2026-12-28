@@ -8,7 +8,7 @@ use iris_plugin_sdk::{
         RemoteResource, SourceEntryKind, SourceErrorKind,
         v2::{
             ErrorCode, Generation, HostCommand, HostEvent, Id,
-            source::{MediaDetails, SourceEntry, SourcePage},
+            source::{BreadcrumbItem, MediaDetails, SourceEntry, SourcePage},
             task::Task,
             task_result::{HttpResult, ReadResult},
         },
@@ -217,25 +217,23 @@ impl Plugin {
         let referer = match parser::normalize_share_url(&referer) {
             Ok(value) => value,
             Err(_) => {
-                return Ok(vec![HostCommand::ProvideSourcePage {
+                return Ok(vec![source_error(
                     request_id,
-                    page: Box::new(build_prompt_page_with_hint(
-                        "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
-                    )),
-                }]);
+                    "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
+                    SourceErrorKind::Config,
+                    None,
+                )]);
             }
         };
         let (post_id, mid) = match parser::extract_post_identity(&referer) {
             Ok(value) => value,
             Err(_) => {
-                // SourceBrowse is a share-link input, not a keyword search. Return
-                // a normal page for arbitrary text so Iris does not show a datasource error.
-                return Ok(vec![HostCommand::ProvideSourcePage {
+                return Ok(vec![source_error(
                     request_id,
-                    page: Box::new(build_prompt_page_with_hint(
-                        "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
-                    )),
-                }]);
+                    "这不是有效的皮皮搞笑分享链接。请粘贴完整的分享链接，不支持关键词搜索。",
+                    SourceErrorKind::Config,
+                    None,
+                )]);
             }
         };
         let body = share_request_body(&post_id, &referer);
@@ -523,10 +521,15 @@ fn build_prompt_page_with_hint(hint: &str) -> SourcePage {
         title: "皮皮搞笑分享播放".to_owned(),
         entries: Vec::new(),
         next_page: None,
-        authenticated: false,
-        auth_hint: Some(hint.to_owned()),
+        // This source is public and needs no login. Iris only renders auth_hint
+        // inside its login card, so put the usage instruction in a visible breadcrumb.
+        authenticated: true,
+        auth_hint: None,
         filters: Vec::new(),
-        breadcrumbs: Vec::new(),
+        breadcrumbs: vec![BreadcrumbItem {
+            folder_id: None,
+            label: hint.to_owned(),
+        }],
     }
 }
 
