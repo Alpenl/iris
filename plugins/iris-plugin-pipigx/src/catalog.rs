@@ -97,20 +97,21 @@ pub fn parse_search_page(raw: &Value, query: &str) -> Result<SourcePage, String>
     })
 }
 
-pub fn recommend_request(cursor: Option<&str>) -> String {
-    // Mirrors the home-feed call in ui/recommend/flow: loadRecommend with
-    // c_types and scenes_type supplied through its option map.
+pub fn recommend_request(cursor: Option<&str>, session_id: &str) -> String {
+    // Mirrors RecommendListModel.N -> PostListService.loadRecommend.
+    // The default Android NavigatorTag is ename="all", name="推荐".
     let direction = if cursor.is_some() { "down" } else { "up" };
     iris_plugin_sdk::serde_json::json!({
+        "audio": false,
         "filter": "all",
         "auto": 0,
-        "tab": "recommend",
+        "tab": "推荐",
         "direction": direction,
-        "c_types": [0, 101, 103, 104, 211, 213, 111],
-        "scenes_type": 10,
-        "audio": 0,
+        "session_id": session_id,
+        "c_types": [211, 213, 1, 2, 111, 101, 103, 104, 105, 215, 401, 501, 27],
         "mode": "youth",
-        "buss_name": "global_rec"
+        "buss_name": "global_rec",
+        "scenes_type": 10
     }).to_string()
 }
 
@@ -835,18 +836,22 @@ mod tests {
 
     #[test]
     fn builds_android_home_recommend_request() {
-        let initial = recommend_request(None);
+        let initial = recommend_request(None, "00000000-0000-4000-8000-000000000001");
         let value: serde_json::Value = serde_json::from_str(&initial).unwrap();
         assert_eq!(value["filter"], "all");
         assert_eq!(value["direction"], "up");
-        assert_eq!(value["tab"], "recommend");
+        assert_eq!(value["tab"], "推荐");
+        assert_eq!(value["session_id"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(value["scenes_type"], 10);
-        assert_eq!(value["c_types"][0], 0);
-        assert_eq!(value["c_types"][1], 101);
+        assert_eq!(value["audio"], false);
+        assert_eq!(value["c_types"][0], 211);
+        assert_eq!(value["c_types"][2], 1);
+        assert_eq!(value["c_types"][12], 27);
         assert_eq!(value["mode"], "youth");
-        let next = recommend_request(Some("opaque-cursor"));
+        let next = recommend_request(Some("opaque-cursor"), "00000000-0000-4000-8000-000000000001");
         let value: serde_json::Value = serde_json::from_str(&next).unwrap();
         assert_eq!(value["direction"], "down");
+        assert_eq!(value["session_id"], "00000000-0000-4000-8000-000000000001");
     }
 
     #[test]
