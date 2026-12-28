@@ -205,13 +205,15 @@ impl Plugin {
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         let (post_id, mid) = match parser::extract_post_identity(&referer) {
             Ok(value) => value,
-            Err(message) => {
-                return Ok(vec![source_error(
+            Err(_) => {
+                // SourceBrowse is a share-link input, not a keyword search. Return
+                // a normal page for arbitrary text so Iris does not show a datasource error.
+                return Ok(vec![HostCommand::ProvideSourcePage {
                     request_id,
-                    message,
-                    SourceErrorKind::Config,
-                    None,
-                )]);
+                    page: Box::new(build_prompt_page_with_hint(
+                        "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
+                    )),
+                }]);
             }
         };
         let body = share_request_body(&post_id, &referer);
@@ -484,6 +486,12 @@ fn canonical_referer(post_id: &str, mid: &str) -> String {
 }
 
 fn build_prompt_page() -> SourcePage {
+    build_prompt_page_with_hint(
+        "请在列表上方打开筛选框，粘贴完整的皮皮搞笑分享链接并按 Enter。支持视频、单图和多图图集。",
+    )
+}
+
+fn build_prompt_page_with_hint(hint: &str) -> SourcePage {
     SourcePage {
         siblings: Vec::new(),
         revision: None,
@@ -494,10 +502,7 @@ fn build_prompt_page() -> SourcePage {
         entries: Vec::new(),
         next_page: None,
         authenticated: false,
-        auth_hint: Some(
-            "请在列表上方打开筛选框，粘贴完整的皮皮搞笑分享链接并按 Enter。支持视频、单图和多图图集。"
-                .to_owned(),
-        ),
+        auth_hint: Some(hint.to_owned()),
         filters: Vec::new(),
         breadcrumbs: Vec::new(),
     }
@@ -578,7 +583,7 @@ iris_plugin_sdk::export_typed_plugin!(Plugin, |plugin, event| {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_prompt_page, build_share_page, canonical_referer, share_request_body};
+    use super::{build_prompt_page, build_prompt_page_with_hint, build_share_page, canonical_referer, share_request_body};
     use crate::parser::{MediaItem, MediaKind, ParsedPost};
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, Value}};
     
@@ -604,6 +609,19 @@ mod tests {
         assert!(page.entries.is_empty());
         assert_eq!(page.title, "皮皮搞笑分享播放");
         assert!(page.auth_hint.as_deref().is_some_and(|hint| hint.contains("按 Enter")));
+    }
+
+    #[test]
+    fn ordinary_search_text_gets_a_help_page_instead_of_a_datasource_error() {
+        for query in ["我", "搞笑视频"] {
+            let result = crate::parser::extract_post_identity(query);
+            assert!(result.is_err());
+            let page = build_prompt_page_with_hint(
+                "暂不支持关键词搜索。请粘贴完整的皮皮搞笑视频或图集分享链接，再按 Enter。",
+            );
+            assert!(page.entries.is_empty());
+            assert!(page.auth_hint.as_deref().is_some_and(|hint| hint.contains("不支持关键词搜索")));
+        }
     }
 
     #[test]
