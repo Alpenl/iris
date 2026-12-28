@@ -2,10 +2,13 @@
 
 from copy import deepcopy
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-import display_walk as display
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+import display_walk as display  # noqa: E402
 
 
 def sample(card):
