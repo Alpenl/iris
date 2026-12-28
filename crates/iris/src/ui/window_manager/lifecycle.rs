@@ -371,10 +371,8 @@ impl WindowManager {
         crate::instance::release_primary_instance_lock();
         if let Err(err) = platform::relaunch_normal() {
             log::error!("failed to relaunch Iris in normal mode: {err:#}");
-            platform::show_profile_error(loc.pick(
-                "无法以正常模式重新启动 Iris，请手动重新打开应用。",
-                "Failed to relaunch Iris normally. Please reopen Iris manually.",
-            ));
+            crate::ui::startup::show_and_quit(crate::ui::startup::Notice::RelaunchFailed, loc, cx);
+            return;
         }
         cx.quit();
     }

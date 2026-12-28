@@ -29,6 +29,7 @@ use iris_core::safe_mode::{
 };
 use iris_core::{logging, media_uri::MediaUri};
 use iris_plugin_host::ArchiveCheckReport;
+use ui::startup::{self, Notice};
 
 fn cli_help(locale: UiLocale) -> &'static str {
     locale.pick(
@@ -386,12 +387,6 @@ fn attach_parent_console(stderr: bool) {
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console(_: bool) {}
 
-fn report_startup_error(message: &'static str) {
-    attach_parent_console(true);
-    let _ = writeln!(io::stderr(), "Iris: {message}");
-    platform::show_profile_error(message);
-}
-
 #[cfg(target_os = "windows")]
 type WindowsInstanceState = (
     instance::Guard,
@@ -409,7 +404,7 @@ fn claim_windows_instance(
         instance::InstanceOutcome::Primary(guard) => Ok((guard, rx)),
         instance::InstanceOutcome::Forwarded => Err(ExitCode::SUCCESS),
         instance::InstanceOutcome::SafeModeConflict => {
-            platform::show_safe_mode_instance_conflict(cli_locale);
+            startup::report(Notice::SafeModeConflict, cli_locale, platform::application);
             Err(ExitCode::SUCCESS)
         }
         instance::InstanceOutcome::Rejected => {
@@ -431,83 +426,57 @@ fn acquire_profile_lock(
     match instance::acquire_primary_instance_lock() {
         instance::InstanceLockOutcome::Acquired(guard) => Ok(guard),
         instance::InstanceLockOutcome::AlreadyRunning if explicit_safe_mode => {
-            platform::show_safe_mode_instance_conflict(cli_locale);
+            startup::report(Notice::SafeModeConflict, cli_locale, platform::application);
             Err(ExitCode::SUCCESS)
         }
         failure => {
-            let message = match failure {
-                instance::InstanceLockOutcome::AlreadyRunning => cli_locale.pick(
-                    "已有 Iris 实例正在使用此配置，请退出后重试。",
-                    "Another Iris instance is using this profile. Quit it before trying again.",
-                ),
-                _ => cli_locale.pick(
-                    "无法锁定 Iris 配置目录，请检查目录权限后重试。",
-                    "Unable to lock the Iris profile. Check the directory permissions and try again.",
-                ),
+            let notice = match failure {
+                instance::InstanceLockOutcome::AlreadyRunning => Notice::ProfileBusy,
+                _ => Notice::ProfileNotWritable,
             };
-            report_startup_error(message);
+            startup::report(notice, cli_locale, platform::application);
             Err(ExitCode::FAILURE)
         }
     }
 }
 
-fn resolve_startup_launch_mode(
-    explicit_safe_mode: Option<SafeModeReason>,
-    cli_locale: UiLocale,
-) -> Option<(LaunchMode, Option<StartupHealthStore>)> {
-    let mut health = StartupHealthStore::open_default();
-    if let Some(reason) = explicit_safe_mode {
-        health.record_safe_mode_entered();
-        return Some((LaunchMode::SafeMode(reason), None));
-    }
-    let pid = std::process::id();
-    let now_ms = current_unix_ms();
-    match health.begin_normal_launch(pid, now_ms) {
-        StartupDecision::ProceedNormal => Some((LaunchMode::Normal, Some(health))),
-        StartupDecision::PromptSafeMode {
-            consecutive_failures,
-        } => match platform::prompt_safe_mode_choice(consecutive_failures, cli_locale) {
-            platform::SafeModePromptChoice::SafeMode => {
-                #[cfg(target_os = "windows")]
-                instance::stop_windows_ipc_listener();
-                health.record_safe_mode_entered();
-                Some((LaunchMode::SafeMode(SafeModeReason::CrashLoopPrompt), None))
-            }
-            platform::SafeModePromptChoice::NormalRetry => {
-                health.begin_normal_retry_after_prompt(pid, now_ms);
-                Some((LaunchMode::Normal, Some(health)))
-            }
-            platform::SafeModePromptChoice::Quit => {
-                health.cancel_pending_launch();
-                logging::shutdown();
-                None
-            }
-        },
-    }
+struct Launch {
+    mode: LaunchMode,
+    startup: StartupWorkbench,
+    health: Option<StartupHealthStore>,
+    first_session: gpui::Task<anyhow::Result<iris_core::player::Session>>,
+    action: ui::WindowLaunchAction,
 }
 
-fn load_startup_workbench(
-    startup_health: &mut Option<StartupHealthStore>,
-    cli_locale: UiLocale,
-) -> Option<StartupWorkbench> {
-    match StartupWorkbench::load() {
-        Ok(startup) => Some(startup),
-        Err(e) => {
-            if let Some(mut health) = startup_health.take() {
+fn prepare_launch(
+    mode: LaunchMode,
+    mut health: StartupHealthStore,
+    initial: Vec<PathBuf>,
+    executor: &gpui::BackgroundExecutor,
+) -> Option<Launch> {
+    if mode.is_safe_mode() {
+        #[cfg(target_os = "windows")]
+        instance::stop_windows_ipc_listener();
+        health.record_safe_mode_entered();
+    }
+    let mut health = (!mode.is_safe_mode()).then_some(health);
+    let startup = StartupWorkbench::load()
+        .map_err(|e| {
+            if let Some(health) = health.as_mut() {
                 health.cancel_pending_launch();
             }
-            // A partially restored profile is unsafe even for key bindings,
-            // plugins, automatic updates and the OS recent-document policy.
+            // No partial profile may govern keys, plugins, updates or OS recents.
             log::error!("profile unavailable before startup: {:?}", e.kind());
-            let message = cli_locale.pick(
-                "无法安全读取配置，已停止启动。请关闭其他 Iris 实例后重试。若仍失败，请保留配置目录和恢复记录。",
-                "Iris could not safely load your profile. Close other Iris instances and try again. If the problem persists, keep the profile directory and recovery record intact.",
-            );
-            report_startup_error(message);
-            logging::shutdown();
-            None
-        }
-    }
+        })
+        .ok()?;
+    let (first_session, action) = ui::WindowLaunchAction::paths(initial).start(executor);
+    Some(Launch {
+        mode,
+        startup,
+        health,
+        first_session,
+        action,
+    })
 }
 
 fn configure_app_globals(startup: &StartupWorkbench, launch_mode: LaunchMode, cx: &mut App) {
@@ -629,14 +598,18 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
 
     logging::init();
 
-    let Some((launch_mode, mut startup_health)) =
-        resolve_startup_launch_mode(explicit_safe_mode, cli_locale)
-    else {
-        return ExitCode::SUCCESS;
-    };
-
-    let Some(startup) = load_startup_workbench(&mut startup_health, cli_locale) else {
-        return ExitCode::FAILURE;
+    let mut health = StartupHealthStore::open_default();
+    let decision = match explicit_safe_mode {
+        Some(reason) => Ok(LaunchMode::SafeMode(reason)),
+        None => match health.begin_normal_launch(std::process::id(), current_unix_ms()) {
+            StartupDecision::ProceedNormal => Ok(LaunchMode::Normal),
+            StartupDecision::PromptSafeMode {
+                consecutive_failures,
+            } if platform::interactive_startup() => Err(consecutive_failures),
+            StartupDecision::PromptSafeMode { .. } => {
+                Ok(LaunchMode::SafeMode(SafeModeReason::CrashLoopPrompt))
+            }
+        },
     };
 
     // Native file URLs delivered by the application backend (e.g. Finder).
@@ -645,10 +618,20 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
         .with_assets(assets::Assets)
         // WindowManager includes queued GPUI opens when deciding whether this was the last window.
         .with_quit_mode(QuitMode::Explicit);
-    // Start the session and first file together, after locking and restoring the
-    // profile. Both can overlap GPUI startup, plugin discovery and window creation.
-    let (first_session, first_action) =
-        ui::WindowLaunchAction::paths(initial).start(&app.background_executor());
+    // Keep the first session and file open parallel to GPUI startup. A crash
+    // loop defers *both* until the user has decided whether plugins may run.
+    let launch = match decision {
+        Ok(mode) => {
+            let Some(launch) = prepare_launch(mode, health, initial, &app.background_executor())
+            else {
+                startup::report(Notice::ProfileUnreadable, cli_locale, || app);
+                logging::shutdown();
+                return ExitCode::FAILURE;
+            };
+            Ok(launch)
+        }
+        Err(count) => Err((count, health, initial)),
+    };
     app.on_open_urls(move |urls| {
         let paths: Vec<_> = urls
             .iter()
@@ -659,42 +642,86 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
         }
     });
     app.on_reopen(|cx| {
-        ui::WindowManager::activate_or_reopen(cx);
+        if cx.has_global::<ui::WindowManager>() {
+            ui::WindowManager::activate_or_reopen(cx);
+        } else {
+            cx.activate(true);
+        }
     });
     app.run(move |cx: &mut App| {
-        configure_app_globals(&startup, launch_mode, cx);
-        let initial_window = ui::WindowManager::bootstrap(
-            startup,
-            first_action,
-            launch_mode,
-            startup_health,
-            first_session,
-            cx,
-        );
-        cx.spawn(async move |cx| {
-            if let Err(e) = initial_window.await {
-                log::error!("opening initial window: {e:#}");
-                cx.update(|cx| cx.quit());
-                return;
-            }
-            cx.update(|cx| {
-                #[cfg(target_os = "windows")]
-                if !launch_mode.is_safe_mode() {
-                    cx.background_executor()
-                        .spawn(async { platform::thumbnails::sync_after_update() })
-                        .detach();
+        let start = move |launch: Launch, cx: &mut App| {
+            let Launch {
+                mode: launch_mode,
+                startup,
+                action: first_action,
+                health: startup_health,
+                first_session,
+            } = launch;
+            configure_app_globals(&startup, launch_mode, cx);
+            let initial_window = ui::WindowManager::bootstrap(
+                startup,
+                first_action,
+                launch_mode,
+                startup_health,
+                first_session,
+                cx,
+            );
+            cx.spawn(async move |cx| {
+                if let Err(e) = initial_window.await {
+                    log::error!("opening initial window: {e:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
                 }
-                spawn_external_open_listeners(
-                    open_rx,
+                cx.update(|cx| {
                     #[cfg(target_os = "windows")]
-                    instance_rx,
-                    launch_mode,
-                    cx,
-                );
-            });
-        })
-        .detach();
-        cx.activate(true);
+                    if !launch_mode.is_safe_mode() {
+                        cx.background_executor()
+                            .spawn(async { platform::thumbnails::sync_after_update() })
+                            .detach();
+                    }
+                    spawn_external_open_listeners(
+                        open_rx,
+                        #[cfg(target_os = "windows")]
+                        instance_rx,
+                        launch_mode,
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            cx.activate(true);
+        };
+        match launch {
+            Ok(launch) => start(launch, cx),
+            Err((count, mut health, paths)) => {
+                let choice = startup::show(Notice::Recovery(count), cli_locale, cx);
+                cx.spawn(async move |cx| {
+                    let mode = choice.await;
+                    cx.update(move |cx| {
+                        let Some(mode) = mode else {
+                            health.cancel_pending_launch();
+                            logging::shutdown();
+                            cx.quit();
+                            return;
+                        };
+                        if mode == LaunchMode::Normal {
+                            health.begin_normal_retry_after_prompt(
+                                std::process::id(),
+                                current_unix_ms(),
+                            );
+                        }
+                        match prepare_launch(mode, health, paths, cx.background_executor()) {
+                            Some(launch) => start(launch, cx),
+                            None => {
+                                logging::shutdown();
+                                startup::show_and_quit(Notice::ProfileUnreadable, cli_locale, cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     });
     logging::shutdown();
     ExitCode::SUCCESS

@@ -1,4 +1,4 @@
-//! Windows startup modal dialogs, Safe Mode modifier probe, system locale,
+//! Windows desktop and Safe Mode modifier probes, system locale,
 //! known screenshot folder lookup, desktop background, and scoped Jump List cleanup.
 
 use std::ffi::OsString;
@@ -20,83 +20,28 @@ use windows::Win32::{
             FOLDERID_Pictures, GetCurrentProcessExplicitAppUserModelID, IApplicationDestinations,
             ICustomDestinationList, IDesktopWallpaper, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
         },
-        WindowsAndMessaging::{
-            GetSystemMetrics, MB_DEFBUTTON1, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-            MB_YESNOCANCEL, MessageBoxW, SM_CMONITORS,
-        },
+        WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS},
     },
 };
 use windows::core::{HSTRING, PCWSTR};
 
 use super::ComScope;
 use crate::platform::file_associations::strip_verbatim_prefix;
-use crate::platform::{
-    ComInitAction, SafeModePromptChoice, classify_com_init_hr, win32_messagebox_result_to_choice,
-};
+use crate::platform::{ComInitAction, classify_com_init_hr};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
 }
 
-pub(in crate::platform) fn show_profile_error(message: &str) {
-    let text = HSTRING::from(message);
-    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
-    // synchronous dialog returns. No owner window exists before GPUI starts.
-    unsafe {
-        if GetSystemMetrics(SM_CMONITORS) > 0 {
-            let _ = MessageBoxW(
-                None,
-                PCWSTR(text.as_ptr()),
-                windows::core::w!("Iris"),
-                MB_OK | MB_ICONERROR,
-            );
-        }
-    }
+pub(in crate::platform) fn has_desktop() -> bool {
+    // SAFETY: This reads the number of displays visible to the current session.
+    unsafe { GetSystemMetrics(SM_CMONITORS) > 0 }
 }
 
 pub(in crate::platform) fn is_safe_mode_shift_held() -> bool {
     // SAFETY: `GetAsyncKeyState` is a stateless Win32 physical key query safe before GPUI starts.
     unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 }
-}
-
-pub(in crate::platform) fn prompt_safe_mode_choice(
-    title: &str,
-    body: &str,
-) -> SafeModePromptChoice {
-    let caption = HSTRING::from(title);
-    let text = HSTRING::from(body);
-    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
-    // synchronous dialog returns. No owner window exists before GPUI starts.
-    unsafe {
-        if GetSystemMetrics(SM_CMONITORS) <= 0 {
-            return SafeModePromptChoice::SafeMode;
-        }
-        let result = MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(caption.as_ptr()),
-            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND,
-        );
-        win32_messagebox_result_to_choice(result.0)
-    }
-}
-
-pub(in crate::platform) fn show_safe_mode_instance_conflict(title: &str, body: &str) {
-    let caption = HSTRING::from(title);
-    let text = HSTRING::from(body);
-    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
-    // synchronous dialog returns. No owner window exists before GPUI starts.
-    unsafe {
-        if GetSystemMetrics(SM_CMONITORS) > 0 {
-            let _ = MessageBoxW(
-                None,
-                PCWSTR(text.as_ptr()),
-                PCWSTR(caption.as_ptr()),
-                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
-            );
-        }
-    }
 }
 
 pub(in crate::platform) fn system_locale_tag() -> Option<String> {

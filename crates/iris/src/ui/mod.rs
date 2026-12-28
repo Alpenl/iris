@@ -56,6 +56,7 @@ pub(in crate::ui) mod presenter_control;
 mod settings;
 mod settings_window;
 mod sidebar;
+pub(crate) mod startup;
 mod state;
 pub(crate) mod strings;
 mod timeline_curve;

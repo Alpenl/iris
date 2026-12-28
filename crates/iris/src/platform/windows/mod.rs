@@ -29,8 +29,7 @@ pub(crate) use appearance::{
 };
 pub(crate) use dialogs::set_desktop_background;
 pub(super) use dialogs::{
-    clear_os_recent_documents, is_safe_mode_shift_held, known_screenshot_dir,
-    prompt_safe_mode_choice, show_profile_error, show_safe_mode_instance_conflict,
+    clear_os_recent_documents, has_desktop, is_safe_mode_shift_held, known_screenshot_dir,
     system_locale_tag,
 };
 pub(super) use drop_target::install_external_drop_target;
