@@ -1463,6 +1463,61 @@ fn saved_queue_row_opened_during_a_cut_in_stays_manual() {
     }
 }
 
+fn reinsert_saved_row_during_open(admitted: bool) {
+    let (_dir, data, locations, mut app) = CatalogRig::new_app_model("queue-reinsert-manual");
+    let now = Instant::now();
+    let [source, scheduled, saved] =
+        ["source.mp4", "a.mp4", "b.mp4"].map(|name| MediaUri::Local(data.join(name)));
+    let a = QueueItem::new(scheduled.clone(), "Scheduled", Kind::Video);
+    let old = QueueItem::new(saved.clone(), "Original", Kind::Video);
+    let new = QueueItem::new(saved.clone(), "Replacement", Kind::Video);
+    assert!(app.push_queue_item(old.clone()));
+    app.catalog = super::open_catalog(&locations, &data);
+    load_local(&mut app, &source);
+    assert!(app.push_queue_item(a.clone()));
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == scheduled));
+    load_local(&mut app, &scheduled);
+
+    let generation = app.begin_local_uri_open(saved.clone(), crate::LocalOpenIntent::Select);
+    if admitted {
+        admit_local(&mut app, generation, &saved);
+    }
+    assert_eq!(app.remove_queue_at(0), Some(old));
+    assert!(app.push_queue_item(new.clone()));
+    let before = std::fs::read(data.join("queue.json")).unwrap();
+    if !admitted {
+        admit_local(&mut app, generation, &saved);
+    }
+    app.playback.session_mut().simulate_loaded();
+    app.process_session_updates(vec![iris_core::player::SessionEvent::Loaded], false, now);
+    let selected = app.playlist_view().current_queue_index();
+    assert!(app.can_step_media(1));
+    let next = app.step_media(1, true, now);
+    // The original row left a gap immediately before A. Its completion
+    // cannot highlight the replacement, consume it, or put it in history.
+    assert_eq!(app.catalog.queue().items(), [a.clone(), new.clone()]);
+    assert_eq!(selected, None);
+    assert!(app.catalog.queue_played().is_empty());
+    assert!(matches!(next, StepAction::OpenMediaUri { uri, .. } if uri == scheduled));
+    assert_eq!(std::fs::read(data.join("queue.json")).unwrap(), before);
+    assert_eq!(
+        super::open_catalog(&locations, &data).queue().items(),
+        [a, new]
+    );
+    app.shutdown_plugins();
+}
+
+#[test]
+fn reinserted_saved_row_is_distinct_during_preparation() {
+    reinsert_saved_row_during_open(false);
+}
+
+#[test]
+fn reinserted_saved_row_is_distinct_during_decoder_admission() {
+    reinsert_saved_row_during_open(true);
+}
+
 #[test]
 fn cancelling_a_manual_open_keeps_the_cut_in_and_play_next_can_assign_the_saved_row() {
     let (_dir, data, locations, mut app) = CatalogRig::new_app_model("queue-cancel-manual");
