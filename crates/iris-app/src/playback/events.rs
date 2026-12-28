@@ -446,6 +446,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         PlaybackEventReport {
             changes,
+            media_open_confirmed: false,
             position: saw_position,
             advanced_while_playing,
             cache_duration_changed: saw_cache_end,

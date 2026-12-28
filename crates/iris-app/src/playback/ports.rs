@@ -502,6 +502,8 @@ pub struct CompletedScreenshot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaybackEventReport {
     pub changes: PlaybackDomainChanges,
+    /// This batch confirmed a new catalog item, including its history and source selection.
+    pub media_open_confirmed: bool,
     pub position: Option<f64>,
     /// The playback clock moved during normal play, even if the batch ended paused.
     pub advanced_while_playing: bool,

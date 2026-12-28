@@ -3814,6 +3814,94 @@ fn a_deferred_history_refresh_updates_favorite_titles_on_the_first_successful_sa
     }
 }
 
+// Use the real directory scan and model commit, controlling only the decoder's reply.
+fn admit_local_video(app: &mut AppModel<MockAppSession>, path: &Path, loaded: bool) {
+    let job = app.begin_local_open(Some(path.to_owned()));
+    let prepared = iris_core::player::prepare(path, None).unwrap();
+    assert!(app.playback.accept_prepared_local_load(job).is_some());
+    let session = app.playback.session_mut();
+    session.local_path = prepared.target().map(Path::to_owned);
+    session.loaded = loaded;
+    app.catalog
+        .install_prepared_directory(prepared.directory().clone());
+    app.finish_local_media_open(0., None);
+}
+
+#[test]
+fn native_admission_shows_the_new_folder_even_if_decoding_fails() {
+    let dir = TempAppDir::new("admit-folder");
+    let (mut app, _, store, old) = build_test_app_model(&dir);
+    admit_local_video(&mut app, &old, true);
+    let old = MediaUri::Local(old);
+    let source = app.catalog.play_source_revision();
+    let folder = dir.join("other");
+    std::fs::create_dir(&folder).unwrap();
+    let [bad, good] = ["first.mp4", "second.mp4"].map(|name| {
+        let file = folder.join(name);
+        std::fs::write(&file, b"stub").unwrap();
+        file
+    });
+    admit_local_video(&mut app, &bad, false);
+    let now = Instant::now();
+    let failure = app.process_session_updates(vec![SessionEvent::Error(-13)], false, now);
+    assert_eq!(failure.error_code, Some(-13));
+    assert!(!failure.media_open_confirmed);
+    assert_eq!(app.catalog.local_dir().folder(), Some(folder.as_path()));
+    assert_eq!(app.catalog.playable_count(), 2);
+    assert_eq!(app.catalog.items()[0].uri, MediaUri::Local(bad));
+    assert_eq!(app.catalog.items()[1].uri, MediaUri::Local(good.clone()));
+
+    let stale = app.process_session_updates(vec![SessionEvent::Loaded], false, now);
+    assert!(stale.changes.loaded);
+    assert!(!stale.media_open_confirmed);
+    assert_eq!(app.catalog.play_source_revision(), source);
+    assert_eq!(app.catalog.confirmed_source_row(), Some((&old, &old)));
+    assert_eq!(
+        Store::load_from_dir(&store).recent(),
+        std::slice::from_ref(&old)
+    );
+
+    admit_local_video(&mut app, &good, false);
+    let loaded = app.process_session_updates(vec![SessionEvent::Loaded], false, now);
+    assert!(loaded.media_open_confirmed);
+    assert_eq!(app.catalog.current_playable_number(), Some(2));
+    assert_eq!(
+        Store::load_from_dir(&store).recent(),
+        &[MediaUri::Local(good), old]
+    );
+}
+
+#[test]
+fn native_admission_refreshes_a_peer_once_when_the_item_is_confirmed() {
+    let dir = TempAppDir::new("admit-peer");
+    let (mut app, _, store, media) = build_test_app_model(&dir);
+    let (mut peer, ..) = build_test_app_model(&dir);
+    let now = Instant::now();
+    admit_local_video(&mut app, &media, false);
+    assert!(Store::load_from_dir(&store).recent().is_empty());
+    let mut published = 0;
+    for event in [
+        SessionEvent::Reconfigured,
+        SessionEvent::Loaded,
+        SessionEvent::Reconfigured,
+        SessionEvent::Loaded,
+    ] {
+        let report = app.process_session_updates(vec![event], false, now);
+        if report.media_open_confirmed {
+            assert!(report.changes.loaded);
+            peer.refresh_shared_stores();
+            published += 1;
+        }
+    }
+    let uri = MediaUri::Local(media);
+    assert_eq!(
+        Store::load_from_dir(&store).recent(),
+        std::slice::from_ref(&uri)
+    );
+    assert_eq!(peer.catalog.store().recent(), &[uri]);
+    assert_eq!(published, 1);
+}
+
 fn start_cut_in(app: &mut AppModel<MockAppSession>, file: &Path) {
     let uri = MediaUri::Local(file.to_owned());
     assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Cut-in", Kind::Video)));
