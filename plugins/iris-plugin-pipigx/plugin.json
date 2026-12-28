@@ -1,7 +1,7 @@
 {
   "id": "community.pipigx",
   "name": "皮皮搞笑",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "author": "ecco2005",
   "description": "皮皮搞笑匿名推荐、搜索、图集、只读评论回复、话题、用户资料和公开帖子浏览，媒体交给 Iris 原生播放。",
   "protocol": 2,
