@@ -325,9 +325,17 @@ struct CatalogJobs {
     favorite_scan: SingleFlightSlot<()>,
     capture_sort: taken::CaptureSort,
     remote_load: Option<RemoteLoadCancel>,
-    native_source: Option<MediaUri>,
+    // A new preparation can be cancelled while the previous decoder is
+    // still waiting for Loaded. Neither has changed the confirmed selection.
+    native_preparation: Option<NativePreparation>,
+    opening_native: Option<(u64, MediaUri, NativeOpen)>,
     remote_work_slot: Arc<futures::lock::Mutex<()>>,
     flush: StoreFlushState,
+}
+
+enum NativePreparation {
+    Automatic,
+    Directory(MediaUri),
 }
 
 /// A plain open identifies an activity but leaves queue membership free to
