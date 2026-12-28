@@ -3902,6 +3902,44 @@ fn native_admission_refreshes_a_peer_once_when_the_item_is_confirmed() {
     assert_eq!(published, 1);
 }
 
+#[test]
+fn photo_directory_selection_allows_a_turn_before_and_after_admission() {
+    let dir = TempAppDir::new("photo-admission");
+    let (mut app, ..) = build_test_app_model(&dir);
+    let [a, b] = ["a.png", "b.png"].map(|name| {
+        let path = dir.join(name);
+        std::fs::write(&path, PNG_16X10).unwrap();
+        MediaUri::Local(path)
+    });
+    let prepared = iris_core::player::prepare(b.as_local_path().unwrap(), None).unwrap();
+    app.catalog
+        .install_prepared_directory(prepared.directory().clone());
+    app.playback.session_mut().local_path = prepared.target().map(Path::to_owned);
+    app.playback.session_mut().kind = Some(Kind::Photo);
+    assert!(app.push_queue_item(QueueItem::new(b.clone(), "B", Kind::Photo)));
+    app.select_manual_queue();
+    app.finish_media_open();
+    assert!(app.is_queue_active_for_current());
+    assert!(!app.can_step_photo(-1));
+
+    let job = app.begin_local_uri_open(b.clone(), crate::LocalOpenIntent::Select);
+    app.catalog.prepare_native_source(b);
+    let check = |app: &AppModel<MockAppSession>| {
+        assert!(app.is_queue_active_for_current());
+        assert!(app.can_step_photo(-1));
+        assert!(matches!(app.photo_step_target(-1),
+            Some(StepAction::OpenMediaUri { uri, .. }) if uri == a));
+    };
+    check(&app);
+    assert!(app.playback.accept_prepared_local_load(job).is_some());
+    app.playback.session_mut().loaded = false;
+    app.finish_media_open();
+    check(&app);
+    app.process_session_updates(vec![SessionEvent::Loaded], false, Instant::now());
+    assert!(!app.is_queue_active_for_current());
+    assert!(app.can_step_photo(-1));
+}
+
 fn start_cut_in(app: &mut AppModel<MockAppSession>, file: &Path) {
     let uri = MediaUri::Local(file.to_owned());
     assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Cut-in", Kind::Video)));
