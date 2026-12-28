@@ -90,6 +90,11 @@ jobs:
                               return super.callStaticBooleanMethodV(baseVm, dvmClass, signature, vaList);
                           }
                           @Override
+                          public void callStaticVoidMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
+                              if ("cn/xiaochuankeji/tieba/common/debug/AppLogReporter->reportAppRuntime(Ljava/lang/String;Ljava/lang/String;)V".equals(signature)) return;
+                              super.callStaticVoidMethodV(baseVm, dvmClass, signature, vaList);
+                          }
+                          @Override
                           public int callStaticIntMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
                               if ("android/os/Process->myPid()I".equals(signature)) return 12345;
                               return super.callStaticIntMethodV(baseVm, dvmClass, signature, vaList);
@@ -133,7 +138,7 @@ jobs:
                                   return new StringObject(baseVm, "cn.xiaochuankeji.zuiyouLite");
                               }
                               if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getClass()Ljava/lang/Class;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getClass()Ljava/lang/Class;".equals(signature)) {
-                                  return baseVm.resolveClass("com/izuiyou/common/base/BaseApplication");
+                                  return baseVm.resolveClass("cn/xiaochuankeji/zuiyouLite/app/AppController");
                               }
                               if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
                                   String className = ((DvmClass) object).getName();
