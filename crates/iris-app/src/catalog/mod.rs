@@ -414,7 +414,17 @@ pub const fn default_sidebar_mode(has_active_media: bool) -> SidebarMode {
     }
 }
 
+struct ClearedQueue {
+    revision: u64,
+    queue_return: Option<QueueReturn>,
+    played: Vec<PlayedQueueItem>,
+    queue: PlayQueue,
+    metadata: HashMap<MediaUri, crate::plugins::QueuedSourceEntry>,
+    cut_ins: HashSet<MediaUri>,
+}
+
 pub struct CatalogController {
+    cleared_queue: Option<ClearedQueue>,
     sidebar_mode: SidebarMode,
     sidebar_mode_explicit: bool,
     active_source: ActiveSource,
@@ -505,6 +515,7 @@ impl CatalogController {
             jobs: CatalogJobs::default(),
             queue,
             cut_ins: HashSet::new(),
+            cleared_queue: None,
             queue_before_privacy: None,
             current_media_private: false,
             queue_store,
@@ -565,7 +576,7 @@ impl CatalogController {
         (self.filter != MediaFilter::FavoritesOnly).then_some(&self.active_source)
     }
 
-    fn visible_directory_path(&self) -> Option<&Path> {
+    pub fn visible_directory_path(&self) -> Option<&Path> {
         match self.visible_source()? {
             ActiveSource::Local => self.local_dir.folder(),
             ActiveSource::Archive => Some(self.archive_dir.as_ref()?.archive_path()),
@@ -648,6 +659,16 @@ impl CatalogController {
         }
     }
 
+    /// The parent is an action in the path bar. Catalog keys and playback
+    /// indices still address the full directory including that parent.
+    pub fn list_offset(&self) -> usize {
+        usize::from(self.cache.up_row.is_some())
+    }
+
+    pub fn list_len(&self) -> usize {
+        self.row_count() - self.list_offset()
+    }
+
     pub fn load_more_row(&self) -> Option<&CatalogPage> {
         self.cache.load_more_row.as_ref()
     }
@@ -669,9 +690,6 @@ impl CatalogController {
     pub fn automatic_page(&self, plugins: &PluginController) -> Option<&CatalogPage> {
         let source = self.visible_plugin_source()?;
         if source.error.is_some()
-            || source.remote_search_query.is_some()
-            || self.filter != MediaFilter::All
-            || !self.search_query.trim().is_empty()
             // Earlier rows remain visible even when the latest page was empty
             // or entirely deduplicated. Leave further requests to the user.
             || plugins.pages().last().is_none_or(|p| p.page.entries.is_empty())

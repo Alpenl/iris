@@ -1,4 +1,4 @@
-//! Virtualized row renderers for the `Files` sidebar view: parent folder (`Up`),
+//! Virtualized Files rows for
 //! subfolders, media items with thumbnails/badges/actions/favorite stars, and `LoadMore`.
 
 use std::path::PathBuf;
@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, svg,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    prelude::FluentBuilder, px,
 };
 use iris_api::v2::{Id, source::SourceEntry};
 use iris_app::catalog::CatalogItemKey;
@@ -18,7 +18,8 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::format_time;
 use iris_core::settings::SidebarRowDensity;
 
-use crate::assets::{Icon, custom_icon_path, icon_path};
+use super::super::menu::{self, Menu};
+use crate::assets::Icon;
 use crate::theme::{SPACE_XS, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::context_menu::ContextTarget;
@@ -33,8 +34,6 @@ use crate::ui::kit::{
 };
 use crate::ui::views::model_listener;
 
-const ENTRY_ACTION_BTN_SIZE: f32 = 20.;
-const ENTRY_ACTION_LIMIT: usize = 3;
 const LOAD_MORE_PAD_X: f32 = 10.;
 const LOAD_MORE_GAP: f32 = 6.;
 
@@ -151,6 +150,7 @@ impl RowTarget {
                 kind: item.media_kind(),
                 folder_id,
             };
+            this.panels.menu = None;
             this.open_context_menu_at(ev.position, target, w, cx);
         })
     }
@@ -161,118 +161,130 @@ fn entry_action_buttons(
     target: &Rc<RowTarget>,
     entry: Option<&SourceEntry>,
     ctx: &DirRowCtx,
+    cx: &App,
 ) -> Vec<AnyElement> {
     let Some((view, entry)) = ctx.view.zip(entry) else {
         return Vec::new();
     };
     let t = ctx.t;
     let play_folder = entry.kind == iris_api::SourceEntryKind::Folder && entry.is_playable();
-    let actions = entry.actions.iter().take(ENTRY_ACTION_LIMIT);
-    let mut buttons = Vec::with_capacity(actions.len() + usize::from(play_folder));
-    if play_folder {
-        let target = target.clone();
-        buttons.push(
-            row_action_icon(
-                target.action_id("dir-folder-play", Some(view), "play"),
-                Icon::Play,
-                false,
-                true,
-                t,
-            )
-            .tooltip(tip(ctx.loc.pick("播放文件夹", "Play Folder"), None))
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                let Some((current, entry)) = target.live_entry(this, view) else {
-                    return;
-                };
-                if entry.kind != iris_api::SourceEntryKind::Folder || !entry.is_playable() {
-                    return;
-                }
-                let MediaUri::Plugin {
-                    plugin_id,
-                    source_id,
-                    entry_id,
-                } = &target.item.uri
-                else {
-                    return;
-                };
-                let title = current.name.clone();
-                this.open_plugin_item(
-                    iris_app::ResolveEntryParams {
-                        plugin_id,
-                        source_id,
-                        entry_id,
-                        title: Some(title),
-                        variant: None,
-                    },
-                    None,
-                    None,
-                    cx,
-                );
-                this.dismiss_floating_sidebar_if_open(cx);
-            }))
-            .into_any_element(),
-        );
+    if !play_folder && entry.actions.is_empty() {
+        return vec![];
     }
-    for action in actions {
-        let target = target.clone();
-        let aid = SharedString::from(&action.id);
-        let svg_path = action
-            .icon
-            .as_deref()
-            .and_then(custom_icon_path)
-            .unwrap_or_else(|| icon_path(Icon::Command));
-        buttons.push(
-            div()
-                .id(target.action_id("dir-entry-act", Some(view), &aid))
-                .size(px(ENTRY_ACTION_BTN_SIZE))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(t.radius_sm)
-                .cursor_pointer()
-                .hover(|s| s.bg(t.panel))
-                .tooltip(tip(&action.label, None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    let Some((_, entry)) = target.live_entry(this, view) else {
-                        return;
-                    };
-                    if !entry
-                        .actions
-                        .iter()
-                        .take(ENTRY_ACTION_LIMIT)
-                        .any(|a| a.id == aid.as_str())
-                    {
-                        return;
-                    }
-                    let Some(source) = this.catalog().visible_plugin_source() else {
-                        return;
-                    };
-                    let MediaUri::Plugin {
-                        plugin_id,
-                        source_id,
-                        ..
-                    } = &target.item.uri
-                    else {
-                        return;
-                    };
-                    let entry_id = entry.id.clone();
-                    this.invoke_plugin_source_entry_action(
-                        plugin_id,
-                        source_id,
-                        source.folder_id.clone(),
-                        &entry_id,
-                        &aid,
-                        w,
-                        cx,
+    let trigger = Button::compact_icon(
+        target.action_id("dir-entry-options", Some(view), "more"),
+        Icon::More,
+        t,
+    )
+    .tooltip(tip(ctx.loc.pick("更多操作", "More Actions"), None));
+    vec![
+        menu::popup(
+            model,
+            Menu::Entry(stable_ui_hash((target.id, view))),
+            trigger,
+            cx,
+            || {
+                let mut buttons = crate::ui::kit::vstack(0.);
+                if play_folder {
+                    let target = target.clone();
+                    buttons = buttons.child(
+                        menu::item(
+                            target.action_id("dir-folder-play", Some(view), "play"),
+                            ctx.loc.pick("播放文件夹", "Play Folder"),
+                            t,
+                        )
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            let Some((current, entry)) = target.live_entry(this, view) else {
+                                return;
+                            };
+                            if entry.kind != iris_api::SourceEntryKind::Folder
+                                || !entry.is_playable()
+                            {
+                                return;
+                            }
+                            let MediaUri::Plugin {
+                                plugin_id,
+                                source_id,
+                                entry_id,
+                            } = &target.item.uri
+                            else {
+                                return;
+                            };
+                            let title = current.name.clone();
+                            this.open_plugin_item(
+                                iris_app::ResolveEntryParams {
+                                    plugin_id,
+                                    source_id,
+                                    entry_id,
+                                    title: Some(title),
+                                    variant: None,
+                                },
+                                None,
+                                None,
+                                cx,
+                            );
+                            this.dismiss_floating_sidebar_if_open(cx);
+                        }))
+                        .into_any_element(),
                     );
-                }))
-                .child(svg().path(svg_path).size(t.icon_sm).text_color(t.text_dim))
-                .into_any_element(),
-        );
-    }
-    buttons
+                }
+                for action in &entry.actions {
+                    let target = target.clone();
+                    let aid = SharedString::from(&action.id);
+                    buttons = buttons.child(
+                        menu::item(
+                            target.action_id("dir-entry-act", Some(view), &aid),
+                            action.label.clone(),
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                let Some((_, entry)) = target.live_entry(this, view) else {
+                                    return;
+                                };
+                                if !entry.actions.iter().any(|a| a.id == aid.as_str()) {
+                                    return;
+                                }
+                                let Some(source) = this.catalog().visible_plugin_source() else {
+                                    return;
+                                };
+                                let MediaUri::Plugin {
+                                    plugin_id,
+                                    source_id,
+                                    ..
+                                } = &target.item.uri
+                                else {
+                                    return;
+                                };
+                                let entry_id = entry.id.clone();
+                                this.invoke_plugin_source_entry_action(
+                                    plugin_id,
+                                    source_id,
+                                    source.folder_id.clone(),
+                                    &entry_id,
+                                    &aid,
+                                    w,
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
+                buttons.when(play_folder, |d| {
+                    d.child(
+                        menu::item(
+                            target.action_id("dir-folder-context", Some(view), "actions"),
+                            ctx.loc.pick("文件夹操作…", "Folder Actions…"),
+                            t,
+                        )
+                        .on_left_down(target.clone().menu(model)),
+                    )
+                })
+            },
+        )
+        .into_any_element(),
+    ]
 }
 
 fn favorite_star(
@@ -361,14 +373,8 @@ fn item_row(
     let description = entry.and_then(|e| entry_text(e.description.as_deref()));
     let badge = entry
         .and_then(|e| entry_text(e.badge.as_deref()))
-        .or_else(|| match &item.uri {
-            MediaUri::Local(path) if item.is_folder() && iris_core::archive::is_archive(path) => {
-                Some(crate::ui::archive_extension_badge(path))
-            }
-            _ => None,
-        })
         .map(|label| badge_pill(label, false, t, cx).into_any_element());
-    let actions = entry_action_buttons(model, &target, entry, ctx);
+    let actions = entry_action_buttons(model, &target, entry, ctx, cx);
     let folder_cover = item.is_folder() && entry.is_some_and(|e| e.thumbnail.is_some());
     let thumbnail = match &item.uri {
         MediaUri::Local(path)
@@ -439,8 +445,10 @@ fn item_row(
                 is_current: ctx.current_row == Some(ix),
                 kb_focused,
                 is_live: item.is_live,
-                progress: store
-                    .progress_ratio(&item.uri)
+                progress: (ctx.current_row == Some(ix))
+                    .then(|| super::super::playback_ratio(m))
+                    .flatten()
+                    .or_else(|| store.progress_ratio(&item.uri))
                     .or_else(|| entry.and_then(|e| e.watched_ratio)),
                 trailing: Some(trailing),
                 density,
@@ -453,8 +461,24 @@ fn item_row(
     };
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let row = with_cover_probe(row, m, ix, cover_id);
+    let row = if let Some(view) = ctx.view
+        && entry.is_some_and(|e| e.kind == iris_api::SourceEntryKind::Folder && e.is_playable())
+    {
+        let folder = target.clone();
+        row.on_mouse_down(
+            MouseButton::Right,
+            model_listener(model, move |s, _, w, cx| {
+                if folder.live_entry(s, view).is_some_and(|(_, e)| {
+                    e.kind == iris_api::SourceEntryKind::Folder && e.is_playable()
+                }) {
+                    s.show_sidebar_menu(Menu::Entry(stable_ui_hash((folder.id, view))), w, cx);
+                }
+            }),
+        )
+    } else {
+        row.on_mouse_down(MouseButton::Right, target.clone().menu(model))
+    };
     row.when_some(description, |d, desc| d.tooltip(tip(desc, None)))
-        .on_mouse_down(MouseButton::Right, target.clone().menu(model))
         .on_click(target.open(model))
         .into_any_element()
 }
@@ -470,35 +494,7 @@ pub(super) fn render_dir_row(
 ) -> AnyElement {
     let kb_focused = ctx.focused_ix == Some(ix);
     match row {
-        DirRow::Up(parent) => {
-            let row_id = stable_element_id("dir-up", (ctx.generation, parent));
-            let expected = parent.clone();
-            let generation = ctx.generation;
-            folder_row(
-                row_id,
-                FolderRowSpec {
-                    is_up: true,
-                    title: ctx.loc.pick(".. 返回上级", ".. Parent Folder").into(),
-                    subtitle: None,
-                    cover: FolderCover::None,
-                    badge: None,
-                    actions: Vec::new(),
-                    kb_focused,
-                    density: ctx.density,
-                },
-                ctx.t,
-                cx,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if this.catalog().dir_generation() == generation
-                    && this.catalog().row_at(0) == Some(DirRow::Up(&expected))
-                {
-                    this.catalog_ui.sidebar_kb_active = false;
-                    this.open_directory_parent(&expected, cx);
-                }
-            }))
-            .into_any_element()
-        }
+        DirRow::Up(_) => unreachable!("parent is outside the Files list"),
         DirRow::LoadMore(page) => {
             let expected = page.clone();
             let generation = ctx.generation;
@@ -509,13 +505,15 @@ pub(super) fn render_dir_row(
                 .visible_plugin_source()
                 .map_or((false, None), |ps| (ps.loading, ps.error.as_ref()));
             let has_error = error.is_some();
+            let loading = loading || model.read(cx).automatic_page().is_some();
             let label = if loading {
                 ctx.loc.pick("正在加载更多…", "Loading more…")
             } else if has_error {
                 ctx.loc
                     .pick("加载失败，点击重试", "Load failed — click to retry")
             } else {
-                ctx.loc.pick("加载更多", "Load more")
+                ctx.loc
+                    .pick("本页没有新内容，继续加载", "No new items. Continue loading")
             };
             let text_col = if has_error {
                 t.danger

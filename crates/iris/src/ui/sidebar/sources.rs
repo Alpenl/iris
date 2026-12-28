@@ -1,7 +1,10 @@
 //! 浏览 page home (继续观看, 位置, 插件面板) and the plugin panel page reached from it
 //! or from a plugin location's settings gear.
 
+use super::menu::{self, Menu};
 use crate::ui::kit::IconSize;
+use gpui::{StyledImage, relative};
+use iris_core::library::Kind;
 
 use gpui::{
     App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -16,35 +19,28 @@ use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
 use super::super::context_menu::ContextTarget;
-use super::super::kit::list_row::{
-    media_row_id, middle_ellipsis_title, row_action_icon, with_hover_actions,
-};
+use super::super::kit::list_row::{media_row_id, middle_ellipsis_title};
 use super::super::kit::{
-    Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
-    section_label, stable_element_id, stable_ui_hash, text_label, tip, vstack,
+    Button, ButtonSize, ButtonVariant, ellipsis_text, hbetween, hstack, icon, section_label,
+    stable_element_id, stable_ui_hash, text_label, tip, vstack,
 };
 use super::super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;
 use crate::assets::Icon;
-use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
 
 const HOME_PAD: f32 = 10.;
 const HOME_SECTION_GAP: f32 = 14.;
 const PANEL_CRUMB_PAD_X: f32 = 3.;
 const PANEL_HEADER_PAD_Y_COMPACT: f32 = 3.;
-const MANAGE_ROW_GAP: f32 = 5.;
-const HEALTH_DOT_SIZE: f32 = 6.;
 const RECENT_SECTION_GAP: f32 = 6.;
-const RECENT_EMPTY_PAD_X: f32 = 2.;
-const RECENT_BADGE_MAX_W: f32 = 56.;
-const RECENT_BADGE_PAD_X: f32 = 5.;
-const RECENT_BADGE_PAD_Y: f32 = 1.;
-const RECENT_ROW_PAD_X: f32 = 7.;
-const RECENT_ROW_PAD_Y: f32 = 3.;
-const RECENT_CARD_PAD: f32 = 3.;
-const RECENT_CARD_GAP: f32 = 2.;
-const BOOKMARK_PAD_Y: f32 = 2.;
+const PREVIEW_ITEMS: usize = 3;
+
+// Keep expanded history opt-in. New activity must not hide the location list on entry.
+fn recent_limit(count: usize, all: bool) -> usize {
+    if all { count } else { count.min(PREVIEW_ITEMS) }
+}
 
 // Dynamic home rows must keep their identity when a plugin/bookmark is inserted or removed.
 // GPUI keeps pending pointer state by ElementId, so an index-only id can deliver a press meant
@@ -105,9 +101,7 @@ pub(super) fn render_browse_home(
                 .when(!privacy_mode, |d| {
                     d.child(recent_history_section(model, t, cx))
                 })
-                .child(locations_section(model, row_h, t, cx))
-                .children(panels_section(model, row_h, t, cx))
-                .child(manage_plugins_row(model, t, cx)),
+                .child(locations_section(model, row_h, t, cx)),
         )
 }
 
@@ -227,45 +221,6 @@ impl WindowShell {
     }
 }
 
-/// 管理与发现插件 link and plugin rescan at the foot of the home.
-fn manage_plugins_row(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
-    let loc = model.read(cx).ui_locale();
-    hbetween(6.)
-        .w_full()
-        .child(
-            div()
-                .id("sb-pl-manage")
-                .flex_1()
-                .h(t.control_h_sm)
-                .px(px(RECENT_SECTION_GAP))
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(MANAGE_ROW_GAP))
-                .rounded(t.radius_sm)
-                .cursor_pointer()
-                .text_size(t.text_xs)
-                .text_color(t.text_muted)
-                .hover(|s| s.bg(t.hover).text_color(t.text))
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.open_settings_tab(Some(SettingsTab::Plugins), Some(w), cx);
-                    this.reconcile_input_focus(w, cx);
-                    this.notify_ui(cx);
-                }))
-                .child(icon(Icon::Settings, IconSize::Sm, t.text_dim, t))
-                .child(
-                    ellipsis_text(loc.pick("管理与发现插件", "Manage & Discover Plugins")).flex_1(),
-                ),
-        )
-        .child(
-            Button::compact_icon("sb-pl-reload", Icon::Refresh, t)
-                .tooltip(tip(loc.pick("重新扫描插件", "Reload Plugins"), None))
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.reload_plugins(cx);
-                })),
-        )
-}
-
 /// Home row: icon, title, optional trailing element, chevron; whole row clickable.
 fn home_row(
     id: impl Into<gpui::ElementId>,
@@ -331,10 +286,13 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
 
     let media_sources = m.plugins().browsable_media_sources();
     let locations = iris_app::sidebar_pages::browse_locations(&media_sources);
-    let plugin_rows: Vec<Stateful<Div>> = locations
+    let mut standalone = Vec::new();
+    let mut groups = Vec::new();
+    for location in locations
         .into_iter()
-        .filter(|loc_item| m.app.plugin_surface_visible(loc_item.plugin_id()))
-        .map(|loc_item| match loc_item {
+        .filter(|item| m.app.plugin_surface_visible(item.plugin_id()))
+    {
+        match location {
             BrowseLocation::Standalone(source) => {
                 let pid = source.plugin_id.to_owned();
                 let sid = source.id.to_owned();
@@ -345,79 +303,77 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                 let is_active = active_source.is_some_and(|ps| {
                     ps.plugin_id == source.plugin_id && ps.source_id == source.id
                 });
-                let health_dot = m
-                    .plugins()
-                    .source_health(source.plugin_id, source.id)
-                    .map(|h| {
-                        let col = match h {
-                            SourceHealth::Connected => super::super::plugin_ui::connected_green(t),
-                            SourceHealth::Failed => t.danger,
-                        };
-                        div()
-                            .flex_none()
-                            .size(px(HEALTH_DOT_SIZE))
-                            .rounded_full()
-                            .bg(col)
-                    });
+                let failed = m.plugins().source_health(source.plugin_id, source.id)
+                    == Some(SourceHealth::Failed);
                 let pid_menu = pid.clone();
                 let sid_menu = sid.clone();
                 let sname_menu = sname.clone();
-                home_row(
-                    stable_home_row_id("home-loc-src", &format!("{pid}:{sid}")),
-                    glyph,
-                    sname,
-                    is_active,
-                    row_h,
-                    t,
-                )
-                .children(health_dot)
-                .child(chevron(t))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-                        this.open_context_menu_at(
-                            ev.position,
-                            ContextTarget::PluginSource {
-                                plugin_id: pid_menu.clone(),
-                                source_id: sid_menu.clone(),
-                                source_name: sname_menu.clone(),
-                                configurable,
-                                removable,
-                            },
-                            w,
-                            cx,
-                        );
-                    }),
-                )
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.open_plugin_location(&pid, Some(&sid), cx);
-                }))
+                standalone.push(
+                    home_row(
+                        stable_home_row_id("home-loc-src", &format!("{pid}:{sid}")),
+                        glyph,
+                        sname,
+                        is_active,
+                        row_h,
+                        t,
+                    )
+                    .when(failed, |d| {
+                        d.child(text_label(
+                            loc.pick("连接失败", "Offline"),
+                            t.text_xs,
+                            t.danger,
+                        ))
+                    })
+                    .child(chevron(t))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+                            this.open_context_menu_at(
+                                ev.position,
+                                ContextTarget::PluginSource {
+                                    plugin_id: pid_menu.clone(),
+                                    source_id: sid_menu.clone(),
+                                    source_name: sname_menu.clone(),
+                                    configurable,
+                                    removable,
+                                },
+                                w,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.open_plugin_location(&pid, Some(&sid), cx);
+                    })),
+                );
             }
             BrowseLocation::PluginGroup(g) => {
                 let pid = g.plugin_id.to_owned();
                 let glyph = super::super::plugin_runtime::source_icon_for_name(g.icon);
                 let is_active = active_source.is_some_and(|ps| ps.plugin_id == g.plugin_id);
-                home_row(
-                    stable_home_row_id("home-loc-plugin", &pid),
-                    glyph,
-                    g.plugin_name.to_owned(),
-                    is_active,
-                    row_h,
-                    t,
-                )
-                .when(g.sources.len() > 1, |d| {
-                    d.child(
-                        text_label(g.sources.len().to_string(), t.text_xs, t.text_faint)
-                            .flex_none(),
+                groups.push(
+                    home_row(
+                        stable_home_row_id("home-loc-plugin", &pid),
+                        glyph,
+                        g.plugin_name.to_owned(),
+                        is_active,
+                        row_h,
+                        t,
                     )
-                })
-                .child(chevron(t))
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.open_plugin_location(&pid, None, cx);
-                }))
+                    .when(g.sources.len() > 1, |d| {
+                        d.child(
+                            text_label(g.sources.len().to_string(), t.text_xs, t.text_faint)
+                                .flex_none(),
+                        )
+                    })
+                    .child(chevron(t))
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        this.open_plugin_location(&pid, None, cx);
+                    })),
+                );
             }
-        })
-        .collect();
+        }
+    }
 
     let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
     let bookmark_rows = bookmarks.into_iter().map(|bm| {
@@ -427,78 +383,42 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
         } else {
             Icon::Bookmark
         };
-        bookmark_card(model, m, bm, glyph, t)
+        bookmark_card(model, bm, glyph, row_h, t, cx)
     });
 
     let providers = m.plugins().window().source_providers();
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let single_provider = providers.len() == 1;
-    let provider_buttons = providers.into_iter().map(|(pid, spec)| {
-        let short_name = spec.display_short_name().to_owned();
-        let cmd = spec.add_command_id;
-        let label = format_add_provider_label(loc, &short_name);
-        let add = Button::text(
-            stable_home_row_id("src-provider-add", &pid),
-            label,
-            ButtonVariant::Secondary,
-            ButtonSize::Sm,
-            t,
-        );
-        #[cfg(any(debug_assertions, feature = "devtools"))]
-        let add = add.when(single_provider, |button| {
-            let slot = m.chrome.probes.add_source.clone();
-            button.relative().child(
-                gpui::canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
-            )
+    let add = Button::compact_icon("locations-add", Icon::Plus, t)
+        .tooltip(tip(loc.pick("添加位置", "Add Location"), None));
+    let add = menu::popup(model, Menu::Add, add, cx, || {
+        let provider_buttons = providers.into_iter().map(|(pid, spec)| {
+            let short_name = spec.display_short_name().to_owned();
+            let cmd = spec.add_command_id;
+            let label = format_add_provider_label(loc, &short_name);
+            let add = menu::item(stable_home_row_id("src-provider-add", &pid), label, t);
+            add.on_click(model_listener(model, move |this, _, w, cx| {
+                this.open_inline_source_add(&pid, &cmd, short_name.clone(), w, cx);
+            }))
         });
-        add.on_click(model_listener(model, move |this, _, w, cx| {
-            this.open_inline_source_add(&pid, &cmd, short_name.clone(), w, cx);
-        }))
-    });
-    let actions_row = div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .gap(px(RECENT_SECTION_GAP))
-        .children(provider_buttons)
-        .child(
-            Button::text(
-                "src-open-http",
-                loc.pick("打开网络流 URL", "Open Network Stream"),
-                ButtonVariant::Secondary,
-                ButtonSize::Sm,
-                t,
+        vstack(0.)
+            .child(
+                menu::item(
+                    "src-open-folder",
+                    loc.pick("打开文件夹…", "Open Folder…"),
+                    t,
+                )
+                .on_click(model_listener(model, |s, _, w, cx| s.open_folder(w, cx))),
             )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx);
-            })),
-        );
-
-    vstack(6.)
-        .w_full()
-        .child(section_label(loc.pick("位置", "Locations"), t))
-        .child(
-            vstack(2.)
-                .w_full()
-                .child(local_row)
-                .children(bookmark_rows)
-                .children(plugin_rows),
-        )
-        .child(actions_row)
-}
-
-/// 插件面板: plugins that publish a sidebar panel but have no sources.
-fn panels_section(
-    model: &Entity<WindowShell>,
-    row_h: f32,
-    t: ThemeTokens,
-    cx: &App,
-) -> Option<Div> {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
+            .child(
+                menu::item("src-open-http", loc.pick("打开网址…", "Open URL…"), t).on_click(
+                    model_listener(model, |s, _, w, cx| {
+                        s.open_builtin_dialog(BuiltinDialog::OpenUrl, w, cx)
+                    }),
+                ),
+            )
+            .children(provider_buttons)
+    });
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let add = crate::ui::controls::anchor_wrap(m.chrome.probes.add_source.clone(), add);
     let rows: Vec<Stateful<Div>> = m
         .visible_sidebar_panels()
         .filter(|(pid, _, _)| !m.plugin_has_sources(pid))
@@ -523,25 +443,59 @@ fn panels_section(
             }))
         })
         .collect();
-    (!rows.is_empty()).then(|| {
-        vstack(6.)
-            .w_full()
-            .child(section_label(loc.pick("插件面板", "Plugin Panels"), t))
-            .child(vstack(2.).w_full().children(rows))
-    })
-}
-
-fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
-    hstack(RECENT_SECTION_GAP)
-        .flex_1()
-        .min_w_0()
-        .child(icon(glyph, IconSize::Sm, t.accent, t))
+    let has_folder = m.catalog().local_dir().folder().is_some();
+    let first_use = !has_folder
+        && standalone.is_empty()
+        && m.catalog().bookmarks().is_empty()
+        && (m.settings().privacy_mode || m.catalog().store().recent().is_empty());
+    let locations = vstack(2.)
+        .w_full()
         .child(
-            ellipsis_text(title)
-                .flex_1()
-                .text_size(t.text_md)
-                .text_color(t.text),
+            hbetween(6.)
+                .w_full()
+                .child(section_label(loc.pick("位置", "Locations"), t))
+                .child(add),
         )
+        .when(has_folder, |d| d.child(local_row))
+        .children(bookmark_rows)
+        .children(standalone)
+        .when(first_use, |d| {
+            d.child(
+                Button::text(
+                    "home-open",
+                    loc.pick("打开文件…", "Open File…"),
+                    ButtonVariant::Primary,
+                    ButtonSize::Sm,
+                    t,
+                )
+                .on_click(model_listener(model, |s, _, w, cx| s.open_file(w, cx))),
+            )
+        });
+    let sources = vstack(2.)
+        .w_full()
+        .child(
+            hbetween(6.)
+                .w_full()
+                .child(section_label(loc.pick("来源", "Sources"), t))
+                .child(
+                    Button::compact_icon("sb-pl-manage", Icon::Settings, t)
+                        .tooltip(tip(
+                            loc.pick("管理与发现插件", "Manage & Discover Plugins"),
+                            None,
+                        ))
+                        .on_click(model_listener(model, |s, _, w, cx| {
+                            s.open_settings_tab(Some(SettingsTab::Plugins), Some(w), cx);
+                            s.reconcile_input_focus(w, cx);
+                            s.notify_ui(cx);
+                        })),
+                ),
+        )
+        .children(groups)
+        .children(rows);
+    vstack(HOME_SECTION_GAP)
+        .w_full()
+        .child(locations)
+        .child(sources)
 }
 
 // Browse and the empty viewport both show the first N entries in store order.
@@ -572,428 +526,368 @@ impl WindowShell {
     }
 }
 
-fn recent_row_actions(
+fn recent_row(
     model: &Entity<WindowShell>,
-    index: usize,
-    uri: &MediaUri,
-    has_progress: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> Div {
-    let remove_uri = uri.clone();
-    hstack(2.)
-        .flex_none()
-        .when(has_progress, |d| {
-            let reset_uri = uri.clone();
-            d.child(
-                row_action_icon("src-recent-reset", Icon::Refresh, false, true, t)
-                    .tooltip(tip(loc.pick("重置播放进度", "Reset Progress"), None))
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        let store = this.catalog().store();
-                        if !recent_row_matches(
-                            store.recent(),
-                            index,
-                            &reset_uri,
-                            this.settings().privacy_mode,
-                        ) || store.watched_ratio(&reset_uri).is_none()
-                        {
-                            return;
-                        }
-                        this.reset_item_progress(&reset_uri, cx);
-                    })),
-            )
-        })
-        .child(
-            row_action_icon("src-recent-rm", Icon::Close, false, true, t)
-                .tooltip(tip(loc.pick("从最近播放移除", "Remove from Recent"), None))
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if this.remove_recent_row(index, &remove_uri, cx) {
-                        this.show_toast(
-                            this.ui_locale()
-                                .pick("已从最近播放移除", "Removed from recent"),
-                            cx,
-                        );
-                    }
-                })),
-        )
-}
-
-struct RecentHeaderState {
-    collapsed: bool,
-    count: usize,
-    confirm_prune: bool,
-    confirm_clear: bool,
-}
-
-fn render_recent_history_header(
-    model: &Entity<WindowShell>,
-    state: RecentHeaderState,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    let RecentHeaderState {
-        collapsed,
-        count,
-        confirm_prune,
-        confirm_clear,
-    } = state;
-    hbetween(RECENT_SECTION_GAP)
-        .w_full()
-        .flex_wrap()
-        .child(
-            div()
-                .id("src-recent-toggle")
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(RECENT_SECTION_GAP))
-                .cursor_pointer()
-                .hover(|s| s.text_color(t.text))
-                .child(text_label(
-                    if collapsed { "▸" } else { "▾" },
-                    t.text_xs,
-                    t.text_faint,
-                ))
-                .child(section_label(loc.pick("继续观看", "Continue Watching"), t))
-                .when(count > 0, |d| {
-                    d.child(badge_pill(count.to_string(), false, t, cx))
-                })
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.catalog_ui.recent_history_collapsed =
-                        !this.catalog_ui.recent_history_collapsed;
-                    this.notify_ui(cx);
-                })),
-        )
-        .when(count > 0 && !collapsed, |d| {
-            d.child(
-                hstack(RECENT_SECTION_GAP)
-                    .flex_none()
-                    .child(
-                        div()
-                            .id("src-recent-prune")
-                            .whitespace_nowrap()
-                            .px(px(SPACE_XS))
-                            .text_size(t.text_xs)
-                            .text_color(if confirm_prune {
-                                t.danger
-                            } else {
-                                t.text_faint
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(if confirm_prune { t.danger } else { t.text }))
-                            .child(if confirm_prune {
-                                loc.pick("确认清理", "Confirm Prune")
-                            } else {
-                                loc.pick("清理失效", "Prune Missing")
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(model_listener(model, |this, _, _, cx| {
-                                this.confirm_prune_missing(cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("src-recent-clear")
-                            .whitespace_nowrap()
-                            .px(px(SPACE_XS))
-                            .text_size(t.text_xs)
-                            .text_color(if confirm_clear {
-                                t.danger
-                            } else {
-                                t.text_faint
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(if confirm_clear { t.danger } else { t.text }))
-                            .child(if confirm_clear {
-                                loc.pick("确认清空", "Confirm Clear")
-                            } else {
-                                loc.pick("清空", "Clear")
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(model_listener(model, |this, _, _, cx| {
-                                if this.confirm_destructive("clear-recent", cx) {
-                                    this.clear_recent_and_os_history(cx);
-                                }
-                            })),
-                    ),
-            )
-        })
-}
-
-struct RecentRowCtx<'a> {
-    m: &'a WindowShell,
-    cur_uri: Option<&'a MediaUri>,
-    mono_font: &'a SharedString,
-    loc: UiLocale,
-    t: ThemeTokens,
-}
-
-fn render_recent_history_row(
-    model: &Entity<WindowShell>,
-    ctx: &RecentRowCtx<'_>,
     index: usize,
     item: iris_app::BrowseRecentItem,
+    missing: &mut Vec<MediaUri>,
+    videos: &mut Vec<std::path::PathBuf>,
+    cx: &App,
 ) -> Stateful<Div> {
-    let m = ctx.m;
-    let loc = ctx.loc;
-    let t = ctx.t;
+    let m = model.read(cx);
+    let t = ThemeTokens::of(cx);
+    let loc = m.ui_locale();
     let uri = item.uri;
     let stored_title = item.title;
     let label = SharedString::from(item.display_name);
-    let progress = item.progress_ratio;
-    let is_current = ctx.cur_uri == Some(&uri);
     let disp = m.classify_media_uri(&uri, "URL");
-    let (glyph, kind, badge, setup, remote) =
-        (disp.glyph, disp.kind, disp.badge, disp.setup, disp.remote);
-    let pct_label = progress
-        .filter(|r| r.is_finite() && *r > 0.01)
-        .map(|r| format!("{}%", (r.clamp(0., 1.) * 100.).round() as u32));
-    let uri_menu = uri.clone();
-    let has_stored_progress = m.catalog().store().watched_ratio(&uri).is_some();
-    let actions = recent_row_actions(model, index, &uri, has_stored_progress, loc, t);
-    let metadata = (pct_label.is_some() || badge.is_some()).then(|| {
-        hstack(SPACE_XS)
-            .flex_none()
-            .when_some(pct_label, |d, pct| {
-                d.child(
-                    div()
-                        .whitespace_nowrap()
-                        .font_family(ctx.mono_font.clone())
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(pct),
-                )
-            })
-            .when_some(badge, |d, b| {
-                d.child(
-                    div()
-                        .max_w(px(RECENT_BADGE_MAX_W))
-                        .min_w_0()
-                        .px(px(RECENT_BADGE_PAD_X))
-                        .py(px(RECENT_BADGE_PAD_Y))
-                        .flex()
-                        .items_center()
-                        .rounded(t.radius_sm)
-                        .border_1()
-                        .border_color(t.line)
-                        .bg(t.window_bg)
-                        .child(
-                            ellipsis_text(b)
-                                .font_family(ctx.mono_font.clone())
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim),
-                        ),
-                )
-            })
-    });
-    let row = div()
-        .id(media_row_id("src-recent-row", &uri))
-        .w_full()
-        .min_h(t.row_h)
-        .px(px(RECENT_ROW_PAD_X))
-        .py(px(RECENT_ROW_PAD_Y))
+    let setup = disp.setup;
+    let current = m.playback_view().current_media_uri().as_ref() == Some(&uri);
+    let progress = if current {
+        super::playback_ratio(m).or(item.progress_ratio)
+    } else {
+        item.progress_ratio
+    };
+    let thumb = match &uri {
+        MediaUri::Local(path)
+            if disp.kind == Some(Kind::Video)
+                && !iris_core::library::is_slow_network_path(path) =>
+        {
+            let img = m.cached_local_video_thumbnail(path);
+            if img.is_none() && m.needs_local_video_thumbnail(path) {
+                videos.push(path.clone());
+            }
+            img
+        }
+        MediaUri::Plugin { .. } => {
+            let img = m.cached_plugin_thumbnail(&uri);
+            if img.is_none() && m.needs_plugin_thumbnail(&uri) {
+                missing.push(uri.clone());
+            }
+            img
+        }
+        _ => None,
+    };
+    let cover = div()
+        .relative()
+        .w(px(56.))
+        .h(px(32.))
+        .rounded(t.radius_sm)
+        .overflow_hidden()
+        .flex_none()
+        .bg(t.card_bg)
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(RECENT_SECTION_GAP))
+        .justify_center()
+        .map(|d| match thumb {
+            Some(image) => d.child(
+                gpui::img(image)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover),
+            ),
+            None => d.child(icon(disp.glyph, IconSize::Sm, t.text_dim, t)),
+        })
+        .when_some(progress.filter(|r| r.is_finite() && *r > 0.), |d, r| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w(relative(r.clamp(0., 1.)))
+                    .h(px(2.))
+                    .bg(t.accent),
+            )
+        });
+    let kind = Menu::Recent(stable_ui_hash(&uri));
+    let more = menu::popup(
+        model,
+        kind,
+        Button::compact_icon(stable_element_id("recent-more", &uri), Icon::More, t)
+            .tooltip(tip(loc.pick("更多", "More"), None)),
+        cx,
+        || {
+            let reset_uri = uri.clone();
+            let remove_uri = uri.clone();
+            let menu_uri = uri.clone();
+            let title = label.to_string();
+            let media_kind = disp.kind;
+            vstack(0.)
+                .when(m.catalog().store().watched_ratio(&uri).is_some(), |d| {
+                    d.child(
+                        menu::item(
+                            "src-recent-reset",
+                            loc.pick("重置播放进度", "Reset Progress"),
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |s, _, _, cx| {
+                                let store = s.catalog().store();
+                                if recent_row_matches(
+                                    store.recent(),
+                                    index,
+                                    &reset_uri,
+                                    s.settings().privacy_mode,
+                                ) && store.watched_ratio(&reset_uri).is_some()
+                                {
+                                    s.reset_item_progress(&reset_uri, cx);
+                                }
+                            },
+                        )),
+                    )
+                })
+                .child(
+                    menu::item(
+                        "src-recent-rm",
+                        loc.pick("从最近播放移除", "Remove from Recent"),
+                        t,
+                    )
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        if s.remove_recent_row(index, &remove_uri, cx) {
+                            s.show_toast(loc.pick("已从最近播放移除", "Removed from Recent"), cx);
+                        }
+                    })),
+                )
+                .child(
+                    menu::item(
+                        "src-recent-actions",
+                        loc.pick("媒体操作…", "Media Actions…"),
+                        t,
+                    )
+                    .on_left_down(model_listener(
+                        model,
+                        move |s, ev: &MouseDownEvent, w, cx| {
+                            if recent_row_matches(
+                                s.catalog().store().recent(),
+                                index,
+                                &menu_uri,
+                                s.settings().privacy_mode,
+                            ) {
+                                s.panels.menu = None;
+                                s.open_context_menu_at(
+                                    ev.position,
+                                    ContextTarget::Media {
+                                        uri: menu_uri.clone(),
+                                        catalog_row: None,
+                                        title: title.clone(),
+                                        kind: media_kind,
+                                        folder_id: None,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            }
+                        },
+                    )),
+                )
+        },
+    );
+    let menu_uri = uri.clone();
+    div()
+        .id(media_row_id("src-recent-row", &uri))
+        .group("recent-item")
+        .w_full()
+        .h(px(44.))
+        .px(px(4.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
         .rounded(t.radius_sm)
         .cursor_pointer()
-        .when(is_current, |d| d.bg(t.selected))
-        .when(!is_current, |d| d.hover(|s| s.bg(t.hover)))
-        .child(icon(
-            glyph,
-            IconSize::Sm,
-            if is_current || remote {
+        .when(current, |d| d.bg(t.selected))
+        .hover(|s| s.bg(t.hover))
+        .child(cover)
+        .child(
+            middle_ellipsis_title(label, t.text_sm).text_color(if current {
                 t.accent
             } else {
-                t.text_faint
-            },
-            t,
-        ));
-    with_hover_actions(
-        row,
-        RECENT_SECTION_GAP,
-        || {
-            middle_ellipsis_title(label.clone(), t.text_sm).text_color(if is_current {
                 t.text
-            } else {
-                t.text_muted
-            })
-        },
-        metadata,
-        actions,
-    )
-    .on_mouse_down(
-        MouseButton::Right,
-        model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-            this.open_context_menu_at(
-                ev.position,
-                ContextTarget::Media {
-                    uri: uri_menu.clone(),
-                    catalog_row: None,
-                    title: label.to_string(),
-                    kind,
-                    folder_id: None,
-                },
-                w,
-                cx,
-            );
-        }),
-    )
-    .when(setup.is_some(), |row| {
-        row.tooltip(tip(loc.pick("管理插件", "Manage plugins"), None))
-    })
-    .on_click(model_listener(model, move |this, _, w, cx| {
-        if setup.is_some()
-            && let MediaUri::Plugin { plugin_id, .. } = &uri
-        {
-            this.open_recent_plugin_settings(plugin_id, w, cx);
-            return;
-        }
-        let wid = this.window_id;
-        let target_uri = uri.clone();
-        let target_title = stored_title.clone();
-        this.dismiss_floating_sidebar_if_open(cx);
-        cx.defer(move |cx| {
-            WindowManager::route_open_media_uri_from_window(
-                wid,
-                iris_app::OpenOrigin::InAppExplicit,
-                target_uri,
-                target_title,
-                cx,
-            );
-        });
-        this.notify_ui(cx);
-    }))
+            }),
+        )
+        .when_some(progress.filter(|r| r.is_finite() && *r > 0.), |d, r| {
+            d.child(text_label(
+                format!("{:.0}%", r.clamp(0., 1.) * 100.),
+                t.text_xs,
+                t.text_dim,
+            ))
+        })
+        .child(more.when(m.panels.menu != Some(kind), |d| {
+            d.invisible().group_hover("recent-item", |s| s.visible())
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            model_listener(model, move |s, _, w, cx| {
+                if recent_row_matches(
+                    s.catalog().store().recent(),
+                    index,
+                    &menu_uri,
+                    s.settings().privacy_mode,
+                ) {
+                    s.show_sidebar_menu(kind, w, cx);
+                }
+            }),
+        )
+        .when(setup.is_some(), |row| {
+            row.tooltip(tip(loc.pick("管理插件", "Manage plugins"), None))
+        })
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            if !recent_row_matches(
+                this.catalog().store().recent(),
+                index,
+                &uri,
+                this.settings().privacy_mode,
+            ) {
+                return;
+            }
+            if setup.is_some()
+                && let MediaUri::Plugin { plugin_id, .. } = &uri
+            {
+                this.open_recent_plugin_settings(plugin_id, w, cx);
+                return;
+            }
+            let wid = this.window_id;
+            let target_uri = uri.clone();
+            let target_title = stored_title.clone();
+            this.dismiss_floating_sidebar_if_open(cx);
+            cx.defer(move |cx| {
+                WindowManager::route_open_media_uri_from_window(
+                    wid,
+                    iris_app::OpenOrigin::InAppExplicit,
+                    target_uri,
+                    target_title,
+                    cx,
+                );
+            });
+            this.notify_ui(cx);
+        }))
 }
 
-/// Collapsible 20-item Recent History drawer (expanded by default; destructive actions hidden when collapsed).
 fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let collapsed = m.catalog_ui.recent_history_collapsed;
-    let recents = m.app.browse_home_recent_items(20);
-    let count = recents.len();
-    let header = render_recent_history_header(
-        model,
-        RecentHeaderState {
-            collapsed,
-            count,
-            confirm_prune: !collapsed && count > 0 && m.is_confirming("prune-missing"),
-            confirm_clear: !collapsed && count > 0 && m.is_confirming("clear-recent"),
-        },
-        loc,
-        t,
-        cx,
-    );
-
-    let sec = vstack(RECENT_SECTION_GAP).w_full().child(header);
-    if collapsed {
-        return sec;
-    }
-    if count == 0 {
-        return sec.child(
-            div()
-                .px(px(RECENT_EMPTY_PAD_X))
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-                .child(loc.pick(
-                    "播放过的本地媒体、网络流与远程条目会记录在此处（最多 20 条）",
-                    "Recently played local files, streams, and remote items appear here (up to 20).",
-                )),
-        );
-    }
-
-    let cur_uri = m.playback_view().current_media_uri();
-    let mono_font = ThemeFonts::of(cx).mono;
-    let row_ctx = RecentRowCtx {
-        m,
-        cur_uri: cur_uri.as_ref(),
-        mono_font: &mono_font,
-        loc,
-        t,
-    };
+    let count = m.catalog().store().recent().len();
+    let expanded = m.panels.all_recent;
+    let shown = recent_limit(count, expanded);
+    let recents = m.app.browse_home_recent_items(shown);
+    let mut missing = Vec::new();
+    let mut videos = Vec::new();
     let rows = recents
         .into_iter()
         .enumerate()
-        .map(|(i, item)| render_recent_history_row(model, &row_ctx, i, item));
-
-    sec.child(
-        vstack(RECENT_CARD_GAP)
-            .w_full()
-            .p(px(RECENT_CARD_PAD))
-            .rounded(t.radius_md)
-            .bg(t.card_bg)
-            .border_1()
-            .border_color(t.line)
-            .children(rows),
-    )
-}
-
-// A peer can reuse a bookmark ID during the confirmation window. Keep the
-// pending press and confirmation tied to the same record without exposing its URL.
-fn bookmark_removal_key(bm: &PinnedBookmark) -> String {
-    format!("rm-bm:{}", stable_ui_hash(bm))
+        .map(|(i, item)| recent_row(model, i, item, &mut missing, &mut videos, cx))
+        .collect::<Vec<_>>();
+    let mut section = vstack(2.)
+        .w_full()
+        .pt(px(6.))
+        .child(
+            hbetween(6.)
+                .w_full()
+                .min_h(t.control_h_sm)
+                .child(section_label(loc.pick("继续观看", "Continue Watching"), t))
+                .when(count > PREVIEW_ITEMS, |d| {
+                    d.child(
+                        Button::ghost("recent-expand", t)
+                            .child(text_label(
+                                if expanded {
+                                    loc.pick("收起", "Show Less").to_owned()
+                                } else {
+                                    format!("{} ({count})", loc.pick("查看全部", "Show All"))
+                                },
+                                t.text_xs,
+                                t.accent,
+                            ))
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                s.panels.all_recent = !expanded;
+                                s.notify_ui(cx);
+                            })),
+                    )
+                }),
+        )
+        .children(rows)
+        .when(count == 0, |d| {
+            d.child(text_label(
+                loc.pick("暂无播放记录", "Nothing played yet"),
+                t.text_sm,
+                t.text_dim,
+            ))
+        });
+    if !videos.is_empty() || !missing.is_empty() {
+        let pending = (!videos.is_empty()).then(|| m.video_preview.defer_thumbnails(videos));
+        let epoch = m.app.privacy_epoch();
+        let weak = model.downgrade();
+        section = section.child(
+            gpui::canvas(
+                move |_, _, cx| {
+                    if let Some(model) = weak.upgrade()
+                        && model.read(cx).app.privacy_epoch() == epoch
+                    {
+                        super::files::schedule_files_list_followups(
+                            &model, missing, pending, None, cx,
+                        );
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size(px(1.)),
+        );
+    }
+    section
 }
 
 fn bookmark_card(
     model: &Entity<WindowShell>,
-    m: &WindowShell,
     bm: PinnedBookmark,
     glyph: Icon,
+    row_h: f32,
     t: ThemeTokens,
+    cx: &App,
 ) -> Stateful<Div> {
+    let m = model.read(cx);
     let loc = m.ui_locale();
-    let confirm_key = bookmark_removal_key(&bm);
-    let confirming = m.is_confirming(&confirm_key);
-    let row_id = stable_home_row_id("bm-card", &confirm_key);
-    let remove_id = stable_home_row_id("bm-del", &confirm_key);
+    let kind = Menu::Bookmark(stable_ui_hash(&bm));
     let target = bm.clone();
-    let on_remove = model_listener(model, move |this, _, _, cx| {
-        if this.confirm_destructive(confirm_key.clone(), cx) {
-            this.remove_bookmark(&target, cx);
+    let menu = menu::popup(
+        model,
+        kind,
+        Button::compact_icon(stable_element_id("bm-options", &bm), Icon::More, t)
+            .tooltip(tip(loc.pick("书签操作", "Bookmark Actions"), None)),
+        cx,
+        || {
+            vstack(0.).child(
+                menu::item(
+                    stable_element_id("bm-del", &target),
+                    loc.pick("移除书签", "Remove Bookmark"),
+                    t,
+                )
+                .text_color(t.danger)
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.remove_bookmark(&target, cx)
+                })),
+            )
+        },
+    );
+    home_row(
+        stable_element_id("bm-card", &bm),
+        glyph,
+        bm.name.clone(),
+        false,
+        row_h,
+        t,
+    )
+    .group("bookmark-item")
+    .child(menu.when(m.panels.menu != Some(kind), |d| {
+        d.invisible().group_hover("bookmark-item", |s| s.visible())
+    }))
+    .on_mouse_down(
+        MouseButton::Right,
+        model_listener(model, move |s, _, w, cx| s.show_sidebar_menu(kind, w, cx)),
+    )
+    .on_click(model_listener(model, move |s, _, _, cx| {
+        if s.catalog().bookmarks().contains(&bm) {
+            s.open_bookmark(&bm, cx);
         }
-    });
-    let remove_el = if confirming {
-        Button::text(
-            remove_id.clone(),
-            loc.pick("确认移除", "Confirm"),
-            ButtonVariant::Danger,
-            ButtonSize::Xs,
-            t,
-        )
-        .on_click_in_row(on_remove)
-    } else {
-        Button::compact_icon(remove_id, Icon::Close, t)
-            .tooltip(tip(loc.pick("移除书签", "Remove Bookmark"), None))
-            .stop_mouse_down(MouseButton::Left)
-            .on_click_in_row(on_remove)
-    };
-    let title = bm.name.clone();
-    div()
-        .id(row_id)
-        .w_full()
-        .min_h(t.row_h)
-        .px(px(SPACE_SM))
-        .py(px(BOOKMARK_PAD_Y))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(RECENT_SECTION_GAP))
-        .rounded(t.radius_md)
-        .bg(t.window_bg)
-        .border_1()
-        .border_color(t.line)
-        .cursor_pointer()
-        .hover(|s| s.bg(t.hover).border_color(t.line_strong))
-        .child(icon_title_row(glyph, title, t))
-        .child(remove_el)
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.open_bookmark(&bm, cx);
-        }))
+    }))
 }
 
 #[cfg(test)]
@@ -1004,11 +898,15 @@ mod tests {
     use iris_core::media_uri::MediaUri;
 
     #[test]
-    fn bookmark_removal_confirmation_does_not_follow_a_reused_id() {
-        use super::{PinnedBookmark, bookmark_removal_key};
-        use crate::ui::overlays::OverlayState;
-        use std::time::{Duration, Instant};
+    fn recent_preview_expands_to_the_whole_history() {
+        assert_eq!(super::recent_limit(2, false), 2);
+        assert_eq!(super::recent_limit(12, false), 3);
+        assert_eq!(super::recent_limit(12, true), 12);
+    }
 
+    #[test]
+    fn bookmark_menu_identity_does_not_follow_a_reused_id() {
+        use super::{PinnedBookmark, stable_ui_hash};
         let original = PinnedBookmark {
             id: "bm-1".into(),
             name: "Live".into(),
@@ -1019,13 +917,7 @@ mod tests {
             uri: MediaUri::HttpUrl("https://example.org/second".into()),
             ..original.clone()
         };
-        let mut pending = OverlayState::default();
-        let now = Instant::now();
-        let ttl = Duration::from_secs(3);
-        assert!(!pending.confirm_or_arm(bookmark_removal_key(&original), now, ttl));
-        assert!(!pending.is_confirming(&bookmark_removal_key(&replacement), now));
-        assert!(!pending.confirm_or_arm(bookmark_removal_key(&replacement), now, ttl));
-        assert!(pending.confirm_or_arm(bookmark_removal_key(&replacement), now, ttl));
+        assert_ne!(stable_ui_hash(&original), stable_ui_hash(&replacement));
     }
 
     #[test]

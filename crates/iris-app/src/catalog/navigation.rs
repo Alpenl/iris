@@ -441,6 +441,26 @@ impl CatalogController {
             .map_err(|err| self.bookmark_save_error(err.kind()))
     }
 
+    /// Re-pin just the removed location. The store allocates an unused ID
+    /// under its lock so a newly pinned bookmark can keep the old ID.
+    pub fn restore_bookmark(&mut self, bookmark: &PinnedBookmark) -> Result<bool, &'static str> {
+        self.locations.reload();
+        if self
+            .locations
+            .bookmarks
+            .iter()
+            .any(|item| item.uri == bookmark.uri && item.folder_id == bookmark.folder_id)
+        {
+            return Ok(false);
+        }
+        self.pin_bookmark(
+            bookmark.name.clone(),
+            bookmark.uri.clone(),
+            bookmark.folder_id.clone(),
+        )
+        .map(|_| true)
+    }
+
     fn bookmark_save_error(&self, kind: std::io::ErrorKind) -> &'static str {
         if kind == std::io::ErrorKind::ResourceBusy {
             return self.locale.pick(
@@ -619,6 +639,69 @@ impl CatalogController {
             }
         }
         removed
+    }
+
+    pub(crate) fn clear_with_undo(&mut self) -> u64 {
+        let queue = self.queue.clone();
+        let metadata = std::mem::take(&mut self.queue_metadata);
+        let cut_ins = std::mem::take(&mut self.cut_ins);
+        let queue_return = self.queue_return.take();
+        let played = std::mem::take(&mut self.queue_played);
+        self.clear_queue();
+        let revision = self.queue.revision();
+        self.cleared_queue = Some(super::ClearedQueue {
+            revision,
+            queue_return,
+            played,
+            queue,
+            metadata,
+            cut_ins,
+        });
+        revision
+    }
+
+    pub fn pending_queue_clear(&self) -> Option<u64> {
+        self.cleared_queue.as_ref().map(|undo| undo.revision)
+    }
+
+    pub fn dismiss_queue_clear(&mut self, revision: u64) {
+        if self.pending_queue_clear() == Some(revision) {
+            self.cleared_queue = None;
+        }
+    }
+
+    pub(crate) fn undo_queue_clear(&mut self, revision: u64, plugins: &PluginController) -> bool {
+        if self.pending_queue_clear() != Some(revision) {
+            return false;
+        }
+        let Some(mut undo) = self.cleared_queue.take() else {
+            return false;
+        };
+        // Reinsert only missing identities. Never replace a newer alias, its grants,
+        // the current playback cursor or the order of rows added since clearing.
+        undo.metadata
+            .retain(|uri, grant| !self.queue.contains(uri) && grant.live(plugins));
+        undo.cut_ins.retain(|uri| !self.queue.contains(uri));
+        let restored = if self.queue.revision() == revision
+            && self.queue.cursor() == undo.queue.cursor()
+            && self.queue_return.is_none()
+            && self.queue_played.is_empty()
+        {
+            self.queue.replace(undo.queue);
+            self.queue_return = undo.queue_return;
+            self.queue_played = undo.played;
+            for row in self.retained_queue_rows() {
+                row.metadata = row.metadata.take().filter(|grant| grant.live(plugins));
+            }
+            true
+        } else {
+            self.queue
+                .insert_before(0, undo.queue.items().iter().cloned())
+                > 0
+        };
+        self.queue_metadata.extend(undo.metadata);
+        self.cut_ins.extend(undo.cut_ins);
+        restored
     }
 
     pub fn clear_queue(&mut self) {

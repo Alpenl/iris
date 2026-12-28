@@ -241,6 +241,7 @@ impl CatalogController {
         if private == self.queue_before_privacy.is_some() {
             return false;
         }
+        self.cleared_queue = None;
         // Visit grants must never outlive the privacy context that admitted them.
         self.queue_metadata.clear();
         for played in self.retained_queue_rows() {

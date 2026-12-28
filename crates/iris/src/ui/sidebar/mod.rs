@@ -1,14 +1,20 @@
 //! Native panel contents. The shared panel deck owns placement, tabs and resize.
 mod catalog_sync;
 mod files;
+pub(in crate::ui) mod menu;
+mod options;
+use menu::undo_bar;
+pub(in crate::ui) use options::confirm as confirm_files_action;
+pub(in crate::ui) use options::{
+    FileConfirmation, files_confirmation, files_controls, files_options,
+};
 pub(in crate::ui) mod playlist;
 mod queue;
 pub(in crate::ui) use queue::drop_zone as queue_drop_zone;
 mod sources;
 pub(in crate::ui) use sources::format_add_provider_label;
 
-use crate::ui::kit::IconSize;
-pub(in crate::ui) use playlist::{PlaylistNavKey, initial_playlist_focus, step_playlist_focus};
+pub(in crate::ui) use playlist::{PlaylistNavKey, initial_playlist_focus};
 
 use gpui::{
     App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -16,36 +22,22 @@ use gpui::{
 };
 use iris_app::ActiveSource;
 use iris_core::catalog::SidebarMode;
-use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 
 use super::WindowShell;
-use super::context_menu::ContextTarget;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{Button, ellipsis_text, hstack, icon, stable_element_id, text_label, tip};
+use super::kit::{Button, hstack, tip};
 use super::state::BrowsePage;
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{SPACE_XS, ThemeTokens};
 
 const FILES_BAR_PAD_X: f32 = 6.;
-const FOLDER_SWITCHER_PAD_X: f32 = 5.;
-const FOLDER_SWITCHER_GAP: f32 = 5.;
-const BAR_TOOLS_GAP: f32 = 2.;
-
-fn open_sidebar_folder_menu(
-    this: &mut WindowShell,
-    ev: &MouseDownEvent,
-    w: &mut Window,
-    cx: &mut Context<WindowShell>,
-) {
-    this.toggle_context_menu_at(
-        ev.position,
-        ContextTarget::SidebarFolder,
-        |target| matches!(target, ContextTarget::SidebarFolder),
-        w,
-        cx,
-    );
+fn playback_ratio(m: &WindowShell) -> Option<f32> {
+    let view = m.playback_view();
+    let state = view.state();
+    (state.duration.is_finite() && state.duration > 0. && state.time_pos.is_finite())
+        .then(|| (state.time_pos / state.duration).clamp(0., 1.) as f32)
 }
 
 fn search_row(
@@ -117,244 +109,26 @@ fn files_action_bar(
         );
     }
 
-    let source = m.catalog().visible_source();
-    let is_local_or_archive = matches!(source, Some(ActiveSource::Local | ActiveSource::Archive));
-    let is_archive = matches!(source, Some(ActiveSource::Archive));
-    let show_home_crumb = m.app.exclusive_sidebar_plugin().is_none();
-    let active_sort = m.catalog().active_sort();
-    let sort_active = if is_local_or_archive {
-        active_sort.is_some_and(|sort| sort != (SortBy::Name, SortOrder::Asc))
-    } else {
-        active_sort.is_some()
-    };
-    let sort_tip = match active_sort {
-        Some((by, order)) => {
-            let sort_by_label = match by {
-                SortBy::Name => loc.pick("名称", "Name"),
-                SortBy::Modified => loc.pick("修改时间", "Modified"),
-                SortBy::Size => loc.pick("文件大小", "Size"),
-                SortBy::DateTaken => loc.pick("拍摄时间", "Date taken"),
-            };
-            let sort_order_label = match order {
-                SortOrder::Asc => loc.pick("升序", "Asc"),
-                SortOrder::Desc => loc.pick("降序", "Desc"),
-            };
-            let note = if by == SortBy::DateTaken {
-                if m.catalog_ui.capture_sort.is_some() {
-                    loc.pick(" · 正在读取本地照片", " · Reading local photos")
-                } else {
-                    loc.pick(
-                        " · 仅本地目录，缺失时间排末，队列不变",
-                        " · Local folders only, undated last, queue unchanged",
-                    )
-                }
-            } else {
-                ""
-            };
-            match loc {
-                UiLocale::ZhHans => {
-                    format!("排序：按{sort_by_label} · {sort_order_label}{note}（点击切换）")
-                }
-                UiLocale::En => {
-                    format!("Sort: {sort_by_label} · {sort_order_label}{note} (click to cycle)")
-                }
-            }
-        }
-        None => loc
-            .pick(
-                "排序：默认顺序（点击切换）",
-                "Sort: Source order (click to cycle)",
-            )
-            .to_string(),
-    };
-    let sort_button = Button::compact_icon("sb-sort", Icon::Sort, t)
-        .selected(sort_active)
-        .accent_when_selected(true)
-        .tooltip(tip(sort_tip, None))
-        .on_click(model_listener(model, |this, _, _, cx| this.cycle_sort(cx)));
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let sort_button = super::controls::anchor_wrap(m.chrome.probes.photo_sort.clone(), sort_button);
-    let bookmark = m.catalog().current_location_bookmark().cloned();
-    let is_bookmarked = bookmark.is_some();
-    let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
-    let folder_menu_open = matches!(
-        m.overlays.context_menu.as_ref().map(|cm| &cm.target),
-        Some(ContextTarget::SidebarFolder)
-    );
-    let title = m.catalog().sidebar_header_title();
-    let hint_search = m.key_hint("toggle_search");
-
     Some(
-        div()
-            .w_full()
+        options::location_bar(model, t, cx)
             .min_h(px(bar_h))
+            .w_full()
             .flex_none()
-            .pl(px(FILES_BAR_PAD_X))
-            .pr(px(FILES_BAR_PAD_X))
+            .px(px(FILES_BAR_PAD_X))
             .py(px(metrics.files_bar_pad_y))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_XS))
-            .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-            .when(show_home_crumb, |d| d.child(home_crumb(model, loc, t)))
-            .child(
-                div()
-                    .id("sb-folder-switcher")
-                    .flex_1()
-                    .min_w_0()
-                    .h(t.control_h_sm)
-                    .px(px(FOLDER_SWITCHER_PAD_X))
-                    .flex()
-                    .items_center()
-                    .gap(px(FOLDER_SWITCHER_GAP))
-                    .rounded(t.radius_sm)
-                    .cursor_pointer()
-                    .when(folder_menu_open, |d| d.bg(t.selected))
-                    .when(!folder_menu_open, |d| d.hover(|s| s.bg(t.hover)))
-                    .tooltip(tip(
-                        loc.pick("目录操作与常驻书签切换", "Folder Actions & Bookmarks"),
-                        None,
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        model_listener(model, open_sidebar_folder_menu),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        model_listener(model, open_sidebar_folder_menu),
-                    )
-                    .child(icon(
-                        if source.is_none() {
-                            Icon::StarFill
-                        } else {
-                            Icon::Folder
-                        },
-                        IconSize::Sm,
-                        if is_archive {
-                            t.accent
-                        } else if is_local_or_archive {
-                            t.text_dim
-                        } else {
-                            t.accent
-                        },
-                        t,
-                    ))
-                    .child(
-                        ellipsis_text(title)
-                            .flex_1()
-                            .text_size(t.text_sm)
-                            .text_color(t.text),
-                    )
-                    .child(text_label("▾", t.text_xs, t.text_faint).flex_none()),
-            )
-            .child(
-                hstack(BAR_TOOLS_GAP)
-                    .flex_none()
-                    .child(
-                        Button::compact_icon("sb-search", Icon::Search, t)
-                            .tooltip(tip(
-                                super::strings::actions::action_title(loc, "toggle_search"),
-                                hint_search,
-                            ))
-                            .on_click(model_listener(model, |this, _, w, cx| {
-                                this.toggle_search(w, cx)
-                            })),
-                    )
-                    .when(source.is_some(), |d| d.child(sort_button))
-                    .child(
-                        Button::compact_icon(
-                            ("sb-density", usize::from(comfortable_rows)),
-                            Icon::Filmstrip,
-                            t,
-                        )
-                        .selected(comfortable_rows)
-                        .accent_when_selected(true)
-                        .tooltip(tip(
-                            if comfortable_rows {
-                                loc.pick("切换紧凑列表 (1×)", "Switch to Compact List (1×)")
-                            } else {
-                                loc.pick("切换大封面列表 (2×)", "Switch to Large Cover List (2×)")
-                            },
-                            None,
-                        ))
-                        .stop_mouse_down(MouseButton::Left)
-                        .on_click(model_listener(
-                            model,
-                            |this, _, _, cx| {
-                                let (_, wb) = this.app.workbench_mut().toggle_sidebar_row_density();
-                                this.apply_workbench_changes(wb, None, cx);
-                            },
-                        )),
-                    )
-                    .when(source.is_some(), |d| {
-                        d.child(
-                            Button::compact_icon(
-                                stable_element_id("sb-pin", &bookmark),
-                                Icon::Bookmark,
-                                t,
-                            )
-                            .selected(is_bookmarked)
-                            .accent_when_selected(true)
-                            .tooltip(tip(
-                                if is_bookmarked {
-                                    loc.pick(
-                                        "已固定为书签（点击移除）",
-                                        "Bookmarked (click to remove)",
-                                    )
-                                } else {
-                                    loc.pick("固定当前目录到常驻书签", "Pin Folder to Bookmarks")
-                                },
-                                None,
-                            ))
-                            .on_click(model_listener(
-                                model,
-                                move |this, _, _, cx| {
-                                    this.toggle_current_location_bookmark(bookmark.as_ref(), cx);
-                                },
-                            )),
-                        )
-                    })
-                    .child(
-                        Button::compact_icon("sb-folder-more", Icon::More, t)
-                            .selected(folder_menu_open)
-                            .tooltip(tip(
-                                loc.pick(
-                                    "刷新 / 打开文件或目录 / 在文件管理器中显示",
-                                    "Refresh / Open File or Folder / Reveal",
-                                ),
-                                None,
-                            ))
-                            .on_left_down(model_listener(model, open_sidebar_folder_menu)),
-                    ),
-            ),
+            .when(!hide_dividers, |d| d.border_b_1().border_color(t.line)),
     )
 }
 
-/// 「首页 /」 breadcrumb leading back to the 浏览 home.
 pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens) -> Div {
-    hstack(SPACE_XS)
-        .flex_none()
-        .child(
-            div()
-                .id("sb-crumb-home")
-                .px(px(SPACE_XS))
-                .h(t.control_h_sm)
-                .flex()
-                .items_center()
-                .rounded(t.radius_sm)
-                .cursor_pointer()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .hover(|s| s.bg(t.hover).text_color(t.text))
-                .child(loc.pick("首页", "Home"))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.cancel_inline_plugin_form(Some(w), cx);
-                    this.show_browse_page(BrowsePage::Home, cx);
-                })),
-        )
-        .child(text_label("/", t.text_xs, t.text_faint))
+    hstack(0.).flex_none().child(
+        Button::compact_icon("sb-crumb-home", Icon::ArrowUp, t)
+            .tooltip(tip(loc.pick("返回首页", "Back to Home"), None))
+            .on_click(model_listener(model, |s, _, w, cx| {
+                s.cancel_inline_plugin_form(Some(w), cx);
+                s.show_browse_page(BrowsePage::Home, cx);
+            })),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -381,8 +155,40 @@ pub(in crate::ui) fn sidebar_chrome_metrics(compact_header: bool) -> SidebarChro
     }
 }
 
-/// The two-page switch at the top of the sidebar.
 impl WindowShell {
+    pub(in crate::ui) fn dismiss_sidebar_menu_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .panels
+            .files_confirm
+            .as_ref()
+            .is_some_and(|r| r.owner == window.window_handle().window_id())
+        {
+            if key == "escape" {
+                self.panels.files_confirm = None;
+                self.notify_ui(cx);
+            }
+            return true;
+        }
+        if key != "escape" {
+            return false;
+        }
+        let open = self.panels.menu.take().is_some();
+        let segment = self.catalog_ui.playlist_segment_menu.take().is_some();
+        if segment && self.text_inputs.active_form_key() == Some(super::state::PLAYLIST_EPISODE) {
+            self.clear_form_key_here(window, cx);
+            self.focus.focus(window, cx);
+        }
+        if open || segment {
+            self.notify_ui(cx);
+        }
+        open || segment
+    }
+
     /// The 浏览 page's view after the exclusive-preset (刷剧模式) lock: the owning
     /// plugin's location, or its panel when it has no sources. No 首页 there.
     pub(in crate::ui) fn effective_browse_page(&self) -> BrowsePage {
@@ -456,9 +262,7 @@ pub(in crate::ui) fn render_panel(
     let scrollbar_right_inset = 5.;
     let browse_page = m.effective_browse_page();
     let mode_actions = match (mode, &browse_page) {
-        (SidebarMode::Browse, BrowsePage::Location)
-            if m.catalog().visible_plugin_source().is_none() =>
-        {
+        (SidebarMode::Browse, BrowsePage::Location) => {
             files_action_bar(model, window, hide_dividers, compact_header, t, cx)
         }
         _ => None,
@@ -472,15 +276,9 @@ pub(in crate::ui) fn render_panel(
         (SidebarMode::Browse, BrowsePage::Home) => {
             sources::render_browse_home(model, compact_header, cx).into_any_element()
         }
-        (SidebarMode::Browse, BrowsePage::Location) => files::render_sidebar_files(
-            model,
-            scrollbar_right_inset,
-            compact_header,
-            width,
-            window,
-            cx,
-        )
-        .into_any_element(),
+        (SidebarMode::Browse, BrowsePage::Location) => {
+            files::render_sidebar_files(model, scrollbar_right_inset, width, cx).into_any_element()
+        }
         (SidebarMode::Browse, BrowsePage::PluginPanel(pid)) => {
             sources::render_plugin_panel_page(model, &pid, compact_header, window, cx)
                 .into_any_element()
@@ -530,6 +328,25 @@ pub(in crate::ui) fn render_panel(
         )
         .children(mode_actions)
         .child(body)
+        .when(mode == SidebarMode::Browse, |d| {
+            d.when_some(
+                m.panels
+                    .removed_bookmark
+                    .as_ref()
+                    .filter(|(epoch, _)| *epoch == m.app.privacy_epoch()),
+                |d, (_, bookmark)| {
+                    let bookmark = bookmark.clone();
+                    d.child(undo_bar(
+                        model,
+                        "bookmark-undo",
+                        m.ui_locale().pick("已移除书签", "Bookmark removed"),
+                        t,
+                        cx,
+                        move |s, _, cx| s.undo_removed_bookmark(&bookmark, cx),
+                    ))
+                },
+            )
+        })
         .into_any_element()
 }
 

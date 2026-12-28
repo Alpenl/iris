@@ -1874,6 +1874,13 @@ fn plugin_directory_media_filter_keeps_subfolders_parent_row_and_load_more() {
     ));
     assert_eq!(rig.catalog.playable_count(), 0);
 
+    assert_eq!(rig.catalog.list_offset(), 0);
+    assert_eq!(rig.catalog.list_len(), 2);
+    assert_eq!(
+        rig.catalog.automatic_page(&rig.plugins).unwrap().next_page,
+        "token_p2"
+    );
+
     // Under Video filter, both the subfolder and the video remain visible alongside LoadMore.
     rig.catalog.set_filter(MediaFilter::Video, None);
     assert!(matches!(
@@ -1888,7 +1895,7 @@ fn plugin_directory_media_filter_keeps_subfolders_parent_row_and_load_more() {
     ));
     assert_eq!(rig.catalog.playable_count(), 1);
 
-    // Entering a plugin subfolder keeps `DirRow::Up` visible while Video filter stays active.
+    // The header takes the parent while keyboard focus starts on the first media row.
     let (started, _) = rig.browse_drive(Some("sub1".into()), None);
     assert!(started);
     wait_until("plugin subfolder loaded under Video filter", || {
@@ -1904,6 +1911,11 @@ fn plugin_directory_media_filter_keeps_subfolders_parent_row_and_load_more() {
         [DirRow::Up(DirParent::Plugin { .. }), DirRow::Item(item)]
             if item.name == "S01E01.mkv"
     ));
+    assert_eq!(rig.catalog.list_offset(), 1);
+    assert_eq!(rig.catalog.list_len(), 1);
+    assert!(
+        matches!(rig.catalog.row_at(rig.catalog.list_offset()),Some(DirRow::Item(item)) if item.name=="S01E01.mkv")
+    );
 }
 
 #[test]
@@ -2403,4 +2415,121 @@ fn plugin_page_without_new_rows_requires_manual_continuation() {
     }
     assert_eq!(rig.catalog.items().len(), 3);
     assert!(rig.catalog.available_page().is_none());
+}
+
+#[test]
+fn undo_clear_restores_the_live_shuffle_occurrence_and_expires_by_revision() {
+    use iris_core::catalog::{QueueItem, QueueOrder};
+    let mut rig = CatalogRig::new("undo-shuffled");
+    let catalog = &mut rig.catalog;
+    for name in ["one", "two", "three"] {
+        let uri = MediaUri::Local(PathBuf::from(name));
+        catalog.push_queue_item(QueueItem::new(uri, name, library::Kind::Video));
+    }
+    catalog.queue.set_order_with_seed(QueueOrder::Shuffle, 37);
+    let current = catalog.queue.items()[1].uri.clone();
+    catalog.queue.select(Some(current.clone()));
+    let before = catalog.queue.clone();
+    let cut_ins = catalog.cut_ins.clone();
+    let old = catalog.clear_with_undo();
+    assert_eq!(catalog.queue.current_position(&current), None);
+    assert!(catalog.undo_queue_clear(old, &rig.plugins));
+    assert_eq!(catalog.queue, before);
+    assert_ne!(catalog.queue.revision(), before.revision());
+    assert_eq!(catalog.cut_ins, cut_ins);
+    let newer = catalog.clear_with_undo();
+    catalog.dismiss_queue_clear(old);
+    assert_eq!(catalog.pending_queue_clear(), Some(newer));
+    catalog.dismiss_queue_clear(newer);
+    assert!(!catalog.undo_queue_clear(newer, &rig.plugins));
+    assert!(catalog.queue.is_empty());
+}
+
+#[test]
+fn undo_clear_preserves_new_queue_aliases_order_and_privacy() {
+    use iris_core::catalog::QueueItem;
+    let mut rig = CatalogRig::new("undo-clear");
+    let item = |name: &str, title: &str| {
+        QueueItem::new(
+            MediaUri::Local(PathBuf::from(name)),
+            title,
+            library::Kind::Video,
+        )
+    };
+    let catalog = &mut rig.catalog;
+    catalog.push_queue_item(item("one", "first"));
+    catalog.push_queue_item(item("two", "old"));
+    let token = catalog.clear_with_undo();
+    catalog.push_queue_item(item("three", "third"));
+    catalog.push_queue_item(item("two", "new"));
+    assert!(!catalog.undo_queue_clear(token.wrapping_add(1), &rig.plugins));
+    assert!(catalog.undo_queue_clear(token, &rig.plugins));
+    assert_eq!(
+        catalog
+            .queue()
+            .items()
+            .iter()
+            .map(|q| q.title.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "third", "new"]
+    );
+    assert!(!catalog.undo_queue_clear(token, &rig.plugins));
+    let private = catalog.clear_with_undo();
+    catalog.sync_queue_privacy(true);
+    assert!(!catalog.undo_queue_clear(private, &rig.plugins));
+    assert!(catalog.queue().is_empty());
+}
+
+#[test]
+fn restoring_a_removed_bookmark_does_not_replace_reused_ids_or_new_names() {
+    let mut rig = CatalogRig::new("undo-bookmark");
+    let catalog = &mut rig.catalog;
+    let first = catalog
+        .pin_bookmark(
+            "First".into(),
+            MediaUri::Local(rig.dir.0.join("first")),
+            None,
+        )
+        .unwrap();
+    catalog.remove_bookmark(&first).unwrap();
+    let second = catalog
+        .pin_bookmark(
+            "Second".into(),
+            MediaUri::Local(rig.dir.0.join("second")),
+            None,
+        )
+        .unwrap();
+    assert_eq!(first.id, second.id);
+    assert!(catalog.restore_bookmark(&first).unwrap());
+    assert!(catalog.bookmarks().contains(&second));
+    let renamed = catalog
+        .pin_bookmark("New".into(), first.uri.clone(), None)
+        .unwrap();
+    assert!(!catalog.restore_bookmark(&first).unwrap());
+    assert!(catalog.bookmarks().contains(&renamed));
+}
+
+#[test]
+fn choosing_sort_directly_restores_provider_order_and_leaves_local_preferences_alone() {
+    let mut rig = open_cloud_root("catalog-choose-sort");
+    let catalog = &mut rig.catalog;
+    let local = (catalog.sort_by(), catalog.sort_order());
+    let chosen = Some((SortBy::Size, SortOrder::Desc));
+    assert_eq!(
+        catalog.select_sort(chosen, &rig.plugins, None, None),
+        chosen
+    );
+    assert!(!catalog.supports_capture_sort());
+    assert_eq!(
+        catalog.select_sort(
+            Some((SortBy::DateTaken, SortOrder::Asc)),
+            &rig.plugins,
+            None,
+            None
+        ),
+        chosen
+    );
+    assert_eq!(catalog.select_sort(None, &rig.plugins, None, None), None);
+    assert_eq!((catalog.sort_by(), catalog.sort_order()), local);
+    assert_eq!(catalog.items().get(0).unwrap().name, "Season 1");
 }

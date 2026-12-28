@@ -3,7 +3,8 @@
 //! probing, and `step` navigation to [`iris_app::AppModel`].
 
 use crate::ui::strings::feedback;
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_api::SourceManageAction;
@@ -143,7 +144,48 @@ impl WindowShell {
         match self.app.catalog_mut().remove_bookmark(bookmark) {
             Ok(()) => {
                 self.bookmark_saved(cx);
-                self.show_toast(feedback::bookmark_removed(self.ui_locale()), cx);
+                let removed = Rc::new(bookmark.clone());
+                self.panels.removed_bookmark = Some((self.app.privacy_epoch(), removed.clone()));
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor().timer(Duration::from_secs(8)).await;
+                    let _ = weak.update(cx, |s, cx| {
+                        if s.panels
+                            .removed_bookmark
+                            .as_ref()
+                            .is_some_and(|(_, b)| Rc::ptr_eq(b, &removed))
+                        {
+                            s.panels.removed_bookmark = None;
+                            s.notify_ui(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            Err(msg) => self.show_toast(msg, cx),
+        }
+    }
+
+    pub(super) fn undo_removed_bookmark(
+        &mut self,
+        bookmark: &Rc<PinnedBookmark>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .panels
+            .removed_bookmark
+            .as_ref()
+            .is_some_and(|(epoch, b)| *epoch == self.app.privacy_epoch() && Rc::ptr_eq(b, bookmark))
+        {
+            return;
+        }
+        match self.app.catalog_mut().restore_bookmark(bookmark) {
+            Ok(changed) => {
+                self.panels.removed_bookmark = None;
+                if changed {
+                    self.bookmark_saved(cx);
+                } else {
+                    self.notify_ui(cx);
+                }
             }
             Err(msg) => self.show_toast(msg, cx),
         }
@@ -385,6 +427,60 @@ impl WindowShell {
     }
 
     pub(super) fn manage_plugin_source(
+        &mut self,
+        plugin_id: &str,
+        source_id: &str,
+        action: SourceManageAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action == SourceManageAction::Remove {
+            let Some(name) = self
+                .plugins()
+                .browsable_media_sources()
+                .iter()
+                .find(|d| d.plugin_id == plugin_id && d.id == source_id && d.removable)
+                .map(|d| d.name.to_owned())
+            else {
+                return;
+            };
+            let loc = self.ui_locale();
+            let (pid, sid) = (plugin_id.to_owned(), source_id.to_owned());
+            let generation = self.catalog().dir_generation();
+            super::sidebar::confirm_files_action(
+                self,
+                window,
+                cx,
+                format!("{} · {name}", loc.pick("移除来源", "Remove Source")),
+                loc.pick(
+                    "将移除此连接，服务器上的文件会保留。",
+                    "Removes the connection and keeps the files on the server.",
+                ),
+                loc.pick("移除", "Remove"),
+                move |s, w, cx| {
+                    if generation != s.catalog().dir_generation()
+                        || !s.plugins().browsable_media_sources().iter().any(|d| {
+                            d.plugin_id == pid && d.id == sid && d.name == name && d.removable
+                        })
+                    {
+                        return;
+                    }
+                    let active = s
+                        .catalog()
+                        .visible_plugin_source()
+                        .is_some_and(|ps| ps.plugin_id == pid && ps.source_id == sid);
+                    s.apply_source_management(&pid, &sid, action, w, cx);
+                    if active {
+                        s.show_browse_page(super::state::BrowsePage::Home, cx);
+                    }
+                },
+            );
+            return;
+        }
+        self.apply_source_management(plugin_id, source_id, action, window, cx);
+    }
+
+    fn apply_source_management(
         &mut self,
         plugin_id: &str,
         source_id: &str,

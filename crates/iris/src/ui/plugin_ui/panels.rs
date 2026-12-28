@@ -4,7 +4,11 @@ pub(in crate::ui) mod documents;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
 use crate::ui::kit::{Button, icon_px, tip};
-use crate::ui::sidebar;
+use crate::ui::sidebar::{
+    self,
+    menu::{self, Menu},
+};
+use crate::ui::state::PopoverKind;
 use crate::ui::strings::feedback;
 use crate::ui::{
     WindowShell,
@@ -60,7 +64,7 @@ impl From<iris_plugin_host::PanelMount> for PanelMount {
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 /// Native identities are scoped to their player, independent of Wasm mount ids.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::ui) enum PanelKey {
     Native(SidebarMode),
     Mounted(Id),
@@ -77,8 +81,8 @@ impl PanelKey {
     /// Tabs keep this order. Activating one only changes the selection.
     fn tab_order(self) -> (u8, u64) {
         match self {
-            Native(SidebarMode::Browse) => (0, 0),
-            Native(SidebarMode::Playlist) => (1, 0),
+            Native(SidebarMode::Playlist) => (0, 0),
+            Native(SidebarMode::Browse) => (1, 0),
             Mounted(id) => (2, id.0),
         }
     }
@@ -95,7 +99,13 @@ pub(in crate::ui) struct PanelWorkspace {
     pub(in crate::ui) drag: Option<Drag>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     native_bounds: [native::NativeBounds; 2],
-    menu: Option<PanelKey>,
+    pub(in crate::ui) files_confirm: Option<Rc<sidebar::FileConfirmation>>,
+    pub(in crate::ui) menu: Option<Menu>,
+    pub(in crate::ui) menu_height: f32,
+    pub(in crate::ui) removed_bookmark: Option<(u64, Rc<iris_core::bookmarks::PinnedBookmark>)>,
+    pub(in crate::ui) all_recent: bool,
+    failed_detach: Option<PanelKey>,
+    failed_open: Option<(String, String)>,
     page: page::Page,
     confirm: Option<Rc<documents::CloseRequest>>,
 }
@@ -394,10 +404,12 @@ impl PanelWorkspace {
 
 impl WindowShell {
     pub(in crate::ui) fn open_panel(&mut self, plugin: &str, panel: &str, cx: &mut Context<Self>) {
+        self.panels.failed_open = None;
         if self.plugins().is_safe_mode()
             || self.plugins().window().open_panel(plugin, panel).is_err()
         {
-            self.show_error_toast("无法打开面板", cx);
+            self.panels.failed_open = Some((plugin.to_owned(), panel.to_owned()));
+            self.notify_ui(cx);
             return;
         }
         self.sync_panels(cx);
@@ -724,6 +736,7 @@ impl WindowShell {
             return;
         };
         let root = self.root_view.clone();
+        self.panels.failed_detach = None;
         p.mode = Placement::Detached;
         p.collapsed = false;
         self.place_panel(id, p, PanelChange::Session, cx);
@@ -738,7 +751,8 @@ impl WindowShell {
                 reattach: |shell, id, failed, cx| {
                     shell.reattach_panel(id, cx);
                     if failed {
-                        shell.show_error_toast("无法创建独立窗口", cx);
+                        shell.panels.failed_detach = Some(id);
+                        shell.notify_ui(cx);
                     }
                 },
             },
@@ -746,6 +760,14 @@ impl WindowShell {
         );
     }
     fn reattach_panel(&mut self, id: PanelKey, cx: &mut Context<Self>) {
+        if id == Native(SidebarMode::Browse) {
+            self.panels.files_confirm = None;
+        }
+        if id == Native(SidebarMode::Playlist)
+            && self.overlays.popover == Some(PopoverKind::PlaybackMode)
+        {
+            self.dismiss_popover(cx);
+        }
         self.dismiss_detached_menu();
         if self
             .detached_window(id, cx)
@@ -815,6 +837,24 @@ fn detached_content(
                             let Native(mode) = id else {
                                 return;
                             };
+                            if s.dismiss_sidebar_menu_key(&e.keystroke.key, w, cx) {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if mode == SidebarMode::Playlist
+                                && s.playlist_panel_detached()
+                                && s.overlays.popover == Some(PopoverKind::PlaybackMode)
+                            {
+                                if e.keystroke.key == "escape" {
+                                    s.dismiss_popover(cx);
+                                    s.reconcile_input_focus(w, cx);
+                                    s.notify_ui(cx);
+                                } else {
+                                    s.handle_popover_key(&e.keystroke.key, w, cx);
+                                }
+                                cx.stop_propagation();
+                                return;
+                            }
                             if s.overlays.context_menu.as_ref().is_some_and(|menu| {
                                 menu.child == Some(w.window_handle().window_id())
                             }) {
@@ -863,7 +903,21 @@ fn detached_content(
                 }),
             )
             .child(body)
+            .when(
+                id == Native(SidebarMode::Playlist)
+                    && shell.overlays.popover == Some(PopoverKind::PlaybackMode),
+                |d| {
+                    d.child(crate::ui::popover::render_popover(
+                        model,
+                        PopoverKind::PlaybackMode,
+                        false,
+                        window,
+                        cx,
+                    ))
+                },
+            )
             .children(child_menu)
+            .children(sidebar::files_confirmation(model, window, cx))
             .children(documents::confirmation(model, cx))
             .into_any_element(),
     )
@@ -947,7 +1001,88 @@ pub(in crate::ui) fn frames(model: &Entity<WindowShell>, window: &Window, cx: &A
                 .into_any_element(),
         );
     }
+    if let Some((plugin, panel)) = &shell.panels.failed_open {
+        // An open can fail before the host assigns a mount. Use the manifest
+        // position in that case, never invent an id or a plugin-owned widget.
+        let spec = shell
+            .plugins()
+            .list()
+            .iter()
+            .find(|p| p.id == *plugin)
+            .and_then(|p| p.manifest.as_ref())
+            .and_then(|manifest| manifest.dock_panels.iter().find(|p| p.id == *panel));
+        let edge = spec.map(|p| p.default_edge).unwrap_or_default();
+        let loc = shell.ui_locale();
+        let label = loc.pick("没能打开面板", "Could not open panel");
+        let caption = spec.map_or_else(|| label.to_owned(), |p| format!("{label} · {}", p.title));
+        let (pid, name) = (plugin.clone(), panel.clone());
+        let retry_id = crate::ui::kit::stable_element_id("panel-retry-open", (&pid, &name));
+        frames.floating.push(
+            hstack(5.)
+                .absolute()
+                .occlude()
+                .p(px(8.))
+                .rounded(t.radius_sm)
+                .bg(t.panel)
+                .max_w_full()
+                .border_1()
+                .border_color(t.danger)
+                .when(edge == Left, |d| d.left(px(6.)))
+                .when(edge != Left, |d| d.right(px(6.)))
+                .when(edge == Bottom, |d| d.bottom(px(6.)))
+                .when(edge != Bottom, |d| d.top(px(6.)))
+                .child(
+                    ellipsis_text(caption)
+                        .text_size(t.text_sm)
+                        .text_color(t.text),
+                )
+                .child(
+                    chip_button(retry_id, loc.pick("重试", "Retry"), false, t).on_click(
+                        model_listener(model, move |s, _, _, cx| {
+                            if s.panels
+                                .failed_open
+                                .as_ref()
+                                .is_some_and(|(p, n)| *p == pid && *n == name)
+                            {
+                                s.open_panel(&pid, &name, cx);
+                            }
+                        }),
+                    ),
+                )
+                .child(
+                    Button::compact_icon("panel-dismiss-open-error", Icon::Close, t)
+                        .tooltip(tip(loc.pick("关闭", "Close"), None))
+                        .on_click(model_listener(model, |s, _, _, cx| {
+                            s.panels.failed_open = None;
+                            s.notify_ui(cx);
+                        })),
+                )
+                .into_any_element(),
+        );
+    }
     frames
+        .floating
+        .extend(sidebar::files_confirmation(model, window, cx));
+    frames
+}
+
+fn split_tabs(tabs: &mut Vec<PanelKey>, selected: PanelKey, budget: f32) -> Vec<PanelKey> {
+    let capacity = ((budget / 60.) as usize).max(1);
+    let mut overflow = Vec::new();
+    let mut remaining = capacity - 1;
+    tabs.retain(|&key| {
+        if key == selected {
+            return true;
+        }
+        if remaining > 0 {
+            remaining -= 1;
+            true
+        } else {
+            overflow.push(key);
+            false
+        }
+    });
+    overflow
 }
 
 fn panel_body(
@@ -967,25 +1102,43 @@ fn panel_body(
         return div().into_any_element();
     };
     let detached = p.mode == Placement::Detached;
-    let collapse = Button::compact_icon(
-        id.element("collapse"),
-        if p.collapsed { Icon::Plus } else { Icon::Minus },
-        t,
-    )
-    .tooltip(tip(if p.collapsed { "展开" } else { "收起" }, None))
-    .on_click(model_listener(model, move |s, _, _, cx| {
-        s.place_panel(
-            id,
-            PanelLayout {
-                collapsed: !p.collapsed,
-                ..p
-            },
-            PanelChange::Session,
-            cx,
-        );
-    }));
+    let loc = shell.ui_locale();
     if p.collapsed {
-        let frame = dock_panel(div().child(collapse).into_any_element(), None, None, t);
+        let vertical = width < height && matches!(p.edge, Left | Right);
+        let expand = Button::surface(
+            id.element("expand"),
+            Some(gpui::StyleRefinement::default().bg(t.hover)),
+            None,
+            t,
+        )
+        .size_full()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .p(px(7.))
+        .when(vertical, |d| d.flex_col())
+        .tooltip(tip(loc.pick("展开侧栏", "Expand Sidebar"), None))
+        .child(icon_px(Icon::PanelRight, px(16.), t.text_dim))
+        .when(matches!(id, Mounted(_)), |d| {
+            d.child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text)
+                    .child(if vertical {
+                        title
+                            .chars()
+                            .map(|c| c.to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        title
+                    }),
+            )
+        })
+        .on_click(model_listener(model, move |s, _, _, cx| {
+            s.activate_panel(id, cx)
+        }));
+        let frame = dock_panel(expand, None, None, t);
         return drop_target(frame, model, id).into_any_element();
     }
     let visible = shell.visible_deck();
@@ -998,15 +1151,28 @@ fn panel_body(
         .collect::<Vec<_>>();
     same.sort_by_key(|k| k.tab_order());
     let tabbed = same.len() > 1 && displayed.mode == Placement::Docked;
-    // Tabs name every panel in the frame, so they replace the title and are its drag handles.
+    // One line at every width. Keep the selected tab in the frame, put
+    // the other titles in the same menu as the placement actions.
+    let budget = (width / t.ui_scale
+        - if id == Native(SidebarMode::Playlist) && width >= 276. * t.ui_scale {
+            160.
+        } else {
+            120.
+        })
+    .max(0.);
+    let overflow = if tabbed {
+        split_tabs(&mut same, id, budget)
+    } else {
+        Vec::new()
+    };
     let heading = if tabbed {
-        let mut tabs = hstack(4.).flex_wrap().py(px(5.)).pl(px(2.));
+        let mut tabs = hstack(9.).pl(px(6.)).overflow_hidden();
         for k in same {
             let Some(name) = shell.panel_title(k) else {
                 continue;
             };
             let tab = div()
-                .flex_none()
+                .min_w_0()
                 // The button keeps the press for its click, so start the drag before it.
                 .capture_any_mouse_down(model_listener(
                     model,
@@ -1017,16 +1183,38 @@ fn panel_body(
                         }
                     },
                 ))
-                .child(chip_button(k.element("select"), name, k == id, t).on_click(
-                    model_listener(model, move |s, event, _, cx| {
+                .child(
+                    Button::surface(
+                        k.element("select"),
+                        Some(gpui::StyleRefinement::default().bg(t.hover)),
+                        None,
+                        t,
+                    )
+                    .h(t.control_h_md + px(8.))
+                    .px(px(3.))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .border_b_2()
+                    .border_color(if k == id {
+                        t.accent
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if k == id { t.text } else { t.text_dim })
+                    .text_size(t.text_sm)
+                    .tooltip(tip(name.clone(), None))
+                    .stop_mouse_down(MouseButton::Left)
+                    .child(ellipsis_text(name))
+                    .on_click(model_listener(model, move |s, event, _, cx| {
                         if !matches!(event, gpui::ClickEvent::Mouse(_))
                             || s.panels.pending_click() == Some(k)
                         {
                             s.activate_panel(k, cx);
                         }
                         cx.stop_propagation();
-                    }),
-                ));
+                    })),
+                );
             #[cfg(any(debug_assertions, feature = "devtools"))]
             let tab = match k {
                 Native(mode) => native::measure(tab, &shell.panels.bounds(mode).tab),
@@ -1046,8 +1234,10 @@ fn panel_body(
             .text_color(t.text_dim)
             .child(ellipsis_text(title))
     };
-    let mut header = hstack(3.)
-        .min_h(px(34.))
+    let mut header = hstack(2.)
+        .min_h(t.control_h_md + px(8.))
+        .border_b_1()
+        .border_color(t.line)
         .flex_none()
         .px(px(4.))
         .text_color(t.text)
@@ -1077,90 +1267,87 @@ fn panel_body(
             header = documents::document_actions(header, model, doc, width, cx);
         }
     }
-    if detached {
-        header = header.child(
-            Button::compact_icon(id.element("attach"), Icon::PanelRight, t)
-                .w(px(42.))
-                .tooltip(tip("停靠", None))
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.reattach_panel(id, cx)
-                })),
-        );
-    } else {
-        if let Mounted(mount) = id
-            && documents::fills_panel(&shell.panels.mounts[&mount])
-        {
+    match id {
+        Native(SidebarMode::Playlist) => {
+            header = header.child(sidebar::playlist::mode_control(model, width, cx))
+        }
+        Native(SidebarMode::Browse) => header = header.children(sidebar::files_controls(model, cx)),
+        Mounted(mount) if !detached && documents::fills_panel(&shell.panels.mounts[&mount]) => {
             header = header.child(page::expand_button(model, mount, t));
         }
-        header = header
-            .child(
-                Button::compact_icon(id.element("place"), Icon::More, t)
-                    .w(px(42.))
-                    .selected(shell.panels.menu == Some(id))
-                    .tooltip(tip("布局", None))
-                    .on_click(model_listener(model, move |s, _, _, cx| {
-                        s.panels.menu = if s.panels.menu == Some(id) {
-                            None
-                        } else {
-                            Some(id)
-                        };
-                        s.notify_ui(cx);
-                    })),
-            )
-            .child(collapse);
+        _ => {}
     }
-    let mut controls = vstack(0.).flex_none().child(
-        header.child(
-            Button::compact_icon(id.element("close"), Icon::Close, t)
-                .tooltip(tip("关闭", None))
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.close_panel_key(id, cx)
-                })),
-        ),
-    );
-    controls = controls.children(actions);
-    if shell.panels.menu == Some(id) && !detached {
-        let mut bar = hstack(4.).flex_wrap().p(px(6.));
-        for (edge, label) in [(Left, "左"), (Right, "右"), (Top, "上"), (Bottom, "下")] {
-            bar = bar.child(
-                chip_button(
-                    format!("edge-{}-{label}", id.token()),
-                    label,
-                    p.mode == Placement::Docked && p.edge == edge,
-                    t,
-                )
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.place_panel(
-                        id,
-                        PanelLayout {
-                            edge,
-                            mode: Placement::Docked,
-                            ..p
-                        },
-                        PanelChange::Arrange,
-                        cx,
+    let more = menu::popup(
+        model,
+        Menu::More(id),
+        Button::compact_icon(id.element("place"), Icon::More, t)
+            .tooltip(tip(loc.pick("更多", "More"), None)),
+        cx,
+        || {
+            let mut options = vstack(0.);
+            for key in overflow {
+                if let Some(name) = shell.panel_title(key) {
+                    options = options.child(menu::item(key.element("overflow"), name, t).on_click(
+                        model_listener(model, move |s, _, _, cx| {
+                            s.activate_panel(key, cx);
+                        }),
+                    ));
+                }
+            }
+            options = match id {
+                Native(SidebarMode::Playlist) => {
+                    options.child(sidebar::playlist::playlist_options(model, cx))
+                }
+                Native(SidebarMode::Browse) => options.child(sidebar::files_options(model, cx)),
+                Mounted(_) => options,
+            };
+            let mut bar = hstack(2.)
+                .flex_none()
+                .p(px(5.))
+                .border_t_1()
+                .border_color(t.line)
+                .child(
+                    ellipsis_text(loc.pick("停靠", "Dock"))
+                        .flex_1()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim),
+                );
+            for (edge, label) in [
+                (Left, loc.pick("左", "Left")),
+                (Right, loc.pick("右", "Right")),
+                (Top, loc.pick("上", "Top")),
+                (Bottom, loc.pick("下", "Bottom")),
+            ] {
+                bar = bar.child(
+                    chip_button(
+                        format!("edge-{}-{}", id.token(), edge_key(edge)),
+                        label,
+                        p.mode == Placement::Docked && p.edge == edge,
+                        t,
                     )
-                })),
-            );
-        }
-        let detach =
-            chip_button(id.element("detach"), "独立窗口", false, t)
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.detach_panel(id, cx)
-                }));
-        #[cfg(any(debug_assertions, feature = "devtools"))]
-        let detach = match id {
-            Native(mode) => native::measure(
-                div().flex_none().child(detach),
-                &shell.panels.bounds(mode).detach,
-            )
-            .into_any_element(),
-            Mounted(_) => detach.into_any_element(),
-        };
-        controls =
-            controls.child(
-                bar.child(chip_button(id.element("float"), "浮动", false, t).on_click(
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        if detached {
+                            s.reattach_panel(id, cx);
+                        }
+                        s.place_panel(
+                            id,
+                            PanelLayout {
+                                edge,
+                                mode: Placement::Docked,
+                                ..p
+                            },
+                            PanelChange::Arrange,
+                            cx,
+                        );
+                    })),
+                );
+            }
+            options = options.child(bar).child(
+                menu::item(id.element("float"), loc.pick("浮动", "Float"), t).on_click(
                     model_listener(model, move |s, _, _, cx| {
+                        if detached {
+                            s.reattach_panel(id, cx);
+                        }
                         s.place_panel(
                             id,
                             PanelLayout {
@@ -1169,12 +1356,89 @@ fn panel_body(
                             },
                             PanelChange::Session,
                             cx,
-                        )
+                        );
                     }),
-                ))
-                .child(detach),
+                ),
             );
-    }
+            if !detached {
+                let detach = menu::item(
+                    id.element("detach"),
+                    loc.pick("拆成窗口", "Detach Window"),
+                    t,
+                )
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.detach_panel(id, cx)
+                }));
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                let detach = match id {
+                    Native(mode) => native::measure(
+                        div().flex_none().child(detach),
+                        &shell.panels.bounds(mode).detach,
+                    )
+                    .into_any_element(),
+                    Mounted(_) => detach,
+                };
+                options = options.child(detach).child(
+                    menu::item(
+                        id.element("collapse"),
+                        loc.pick("折叠到边上", "Collapse to Edge"),
+                        t,
+                    )
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        s.place_panel(
+                            id,
+                            PanelLayout {
+                                mode: Placement::Docked,
+                                collapsed: true,
+                                ..p
+                            },
+                            PanelChange::Session,
+                            cx,
+                        );
+                    })),
+                );
+            }
+            options
+        },
+    );
+    header = header.child(more);
+    header = if detached {
+        header.child(
+            Button::compact_icon(id.element("attach"), Icon::PanelRight, t)
+                .tooltip(tip(loc.pick("放回侧栏", "Return to Sidebar"), None))
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.reattach_panel(id, cx)
+                })),
+        )
+    } else {
+        header.child(
+            Button::compact_icon(id.element("close"), Icon::Close, t)
+                .tooltip(tip(loc.pick("关闭", "Close"), None))
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.close_panel_key(id, cx)
+                })),
+        )
+    };
+    let controls = vstack(0.).flex_none().child(header).children(actions).when(
+        shell.panels.failed_detach == Some(id),
+        |d| {
+            d.child(
+                hstack(4.)
+                    .px(px(8.))
+                    .child(
+                        ellipsis_text(loc.pick("没能拆成窗口", "Could not detach panel"))
+                            .flex_1()
+                            .text_color(t.danger),
+                    )
+                    .child(
+                        chip_button(id.element("retry"), loc.pick("重试", "Retry"), false, t)
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                s.detach_panel(id, cx)
+                            })),
+                    ),
+            )
+        },
+    );
     let content = match id {
         Native(mode) => sidebar::render_panel(model, mode, width, height, window, cx),
         Mounted(mount) => {
@@ -1294,6 +1558,28 @@ mod tests {
     use super::*;
     use gpui::{point, size};
     use iris_core::catalog::SidebarMode::{Browse, Playlist};
+
+    #[test]
+    fn compact_tabs_keep_the_active_panel_and_stable_native_order() {
+        let active = Mounted(Id(7));
+        let mut tabs = vec![
+            Native(SidebarMode::Browse),
+            active,
+            Native(SidebarMode::Playlist),
+        ];
+        tabs.sort_by_key(|k| k.tab_order());
+        assert_eq!(tabs[0], Native(SidebarMode::Playlist));
+        assert_eq!(
+            split_tabs(&mut tabs, active, 120.),
+            [Native(SidebarMode::Browse)]
+        );
+        assert_eq!(tabs, [Native(SidebarMode::Playlist), active]);
+        assert_eq!(
+            split_tabs(&mut tabs, active, 40.),
+            [Native(SidebarMode::Playlist)]
+        );
+        assert_eq!(tabs, [active]);
+    }
 
     fn rects(panels: &PanelWorkspace, width: f32) -> Vec<PanelRect<PanelKey>> {
         panels

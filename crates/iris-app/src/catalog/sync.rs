@@ -786,41 +786,51 @@ impl CatalogController {
         self.rebuild_rows(plugins, current_uri, current_local);
     }
 
-    /// Cycles the active sort mode and rebuilds rows.
-    ///
-    /// Local photo folders add capture date after size. Plugins cycle through
-    /// the six ordinary modes and back to native order without changing this preference.
+    pub fn supports_capture_sort(&self) -> bool {
+        self.active_source.is_local()
+            && self.cache.source.counts.photo > 0
+            && self.local_dir.folder().is_some()
+            && matches!(self.filter, MediaFilter::All | MediaFilter::Photo)
+    }
+
+    /// None restores provider order or the local name order.
+    pub fn select_sort(
+        &mut self,
+        sort: Option<(SortBy, SortOrder)>,
+        plugins: &PluginController,
+        current_uri: Option<&MediaUri>,
+        current_local: Option<&Path>,
+    ) -> Option<(SortBy, SortOrder)> {
+        if matches!(sort, Some((SortBy::DateTaken, _))) && !self.supports_capture_sort() {
+            return self.active_sort();
+        }
+        if self.active_source.is_local() || self.active_source.is_archive() {
+            let (by, order) = sort.unwrap_or((SortBy::Name, SortOrder::Asc));
+            self.set_sort(by, order, plugins, current_uri, current_local);
+        } else {
+            self.plugin_sort_override = sort;
+            self.rebuild_rows(plugins, current_uri, current_local);
+        }
+        self.active_sort()
+    }
+
+    pub fn next_sort(&self) -> Option<(SortBy, SortOrder)> {
+        match self.active_sort() {
+            None => Some((SortBy::Name, SortOrder::Asc)),
+            Some((by, ord)) => {
+                let next = next_sort_mode(by, ord);
+                (next.0 != SortBy::DateTaken || self.supports_capture_sort()).then_some(next)
+            }
+        }
+    }
+
     pub fn cycle_sort(
         &mut self,
         plugins: &PluginController,
         current_uri: Option<&MediaUri>,
         current_local: Option<&Path>,
     ) -> Option<(SortBy, SortOrder)> {
-        if self.active_source.is_local() || self.active_source.is_archive() {
-            let (by, order) = self.active_sort()?;
-            let next = next_sort_mode(by, order);
-            let (next_by, next_ord) = if next.0 == SortBy::DateTaken
-                && (self.active_source.is_archive()
-                    || self.cache.source.counts.photo == 0
-                    || self.local_dir.folder().is_none()
-                    || !matches!(self.filter, MediaFilter::All | MediaFilter::Photo))
-            {
-                (SortBy::Name, SortOrder::Asc)
-            } else {
-                next
-            };
-            self.set_sort(next_by, next_ord, plugins, current_uri, current_local);
-            Some((next_by, next_ord))
-        } else {
-            let next = match self.plugin_sort_override {
-                None => Some((SortBy::Name, SortOrder::Asc)),
-                Some((SortBy::Size, SortOrder::Asc)) => None,
-                Some((by, ord)) => Some(next_sort_mode(by, ord)),
-            };
-            self.plugin_sort_override = next;
-            self.rebuild_rows(plugins, current_uri, current_local);
-            next
-        }
+        self.select_sort(self.next_sort(), plugins, current_uri, current_local)
     }
 
     // A replaced directory has no reusable order or projection. A same-folder
