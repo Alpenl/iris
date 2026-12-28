@@ -49,9 +49,8 @@ def read_walk(path, binary, status, fixtures):
     row["evidence_sha256"] = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
     row["seed"] = raw["seed"]
     if status == "failed":
-        primary, replay = raw["trials"][:2]
-        require(raw["shortest"] and len(primary["frames"]) == len(replay["frames"]),
-                "not-reproduced")
+        # Offline verification only admits a reduction after a matching full prefix.
+        require(raw["shortest"], "not-reproduced")
         row.update(failure=raw["failure"], shortest=raw["shortest"])
     else:
         row["control"] = raw["control"]

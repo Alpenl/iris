@@ -301,6 +301,26 @@ class WalkTests(unittest.TestCase):
         self.assertIsNone(data["shortest"])
         self.assertEqual(len(data["trials"]), 2)
 
+    def test_earlier_identical_turn_does_not_confirm_the_original_failure(self):
+        # Seed 17 moves from A to B with the right key at steps 6 and 16.
+        def faulty(steps):
+            result = trial(steps)
+            if len(steps) in (18, 16):
+                stop = 16 if len(steps) == 18 else 6
+                result["frames"] = result["frames"][:stop]
+                result["frames"][-1].update(samples=[sample(0), sample(0)])
+            return result
+
+        data = with_inputs(walk.exercise(17, "macos", faulty))
+        self.assertEqual(data["status"], "failed")
+        self.assertEqual(data["failure"], dict(check="displayed-content", before=0, action="right",
+                                                expected=1, actual=0))
+        self.assertIsNone(data["shortest"])
+        self.assertEqual([len(t["frames"]) for t in data["trials"]], [16, 6])
+        walk.verify_observations(data, "macos")
+        with self.assertRaises(ValueError):
+            walk.verify_observations(dict(data, shortest=walk.schedule(17)[:6]), "macos")
+
     def test_collect_isolates_capture_and_binds_result(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         output, binary = root / "walk.json", root / "iris"

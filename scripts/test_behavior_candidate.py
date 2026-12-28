@@ -185,6 +185,20 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(self.command()["reason"], "not-displayed-content")
         self.assertFalse(self.out.exists())
 
+    def test_an_earlier_occurrence_of_the_same_failure_cannot_generate_a_candidate(self):
+        # Seed 18 repeats the same right turn at steps 9 and 15.
+        def earlier(steps):
+            if len(steps) != 18:
+                return wrong(steps)
+            result = trial(steps)
+            result["frames"] = result["frames"][:15]
+            result["frames"][-1].update(index=0, samples=[sample(0), sample(0)])
+            return result
+
+        self.publish("bad", self.repo, earlier)
+        self.assertEqual(self.command()["reason"], "not-reproduced")
+        self.assertFalse(self.out.exists())
+
     def test_ambiguous_changes_keep_the_observation_and_never_propose_a_patch(self):
         (self.repo / "other").write_text("dirty")
         data = self.command()

@@ -188,8 +188,15 @@ def _verify(target: Path, meta: dict, raw) -> dict:
             observed.update(failure=fault, shortest=raw["shortest"])
             outcome = {"displayed-content": "displayed card", "committed-index": "committed index",
                        "media-reloaded": "observed media generation"}[fault["check"]]
+            replay = raw["trials"][1]
+            detail = {
+                "reproduced": "reproduced the same failure at this step",
+                "passed": "passed through this step",
+                "incomplete": f"incomplete ({replay.get('reason')})",
+                "different": "differed in step or outcome",
+            }[walk.replay_outcome(replay, meta["platform"], fault)]
             summary = (f"Seed {raw['seed']}, step {observed['steps']} ({fault['action']}) "
-                       f"{outcome} {fault['actual']} instead of {fault['expected']}.")
+                       f"{outcome} {fault['actual']} instead of {fault['expected']}. Replay {detail}.")
         else:
             control = raw["control"]
             observed.update(control=control, control_steps=len(raw["trials"][1]["frames"]))
