@@ -1,0 +1,228 @@
+"""Offline tests for the walk generator, pixel oracle, reduction and publication."""
+from copy import deepcopy
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+import behavior_walk as walk
+import run_evidence as evidence
+from plugin_ui_codecs import decode_png
+
+
+def sample(index):
+    return [list(walk.frames.SWATCHES[key]) for key in walk.LAYOUTS[index]]
+
+
+def trial(steps):
+    result = dict(steps=steps, frames=[], exit_code=0)
+    generation = 0
+    for action, target in zip(steps, walk.targets(steps), strict=True):
+        if action not in ("guard", "resume", "open-guard"):
+            generation += 1
+        result["frames"].append(dict(
+            window_id=11 if target == 3 else 22, generation=1 if target == 3 else generation,
+            index=0 if target == 3 else target, capture="own-window-sck", visibility="visible",
+            active=True, viewport_focus=True, samples=[sample(target)]))
+    return result
+
+
+def with_inputs(data):
+    return dict(data, fixtures={name: str(i) * 64 for i, name in enumerate(walk.NAMES)},
+                executable_sha256="a" * 64)
+
+
+class WalkTests(unittest.TestCase):
+    def test_each_seed_covers_the_same_edges_and_restores_after_a_peer_visit(self):
+        plans = set()
+        for seed in range(64):
+            steps = walk.schedule(seed)
+            self.assertEqual(steps, walk.schedule(seed))
+            plans.add(tuple(steps))
+            expected = walk.targets(steps)
+            self.assertEqual(expected[:2], [3, 1])
+            self.assertEqual(expected[-1], 1)
+            self.assertEqual(steps.count("guard"), 2)
+            self.assertEqual(steps.count("resume"), 2)
+            for route in ({"left", "right"}, {"click-0", "click-1", "click-2"}):
+                self.assertEqual({(expected[i-1], expected[i]) for i, s in enumerate(steps) if s in route},
+                                 {(1, 0), (0, 1), (1, 2), (2, 1)})
+            control = walk.targets(walk.swapped(steps))
+            self.assertEqual(set([expected[2], control[2]]), {0, 2})
+            raw = with_inputs(walk.exercise(seed, "macos", trial))
+            self.assertEqual(raw["status"], "passed")
+            self.assertEqual(raw["control"]["check"], "displayed-content")
+            walk.verify_observations(raw, "macos")
+        self.assertGreater(len(plans), 8)
+
+    def test_independent_png_and_unknown_pixels(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for i, path in enumerate(walk.fixtures(folder)):
+            image = decode_png(path.read_bytes())
+            colors = walk.frames.quadrants(image, (0, 0, 960, 640), 960)
+            self.assertEqual(walk.identify([list(colors[k]) for k in walk.frames.CORNERS]), i)
+        self.assertIsNone(walk.identify([[0, 0, 0]] * 4))
+        for bad in ([], [None] * 4, [[True, 1, 2]] * 4):
+            with self.assertRaises(ValueError):
+                walk.identify(bad)
+
+    def test_capture_ignores_a_transient_previous_frame_and_confirms_a_real_mismatch(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = walk.fixtures(folder)
+        session = MagicMock(private_dir=folder)
+        state = dict(photo_generation=5, window_id=11, active=True, viewport_focus=True,
+                     privacy=True, media_ready=True, photo_native=True, photo_upgrading=False,
+                     photo_viewport_scene=[5, True], photo_ready_index=1,
+                     photo_committed_index=1, photo_target_index=1)
+        line = "video_rect=Some([0, 0, 960, 640]) dock=None win=(960,640) capture=own-window visibility=visible"
+        self.enterContext(patch.object(walk, "interaction", return_value=state))
+        self.enterContext(patch.object(walk, "reply", return_value=line))
+        sequence = iter([0, 1, 0, 0])
+
+        def snap(path):
+            self.assertFalse(path.exists())
+            path.write_bytes(paths[next(sequence)].read_bytes())
+            return True
+
+        session.snap.side_effect = snap
+        self.assertEqual(walk.visible(session, 11, 4, 1)["samples"], [sample(1)])
+        self.assertEqual(walk.visible(session, 11, 4, 1)["samples"], [sample(0), sample(0)])
+
+    def test_play_uses_clean_profiles_and_requires_process_exit(self):
+        profiles = []
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.proc.wait.side_effect = [0, 1]
+
+        def launch(binary, *, profile):
+            directory = Path(profile.name)
+            self.assertEqual([p.name for p in directory.iterdir()], ["settings.conf"])
+            settings = (directory / "settings.conf").read_text()
+            self.assertIn("privacy_mode=true", settings)
+            self.assertIn("auto_update=off", settings)
+            profiles.append(directory)
+            return session
+
+        self.enterContext(patch.dict(walk.UI, IrisHarnessSession=launch, focus_test_window=lambda _: None))
+        self.enterContext(patch.object(walk, "dispatch", return_value=(11, 0)))
+        self.enterContext(patch.object(walk, "visible", return_value=trial(["open-guard"])["frames"][0]))
+        self.assertEqual(walk.play(None, [], ["open-guard"])["exit_code"], 0)
+        self.assertEqual(walk.play(None, [], ["open-guard"])["reason"], "process-failed")
+        self.assertNotEqual(*profiles)
+        self.assertFalse(any(p.exists() for p in profiles))
+
+    def test_offline_check_rejects_bad_frames_with_plausible_metadata(self):
+        raw = with_inputs(walk.exercise(6, "macos", trial))
+        for change in (
+            lambda d: d.update(seed=next(i for i in range(10) if walk.schedule(i) != walk.schedule(6))),
+            lambda d: d.update(control=None),
+            lambda d: d["trials"].pop(),
+            lambda d: d["trials"][1].update(steps=walk.schedule(6)[:3]),
+            lambda d: d["trials"][1].update(exit_code=1),
+            lambda d: d["trials"][1].update(reason="timeout"),
+            lambda d: d["trials"][0].update(frames=[]),
+            lambda d: d["trials"][0]["frames"][2].update(samples=[sample(1)]),
+            lambda d: d["trials"][0]["frames"][2].update(generation=1),
+            lambda d: d["trials"][0]["frames"][5].update(capture="desktop-rectangle"),
+            lambda d: d["trials"][0]["frames"][6].update(window_id=22),
+            lambda d: d["trials"][0]["frames"][6].update(samples=[sample(1)]),
+            lambda d: d["trials"][0]["frames"][7].update(viewport_focus=False),
+            lambda d: d["trials"][0]["frames"][8].update(index=False),
+            lambda d: d["trials"][0]["frames"][-1].update(samples=[]),
+        ):
+            altered = deepcopy(raw)
+            change(altered)
+            with self.assertRaises(ValueError):
+                walk.verify_observations(altered, "macos")
+
+    def test_same_page_and_inconclusive_control_do_not_pass(self):
+        def no_change(steps):
+            attempt = trial(steps)
+            attempt["frames"] = attempt["frames"][:3]
+            attempt["frames"][-1].update(samples=[sample(1), sample(1)])
+            return attempt
+
+        data = with_inputs(walk.exercise(5, "macos", no_change))
+        self.assertEqual(data["status"], "failed")
+        self.assertEqual(data["shortest"], walk.schedule(5)[:3])
+        self.assertEqual(data["failure"]["actual"], 1)
+        walk.verify_observations(data, "macos")
+        for reason in ("timeout", "missing-input", "process-failed", "run-failed"):
+            def interrupted(steps):
+                result = trial(steps)
+                if len(steps) == 3:
+                    result.update(reason=reason, stage="observe", exit_code=None)
+                return result
+            skipped = with_inputs(walk.exercise(5, "macos", interrupted))
+            self.assertEqual(skipped["status"], "skipped")
+            self.assertNotIn("control", skipped)
+            walk.verify_observations(skipped, "macos")
+
+    def test_only_equivalent_reproductions_are_accepted_within_budget(self):
+        steps = walk.schedule(0)
+        intended = steps[:10]
+
+        def faulty(actions):
+            attempt = trial(actions)
+            attempt["frames"] = attempt["frames"][:len(intended)]
+            final = attempt["frames"][-1]
+            if actions == steps or actions == intended or ("resume" in actions and len(actions) < len(intended)):
+                final.update(samples=[sample(3), sample(3)])
+            elif len(actions) == 4:
+                attempt.update(reason="timeout", stage="observe", exit_code=None)
+            else:
+                final.update(samples=[sample(0), sample(0)])
+            return attempt
+
+        data = with_inputs(walk.exercise(0, "macos", faulty))
+        self.assertEqual(data["status"], "failed")
+        shortest = data["shortest"]
+        # Both orders (right, visit, click) and (visit, click, click) are
+        # equivalent witnesses. Neither can omit the visit or one turn.
+        self.assertEqual(len(shortest), 6)
+        self.assertIn("guard", shortest)
+        self.assertIn("resume", shortest)
+        self.assertEqual(shortest[-1], intended[-1])
+        self.assertEqual(walk.targets(shortest)[-2:], walk.targets(intended)[-2:])
+        self.assertLessEqual(len(data["trials"]) - 1, walk.MAX_REPLAYS)
+        walk.verify_observations(data, "macos")
+        data["shortest"] = walk.SETUP
+        with self.assertRaises(ValueError):
+            walk.verify_observations(data, "macos")
+
+        def flaky(actions):
+            return faulty(actions) if len(actions) == len(steps) else trial(actions)
+
+        data = walk.exercise(0, "macos", flaky)
+        self.assertEqual(data["status"], "failed")
+        self.assertIsNone(data["shortest"])
+        self.assertEqual(len(data["trials"]), 2)
+
+    def test_collect_isolates_capture_and_binds_result(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        output, binary = root / "walk.json", root / "iris"
+        self.enterContext(patch.object(evidence, "source_state", return_value=("b" * 40, False)))
+        self.enterContext(patch.dict(evidence.os.environ, GITHUB_ACTIONS="false"))
+        play = self.enterContext(patch.object(walk, "play", side_effect=lambda binary, paths, actions: trial(actions)))
+        with patch.object(evidence, "host", return_value=("windows", "x86_64")):
+            self.assertEqual(walk.collect(binary, output, 0)["reason"], "missing-input")
+            binary.write_bytes(b"synthetic")
+            self.assertEqual(walk.collect(binary, output, 0)["reason"], "desktop-permission-required")
+            play.assert_not_called()
+            record, data = evidence.load_evidence(output, walk.KIND)
+            self.assertEqual(record["status"], "skipped")
+            walk.verify_observations(data, "windows")
+        with patch.object(evidence, "host", return_value=("macos", "arm64")):
+            walk.collect(binary, output, 1)
+            record, data = evidence.load_evidence(output, walk.KIND)
+            self.assertEqual(record["status"], "passed")
+            self.assertEqual(record["executable_sha256"], evidence.file_sha256(binary))
+            self.assertNotIn(str(root), output.read_text())
+            walk.verify_observations(data, "macos")
+            with self.assertRaises(ValueError):
+                walk.collect(binary, binary, 1)
+            self.assertEqual(binary.read_bytes(), b"synthetic")
+
+
+if __name__ == "__main__":
+    unittest.main()
