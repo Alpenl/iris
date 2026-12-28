@@ -1,6 +1,4 @@
-//! Anonymous Pipi Gaoxiao media source and URL resolver for Iris.
-mod catalog;
-mod comments;
+//! Pipi Gaoxiao share-link resolver and minimal media browser for Iris.
 mod parser;
 
 use std::collections::BTreeMap;
@@ -10,7 +8,7 @@ use iris_plugin_sdk::{
         RemoteResource, SourceEntryKind, SourceErrorKind,
         v2::{
             ErrorCode, Generation, HostCommand, HostEvent, Id,
-            source::MediaDetails,
+            source::{MediaDetails, SourceEntry, SourcePage},
             task::Task,
             task_result::{HttpResult, ReadResult},
         },
@@ -20,29 +18,11 @@ use iris_plugin_sdk::{
     source::{StreamBuilder, source_error},
 };
 
+const SOURCE_ID: &str = "share";
 const SHARE_API_URL: &str = "https://h5.pipigx.com/ppapi/share/fetch_content";
-const RECOMMEND_API_URL: &str = "https://api.ippzone.com/index/recommend";
-const SEARCH_API_URL: &str = "https://api.ippzone.com/search/post";
-const COMMENTS_API_URL: &str = "https://api.ippzone.com/review/reviewsV2";
-const SUBCOMMENTS_API_URL: &str = "https://api.ippzone.com/review/flat_sub_reviews";
-const TOPICS_API_URL: &str = "https://api.ippzone.com/topic/tab_square";
-const TOPIC_POSTS_API_URL: &str = "https://api.ippzone.com/topic/posts_list";
-const USER_PROFILE_API_URL: &str = "https://api.ippzone.com/user/profile";
-const USER_POSTS_API_URL: &str = "https://api.ippzone.com/user/posts";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 256 * 1024;
-
-fn feed_session_id(window: Id) -> String {
-    // Android uses a process-stable UUID as feed_session_id. Iris exposes a
-    // stable numeric window ID; encode it as a UUID-shaped per-window token.
-    let value = window.0;
-    format!(
-        "{:08x}-0000-4000-8000-{:012x}",
-        (value >> 32) as u32,
-        value & 0x0000_ffff_ffff_ffff
-    )
-}
-
+const USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36";
 
 #[derive(Default)]
 pub struct Plugin {
@@ -53,7 +33,6 @@ pub struct Plugin {
 struct WindowState {
     generation: Generation,
     pending: BTreeMap<Id, PendingRequest>,
-    feed_session_id: String,
 }
 
 struct PendingRequest {
@@ -64,15 +43,16 @@ struct PendingRequest {
 }
 
 enum PendingKind {
-    Resolve { referer: String, post_id: String, media_id: Option<String> },
-    Recommend { cursor: Option<String> },
-    Search { query: String, cursor: Option<String> },
-    Comments { post_id: String, folder_id: String, cursor: Option<String> },
-    Topics { folder_id: String },
-    TopicPosts { topic_id: String, folder_id: String },
-    UserProfile { member_id: String, folder_id: String },
-    UserPosts { member_id: String, folder_id: String },
-    PostPage { post_id: String, folder_id: String },
+    Resolve {
+        referer: String,
+        post_id: String,
+        media_id: Option<String>,
+    },
+    BrowseShare {
+        referer: String,
+        post_id: String,
+        mid: Option<String>,
+    },
 }
 
 impl Plugin {
@@ -92,11 +72,7 @@ impl Plugin {
             }
             HostEvent::Window { window, generation, body } => {
                 let state = self.windows.entry(window).or_default();
-                if state.feed_session_id.is_empty() {
-                    state.feed_session_id = feed_session_id(window);
-                }
                 if state.generation != generation {
-                    // Iris revokes operations from the old context generation.
                     state.pending.clear();
                     state.generation = generation;
                 }
@@ -105,65 +81,69 @@ impl Plugin {
                         Self::begin_resolve(host, state, request_id, url)
                     }
                     HostEvent::SourceBrowse {
-                        request_id, source_id, folder_id, page, query, ..
+                        request_id, source_id, folder_id, query, ..
                     } => {
-                        if source_id != catalog::RECOMMEND_SOURCE_ID {
-                            Ok(vec![source_error(request_id, "未知的皮皮搞笑内容源", SourceErrorKind::Config, None)])
-                        } else if let Some(folder_id) = folder_id {
-                            if folder_id.starts_with("comments:") || folder_id.starts_with("comment:") {
-                                Self::begin_comments_page(host, state, request_id, folder_id, page)
-                            } else if folder_id == catalog::TOPICS_FOLDER_ID {
-                                Self::begin_topics_page(host, state, request_id, folder_id, page)
-                            } else if folder_id.starts_with("topic:") {
-                                Self::begin_topic_posts_page(host, state, request_id, folder_id, page)
-                            } else if folder_id.starts_with("userposts:") {
-                                Self::begin_user_posts_page(host, state, request_id, folder_id, page)
-                            } else if folder_id.starts_with("user:") {
-                                Self::begin_user_profile_page(host, state, request_id, folder_id)
-                            } else {
-                                Self::begin_post_page(host, state, request_id, folder_id)
-                            }
-                        } else if let Some(query) = query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()) {
-                            Self::begin_search_browse(host, state, request_id, query, page)
+                        if source_id != SOURCE_ID {
+                            Ok(vec![source_error(
+                                request_id,
+                                "未知的皮皮搞笑播放源",
+                                SourceErrorKind::Config,
+                                None,
+                            )])
+                        } else if folder_id.is_some() {
+                            Ok(vec![source_error(
+                                request_id,
+                                "请返回分享入口并粘贴皮皮搞笑分享链接",
+                                SourceErrorKind::Config,
+                                None,
+                            )])
+                        } else if let Some(share_url) = query
+                            .map(|value| value.trim().to_owned())
+                            .filter(|value| !value.is_empty())
+                        {
+                            Self::begin_share_browse(host, state, request_id, share_url)
                         } else {
-                            Self::begin_recommend_browse(host, state, request_id, page)
+                            Ok(vec![source_error(
+                                request_id,
+                                "请粘贴皮皮搞笑的视频或图集分享链接",
+                                SourceErrorKind::Config,
+                                None,
+                            )])
                         }
                     }
                     HostEvent::SourceResolve { request_id, entry_id, .. } => {
-                        if let Some(rest) = entry_id.strip_prefix("asset:") {
-                            let parts: Vec<_> = rest.split(':').collect();
-                            if parts.len() < 4
-                                || !parts[0].bytes().all(|b| b.is_ascii_digit())
-                                || !parts[2].bytes().all(|b| b.is_ascii_digit())
-                            {
-                                Ok(vec![source_error(request_id, "帖子媒体条目 ID 无效", SourceErrorKind::Config, None)])
-                            } else {
-                                let pid = parts[0];
-                                let mid = parts[1];
-                                let asset_id = parts[2];
-                                let referer = if mid.bytes().all(|b| b.is_ascii_digit()) && !mid.is_empty() {
-                                    format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&mid={mid}&type=post")
-                                } else {
-                                    format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&type=post")
-                                };
-                                Self::begin_resolve_selected(host, state, request_id, referer, Some(asset_id.to_owned()))
-                            }
-                        } else if let Some(rest) = entry_id.strip_prefix("post:") {
-                            let mut parts = rest.splitn(2, ':');
-                            let pid = parts.next().unwrap_or("");
-                            let mid = parts.next().unwrap_or("");
-                            if !pid.bytes().all(|b| b.is_ascii_digit()) || pid.is_empty() {
-                                Ok(vec![source_error(request_id, "推荐帖子 ID 无效", SourceErrorKind::Config, None)])
-                            } else {
-                                let referer = if mid.bytes().all(|b| b.is_ascii_digit()) && !mid.is_empty() {
-                                    format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&mid={mid}&type=post")
-                                } else {
-                                    format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&type=post")
-                                };
-                                Self::begin_resolve(host, state, request_id, referer)
-                            }
+                        let Some(rest) = entry_id.strip_prefix("asset:") else {
+                            return Ok(vec![source_error(
+                                request_id,
+                                "不支持的皮皮搞笑媒体条目",
+                                SourceErrorKind::Config,
+                                None,
+                            )]);
+                        };
+                        let parts: Vec<_> = rest.split(':').collect();
+                        if parts.len() < 4
+                            || parts[0].is_empty()
+                            || !parts[0].bytes().all(|b| b.is_ascii_digit())
+                            || !parts[2].bytes().all(|b| b.is_ascii_digit())
+                        {
+                            Ok(vec![source_error(
+                                request_id,
+                                "媒体条目 ID 无效",
+                                SourceErrorKind::Config,
+                                None,
+                            )])
                         } else {
-                            Ok(vec![source_error(request_id, "不支持的皮皮搞笑帖子条目", SourceErrorKind::Config, None)])
+                            let post_id = parts[0];
+                            let mid = parts[1];
+                            let media_id = parts[2];
+                            let referer = canonical_referer(post_id, mid);
+                            Self::begin_resolve_selected(
+                                host,
+                                state,
+                                request_id,
+                                referer,
+                                Some(media_id.to_owned()),
+                            )
                         }
                     }
                     HostEvent::Completed { operation_id, result, .. } => {
@@ -192,14 +172,18 @@ impl Plugin {
         referer: String,
         media_id: Option<String>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let (post_id, mid) = match parser::extract_post_identity(&referer) {
+        let (post_id, _) = match parser::extract_post_identity(&referer) {
             Ok(value) => value,
             Err(message) => {
-                return Ok(vec![source_error(request_id, message, SourceErrorKind::Config, None)]);
+                return Ok(vec![source_error(
+                    request_id,
+                    message,
+                    SourceErrorKind::Config,
+                    None,
+                )]);
             }
         };
-        let mid_json = mid.map_or("null".to_owned(), |v| v);
-        let body = format!(r#"{{"mid":{mid_json},"pid":{post_id},"type":"post"}}"#);
+        let body = share_request_body(&post_id, &referer);
         Self::begin_http(
             host,
             state,
@@ -212,239 +196,33 @@ impl Plugin {
         )
     }
 
-    fn begin_post_page<H: Host>(
+    fn begin_share_browse<H: Host>(
         host: &mut H,
         state: &mut WindowState,
         request_id: Id,
-        folder_id: String,
+        referer: String,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let Some(rest) = folder_id.strip_prefix("post:") else {
-            return Ok(vec![source_error(request_id, "无法识别帖子目录", SourceErrorKind::Config, None)]);
+        let (post_id, mid) = match parser::extract_post_identity(&referer) {
+            Ok(value) => value,
+            Err(message) => {
+                return Ok(vec![source_error(
+                    request_id,
+                    message,
+                    SourceErrorKind::Config,
+                    None,
+                )]);
+            }
         };
-        let mut parts = rest.splitn(2, ':');
-        let pid = parts.next().unwrap_or("");
-        let mid = parts.next().unwrap_or("");
-        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(vec![source_error(request_id, "帖子目录 ID 无效", SourceErrorKind::Config, None)]);
-        }
-        let referer = if mid.bytes().all(|b| b.is_ascii_digit()) && !mid.is_empty() {
-            format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&mid={mid}&type=post")
-        } else {
-            format!("https://h5.ippzone.com/pp/post/{pid}?pid={pid}&type=post")
-        };
-        let mid_json = if mid.is_empty() { "null".to_owned() } else { mid.to_owned() };
-        let body = format!(r#"{{"mid":{mid_json},"pid":{pid},"type":"post"}}"#);
+        let body = share_request_body(&post_id, &referer);
         Self::begin_http(
             host,
             state,
             request_id,
             SHARE_API_URL,
             "https://h5.pipigx.com".to_owned(),
-            referer,
+            referer.clone(),
             body,
-            PendingKind::PostPage { post_id: pid.to_owned(), folder_id },
-        )
-    }
-
-    fn begin_user_profile_page<H: Host>(
-        host: &mut H,
-        state: &mut WindowState,
-        request_id: Id,
-        folder_id: String,
-    ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let Some(rest) = folder_id.strip_prefix("user:") else {
-            return Ok(vec![source_error(request_id, "无法识别用户主页目录", SourceErrorKind::Config, None)]);
-        };
-        let mut parts = rest.splitn(2, ':');
-        let member_id = parts.next().unwrap_or("");
-        let source_post_id = parts.next().unwrap_or("0");
-        if member_id.is_empty() || !member_id.bytes().all(|b| b.is_ascii_digit())
-            || !source_post_id.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Ok(vec![source_error(request_id, "用户主页 ID 无效", SourceErrorKind::Config, None)]);
-        }
-        let body = catalog::user_profile_request(member_id, source_post_id);
-        Self::begin_http(
-            host,
-            state,
-            request_id,
-            USER_PROFILE_API_URL,
-            "https://api.ippzone.com".to_owned(),
-            "https://h5.ippzone.com/".to_owned(),
-            body,
-            PendingKind::UserProfile {
-                member_id: member_id.to_owned(),
-                folder_id,
-            },
-        )
-    }
-
-    fn begin_user_posts_page<H: Host>(
-        host: &mut H,
-        state: &mut WindowState,
-        request_id: Id,
-        folder_id: String,
-        cursor: Option<String>,
-    ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let Some(member_id) = folder_id.strip_prefix("userposts:") else {
-            return Ok(vec![source_error(request_id, "无法识别用户帖子目录", SourceErrorKind::Config, None)]);
-        };
-        if member_id.is_empty() || !member_id.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(vec![source_error(request_id, "用户 ID 无效", SourceErrorKind::Config, None)]);
-        }
-        let body = catalog::user_posts_request(member_id, cursor.as_deref());
-        Self::begin_http(
-            host,
-            state,
-            request_id,
-            USER_POSTS_API_URL,
-            "https://api.ippzone.com".to_owned(),
-            "https://h5.ippzone.com/".to_owned(),
-            body,
-            PendingKind::UserPosts {
-                member_id: member_id.to_owned(),
-                folder_id,
-            },
-        )
-    }
-
-    fn begin_topics_page<H: Host>(
-        host: &mut H,
-        state: &mut WindowState,
-        request_id: Id,
-        folder_id: String,
-        cursor: Option<String>,
-    ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let body = catalog::topics_request(cursor.as_deref());
-        Self::begin_http(
-            host,
-            state,
-            request_id,
-            TOPICS_API_URL,
-            "https://api.ippzone.com".to_owned(),
-            "https://h5.ippzone.com/".to_owned(),
-            body,
-            PendingKind::Topics { folder_id },
-        )
-    }
-
-    fn begin_topic_posts_page<H: Host>(
-        host: &mut H,
-        state: &mut WindowState,
-        request_id: Id,
-        folder_id: String,
-        cursor: Option<String>,
-    ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let Some(topic_id) = folder_id.strip_prefix("topic:") else {
-            return Ok(vec![source_error(request_id, "无法识别话题目录", SourceErrorKind::Config, None)]);
-        };
-        if topic_id.is_empty() || !topic_id.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(vec![source_error(request_id, "话题 ID 无效", SourceErrorKind::Config, None)]);
-        }
-        let body = catalog::topic_posts_request(topic_id, cursor.as_deref());
-        Self::begin_http(
-            host,
-            state,
-            request_id,
-            TOPIC_POSTS_API_URL,
-            "https://api.ippzone.com".to_owned(),
-            "https://h5.ippzone.com/".to_owned(),
-            body,
-            PendingKind::TopicPosts {
-                topic_id: topic_id.to_owned(),
-                folder_id,
-            },
-        )
-    }
-
-    fn begin_comments_page<H: Host>(
-        host: &mut H,
-        state: &mut WindowState,
-        request_id: Id,
-        folder_id: String,
-        cursor: Option<String>,
-    ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let (post_id, parent_review_id) = if let Some(rest) = folder_id.strip_prefix("comments:") {
-            (rest.split(':').next().unwrap_or(""), None)
-        } else if let Some(rest) = folder_id.strip_prefix("comment:") {
-            let mut parts = rest.splitn(2, ':');
-            let post_id = parts.next().unwrap_or("");
-            let rid = parts.next().unwrap_or("");
-            if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_digit()) {
-                return Ok(vec![source_error(request_id, "评论 ID 无效", SourceErrorKind::Config, None)]);
-            }
-            (post_id, Some(rid))
-        } else {
-            return Ok(vec![source_error(request_id, "无法识别评论目录", SourceErrorKind::Config, None)]);
-        };
-        if post_id.is_empty() || !post_id.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(vec![source_error(request_id, "评论对应的帖子 ID 无效", SourceErrorKind::Config, None)]);
-        }
-
-        // Top-level comments and a comment's flat replies are different Android API calls.
-        let (url, body) = if let Some(parent_id) = parent_review_id {
-            (
-                SUBCOMMENTS_API_URL,
-                comments::sub_comments_request(post_id, parent_id, cursor.as_deref()),
-            )
-        } else {
-            (
-                COMMENTS_API_URL,
-                comments::comments_request(post_id, cursor.as_deref()),
-            )
-        };
-        Self::begin_http(
-            host,
-            state,
-            request_id,
-            url,
-            "https://api.ippzone.com".to_owned(),
-            "https://h5.ippzone.com/".to_owned(),
-            body,
-            PendingKind::Comments {
-                post_id: post_id.to_owned(),
-                folder_id,
-                cursor,
-            },
-        )
-    }
-
-    fn begin_search_browse<H: Host>(
-        host: &mut H,
-        state: &mut WindowState,
-        request_id: Id,
-        query: String,
-        cursor: Option<String>,
-    ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let body = catalog::search_request(&query, cursor.as_deref());
-        Self::begin_http(
-            host,
-            state,
-            request_id,
-            SEARCH_API_URL,
-            "https://api.ippzone.com".to_owned(),
-            "https://h5.ippzone.com/".to_owned(),
-            body,
-            PendingKind::Search { query, cursor },
-        )
-    }
-
-    fn begin_recommend_browse<H: Host>(
-        host: &mut H,
-        state: &mut WindowState,
-        request_id: Id,
-        cursor: Option<String>,
-    ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let body = catalog::recommend_request(cursor.as_deref(), &state.feed_session_id);
-        Self::begin_http(
-            host,
-            state,
-            request_id,
-            RECOMMEND_API_URL,
-            "https://api.ippzone.com".to_owned(),
-            "https://h5.ippzone.com/".to_owned(),
-            body,
-            PendingKind::Recommend { cursor },
+            PendingKind::BrowseShare { referer, post_id, mid },
         )
     }
 
@@ -601,19 +379,30 @@ impl Plugin {
                 )];
             }
         };
+
         match pending.kind {
             PendingKind::Resolve { referer, post_id, media_id } => {
                 let post = match parser::parse_share_response(&value, &post_id) {
                     Ok(post) => post,
                     Err(message) => {
-                        return vec![source_error(pending.request_id, message, SourceErrorKind::NotFound, None)];
+                        return vec![source_error(
+                            pending.request_id,
+                            message,
+                            SourceErrorKind::NotFound,
+                            None,
+                        )];
                     }
                 };
                 let Some(item) = media_id.as_deref()
                     .and_then(|id| post.media.iter().find(|item| item.id == id))
                     .or_else(|| post.media.first())
                 else {
-                    return vec![source_error(pending.request_id, "帖子中没有可用媒体资源", SourceErrorKind::NotFound, None)];
+                    return vec![source_error(
+                        pending.request_id,
+                        "帖子中没有可用的视频或图片",
+                        SourceErrorKind::NotFound,
+                        None,
+                    )];
                 };
                 let kind = match item.kind {
                     parser::MediaKind::Video => SourceEntryKind::Video,
@@ -622,7 +411,7 @@ impl Plugin {
                 let resource = RemoteResource {
                     url: item.url.clone(),
                     headers: vec![
-                        ("User-Agent".into(), "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36".into()),
+                        ("User-Agent".into(), USER_AGENT.into()),
                         ("Referer".into(), referer),
                     ],
                     origin_grant: None,
@@ -637,126 +426,120 @@ impl Plugin {
                     cover,
                     ..MediaDetails::default()
                 };
-                let title = if post.text.is_empty() { post.title } else { post.text.chars().take(200).collect() };
+                let title = if post.text.is_empty() {
+                    post.title
+                } else {
+                    post.text.chars().take(200).collect()
+                };
                 vec![StreamBuilder::direct_http(resource)
                     .title(title)
                     .kind(kind)
                     .details(details)
                     .into_command(pending.request_id)]
             }
-            PendingKind::Recommend { cursor } => {
-                match catalog::parse_recommend_page(&value, cursor.as_deref()) {
-                    Ok(page) => vec![HostCommand::ProvideSourcePage {
-                        request_id: pending.request_id,
-                        page: Box::new(page),
-                    }],
-                    Err(message) => vec![source_error(
-                        pending.request_id,
-                        message,
-                        SourceErrorKind::Network,
-                        None,
-                    )],
-                }
-            }
-            PendingKind::Search { query, cursor: _ } => {
-                match catalog::parse_search_page(&value, &query) {
-                    Ok(page) => vec![HostCommand::ProvideSourcePage {
-                        request_id: pending.request_id,
-                        page: Box::new(page),
-                    }],
-                    Err(message) => vec![source_error(
-                        pending.request_id,
-                        message,
-                        SourceErrorKind::Network,
-                        None,
-                    )],
-                }
-            }
-            PendingKind::Comments { post_id, folder_id, cursor } => {
-                match comments::parse_comments_page(&value, &post_id, &folder_id, cursor.as_deref()) {
-                    Ok(page) => vec![HostCommand::ProvideSourcePage {
-                        request_id: pending.request_id,
-                        page: Box::new(page),
-                    }],
-                    Err(message) => vec![source_error(
-                        pending.request_id,
-                        message,
-                        SourceErrorKind::Network,
-                        None,
-                    )],
-                }
-            }
-            PendingKind::Topics { folder_id } => {
-                match catalog::parse_topics_page(&value, &folder_id) {
-                    Ok(page) => vec![HostCommand::ProvideSourcePage {
-                        request_id: pending.request_id,
-                        page: Box::new(page),
-                    }],
-                    Err(message) => vec![source_error(
-                        pending.request_id,
-                        message,
-                        SourceErrorKind::Network,
-                        None,
-                    )],
-                }
-            }
-            PendingKind::TopicPosts { topic_id, folder_id } => {
-                match catalog::parse_topic_posts_page(&value, &topic_id, &folder_id) {
-                    Ok(page) => vec![HostCommand::ProvideSourcePage {
-                        request_id: pending.request_id,
-                        page: Box::new(page),
-                    }],
-                    Err(message) => vec![source_error(
-                        pending.request_id,
-                        message,
-                        SourceErrorKind::Network,
-                        None,
-                    )],
-                }
-            }
-            PendingKind::UserProfile { member_id, folder_id } => {
-                match catalog::parse_user_profile_page(&value, &member_id, &folder_id) {
-                    Ok(page) => vec![HostCommand::ProvideSourcePage {
-                        request_id: pending.request_id,
-                        page: Box::new(page),
-                    }],
-                    Err(message) => vec![source_error(
-                        pending.request_id,
-                        message,
-                        SourceErrorKind::Network,
-                        None,
-                    )],
-                }
-            }
-            PendingKind::UserPosts { member_id, folder_id } => {
-                match catalog::parse_user_posts_page(&value, &member_id, &folder_id) {
-                    Ok(page) => vec![HostCommand::ProvideSourcePage {
-                        request_id: pending.request_id,
-                        page: Box::new(page),
-                    }],
-                    Err(message) => vec![source_error(
-                        pending.request_id,
-                        message,
-                        SourceErrorKind::Network,
-                        None,
-                    )],
-                }
-            }
-            PendingKind::PostPage { post_id, folder_id } => {
-                match catalog::parse_post_detail_page(&value, &post_id, &folder_id) {
-                    Ok(page) => vec![HostCommand::ProvideSourcePage {
-                        request_id: pending.request_id,
-                        page: Box::new(page),
-                    }],
-                    Err(message) => vec![source_error(
-                        pending.request_id,
-                        message,
-                        SourceErrorKind::NotFound,
-                        None,
-                    )],
-                }
+            PendingKind::BrowseShare { referer, post_id, mid } => {
+                let post = match parser::parse_share_response(&value, &post_id) {
+                    Ok(post) => post,
+                    Err(message) => {
+                        return vec![source_error(
+                            pending.request_id,
+                            message,
+                            SourceErrorKind::NotFound,
+                            None,
+                        )];
+                    }
+                };
+                let page = build_share_page(&post, &post_id, mid.as_deref(), &referer);
+                vec![HostCommand::ProvideSourcePage {
+                    request_id: pending.request_id,
+                    page: Box::new(page),
+                }]
             }
         }
+    }
+}
+
+fn share_request_body(post_id: &str, referer: &str) -> String {
+    let mid = parser::extract_post_identity(referer)
+        .ok()
+        .and_then(|(_, mid)| mid)
+        .map_or("null".to_owned(), |value| value);
+    format!(r#"{{"mid":{mid},"pid":{post_id},"type":"post"}}"#)
+}
+
+fn canonical_referer(post_id: &str, mid: &str) -> String {
+    if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
+        format!("https://h5.ippzone.com/pp/post/{post_id}?pid={post_id}&mid={mid}&type=post")
+    } else {
+        format!("https://h5.ippzone.com/pp/post/{post_id}?pid={post_id}&type=post")
+    }
+}
+
+fn build_share_page(
+    post: &parser::ParsedPost,
+    post_id: &str,
+    mid: Option<&str>,
+    referer: &str,
+) -> SourcePage {
+    let mut entries = Vec::with_capacity(post.media.len());
+    for (index, media) in post.media.iter().enumerate() {
+        let (kind, name, badge) = match media.kind {
+            parser::MediaKind::Video => (
+                SourceEntryKind::Video,
+                if post.media.iter().filter(|item| item.kind == parser::MediaKind::Video).count() > 1 {
+                    format!("视频 {}", index + 1)
+                } else {
+                    "视频".to_owned()
+                },
+                "视频",
+            ),
+            parser::MediaKind::Image => (
+                SourceEntryKind::Photo,
+                format!("图片 {}", index + 1),
+                "图片",
+            ),
+        };
+        let thumb = media.cover.as_deref().unwrap_or(&media.url);
+        entries.push(SourceEntry {
+            playback_id: None,
+            details: None,
+            id: format!("asset:{post_id}:{}:{}:{index}", mid.unwrap_or("")),
+            name,
+            kind,
+            size: None,
+            modified_secs: None,
+            duration: None,
+            subtitle: post.author.clone(),
+            variants: Vec::new(),
+            thumbnail: Some(RemoteResource {
+                url: thumb.to_owned(),
+                headers: vec![("Referer".into(), referer.to_owned())],
+                origin_grant: None,
+            }),
+            badge: Some(badge.to_owned()),
+            description: (!post.text.is_empty()).then(|| post.text.clone()),
+            watched_ratio: None,
+            actions: Vec::new(),
+            playable_folder: false,
+        });
+    }
+    SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: SOURCE_ID.to_owned(),
+        folder_id: None,
+        parent_id: None,
+        title: if post.text.is_empty() {
+            post.title.clone()
+        } else {
+            post.text.chars().take(100).collect()
+        },
+        entries,
+        next_page: None,
+        authenticated: false,
+        auth_hint: Some("选择视频或图片即可交给 Iris 原生播放器；多图帖子会逐张列出。".to_owned()),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
     }
 }
 
@@ -767,16 +550,71 @@ iris_plugin_sdk::export_typed_plugin!(Plugin, |plugin, event| {
 
 #[cfg(test)]
 mod tests {
-    use super::feed_session_id;
-    use iris_plugin_sdk::api::v2::Id;
+    use super::{build_share_page, canonical_referer, share_request_body};
+    use crate::parser::{MediaItem, MediaKind, ParsedPost};
+    use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, Value}};
+    
+    #[test]
+    fn builds_share_request_for_posts_with_or_without_member_id() {
+        let referer = "https://h5.ippzone.com/spacey/post/123?pid=123&mid=42";
+        let body = share_request_body("123", referer);
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["pid"], 123);
+        assert_eq!(value["mid"], 42);
+        assert_eq!(value["type"], "post");
+        
+        let referer = "https://h5.ippzone.com/pp/post/123?pid=123";
+        let body = share_request_body("123", referer);
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert!(value["mid"].is_null());
+    }
 
     #[test]
-    fn feed_session_id_is_stable_and_unique_per_window() {
+    fn lists_video_and_every_image_in_a_shared_album() {
+        let post = ParsedPost {
+            id: "123".to_owned(),
+            title: "测试帖子".to_owned(),
+            author: Some("皮友".to_owned()),
+            text: "测试内容".to_owned(),
+            media: vec![
+                MediaItem {
+                    kind: MediaKind::Video,
+                    id: "9001".to_owned(),
+                    url: "https://cdn.ippzone.com/video/test.mp4".to_owned(),
+                    cover: Some("https://file.ippzone.com/img/frame/id/9001".to_owned()),
+                },
+                MediaItem {
+                    kind: MediaKind::Image,
+                    id: "9002".to_owned(),
+                    url: "https://file.ippzone.com/img/view/id/9002".to_owned(),
+                    cover: None,
+                },
+                MediaItem {
+                    kind: MediaKind::Image,
+                    id: "9003".to_owned(),
+                    url: "https://file.ippzone.com/img/view/id/9003".to_owned(),
+                    cover: None,
+                },
+            ],
+        };
+        let page = build_share_page(&post, "123", Some("42"), "https://h5.ippzone.com/pp/post/123?pid=123&mid=42");
+        assert_eq!(page.entries.len(), 3);
+        assert_eq!(page.entries[0].kind, SourceEntryKind::Video);
+        assert_eq!(page.entries[1].kind, SourceEntryKind::Photo);
+        assert_eq!(page.entries[2].kind, SourceEntryKind::Photo);
+        assert_eq!(page.entries[0].id, "asset:123:42:9001:0");
+        assert_eq!(page.entries[2].id, "asset:123:42:9003:2");
+    }
+
+    #[test]
+    fn creates_canonical_referer_for_an_album_item() {
         assert_eq!(
-            feed_session_id(Id(1)),
-            "00000000-0000-4000-8000-000000000001"
+            canonical_referer("123", "42"),
+            "https://h5.ippzone.com/pp/post/123?pid=123&mid=42&type=post"
         );
-        assert_ne!(feed_session_id(Id(1)), feed_session_id(Id(2)));
-        assert_eq!(feed_session_id(Id(42)), feed_session_id(Id(42)));
+        assert_eq!(
+            canonical_referer("123", ""),
+            "https://h5.ippzone.com/pp/post/123?pid=123&type=post"
+        );
     }
 }
