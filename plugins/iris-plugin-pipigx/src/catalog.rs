@@ -193,6 +193,15 @@ pub fn parse_user_profile_page(
 
     let nickname = first_text(member, &["nickName", "nick_name", "nickname", "name"]);
     let nickname = if nickname.is_empty() { format!("用户 {member_id}") } else { nickname };
+    let avatar = member.get("avatarId")
+        .or_else(|| member.get("avatar_id"))
+        .and_then(|value| value.as_u64())
+        .filter(|id| *id > 0)
+        .map(|id| RemoteResource {
+            url: format!("https://file.ippzone.com/account/avatar/id/{id}"),
+            headers: vec![("Referer".into(), "https://h5.ippzone.com/".into())],
+            origin_grant: None,
+        });
     let signature = first_text(member, &["userSign", "user_sign", "signature", "intro"]);
     let gender = match member.get("gender").and_then(Value::as_i64) {
         Some(1) => Some("男"),
@@ -234,7 +243,7 @@ pub fn parse_user_profile_page(
         duration: None,
         subtitle: Some("查看该用户发布的帖子".to_owned()),
         variants: Vec::new(),
-        thumbnail: None,
+        thumbnail: avatar,
         badge: Some("帖子".to_owned()),
         description: Some("仅显示公开可访问内容。".to_owned()),
         watched_ratio: None,
@@ -840,6 +849,7 @@ mod tests {
                 "memberInfoBean": {
                     "id": 42,
                     "nickName": "皮友甲",
+                    "avatarId": 123456,
                     "gender": 1,
                     "fansCount": 12000,
                     "followCount": 33,
@@ -860,6 +870,10 @@ mod tests {
         assert_eq!(page.title, "皮友甲 的主页");
         assert!(page.auth_hint.as_deref().unwrap().contains("1.2万 粉丝"));
         assert_eq!(page.entries[0].id, "userposts:42");
+        assert_eq!(
+            page.entries[0].thumbnail.as_ref().map(|resource| resource.url.as_str()),
+            Some("https://file.ippzone.com/account/avatar/id/123456")
+        );
         assert!(page.auth_hint.as_deref().unwrap().contains("标签：摄影、日常"));
         assert_eq!(page.entries[1].id, "topic:777");
         assert_eq!(page.entries[1].name, "猫猫日常");
