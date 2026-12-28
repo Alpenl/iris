@@ -181,6 +181,9 @@ pub fn run_windows_swap_helper() -> std::process::ExitCode {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use win::swap_probe;
+
 #[cfg(target_os = "windows")]
 mod win {
     use std::ffi::{OsStr, OsString};
@@ -1456,6 +1459,36 @@ mod win {
 
         let _ = io::stdout().flush();
         0
+    }
+
+    // Exercise the native portable replacement and relaunch without running
+    // refresh_shell_icons, which also touches the signed-in user's shortcuts.
+    #[cfg(test)]
+    pub(crate) fn swap_probe(exe: &Path, staged: &crate::StagedUpdate, report: &Path) {
+        let dst = exe.parent().unwrap();
+        let root = staged.staging_dir.parent().unwrap();
+        let bak = root.join("backup");
+        let bak_files = bak.join("f");
+        let bak_dirs = bak.join("d");
+        fs::create_dir_all(&bak_files).unwrap();
+        fs::create_dir_all(&bak_dirs).unwrap();
+        let mut swapped = Vec::new();
+        apply_portable_dll_deletions(dst, &bak_files, true).unwrap();
+        apply_tree_fast(
+            &staged.payload_path,
+            dst,
+            &bak_files,
+            true,
+            &mut swapped,
+            &bak_dirs,
+        )
+        .unwrap();
+        let argument = format!("\"{}\"", report.display());
+        assert_eq!(
+            shell_execute(exe, Some(&argument), Some(dst), SW_HIDE, true).unwrap(),
+            Some(0)
+        );
+        clear_update_cache(root);
     }
 
     #[cfg(test)]
