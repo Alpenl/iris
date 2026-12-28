@@ -39,15 +39,15 @@ pub fn extract_post_identity(shared_url: &str) -> Result<(String, Option<String>
         return Err("这不是皮皮搞笑分享链接".to_owned());
     }
 
-    let path_pid = parsed.path_segments().and_then(|parts| {
-        let parts: Vec<_> = parts.collect();
-        let pos = parts.iter().position(|p| *p == "post")?;
-        let valid_prefix = pos > 0 && matches!(parts[pos - 1], "pp" | "spacey");
-        if !valid_prefix {
-            return None;
+    let path_parts: Vec<_> = parsed.path_segments().map(|parts| parts.collect()).unwrap_or_default();
+    if let Some(pos) = path_parts.iter().position(|part| *part == "post") {
+        if pos == 0 || !matches!(path_parts[pos - 1], "pp" | "spacey") {
+            return Err("这不是皮皮搞笑分享链接".to_owned());
         }
-        parts.get(pos + 1).map(|s| (*s).to_owned())
-    }).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let path_pid = path_parts.iter().position(|part| *part == "post")
+        .and_then(|pos| path_parts.get(pos + 1).map(|value| (*value).to_owned()))
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()));
 
     let query_pid = parsed.query_pairs().find_map(|(k, v)| {
         (k == "pid" && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
