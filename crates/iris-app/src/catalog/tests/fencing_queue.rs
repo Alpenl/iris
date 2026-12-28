@@ -1695,6 +1695,99 @@ fn native_source_admission_cannot_steal_an_interruption_until_loaded() {
 }
 
 #[test]
+fn manual_step_availability_matches_openable_directory_and_queue_occurrences() {
+    let mut rig = CatalogRig::new("manual-step-availability");
+    let folder = rig.dir.0.join("series");
+    let [first, second] = ["a.mp4", "b.mp4"].map(|name| MediaUri::Local(folder.join(name)));
+    let outside = MediaUri::Local(rig.dir.0.join("outside.mp4"));
+    let rows = [&first, &second];
+    let mut mismatches = Vec::new();
+
+    for order in [
+        None,
+        Some(QueueOrder::Sequential),
+        Some(QueueOrder::RepeatAll),
+        Some(QueueOrder::Shuffle),
+    ] {
+        for len in 0..=2 {
+            rig.catalog = super::open_catalog(&rig.locations_file(), &rig.data_dir());
+            let visible = &rows[..len];
+            if let Some(order) = order {
+                for &uri in visible {
+                    assert!(rig.catalog.push_queue_item(QueueItem::new(
+                        uri.clone(),
+                        "Same",
+                        Kind::Video
+                    )));
+                }
+                rig.catalog.set_queue_order(order);
+            } else {
+                let entries = visible
+                    .iter()
+                    .map(|uri| library::Entry {
+                        name: uri.display_name(),
+                        path: uri.as_local_path().unwrap().to_owned(),
+                        kind: Kind::Video,
+                        size: 1,
+                        modified_secs: 0,
+                    })
+                    .collect();
+                rig.show_directory(folder.clone(), entries, None, None);
+            }
+            let starts = std::iter::once(None)
+                .chain(visible.iter().copied().map(Some))
+                .chain(order.is_none().then_some(Some(&outside)));
+            for current in starts {
+                rig.catalog.sync_current_selection(current);
+                for shuffle in [false, true] {
+                    for delta in [-1, 1] {
+                        let can = rig
+                            .catalog
+                            .can_step_media(&rig.plugins, current, delta, shuffle);
+                        let action = rig.step(
+                            current,
+                            StepOptions {
+                                delta,
+                                wrap: true,
+                                shuffle,
+                            },
+                        );
+                        let context = (order, len, current, shuffle, delta);
+                        // A wrapped replay remains valid at EOF but cannot
+                        // select a different occurrence from a manual control.
+                        let opened = match &action {
+                            StepAction::Noop if len == 0 => None,
+                            StepAction::ReplayCurrent if len == 1 && current == Some(&first) => {
+                                None
+                            }
+                            StepAction::OpenCatalogItem(item) if order.is_none() => Some(&item.uri),
+                            StepAction::OpenMediaUri { uri, .. } if order.is_some() => Some(uri),
+                            _ => panic!("{context:?}: {action:?}"),
+                        };
+                        if let Some(uri) = opened {
+                            assert!(visible.contains(&uri), "{context:?}: {uri:?}");
+                            assert_ne!(Some(uri), current, "{context:?}");
+                            let shuffled = order.map_or(shuffle, |o| o == QueueOrder::Shuffle);
+                            if !shuffled && current.is_none_or(|u| u == &outside) {
+                                let edge = if delta < 0 { len - 1 } else { 0 };
+                                assert_eq!(uri, visible[edge], "{context:?}");
+                            }
+                        }
+                        if can != opened.is_some() {
+                            mismatches.push((context, can, opened.cloned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "preview and execution disagree: {mismatches:?}"
+    );
+}
+
+#[test]
 fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_current() {
     let mut rig = CatalogRig::new("catalog-loop-modes");
     let single_dir = rig.dir.0.join("Single");
