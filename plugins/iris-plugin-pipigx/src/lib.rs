@@ -25,6 +25,8 @@ const RECOMMEND_API_URL: &str = "https://api.ippzone.com/index/recommend";
 const SEARCH_API_URL: &str = "https://api.ippzone.com/search/post";
 const COMMENTS_API_URL: &str = "https://api.ippzone.com/review/reviewsV2";
 const SUBCOMMENTS_API_URL: &str = "https://api.ippzone.com/review/flat_sub_reviews";
+const TOPICS_API_URL: &str = "https://api.ippzone.com/topic/tab_square";
+const TOPIC_POSTS_API_URL: &str = "https://api.ippzone.com/topic/posts_list";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 256 * 1024;
 
@@ -52,6 +54,8 @@ enum PendingKind {
     Recommend { cursor: Option<String> },
     Search { query: String, cursor: Option<String> },
     Comments { post_id: String, folder_id: String, cursor: Option<String> },
+    Topics { folder_id: String },
+    TopicPosts { topic_id: String, folder_id: String },
     PostPage { post_id: String, folder_id: String },
 }
 
@@ -89,6 +93,10 @@ impl Plugin {
                         } else if let Some(folder_id) = folder_id {
                             if folder_id.starts_with("comments:") || folder_id.starts_with("comment:") {
                                 Self::begin_comments_page(host, state, request_id, folder_id, page)
+                            } else if folder_id == catalog::TOPICS_FOLDER_ID {
+                                Self::begin_topics_page(host, state, request_id, folder_id)
+                            } else if folder_id.starts_with("topic:") {
+                                Self::begin_topic_posts_page(host, state, request_id, folder_id, page)
                             } else {
                                 Self::begin_post_page(host, state, request_id, folder_id)
                             }
@@ -212,6 +220,54 @@ impl Plugin {
             referer,
             body,
             PendingKind::PostPage { post_id: pid.to_owned(), folder_id },
+        )
+    }
+
+    fn begin_topics_page<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        folder_id: String,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let body = catalog::topics_request(None);
+        Self::begin_http(
+            host,
+            state,
+            request_id,
+            TOPICS_API_URL,
+            "https://api.ippzone.com".to_owned(),
+            "https://h5.ippzone.com/".to_owned(),
+            body,
+            PendingKind::Topics { folder_id },
+        )
+    }
+
+    fn begin_topic_posts_page<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        folder_id: String,
+        cursor: Option<String>,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let Some(topic_id) = folder_id.strip_prefix("topic:") else {
+            return Ok(vec![source_error(request_id, "无法识别话题目录", SourceErrorKind::Config, None)]);
+        };
+        if topic_id.is_empty() || !topic_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(vec![source_error(request_id, "话题 ID 无效", SourceErrorKind::Config, None)]);
+        }
+        let body = catalog::topic_posts_request(topic_id, cursor.as_deref());
+        Self::begin_http(
+            host,
+            state,
+            request_id,
+            TOPIC_POSTS_API_URL,
+            "https://api.ippzone.com".to_owned(),
+            "https://h5.ippzone.com/".to_owned(),
+            body,
+            PendingKind::TopicPosts {
+                topic_id: topic_id.to_owned(),
+                folder_id,
+            },
         )
     }
 
@@ -532,6 +588,34 @@ impl Plugin {
             }
             PendingKind::Comments { post_id, folder_id, cursor } => {
                 match comments::parse_comments_page(&value, &post_id, &folder_id, cursor.as_deref()) {
+                    Ok(page) => vec![HostCommand::ProvideSourcePage {
+                        request_id: pending.request_id,
+                        page: Box::new(page),
+                    }],
+                    Err(message) => vec![source_error(
+                        pending.request_id,
+                        message,
+                        SourceErrorKind::Network,
+                        None,
+                    )],
+                }
+            }
+            PendingKind::Topics { folder_id } => {
+                match catalog::parse_topics_page(&value, &folder_id) {
+                    Ok(page) => vec![HostCommand::ProvideSourcePage {
+                        request_id: pending.request_id,
+                        page: Box::new(page),
+                    }],
+                    Err(message) => vec![source_error(
+                        pending.request_id,
+                        message,
+                        SourceErrorKind::Network,
+                        None,
+                    )],
+                }
+            }
+            PendingKind::TopicPosts { topic_id, folder_id } => {
+                match catalog::parse_topic_posts_page(&value, &topic_id, &folder_id) {
                     Ok(page) => vec![HostCommand::ProvideSourcePage {
                         request_id: pending.request_id,
                         page: Box::new(page),
