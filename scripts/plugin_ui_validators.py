@@ -81,7 +81,6 @@ REQUIRED_PLUGIN_KEYS: tuple[str, ...] = (
     "toolbar_total",
     "toolbar_visible",
     "status_total",
-    "status_visible",
     "overlay_nodes",
     "timed_cues",
 )
@@ -107,16 +106,7 @@ def _is_non_negative_int(value: Any) -> bool:
 
 def visible_toolbar_limit(width: float) -> int:
     """Return the button cap for a dock width normalized to 1.0× UI scale."""
-    if not _is_real_number(width) or width < 0.0:
-        return 2
-    w = float(width)
-    if w >= 1760.0:
-        return 12
-    if w >= 1440.0:
-        return 8
-    if w >= 1120.0:
-        return 4
-    return 2
+    return 2 if _is_real_number(width) and width >= 620.0 else 0
 
 
 def hex_to_rgba(value: str) -> tuple[float, float, float, float]:
@@ -466,29 +456,23 @@ def _validate_toolbar(snapshot: dict[str, Any], tolerance: float) -> list[str]:
         errors.append(f"plugins.toolbar_visible={visible} > toolbar_total={total}")
     if cap is not None and visible > cap:
         errors.append(f"plugins.toolbar_visible={visible} exceeds cap {cap} for measured dock")
-    if "toolbar_inline" not in plugins:
-        return errors + ["plugins.toolbar_inline missing from measured toolbar snapshot"]
-    inline = plugins["toolbar_inline"]
-    if not isinstance(inline, bool):
-        return errors + ["plugins.toolbar_inline must be a bool"]
-    if inline and snapshot["dock_visible"] is not True:
-        errors.append("plugins.toolbar_inline cannot be true with a hidden dock")
-    if not inline and visible:
-        errors.append("plugins.toolbar_visible must be zero when the toolbar slot is hidden")
-    if inline and cap is not None and visible < min(total, cap):
+    if snapshot["dock_visible"] is not True and visible:
+        errors.append("plugins.toolbar_visible must be zero with a hidden dock")
+    if cap is not None and visible < min(total, cap):
         errors.append(f"plugins.toolbar_visible={visible} below expected inline count {min(total, cap)}")
 
     bounds = snapshot["bounds"] if isinstance(snapshot["bounds"], dict) else {}
     dock = bounds.get("dock")
-    trigger = bounds.get("plugin_overflow")
-    has_overflow = inline and total > visible
-    if has_overflow and not bounds_within_rect(trigger, dock, tolerance=tolerance):
-        errors.append("bounds.plugin_overflow is missing or outside the dock")
-    if not has_overflow and trigger is not None:
-        errors.append("unexpected bounds.plugin_overflow without inline overflow")
+    trigger = bounds.get("plugin_menu")
+    status_total = plugins.get("status_total")
+    if trigger is not None:
+        if not bounds_within_window(trigger, snapshot["window"], tolerance=tolerance):
+            errors.append("bounds.plugin_menu outside window")
+        if not bounds.get("more_menu") or (total <= visible and not status_total):
+            errors.append("unexpected bounds.plugin_menu without More or plugin entries")
 
-    seen: set[tuple[str, str]] = set()
-    for field in ("toolbar_buttons", "toolbar_overflow_buttons"):
+    seen: set[tuple[str, str, str]] = set()
+    for field in ("toolbar_buttons", "toolbar_overflow_buttons", "status_buttons"):
         buttons = plugins.get(field)
         if not isinstance(buttons, list):
             errors.append(f"plugins.{field} must be a list of measured buttons")
@@ -496,7 +480,10 @@ def _validate_toolbar(snapshot: dict[str, Any], tolerance: float) -> list[str]:
         if field == "toolbar_buttons":
             if len(buttons) != visible:
                 errors.append(f"measured {len(buttons)} inline buttons, expected toolbar_visible={visible}")
-        elif buttons and (not has_overflow or len(buttons) > total - visible):
+        elif field == "status_buttons":
+            if _is_non_negative_int(status_total) and len(buttons) > status_total:
+                errors.append("measured status buttons exceed status_total")
+        elif buttons and len(buttons) > total - visible:
             errors.append("measured toolbar overflow buttons exceed available overflow")
         for index, button in enumerate(buttons):
             label = f"plugins.{field}[{index}]"
@@ -505,9 +492,10 @@ def _validate_toolbar(snapshot: dict[str, Any], tolerance: float) -> list[str]:
             ):
                 errors.append(f"{label} missing button identity")
                 continue
-            key = (button["plugin_id"], button["id"])
+            kind = "status" if field == "status_buttons" else "toolbar"
+            key = (kind, button["plugin_id"], button["id"])
             if key in seen:
-                errors.append(f"duplicate toolbar button {key!r}")
+                errors.append(f"duplicate {kind} button {key!r}")
             seen.add(key)
             rect = button.get("bounds")
             if not bounds_within_window(rect, snapshot["window"], tolerance=tolerance):
@@ -700,9 +688,8 @@ def validate_ui_snapshot(
     else:
         dock_rect = bounds.get("dock")
         more_rect = bounds.get("more_menu")
-        controls = ["settings", "frame_toggle", "presets", "sidebar_toggle"]
-        if bounds.get("app_menu") is not None:
-            controls.append("app_menu")
+        controls = ["settings", "frame_toggle", "sidebar_toggle"]
+        controls.extend(name for name in ("app_menu", "presets") if bounds.get(name) is not None)
         bar_h = snapshot.get("sizes", {}).get("titlebar_h") if isinstance(snapshot.get("sizes"), dict) else None
         for index, name in enumerate(controls):
             rect = bounds.get(name)
@@ -837,12 +824,6 @@ def validate_ui_snapshot(
             and _is_non_negative_int(plugins.get("toolbar_total"))
         ):
             errors.extend(_validate_toolbar(snapshot, bounds_tolerance))
-        if _is_non_negative_int(plugins.get("status_visible")):
-            visible = plugins["status_visible"]
-            if _is_non_negative_int(plugins.get("status_total")) and visible > plugins["status_total"]:
-                errors.append(f"plugins.status_visible={visible} exceeds status_total")
-            if visible and snapshot["dock_visible"] is not True:
-                errors.append("plugins.status_visible must be zero with a hidden dock")
         if (
             min_status_total is not None
             and _is_non_negative_int(plugins.get("status_total"))

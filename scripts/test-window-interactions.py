@@ -431,9 +431,9 @@ def check_search_focus(session):
     key(session, "escape")
     append("abcde")
 
-    header = wait(session.query_ui_json, lambda s: s["bounds"]["presets"], "preset trigger")
-    click(session, header["bounds"]["presets"])
-    wait(lambda: reply(session, "state"), lambda s: "popover=Some(Presets)" in s, "preset menu")
+    dock = session.reveal_dock()
+    click(session, dock["bounds"]["more_menu"])
+    wait(lambda: reply(session, "state"), lambda s: "popover=Some(More)" in s, "More menu")
     focus("overlay")
     key(session, "escape")
     append("abcdef")
@@ -1289,12 +1289,8 @@ def check_frameless(session):
     session.move_mouse(380, 8)
     hover = header("overlay_hover")
     check(video_rect(session) == first, "revealing the header moved the video")
-    click(session, hover["bounds"]["presets"])
+    check(hover["bounds"]["presets"] is None, "default preset took up titlebar space")
     session.move_mouse(380, 220)
-    wait(lambda: reply(session, "state"), lambda r: "popover=Some(Presets)" in r, "preset menu")
-    header("overlay_hover")
-    key(session, "escape")
-    # Wait until the popover backdrop has left the rendered hit-test tree.
     header("overlay_hover", False)
     session.move_mouse(350, 8)
     click(session, header("overlay_hover")["bounds"]["settings"])
@@ -1372,92 +1368,73 @@ def check_toolbar(session):
             return session.reveal_dock()
         return snap
 
-    # Equal physical width, different effective layout width. The final case
-    # exercises the same actions in a genuinely narrow window.
+    def open_plugins():
+        snap = visible_dock()
+        check(not snap["plugins"]["status_buttons"], "status action duplicated on the dock")
+        click(session, snap["bounds"]["more_menu"])
+        more = wait(session.query_ui_json, lambda s: s["bounds"]["plugin_menu"], "Plugins in More")
+        click(session, more["bounds"]["plugin_menu"])
+        return wait(session.query_ui_json, lambda s: s["plugins"]["toolbar_overflow_buttons"],
+                    "plugin actions in More")
+
+    # The 760px dock fits two buttons at Standard but none at Large. Verify
+    # dispatch through measured targets on each side of the scale breakpoint.
     for width, size, shortcut, expected in [
-        (1440, "small", "-", 8), (1440, "standard", "0", 4),
-        (1440, "large", "=", 4), (1440, "xlarge", "=", 2),
-        (960, "standard", "0", 2),
+        (1440, "small", "-", 2), (760, "standard", "0", 2),
+        (760, "large", "=", 0), (760, "xlarge", "=", 0),
+        (560, "standard", "0", 0), (960, "standard", "0", 2),
     ]:
         before = session.query_ui_json()["renders"]
         key(session, f"{MOD}-{shortcut}")
-        # The setting changes synchronously. Let resize wait for the resulting
-        # paint before comparing the measured titlebar and toolbar to that size.
         session.resize(width, 700)
         session.reveal_dock()
         snap = wait(visible_dock, lambda s: (
             s["renders"] > before and s["ui_size"] == size
-            and abs(s["window"]["w"] - width) <= 2
-            # Layout probes are published on paint, one frame after the size setting.
-            and len(s["plugins"]["toolbar_buttons"]) == s["plugins"]["toolbar_visible"]
-            and s["plugins"]["toolbar_buttons"] and s["bounds"]["plugin_overflow"]
+            and abs(s["window"]["w"] - width) <= 2 and s["bounds"]["more_menu"]
+            and s["plugins"]["toolbar_total"] == 10 and s["plugins"]["status_total"] == 1
+            and len(s["plugins"]["toolbar_buttons"]) == s["plugins"]["toolbar_visible"] == expected
         ), f"measured toolbar at width {width} and size {size}")
-        # Independently rounded logical bounds at fractional display scales.
         errors = ui["validate_ui_snapshot"](snap, expect_dock_visible=True, bounds_tolerance=0.5)
         check(not errors, errors)
         buttons = snap["plugins"]["toolbar_buttons"]
-        check(len(buttons) == expected and snap["plugins"]["toolbar_total"] == 10, buttons)
-        check(buttons[-1]["action_id"] == f"pick-{expected}", buttons)
-        click(session, buttons[-1]["bounds"])
-        snap = wait(visible_dock, lambda s: picked(s, expected), "inline plugin reply")
-        click(session, snap["bounds"]["plugin_overflow"])
-        menu = wait(session.query_ui_json, lambda s: s["plugins"]["toolbar_overflow_buttons"],
-                    "open +N menu")
+        if expected:
+            check(buttons[-1]["action_id"] == f"pick-{expected}", buttons)
+            click(session, buttons[-1]["bounds"])
+            wait(visible_dock, lambda s: picked(s, expected), "inline plugin reply")
+        menu = open_plugins()
         items = menu["plugins"]["toolbar_overflow_buttons"]
         check(items[0]["action_id"] == f"pick-{expected + 1}", items)
         click(session, items[0]["bounds"])
+        if not expected:
+            # The guest acknowledges a selection by renaming its first button.
+            # Read that reply back on the dock after making room for it.
+            session.resize(960, 700)
+            session.reveal_dock()
         wait(visible_dock, lambda s: picked(s, expected + 1), "overflow plugin reply")
         results.append({"width": width, "size": size, "inline": expected, "overflow": expected + 1})
 
-    # At 960px, button 3 starts the overflow. Buttons 6 and 7 have the
-    # same label and action. The next Down must reach button 8.
-    click(session, visible_dock()["bounds"]["plugin_overflow"])
-    menu = wait(session.query_ui_json, lambda s: s["plugins"]["toolbar_overflow_buttons"],
-                "keyboard overflow menu")
-    items = menu["plugins"]["toolbar_overflow_buttons"]
+    # The first row goes back to More. Buttons 6 and 7 have identical
+    # actions and labels but must each take one step in keyboard navigation.
+    items = open_plugins()["plugins"]["toolbar_overflow_buttons"]
     check([(b["id"], b["action_id"]) for b in items[3:6]] == [
         ("button-6", "pick-6"), ("button-7", "pick-6"), ("button-8", "pick-8"),
     ], items)
     key(session, "home")
-    for _ in range(5):
+    for _ in range(6):
         key(session, "down")
     key(session, "enter")
     selected = wait(visible_dock, lambda s: picked(s, 6) or picked(s, 8), "keyboard reply")
     check(picked(selected, 8), selected["plugins"]["toolbar_buttons"])
     results.append({"keyboard_after_duplicates": 8})
 
-    # The status-only action moves from the dock to More. A toolbar +N
-    # trigger remains mounted at this width and must not duplicate the action.
-    wide = wait(visible_dock, lambda s: s["plugins"]["status_buttons"], "inline status")
-    buttons = wide["plugins"]["status_buttons"]
-    check(wide["plugins"]["status_visible"] == len(buttons) == 1, buttons)
-    check(buttons[0]["action_id"] == "pick-11", buttons)
+    open_plugins()
+    key(session, "end")
+    menu = wait(session.query_ui_json, lambda s: s["plugins"]["status_buttons"], "plugin status action")
+    buttons = menu["plugins"]["status_buttons"]
+    check(len(buttons) == 1 and buttons[0]["action_id"] == "pick-11", buttons)
     click(session, buttons[0]["bounds"])
-    inline = wait(visible_dock, lambda s: picked(s, 11), "inline status reply")
-    click(session, inline["plugins"]["toolbar_buttons"][0]["bounds"])
-    wait(visible_dock, lambda s: picked(s, 1), "reset fixture selection")
-    session.resize(700, 480)
-    narrow = wait(visible_dock, lambda s: (
-        s["plugins"]["status_total"] == 1 and s["plugins"]["status_visible"] == 0
-        and s["bounds"]["plugin_overflow"] and s["bounds"]["more_menu"]
-    ), "narrow dock with hidden status group")
-    check(not narrow["plugins"]["status_buttons"], narrow["plugins"])
-    click(session, narrow["bounds"]["plugin_overflow"])
-    overflow = wait(session.query_ui_json, lambda s: s["plugins"]["toolbar_overflow_buttons"],
-                    "toolbar-only +N menu")
-    check(not overflow["plugins"]["status_buttons"], overflow["plugins"])
-    key(session, "escape")
-    snap = wait(visible_dock, lambda s: not s["plugins"]["toolbar_overflow_buttons"],
-                "closed +N menu")
-    click(session, snap["bounds"]["more_menu"])
-    more = wait(session.query_ui_json, lambda s: s["plugins"]["status_buttons"],
-                "status action in More")
-    items = more["plugins"]["status_buttons"]
-    check(len(items) == 1 and items[0]["action_id"] == "pick-11", items)
-    click(session, items[0]["bounds"])
     wait(visible_dock, lambda s: picked(s, 11), "More status reply")
-    results.append({"status": "pick-11", "inline_width": 960, "more_width": 700})
-    session.resize(960, 700)
+    results.append({"status": "pick-11", "entry": "more/plugins"})
     return results
 
 
@@ -2228,12 +2205,12 @@ def check_workbench_dial(session, package, movie):
     rendered = session.query_ui_json()["renders"]
     hover_header()
     wait(header_frame, lambda s: s["renders"] > rendered
-         and s["shell"]["titlebar_visible"] and s["bounds"]["presets"],
+         and s["shell"]["titlebar_visible"] and s["bounds"]["frame_toggle"],
          "exit controls reachable without a video viewport", interval=0.1)
     session.move_mouse(320, 200)
     # The visibility flag changes before prepaint removes the overlay's hit targets.
     wait(session.query_ui_json, lambda s: not s["shell"]["titlebar_visible"]
-         and not s["bounds"]["presets"], "header unmounted before the next drag")
+         and not s["bounds"]["frame_toggle"], "header unmounted before the next drag")
     for cancel in ("escape", "resize", "exit"):
         _, _, cx, cy, r, start, sweep = dial()
         mouse("drag-start", 0.5)
@@ -3802,7 +3779,7 @@ def main():
         profile = tempfile.TemporaryDirectory(prefix="iris-inline-focus-")
         with profile as folder:
             (Path(folder) / "settings.conf").write_text(
-                "locale=zh-CN\nui_size=standard\nauto_update=off\n", encoding="utf-8")
+                "active_preset=study\nlocale=zh-CN\nui_size=standard\nauto_update=off\n", encoding="utf-8")
             with IrisHarnessSession(args.bin.resolve(), profile=profile, log_path=log) as session:
                 report = {}
                 if sys.platform == "darwin":

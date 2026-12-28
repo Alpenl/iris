@@ -127,7 +127,7 @@ pub struct DebugBoundsJson {
     pub sidebar_toggle: Option<DebugRect>,
     pub dock: Option<DebugRect>,
     pub more_menu: Option<DebugRect>,
-    pub plugin_overflow: Option<DebugRect>,
+    pub plugin_menu: Option<DebugRect>,
     pub info: Option<DebugRect>,
     pub app_menu: Option<DebugRect>,
 }
@@ -144,11 +144,9 @@ pub struct DebugToolbarButtonJson<'a> {
 pub struct DebugPluginsJson<'a> {
     pub toolbar_total: usize,
     pub toolbar_visible: usize,
-    pub toolbar_inline: bool,
     pub toolbar_buttons: Vec<DebugToolbarButtonJson<'a>>,
     pub toolbar_overflow_buttons: Vec<DebugToolbarButtonJson<'a>>,
     pub status_total: usize,
-    pub status_visible: usize,
     pub status_buttons: Vec<DebugToolbarButtonJson<'a>>,
     pub overlay_nodes: usize,
     pub timed_cues: usize,
@@ -617,14 +615,13 @@ mod tests {
                 sidebar_toggle: None,
                 dock: None,
                 more_menu: None,
-                plugin_overflow: None,
+                plugin_menu: None,
                 info: None,
                 app_menu: None,
             },
             plugins: DebugPluginsJson {
                 toolbar_total: 1,
                 toolbar_visible: 1,
-                toolbar_inline: true,
                 toolbar_buttons: vec![DebugToolbarButtonJson {
                     plugin_id: "demo.p",
                     id: "b\"1",
@@ -633,7 +630,6 @@ mod tests {
                 }],
                 toolbar_overflow_buttons: Vec::new(),
                 status_total: 0,
-                status_visible: 0,
                 status_buttons: Vec::new(),
                 overlay_nodes: 0,
                 timed_cues: 0,
@@ -722,7 +718,7 @@ mod tests {
                 "sidebar_toggle",
                 "dock",
                 "more_menu",
-                "plugin_overflow",
+                "plugin_menu",
                 "info",
                 "app_menu",
             ])

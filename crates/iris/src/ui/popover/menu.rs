@@ -83,7 +83,7 @@ pub(super) struct GridCell {
 }
 
 #[derive(Clone)]
-enum Look {
+pub(super) enum Look {
     Row(MenuRow),
     Custom(RowFn),
 }
@@ -565,6 +565,29 @@ fn render_row(
         _ => t.text,
     };
     let base = row_shell(row.id, height, row.indent, &state, model, t).text_color(text_color);
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let base = if let PopoverAction::OpenPopover(kind) = state.action {
+        // More is the only place to reach some submenus. Record the row that actually
+        // opens each one so a window test can click it even when the list is scrolled.
+        let slot = model.read(cx).chrome.probes.popover_slot(kind);
+        base.relative().child(
+            gpui::canvas(
+                move |bounds, window, _| {
+                    let clipped = bounds.intersect(&window.content_mask().bounds);
+                    slot.set(
+                        (clipped.size.width > px(0.) && clipped.size.height > px(0.))
+                            .then_some(clipped),
+                    );
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    } else {
+        base
+    };
     let base = if matches!(row.tail, RowTail::Back) {
         base.child(div().flex_none().text_color(t.text_faint).child("‹"))
     } else {

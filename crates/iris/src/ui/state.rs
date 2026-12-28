@@ -829,10 +829,6 @@ impl ChapterTarget {
         }
     }
 
-    pub(super) fn time(self) -> f64 {
-        f64::from_bits(self.time)
-    }
-
     pub(super) fn resolve(
         self,
         generation: u64,

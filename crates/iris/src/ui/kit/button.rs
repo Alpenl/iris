@@ -2,9 +2,8 @@
 
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Rgba, SharedString, Stateful,
-    StatefulInteractiveElement, StyleRefinement, Styled, Svg, Window, div, prelude::FluentBuilder,
-    px,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::{IconSize, icon, tip_in};
@@ -382,10 +381,6 @@ pub(super) fn bind_in_row(
         }),
         None => base.on_click(|_, _, cx| cx.stop_propagation()),
     }
-}
-
-pub(in crate::ui) fn icon_on_ghost(glyph: Icon, color: Rgba, t: ThemeTokens) -> Svg {
-    icon(glyph, IconSize::Md, color, t).group_hover(GHOST, move |s| s.text_color(t.text))
 }
 
 /// Ghost button labelled in monospace (`1:1`, `1.00×`).

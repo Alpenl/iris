@@ -21,6 +21,13 @@ use super::workbench_view::{
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
+pub(super) fn snapshot(window: &Window, path: &str) {
+    platform::snapshot_window(window, Path::new(path), |path, result| match result {
+        Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
+        Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
+    })
+}
+
 /// Per-window dispatch counts. Preview requests may be served from cache.
 #[derive(Default)]
 pub(super) struct TimelineActivity {
@@ -413,16 +420,14 @@ struct UiJsonInput<'a> {
     bounds_sidebar_toggle: Option<Bounds<Pixels>>,
     bounds_dock: Option<Bounds<Pixels>>,
     bounds_more_menu: Option<Bounds<Pixels>>,
-    bounds_plugin_overflow: Option<Bounds<Pixels>>,
+    bounds_plugin_menu: Option<Bounds<Pixels>>,
     bounds_info: Option<Bounds<Pixels>>,
     bounds_app_menu: Option<Bounds<Pixels>>,
     toolbar_total: usize,
     toolbar_visible: usize,
-    toolbar_inline: bool,
     toolbar_buttons: &'a [PluginButtonProbe],
     toolbar_overflow_buttons: &'a [PluginButtonProbe],
     status_total: usize,
-    status_visible: usize,
     status_buttons: &'a [PluginButtonProbe],
     overlay_nodes: usize,
     timed_cues: usize,
@@ -481,18 +486,16 @@ fn format_ui_json(input: &UiJsonInput<'_>) -> String {
             sidebar_toggle: to_debug_rect(input.bounds_sidebar_toggle),
             dock: to_debug_rect(input.bounds_dock),
             more_menu: to_debug_rect(input.bounds_more_menu),
-            plugin_overflow: to_debug_rect(input.bounds_plugin_overflow),
+            plugin_menu: to_debug_rect(input.bounds_plugin_menu),
             info: to_debug_rect(input.bounds_info),
             app_menu: to_debug_rect(input.bounds_app_menu),
         },
         plugins: DebugPluginsJson {
             toolbar_total: input.toolbar_total,
             toolbar_visible: input.toolbar_visible,
-            toolbar_inline: input.toolbar_inline,
             toolbar_buttons: to_plugin_buttons(input.toolbar_buttons),
             toolbar_overflow_buttons: to_plugin_buttons(input.toolbar_overflow_buttons),
             status_total: input.status_total,
-            status_visible: input.status_visible,
             status_buttons: to_plugin_buttons(input.status_buttons),
             overlay_nodes: input.overlay_nodes,
             timed_cues: input.timed_cues,
@@ -626,12 +629,7 @@ impl WindowShell {
                     eprintln!("[iris/control] close-window ok");
                 }
             }
-            "snap" => {
-                platform::snapshot_window(window, Path::new(arg), |path, result| match result {
-                    Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
-                    Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
-                })
-            }
+            "snap" => snapshot(window, arg),
             "resize" => {
                 let mut it = arg.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
                 if let (Some(w), Some(h)) = (it.next(), it.next()) {
@@ -1024,7 +1022,6 @@ impl WindowShell {
         let layout = self
             .current_dock_visibility(window)
             .filter(|_| dock_visible);
-        let toolbar_inline = layout.map(|v| v.toolbar_inline);
         let json = format_ui_json(&UiJsonInput {
             theme_id: snap.theme_id,
             ui_size: self.settings().ui_size,
@@ -1047,15 +1044,14 @@ impl WindowShell {
             bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
             bounds_dock: probes.dock_bounds.get(),
             bounds_more_menu: probes.popover_anchor(PopoverKind::More),
-            bounds_plugin_overflow: probes.popover_anchor(PopoverKind::PluginOverflow),
+            bounds_plugin_menu: probes.popover_anchor(PopoverKind::PluginOverflow),
             bounds_info: probes.info_bounds.get(),
             bounds_app_menu: probes.anchor_titlebar_app_menu.get(),
             bounds_frame_toggle: probes.anchor_frame_toggle.get(),
             bounds_presets: probes.popover_anchor(PopoverKind::Presets),
             toolbar_total,
-            toolbar_inline: toolbar_inline.is_some(),
-            toolbar_visible: toolbar_inline.unwrap_or_default(),
-            status_visible: 0,
+
+            toolbar_visible: layout.map_or(0, |v| v.toolbar_inline),
             toolbar_buttons: &probes.toolbar_buttons.borrow(),
             toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
             status_total,
@@ -1774,16 +1770,14 @@ mod tests {
                 bounds_sidebar_toggle: None,
                 bounds_dock: None,
                 bounds_more_menu: None,
-                bounds_plugin_overflow: None,
+                bounds_plugin_menu: None,
                 bounds_info: None,
                 bounds_app_menu: None,
                 toolbar_total: 1,
                 toolbar_visible: 1,
-                toolbar_inline: true,
                 toolbar_buttons: &group.borrow(),
                 toolbar_overflow_buttons: &[],
                 status_total: 0,
-                status_visible: 0,
                 status_buttons: &[],
                 overlay_nodes: 0,
                 timed_cues: 0,
@@ -1836,16 +1830,14 @@ mod tests {
             )),
             bounds_dock: None,
             bounds_more_menu: None,
-            bounds_plugin_overflow: None,
+            bounds_plugin_menu: None,
             bounds_info: None,
             bounds_app_menu: None,
             toolbar_total: 6,
             toolbar_visible: 0,
-            toolbar_inline: false,
             toolbar_buttons: &[],
             toolbar_overflow_buttons: &[],
             status_total: 2,
-            status_visible: 0,
             status_buttons: &[],
             overlay_nodes: 3,
             timed_cues: 1,
@@ -1864,9 +1856,7 @@ mod tests {
         assert!(json.contains("\"consent_open\":true"));
         assert!(json.contains("\"installed_plugins\":[\"example.cinema-ui\",\"iris.guides\"]"));
         assert!(json.contains("\"dock\":null"));
-        assert!(
-            json.contains("\"toolbar_total\":6,\"toolbar_visible\":0,\"toolbar_inline\":false")
-        );
+        assert!(json.contains("\"toolbar_total\":6,\"toolbar_visible\":0"));
         assert!(json.contains("\"toolbar_buttons\":[],\"toolbar_overflow_buttons\":[]"));
         assert!(json.contains("\"layout_scale\":1.08333"));
         assert!(json.contains("\"frameless\":false"));
@@ -1898,16 +1888,14 @@ mod tests {
             bounds_sidebar_toggle: None,
             bounds_dock: None,
             bounds_more_menu: None,
-            bounds_plugin_overflow: None,
+            bounds_plugin_menu: None,
             bounds_info: None,
             bounds_app_menu: None,
             toolbar_total: 0,
             toolbar_visible: 0,
-            toolbar_inline: false,
             toolbar_buttons: &[],
             toolbar_overflow_buttons: &[],
             status_total: 0,
-            status_visible: 0,
             status_buttons: &[],
             overlay_nodes: 0,
             timed_cues: 0,

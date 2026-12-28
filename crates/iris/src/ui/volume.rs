@@ -59,19 +59,11 @@ pub(in crate::ui) fn volume_filled_bars(volume: f64, muted: bool, max_vol: f64) 
         .clamp(0.0, VOLUME_BAR_COUNT as f64) as usize
 }
 
-/// Returns `true` for bars `8..=10` (0-based indices `7..10`) when volume boost is enabled.
-pub(in crate::ui) fn is_boost_zone_bar(bar_index: usize, max_vol: f64) -> bool {
-    max_vol > DEFAULT_MAX_VOLUME && bar_index >= VOLUME_BOOST_NORMAL_BARS
-}
-
 #[cfg(test)]
 mod tests {
     use iris_core::settings::{BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME};
 
-    use super::{
-        VOLUME_BAR_COUNT, VOLUME_BOOST_NORMAL_BARS, is_boost_zone_bar, volume_filled_bars,
-        volume_from_bar_ratio, volume_to_bar_ratio,
-    };
+    use super::{VOLUME_BAR_COUNT, volume_filled_bars, volume_from_bar_ratio, volume_to_bar_ratio};
 
     #[test]
     fn volume_bar_linear_mode_roundtrips_0_to_100() {
@@ -89,7 +81,6 @@ mod tests {
         }
 
         for bar in 0..VOLUME_BAR_COUNT {
-            assert!(!is_boost_zone_bar(bar, DEFAULT_MAX_VOLUME));
             let center = (bar as f64 + 0.5) / VOLUME_BAR_COUNT as f64;
             let vol = volume_from_bar_ratio(center, DEFAULT_MAX_VOLUME);
             assert_eq!(volume_filled_bars(vol, false, DEFAULT_MAX_VOLUME), bar + 1);
@@ -128,10 +119,6 @@ mod tests {
 
         // Clicking the center of every bar 1..=10 lights exactly that bar count.
         for bar in 0..VOLUME_BAR_COUNT {
-            assert_eq!(
-                is_boost_zone_bar(bar, BOOST_MAX_VOLUME),
-                bar >= VOLUME_BOOST_NORMAL_BARS
-            );
             let center = (bar as f64 + 0.5) / VOLUME_BAR_COUNT as f64;
             let vol = volume_from_bar_ratio(center, BOOST_MAX_VOLUME);
             assert_eq!(volume_filled_bars(vol, false, BOOST_MAX_VOLUME), bar + 1);

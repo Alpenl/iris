@@ -79,7 +79,7 @@ def _make_snapshot(**overrides) -> dict:
         },
         "bounds": {
             "settings": {"x": 1404.0, "y": 4.0, "w": 28.0, "h": 28.0},
-            "presets": {"x": 160., "y": 4., "w": 80., "h": 28.},
+            "presets": None,
             "frame_toggle": {"x": 248., "y": 4., "w": 28., "h": 28.},
             "sidebar_toggle": {"x": 80.0, "y": 4.0, "w": 28.0, "h": 28.0},
             "dock": {"x": 0.0, "y": 856.0, "w": 1440.0, "h": 44.0},
@@ -89,11 +89,10 @@ def _make_snapshot(**overrides) -> dict:
         "plugins": {
             "toolbar_total": 0,
             "toolbar_visible": 0,
-            "toolbar_inline": False,
             "toolbar_buttons": [],
             "toolbar_overflow_buttons": [],
             "status_total": 0,
-            "status_visible": 0,
+            "status_buttons": [],
             "overlay_nodes": 0,
             "timed_cues": 0,
         },
@@ -115,20 +114,19 @@ def _toolbar_button(plugin_id: str, index: int, y: float = 864.0) -> dict:
     }
 
 
-def _toolbar_snapshot(size: str, scale: float, width: float, visible: int, *, total=12, inline=True) -> dict:
+def _toolbar_snapshot(size: str, scale: float, width: float, visible: int, *, total=12) -> dict:
     return _make_snapshot(
         ui_size=size,
         layout_scale=scale,
         window={"w": max(1440, width)},
         bounds={
             "dock": [0.0, 856.0, width, 44.0],
-            "more_menu": None,
-            "plugin_overflow": [520.0, 864.0, 28.0, 28.0] if inline and total > visible else None,
+            "more_menu": [width - 36., 864., 28., 28.],
+            "plugin_menu": None,
         },
         plugins={
             "toolbar_total": total,
             "toolbar_visible": visible,
-            "toolbar_inline": inline,
             "toolbar_buttons": [_toolbar_button("test.plugin", i) for i in range(visible)],
             "toolbar_overflow_buttons": [],
         },
@@ -498,28 +496,18 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         )
         self.assertTrue(any("settings" in e and "sidebar_toggle" in e for e in errs), msg=errs)
         self.assertTrue(any("overlaps bounds.dock" in e for e in errs), msg=errs)
-        self.assertTrue(any("toolbar_visible=13 exceeds cap 8" in e for e in errs), msg=errs)
+        self.assertTrue(any("toolbar_visible=13 exceeds cap 2" in e for e in errs), msg=errs)
         self.assertTrue(any("sidebar_tabs" in e for e in errs), msg=errs)
         self.assertTrue(any("status_total=0 < expected minimum 1" in e for e in errs), msg=errs)
 
     def test_responsive_toolbar_cap_requires_measured_geometry(self):
         for width, expected in (
-            (float("nan"), 2),
-            (float("inf"), 2),
-            (-100.0, 2),
-            (0.0, 2),
-            (560.0, 2),
-            (960.0, 2),
-            (1119.9, 2),
-            (1120.0, 4),
-            (1439.9, 4),
-            (1440.0, 8),
-            (1759.9, 8),
-            (1760.0, 12),
+            (float("nan"), 0), (float("inf"), 0), (-100.0, 0), (0.0, 0),
+            (619.9, 0), (620.0, 2), (1760.0, 2),
         ):
             self.assertEqual(harness.visible_toolbar_limit(width), expected, msg=f"width={width!r}")
 
-        for width, cap in ((560., 2), (1200., 4), (1440., 8)):
+        for width, cap in ((560., 0), (620., 2), (1440., 2)):
             at_cap = _toolbar_snapshot("small", 1., width, cap, total=cap + 2)
             self.assertEqual(harness.validate_ui_snapshot(at_cap), [])
             over_cap = _toolbar_snapshot("small", 1., width, cap + 1, total=cap + 2)
@@ -542,20 +530,14 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         # Fixed measured inputs and independently calculated capacities. The
         # last pair straddles the actual f32 breakpoint at Standard size.
         for size, scale, width, cap in (
-            ("small", 1, 1119.9999, 2),
-            ("small", 1, 1120, 4),
-            ("small", 1, 1439.99, 4),
-            ("small", 1, 1440, 8),
-            ("small", 1, 1759.99, 8),
-            ("small", 1, 1760, 12),
-            ("standard", 13/12, 1440, 4),
-            ("standard", 13/12, 1560, 8),
-            ("large", 1.25, 1399.99, 2),
-            ("large", 1.25, 1400, 4),
-            ("xlarge", 17/12, 1440, 2),
-            ("xlarge", 17/12, 2040, 8),
-            ("standard", 13/12, 1906.6666, 8),
-            ("standard", 13/12, 1906.6668, 12),
+            ("small", 1, 619.99, 0),
+            ("small", 1, 620, 2),
+            ("large", 1.25, 774.99, 0),
+            ("large", 1.25, 775, 2),
+            ("xlarge", 17/12, 878.32, 0),
+            ("xlarge", 17/12, 878.34, 2),
+            ("standard", 13/12, 671.66, 0),
+            ("standard", 13/12, 671.67, 2),
         ):
             with self.subTest(size=size, width=width):
                 snapshot = _toolbar_snapshot(size, scale, width, cap, total=15)
@@ -573,11 +555,11 @@ class ValidateUiSnapshotTests(unittest.TestCase):
                 self.assertIn("toolbar_visible=8 exceeds cap 2", str(errors))
 
     def test_toolbar_respects_sidebar_and_floating_dock_without_subtracting_twice(self):
-        sidebar = _toolbar_snapshot("small", 1, 1160, 4)
+        sidebar = _toolbar_snapshot("small", 1, 800, 2)
         sidebar["directory_open"] = True
         self.assertEqual(harness.validate_ui_snapshot(sidebar), [])
         sidebar["plugins"]["toolbar_visible"] = 8
-        self.assertIn("exceeds cap 4", str(harness.validate_ui_snapshot(sidebar)))
+        self.assertIn("exceeds cap 2", str(harness.validate_ui_snapshot(sidebar)))
 
         floating = _toolbar_snapshot("standard", 13/12, 760, 2)
         floating["dock_style"] = "floating"
@@ -589,10 +571,10 @@ class ValidateUiSnapshotTests(unittest.TestCase):
     def test_toolbar_distinguishes_hidden_empty_and_unmeasured_snapshots(self):
         empty = _toolbar_snapshot("small", 1, 1440, 0, total=0)
         self.assertEqual(harness.validate_ui_snapshot(empty), [])
-        narrow = _toolbar_snapshot("standard", 13/12, 560, 0, inline=False)
+        narrow = _toolbar_snapshot("standard", 13/12, 560, 0)
         self.assertEqual(harness.validate_ui_snapshot(narrow), [])
         narrow["dock_visible"] = False
-        narrow["bounds"]["dock"] = None
+        narrow["bounds"].update(dock=None, more_menu=None)
         self.assertEqual(harness.validate_ui_snapshot(narrow, expect_empty_state=True), [])
         narrow["plugins"]["toolbar_visible"] = 2
         self.assertIn("must be zero", str(harness.validate_ui_snapshot(narrow)))
@@ -603,7 +585,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             [0, 856, 1e40, 44], [0, 856, 10**400, 44],
         ):
             with self.subTest(dock=dock):
-                bad = _toolbar_snapshot("small", 1, 1440, 8)
+                bad = _toolbar_snapshot("small", 1, 1440, 2)
                 bad["bounds"]["dock"] = dock
                 self.assertIn("toolbar width unmeasured", str(harness.validate_ui_snapshot(bad)))
         for field, value in (("ui_size", "unknown"), ("ui_size", []), ("layout_scale", 0),
@@ -612,14 +594,28 @@ class ValidateUiSnapshotTests(unittest.TestCase):
             bad[field] = value
             self.assertIn(field, str(harness.validate_ui_snapshot(bad)))
 
-    def test_status_slot_count_tracks_visibility_separately_from_registered_badges(self):
-        snapshot = _make_snapshot(plugins={"status_total": 1, "status_visible": 0})
+    def test_more_plugin_menu_checks_anchor_and_status_actions(self):
+        snapshot = _toolbar_snapshot("small", 1, 560, 0, total=0)
+        snapshot["bounds"]["plugin_menu"] = [202., 800., 300., 28.]
+        self.assertIn("unexpected bounds.plugin_menu", str(harness.validate_ui_snapshot(snapshot)))
+        snapshot["plugins"]["status_total"] = 1
         self.assertEqual(harness.validate_ui_snapshot(snapshot), [])
-        snapshot["plugins"]["status_visible"] = 2
-        self.assertIn("status_visible=2 exceeds status_total", str(harness.validate_ui_snapshot(snapshot)))
-        snapshot["plugins"]["status_visible"] = 1
-        snapshot["dock_visible"] = False
-        self.assertIn("status_visible must be zero", str(harness.validate_ui_snapshot(snapshot)))
+        snapshot["bounds"]["plugin_menu"][0] = -20.
+        self.assertIn("bounds.plugin_menu outside window", str(harness.validate_ui_snapshot(snapshot)))
+        snapshot["bounds"]["plugin_menu"] = None
+        buttons = snapshot["plugins"]["status_buttons"]
+        buttons.append(_toolbar_button("test.plugin", 0, 800))
+        self.assertEqual(harness.validate_ui_snapshot(snapshot), [])
+        buttons.append(_toolbar_button("test.plugin", 1, 760))
+        self.assertIn("exceed status_total", str(harness.validate_ui_snapshot(snapshot)))
+
+    def test_preset_is_optional_but_must_fit_the_header(self):
+        snapshot = _make_snapshot()
+        self.assertEqual(harness.validate_ui_snapshot(snapshot), [])
+        snapshot["bounds"]["presets"] = [160., 4., 80., 28.]
+        self.assertEqual(harness.validate_ui_snapshot(snapshot), [])
+        snapshot["bounds"]["presets"][1] = 80.
+        self.assertIn("outside titlebar", str(harness.validate_ui_snapshot(snapshot)))
 
     def test_toolbar_probes_are_distinct_from_the_model_and_scoped_to_the_plugin(self):
         snapshot = _toolbar_snapshot("xlarge", 17/12, 1440, 2)
@@ -633,12 +629,8 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertIn("measured 1 inline buttons", str(harness.validate_ui_snapshot(snapshot)))
         plugins["toolbar_buttons"].append(_toolbar_button("test.plugin", 1, 804))
         self.assertIn("bounds outside dock", str(harness.validate_ui_snapshot(snapshot)))
-        snapshot["bounds"]["plugin_overflow"] = None
-        self.assertIn("bounds.plugin_overflow is missing", str(harness.validate_ui_snapshot(snapshot)))
-        del plugins["toolbar_inline"]
-        self.assertIn("toolbar_inline missing", str(harness.validate_ui_snapshot(snapshot)))
-        underfilled = _toolbar_snapshot("standard", 13/12, 1440, 2)
-        self.assertIn("below expected inline count 4", str(harness.validate_ui_snapshot(underfilled)))
+        underfilled = _toolbar_snapshot("standard", 13/12, 1440, 1)
+        self.assertIn("below expected inline count 2", str(harness.validate_ui_snapshot(underfilled)))
 
     def test_expected_shell_contract_themes_never_override_structure(self):
         std = harness.expected_shell_contract("graphite", "standard", "standard")
@@ -745,7 +737,7 @@ class ValidateUiSnapshotTests(unittest.TestCase):
                 shown, expect_directory_open=sidebar, expected_titlebar_mode=mode,
                 expect_titlebar_visible=True,
             ), [])
-            for name in ("settings", "frame_toggle", "presets", "sidebar_toggle"):
+            for name in ("settings", "frame_toggle", "sidebar_toggle"):
                 broken = copy.deepcopy(shown)
                 broken["bounds"][name] = None
                 self.assertIn(f"bounds.{name} must be non-null", str(harness.validate_ui_snapshot(broken)))
@@ -1287,7 +1279,7 @@ while True:
             more = {{"x": w - 68.0, "y": more_y, "w": 28.0, "h": 28.0}} if dock_vis else None
             def control(x):
                 return {{"x": x, "y": 4., "w": 28., "h": 28.}} if title_vis else None
-            toolbar_active = bool(state["watch_stats"] and dock_vis)
+            toolbar_active = bool(state["watch_stats"] and dock_vis and dock_w >= 620)
             loaded = active_plugin_theme_loaded()
             if state["theme_id"] in BUILTINS:
                 colors = THEMES[state["theme_id"]]
@@ -1326,7 +1318,8 @@ while True:
                     "info": [12, 48, 330, 240] if state.get("info") else None,
                     "settings": control(w - 36.),
                     "frame_toggle": control(w - 68.),
-                    "presets": control(w - 100.),
+                    "presets": None,
+                    "plugin_menu": None,
                     "sidebar_toggle": control(76.),
                     "dock": dock,
                     "more_menu": more,
@@ -1335,7 +1328,6 @@ while True:
                 "plugins": {{
                     "toolbar_total": 2 if state["watch_stats"] else 0,
                     "toolbar_visible": 2 if toolbar_active else 0,
-                    "toolbar_inline": toolbar_active,
                     "toolbar_buttons": [
                         {{"plugin_id": "stats", "id": str(i), "action_id": str(i),
                           "bounds": [dock_x + 10 + i * 32, h - dock_h + 2, 28, 28]}}
@@ -1343,7 +1335,7 @@ while True:
                     ],
                     "toolbar_overflow_buttons": [],
                     "status_total": 1 if state["watch_stats"] else 0,
-                    "status_visible": 1 if toolbar_active and dock_w >= 760 else 0,
+                    "status_buttons": [],
                     "overlay_nodes": state["overlay_nodes"],
                     "timed_cues": state["timed_cues"],
                 }},

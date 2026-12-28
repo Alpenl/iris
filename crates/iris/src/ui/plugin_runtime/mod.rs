@@ -10,13 +10,12 @@ pub(in crate::ui) mod sources;
 mod thumbnails;
 pub(in crate::ui) mod timeline;
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Bounds, Context, Pixels, RenderImage, SharedString};
+use gpui::{Context, RenderImage, SharedString};
 use iris_app::{ThumbnailCache, ViewTimerSlot, run_view_timer};
 
 use super::WindowShell;
@@ -56,8 +55,6 @@ pub(in crate::ui) struct PluginUiState {
     pub(super) marker_page_gen: u64,
     pub(in crate::ui) expanded_diagnostics: Option<String>,
     pub(in crate::ui) active_slider_drag: Option<super::plugin_ui::ActiveSliderDrag>,
-    pub(in crate::ui) status_overflow_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(in crate::ui) overflow_from_status: bool,
     pub(in crate::ui) section_collapsed: BTreeMap<String, bool>,
 }
 

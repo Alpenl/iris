@@ -557,6 +557,16 @@ impl WindowManager {
             };
             if command == "id" {
                 eprintln!("[iris/control] {kind} {:?}", handle.window_id());
+            } else if let Some(path) = command.strip_prefix("snap ") {
+                // Capture the child itself. The player may be fully occluded by Settings.
+                if cx
+                    .update_window(handle, |_, window, _| {
+                        super::debug_cmd::snapshot(window, path)
+                    })
+                    .is_err()
+                {
+                    eprintln!("[iris/control] snap failed: window closed");
+                }
             } else if command == "focus" {
                 let activated = cx
                     .update_window(handle, |_, window, cx| {

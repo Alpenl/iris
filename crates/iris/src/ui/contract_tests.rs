@@ -1288,163 +1288,80 @@ fn chinese_ime_marked_range_blocks_text_field_nav_interception() {
 }
 
 #[test]
-fn dock_separator_collapsing_strips_leading_trailing_adjacent_and_spacer_edges() {
-    use super::controls::{DockToken, collapse_dock_tokens};
+fn dock_and_more_partition_media_controls_at_every_breakpoint() {
+    use super::controls::{DockOverflowControl::*, DockVisibility};
+    use iris_core::{library::Kind, settings::UiSize};
 
-    let raw = vec![
-        DockToken::Separator,
-        DockToken::Separator,
-        DockToken::Item("play"),
-        DockToken::Separator,
-        DockToken::Separator,
-        DockToken::Item("loop"),
-        DockToken::Separator,
-        DockToken::Spacer,
-        DockToken::Separator,
-        DockToken::Item("vol"),
-        DockToken::Separator,
-        DockToken::Item("more"),
-        DockToken::Separator,
-        DockToken::Separator,
-    ];
-    assert_eq!(
-        collapse_dock_tokens(raw),
-        vec![
-            DockToken::Item("play"),
-            DockToken::Separator,
-            DockToken::Item("loop"),
-            DockToken::Spacer,
-            DockToken::Item("vol"),
-            DockToken::Separator,
-            DockToken::Item("more"),
-        ]
-    );
-    assert!(
-        collapse_dock_tokens::<&str>(vec![DockToken::Separator, DockToken::Separator]).is_empty()
-    );
-}
-
-#[test]
-fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_duplicates() {
-    use iris_core::library::Kind;
-    use iris_core::settings::{DockStyle, UiSize};
-
-    use super::controls::{DockOverflowControl, DockSlotOccupancy, DockVisibility};
-    use super::plugin_ui::MAX_VISIBLE_STATUS_BADGES;
-
-    assert_eq!(MAX_VISIBLE_STATUS_BADGES, 2);
-    let visible_toolbar_count_for_width = |toolbar_buttons, width| {
-        DockVisibility::for_width_with_slots(
-            width,
-            Kind::Video,
-            DockStyle::Standard,
-            DockSlotOccupancy {
-                toolbar_buttons,
-                ..DockSlotOccupancy::WORST_CASE
-            },
-        )
-        .toolbar_inline
-        .unwrap_or_default()
-    };
-    assert_eq!(visible_toolbar_count_for_width(0, 1760.), 0);
-    assert_eq!(visible_toolbar_count_for_width(3, 1440.), 3);
-    for (width, expected) in [(960., 2), (1120., 4), (1440., 8), (1760., 12)] {
-        assert_eq!(visible_toolbar_count_for_width(15, width), expected);
-    }
-    for (size, expected) in [
-        (UiSize::Small, 8),
-        (UiSize::Standard, 4),
-        (UiSize::Large, 4),
-        (UiSize::XLarge, 2),
-    ] {
-        assert_eq!(
-            visible_toolbar_count_for_width(12, 1440. / size.layout_scale()),
-            expected
-        );
-    }
-
-    let expected_video = [
-        DockOverflowControl::Subtitles,
-        DockOverflowControl::AudioTrack,
-        DockOverflowControl::Speed,
-        DockOverflowControl::StreamVariant,
-        DockOverflowControl::Volume,
-        DockOverflowControl::Loop,
-        DockOverflowControl::Favorite,
-        DockOverflowControl::MediaInfo,
-        DockOverflowControl::PluginToolbar,
-        DockOverflowControl::PluginStatus,
-    ];
-    let expected_audio = [
-        DockOverflowControl::Subtitles,
-        DockOverflowControl::AudioTrack,
-        DockOverflowControl::Speed,
-        DockOverflowControl::StreamVariant,
-        DockOverflowControl::Volume,
-        DockOverflowControl::Loop,
-        DockOverflowControl::Favorite,
-        DockOverflowControl::MediaInfo,
-        DockOverflowControl::PluginToolbar,
-        DockOverflowControl::PluginStatus,
-    ];
-    let expected_photo = [
-        DockOverflowControl::PhotoZoom,
-        DockOverflowControl::PhotoFit,
-        DockOverflowControl::PhotoActualSize,
-        DockOverflowControl::PhotoRotateCw,
-        DockOverflowControl::PhotoFlipH,
-        DockOverflowControl::PhotoFilmstrip,
-        DockOverflowControl::Favorite,
-        DockOverflowControl::MediaInfo,
-        DockOverflowControl::PluginToolbar,
-        DockOverflowControl::PluginStatus,
-    ];
-
-    for width in [480.0_f32, 600.0, 960.0, 1440.0] {
-        for style in [DockStyle::Standard, DockStyle::Floating] {
-            for (kind, expected) in [
-                (Kind::Video, expected_video.as_slice()),
-                (Kind::Audio, expected_audio.as_slice()),
-                (Kind::Photo, expected_photo.as_slice()),
+    // Test both sides of each move. A button hidden by resize must still have a
+    // destination, and an inline control must not be duplicated in More.
+    for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
+        for size in [
+            UiSize::Small,
+            UiSize::Standard,
+            UiSize::Large,
+            UiSize::XLarge,
+        ] {
+            let scale = size.layout_scale();
+            for width in [
+                0., 320., 459., 460., 539., 540., 599., 600., 619., 620., 679., 680., 759., 760.,
+                1080., 1920.,
             ] {
-                let vis = DockVisibility::for_width(width, kind, style);
-                let visible = vis.visible_secondary_controls(kind);
-                let overflow = vis.overflow_controls(kind);
-
-                // Strictly disjoint and complete: every control is either on the dock OR in MoreMenu.
-                for ctrl in &visible {
-                    assert!(
-                        !overflow.contains(ctrl),
-                        "{ctrl:?} duplicated at w={width}, kind={kind:?}, style={style:?}"
-                    );
-                }
-                assert_eq!(
-                    visible.len() + overflow.len(),
-                    expected.len(),
-                    "control count mismatch at w={width}, kind={kind:?}, style={style:?}"
-                );
-                for ctrl in expected {
-                    assert!(
-                        visible.contains(ctrl) || overflow.contains(ctrl),
-                        "{ctrl:?} unreachable at w={width}, kind={kind:?}, style={style:?}"
-                    );
-                }
-
-                if width <= 480.0 {
-                    assert!(
-                        !overflow.is_empty(),
-                        "narrow 480px window should overflow secondary controls for {kind:?}"
-                    );
-                }
-                if width >= 1440.0 {
-                    assert!(
-                        overflow.is_empty(),
-                        "wide 1440px window should keep all secondary controls visible for {kind:?}"
-                    );
+                let dock = DockVisibility::for_width(width * scale, scale, kind, 10, false);
+                let overflow = dock.overflow_controls(kind);
+                let expected: &[_] = if kind == Kind::Photo {
+                    &[
+                        (PhotoZoom, dock.show_photo_zoom),
+                        (PhotoRotateCw, dock.show_photo_rotate),
+                        (PhotoFilmstrip, dock.show_photo_filmstrip),
+                    ]
+                } else {
+                    &[
+                        (Subtitles, dock.show_subtitles),
+                        (AudioTrack, dock.show_audio_track),
+                        (Speed, dock.show_speed),
+                        (
+                            Volume,
+                            dock.show_volume_slider || dock.volume_slider_on_hover,
+                        ),
+                    ]
+                };
+                let hidden: Vec<_> = expected
+                    .iter()
+                    .filter_map(|&(item, shown)| (!shown).then_some(item))
+                    .collect();
+                assert_eq!(overflow, hidden, "{kind:?} {width} {size:?}");
+                assert!(dock.toolbar_inline <= 2);
+                assert!(!dock.show_volume_slider || !dock.volume_slider_on_hover);
+                if kind == Kind::Audio {
+                    assert!(!dock.show_subtitles);
                 }
             }
         }
     }
+    let video = |width| DockVisibility::for_width(width, 1., Kind::Video, 3, false);
+    assert_eq!(
+        video(459.).overflow_controls(Kind::Video),
+        [Subtitles, AudioTrack, Speed, Volume]
+    );
+    assert_eq!(
+        video(460.).overflow_controls(Kind::Video),
+        [AudioTrack, Speed, Volume]
+    );
+    assert_eq!(video(540.).overflow_controls(Kind::Video), [Speed, Volume]);
+    assert!(video(600.).overflow_controls(Kind::Video).is_empty());
+    assert!(video(759.).volume_slider_on_hover);
+    assert!(video(760.).show_volume_slider);
+    assert_eq!(video(619.).toolbar_inline, 0);
+    assert_eq!(video(620.).toolbar_inline, 2);
+    assert_eq!(video(f32::NAN).toolbar_inline, 0);
+    assert_eq!(
+        DockVisibility::for_width(1440., 1., Kind::Video, 1, false).toolbar_inline,
+        1
+    );
+    assert_eq!(
+        DockVisibility::for_width(1440., 1., Kind::Video, 0, false).toolbar_inline,
+        0
+    );
 }
 
 #[test]
@@ -1590,51 +1507,31 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
 }
 
 #[test]
-fn dock_visibility_scaling_floating_status_and_filmstrip_window_bounds() {
-    use iris_core::library::Kind;
-    use iris_core::settings::DockStyle;
-
-    use super::controls::{DockOverflowControl, DockVisibility, FLOATING_DOCK_MAX_W};
+fn ui_scale_controls_overflow_and_filmstrip_respects_window_bounds() {
+    use super::controls::{DockOverflowControl, DockVisibility};
     use super::viewport_cards::photo_filmstrip_window_len;
+    use iris_core::library::Kind;
 
-    // High ui_scale shrinks effective dock width so secondary controls overflow before clipping.
-    let unscaled = DockVisibility::for_scaled_width(720., 1.0, Kind::Video, DockStyle::Standard);
-    let scaled = DockVisibility::for_scaled_width(
+    let unscaled = DockVisibility::for_width(720., 1., Kind::Video, 5, false);
+    let scaled = DockVisibility::for_width(
         720.,
         iris_core::settings::UiSize::XLarge.layout_scale(),
         Kind::Video,
-        DockStyle::Standard,
+        5,
+        false,
     );
-    assert!(unscaled.show_volume_bars && unscaled.show_speed);
-    assert!(!scaled.show_volume_bars && !scaled.show_speed);
-    assert!(
-        scaled
-            .overflow_controls(Kind::Video)
-            .contains(&DockOverflowControl::StreamVariant)
+    assert!(unscaled.volume_slider_on_hover && unscaled.show_speed);
+    assert_eq!(unscaled.toolbar_inline, 2);
+    assert!(!scaled.volume_slider_on_hover && !scaled.show_speed);
+    assert_eq!(scaled.toolbar_inline, 0);
+    assert_eq!(
+        scaled.overflow_controls(Kind::Video),
+        [
+            DockOverflowControl::AudioTrack,
+            DockOverflowControl::Speed,
+            DockOverflowControl::Volume
+        ]
     );
-    assert!(
-        scaled
-            .overflow_controls(Kind::Video)
-            .contains(&DockOverflowControl::PluginToolbar)
-    );
-
-    // Floating dock capsule shows plugin UiStatus badges and normal (non-compact) spacing/readout
-    // across all media kinds at max width (760px >= 680px), staying compact below 680px.
-    for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
-        let floating =
-            DockVisibility::for_scaled_width(FLOATING_DOCK_MAX_W, 1.0, kind, DockStyle::Floating);
-        assert!(
-            floating.status_inline.is_some(),
-            "Floating dock at FLOATING_DOCK_MAX_W should show UiStatus for {kind:?}"
-        );
-        assert!(
-            !floating.compact,
-            "Floating dock at 760px should use normal spacing/readout for {kind:?}"
-        );
-        let narrow_floating =
-            DockVisibility::for_scaled_width(640., 1.0, kind, DockStyle::Floating);
-        assert!(narrow_floating.compact);
-    }
 
     // Shrink below three cards only when there is no room for the 186 px frame.
     assert_eq!(photo_filmstrip_window_len(f32::NAN), 0);
@@ -1875,11 +1772,10 @@ fn settings_keys_clear_helpers_preserve_non_settings_and_font_draft_boundaries()
 }
 
 #[test]
-fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_scaled_ui() {
+fn popover_clamping_and_sidebar_nav_firewall_hold_under_scaled_ui() {
     use gpui::{Action, KeyContext};
     use iris_core::keymap::{Keymap, KeymapScheme};
     use iris_core::library::Kind;
-    use iris_core::settings::DockStyle;
 
     use super::actions::{
         CycleWindowSize, ExitFullscreen, OpenCommandPalette, OpenFile, RotateCw, SeekForwardExact,
@@ -1887,85 +1783,10 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
         ToggleSubs, VolumeUp, runtime_bindings,
     };
     use super::build_root_key_context;
-    use super::controls::{DockSlotOccupancy, DockVisibility};
     use super::popover::clamp_popover_left;
     use super::viewport::build_viewport_key_context_with_sidebar_nav;
 
-    // 1. Reclaimed dock width has zero hidden slack, never gives Photo stream-variant credit,
-    //    never self-bootstraps plugin toolbar onto narrow docks, and at 135% UI scale + 744pt
-    //    player width keeps Volume/Speed visible while `visible ⊕ overflow` stays disjoint.
-    let empty_slots = DockSlotOccupancy {
-        toolbar_buttons: 0,
-        status_badges: 0,
-        has_stream_variant: false,
-    };
-    let one_tb_slots = DockSlotOccupancy {
-        toolbar_buttons: 1,
-        ..empty_slots
-    };
-    let two_tb_slots = DockSlotOccupancy {
-        toolbar_buttons: 2,
-        ..empty_slots
-    };
-    let one_status_slots = DockSlotOccupancy {
-        status_badges: 1,
-        ..empty_slots
-    };
-    assert_eq!(empty_slots.reclaimed_width_for_kind(Kind::Video), 178.0);
-    assert_eq!(
-        empty_slots.reclaimed_width_for_kind(Kind::Video)
-            - one_tb_slots.reclaimed_width_for_kind(Kind::Video),
-        24.0
-    );
-    assert_eq!(
-        empty_slots.reclaimed_width_for_kind(Kind::Video)
-            - one_status_slots.reclaimed_width_for_kind(Kind::Video),
-        32.0
-    );
-    assert_eq!(
-        DockSlotOccupancy::WORST_CASE.reclaimed_width_for_kind(Kind::Video),
-        0.0
-    );
-    assert!(
-        one_tb_slots.reclaimed_width_for_kind(Kind::Video)
-            < empty_slots.reclaimed_width_for_kind(Kind::Video)
-    );
-    assert!(
-        two_tb_slots.reclaimed_width_for_kind(Kind::Video)
-            < one_tb_slots.reclaimed_width_for_kind(Kind::Video)
-    );
-    assert_eq!(
-        empty_slots.reclaimed_width_for_kind(Kind::Photo),
-        DockSlotOccupancy {
-            has_stream_variant: true,
-            ..empty_slots
-        }
-        .reclaimed_width_for_kind(Kind::Photo)
-    );
-    let narrow_with_two_tb =
-        DockVisibility::for_width_with_slots(536.0, Kind::Video, DockStyle::Standard, two_tb_slots);
-    assert!(narrow_with_two_tb.toolbar_inline.is_none());
-
-    let vis_reclaimed = DockVisibility::for_scaled_width_with_slots(
-        744.0,
-        1.35,
-        Kind::Video,
-        DockStyle::Standard,
-        one_tb_slots,
-    );
-    assert!(vis_reclaimed.show_volume_bars);
-    assert!(vis_reclaimed.show_speed);
-    assert!(vis_reclaimed.show_audio_track);
-    assert!(vis_reclaimed.show_subtitles);
-    assert!(vis_reclaimed.toolbar_inline.is_none());
-    let visible = vis_reclaimed.visible_secondary_controls(Kind::Video);
-    let overflow = vis_reclaimed.overflow_controls(Kind::Video);
-    assert_eq!(visible.len() + overflow.len(), 10);
-    for ctrl in &visible {
-        assert!(!overflow.contains(ctrl));
-    }
-
-    // 2. Anchored bottom-dock popovers clamp strictly inside the player pane on both right and left
+    // Anchored bottom-dock popovers clamp strictly inside the player pane on both right and left
     //    docked sidebars so they never bleed across the sidebar divider.
     // Right sidebar (`player_span = [0, 744]`), `⋯` anchor near right edge of dock (`x = 706`).
     let right_clamped = clamp_popover_left(1264.0, 373.0, 706.0, Some((0.0, 744.0)));
@@ -1974,7 +1795,7 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
     let left_clamped = clamp_popover_left(1264.0, 373.0, 550.0, Some((520.0, 1264.0)));
     assert!(left_clamped >= 528.0 - 1e-3 && left_clamped + 373.0 <= 1264.0 - 8.0 + 1e-3);
 
-    // 3. `Tab` sidebar keyboard navigation (`[Workspace, Viewport media=video SidebarNav]`) suppresses
+    // `Tab` sidebar keyboard navigation (`[Workspace, Viewport media=video SidebarNav]`) suppresses
     //    only sidebar-nav reserved keys (`Enter`, `Up`/`Down`, `[`/`]`, etc.), while preserving
     //    playback/media `Viewport` shortcuts (`Space`, `Left`/`Right`, `m`, `v`, `r`, etc.) as well
     //    as `Tab` (`ToggleDirectory`), `Ctrl+P`, `Ctrl+F`, `Ctrl+O`, and `Esc`.
@@ -2490,95 +2311,26 @@ fn video_preview_ui_state_evicts_caches_and_skips_slow_network_paths() {
 }
 
 #[test]
-fn dock_precision_controls_scale_cleanly_across_media_kinds_and_widths() {
+fn dock_precision_controls_are_opt_in_and_follow_media_and_width() {
+    use super::controls::DockVisibility;
     use iris_core::library::Kind;
-    use iris_core::settings::DockStyle;
 
-    use super::controls::{DockSlotOccupancy, DockVisibility, FLOATING_DOCK_MAX_W};
-
-    let empty_slots = DockSlotOccupancy {
-        toolbar_buttons: 0,
-        status_badges: 0,
-        has_stream_variant: false,
-    };
-
-    // 1. Default (`precision_controls = false`) never surfaces `-1f`/`+1f` or idle `A-B`.
-    for width in [500.0_f32, FLOATING_DOCK_MAX_W, 1280.0] {
-        for style in [DockStyle::Standard, DockStyle::Floating] {
-            for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
-                let vis = DockVisibility::for_width_with_precision(
-                    width,
-                    kind,
-                    style,
-                    empty_slots,
-                    false,
+    for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
+        for width in [500., 619., 620., 679., 680., 760., 1280.] {
+            for enabled in [false, true] {
+                let layout = DockVisibility::for_width(width, 1., kind, 10, enabled);
+                assert_eq!(
+                    layout.show_frame_step,
+                    enabled && kind == Kind::Video && width >= 680.
                 );
-                assert!(!vis.show_frame_step);
-                assert!(!vis.show_idle_ab_loop);
+                assert_eq!(
+                    layout.show_idle_ab_loop,
+                    enabled && kind != Kind::Photo && width >= 620.
+                );
+                assert_eq!(layout.show_ab_range, kind != Kind::Photo && width >= 680.);
             }
         }
     }
-
-    // 2. Floating dock (`760px`) with idle plugin slots surfaces `-1f`, `+1f`, idle `A-B`,
-    //    `Loop`, and `Favorite`, while overflowing `MediaInfo` cleanly into `More`.
-    let floating_video = DockVisibility::for_width_with_precision(
-        FLOATING_DOCK_MAX_W,
-        Kind::Video,
-        DockStyle::Floating,
-        empty_slots,
-        true,
-    );
-    assert!(floating_video.show_frame_step);
-    assert!(floating_video.show_idle_ab_loop);
-    assert!(floating_video.show_loop);
-    assert!(floating_video.show_favorite);
-    assert!(!floating_video.show_info);
-
-    // 3. Wide Standard dock (`1280px`) keeps precision controls alongside worst-case slots & info.
-    let wide_standard = DockVisibility::for_width_with_precision(
-        1280.0,
-        Kind::Video,
-        DockStyle::Standard,
-        DockSlotOccupancy::WORST_CASE,
-        true,
-    );
-    assert!(wide_standard.show_frame_step);
-    assert!(wide_standard.show_idle_ab_loop);
-    assert!(wide_standard.show_info);
-    assert!(wide_standard.status_inline.is_some());
-
-    // 4. Narrow dock (`500px`) backs off both precision controls cleanly.
-    let narrow_video = DockVisibility::for_width_with_precision(
-        500.0,
-        Kind::Video,
-        DockStyle::Standard,
-        empty_slots,
-        true,
-    );
-    assert!(!narrow_video.show_frame_step);
-    assert!(!narrow_video.show_idle_ab_loop);
-
-    // 5. Audio exposes idle `A-B` (with `Loop`) without video frame-step; Photo exposes neither.
-    let wide_audio = DockVisibility::for_width_with_precision(
-        FLOATING_DOCK_MAX_W,
-        Kind::Audio,
-        DockStyle::Floating,
-        empty_slots,
-        true,
-    );
-    assert!(!wide_audio.show_frame_step);
-    assert!(wide_audio.show_idle_ab_loop);
-    assert!(wide_audio.show_loop);
-
-    let wide_photo = DockVisibility::for_width_with_precision(
-        1280.0,
-        Kind::Photo,
-        DockStyle::Standard,
-        empty_slots,
-        true,
-    );
-    assert!(!wide_photo.show_frame_step);
-    assert!(!wide_photo.show_idle_ab_loop);
 }
 
 #[test]

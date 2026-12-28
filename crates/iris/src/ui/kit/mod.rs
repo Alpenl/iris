@@ -10,9 +10,7 @@ pub(super) mod modal;
 pub(super) mod text_buffer;
 pub(super) mod text_field;
 
-pub(in crate::ui) use button::{
-    Button, ButtonSize, ButtonVariant, bordered_button, icon_on_ghost, text_button,
-};
+pub(in crate::ui) use button::{Button, ButtonSize, ButtonVariant, bordered_button, text_button};
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, FontWeight,
@@ -379,11 +377,6 @@ pub(super) fn badge_pill(
         .text_color(if accent { t.accent } else { t.text_dim })
         .whitespace_nowrap()
         .child(label.into())
-}
-
-/// 1px vertical divider between button groups.
-pub(super) fn separator(t: ThemeTokens) -> Div {
-    div().flex_none().w(px(1.)).h(px(16.)).mx(px(6.)).bg(t.line)
 }
 
 /// Horizontal centered flex row with `gap` in logical pixels.
