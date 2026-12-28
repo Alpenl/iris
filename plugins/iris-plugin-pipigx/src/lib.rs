@@ -103,12 +103,13 @@ impl Plugin {
                         {
                             Self::begin_share_browse(host, state, request_id, share_url)
                         } else {
-                            Ok(vec![source_error(
+                            // Iris performs an initial browse before the user submits a
+                            // remote-search query. An empty query is the normal landing
+                            // state, not a connection/configuration failure.
+                            Ok(vec![HostCommand::ProvideSourcePage {
                                 request_id,
-                                "请粘贴皮皮搞笑的视频或图集分享链接",
-                                SourceErrorKind::Config,
-                                None,
-                            )])
+                                page: Box::new(build_prompt_page()),
+                            }])
                         }
                     }
                     HostEvent::SourceResolve { request_id, entry_id, .. } => {
@@ -479,6 +480,26 @@ fn canonical_referer(post_id: &str, mid: &str) -> String {
         format!("https://h5.ippzone.com/pp/post/{post_id}?pid={post_id}&mid={mid}&type=post")
     } else {
         format!("https://h5.ippzone.com/pp/post/{post_id}?pid={post_id}&type=post")
+    }
+}
+
+fn build_prompt_page() -> SourcePage {
+    SourcePage {
+        siblings: Vec::new(),
+        revision: None,
+        source_id: SOURCE_ID.to_owned(),
+        folder_id: None,
+        parent_id: None,
+        title: "皮皮搞笑分享播放".to_owned(),
+        entries: Vec::new(),
+        next_page: None,
+        authenticated: false,
+        auth_hint: Some(
+            "请在列表上方打开筛选框，粘贴完整的皮皮搞笑分享链接并按 Enter。支持视频、单图和多图图集。"
+                .to_owned(),
+        ),
+        filters: Vec::new(),
+        breadcrumbs: Vec::new(),
     }
 }
 
