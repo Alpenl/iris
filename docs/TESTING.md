@@ -441,7 +441,23 @@ python3 -B scripts/dev.py report --require-pipeline --require-detail --require-c
 | `reading` | 核对长图适应宽度、默认原生照片路径的透明度与背景、拍摄时间排序、随机幻灯片和坏图位置。 |
 | `mode` | 验证照片模式、幻灯片以及图片与视频混合的工作流。 |
 
-手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行基础三组与 `--collection` 五组并严格复核。手动检查未启用 `--mixed-media`。Windows 还会用固定版本和 SHA-256 的 Pillow 生成下节的可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。大目录响应与持续翻页的测量方法见[性能基准](PERFORMANCE.md#目录规模与同尺寸翻页)。
+手动触发 GitHub Actions 的 `Checks` 时，勾选 `photo_desktop` 会在各宿主上先独立探测图形能力。已知缺少必要图形支持的机器在 `photo-desktop-environment.json` 中记为 `blocked`，不会获得实窗通过记录。具备条件时运行基础三组、`--collection` 五组和下方双窗行为检查并严格复核。手动检查未启用 `--mixed-media`。Windows 还会用固定版本和 SHA-256 的 Pillow 生成可移植图册，逐项检查实窗像素，要求 `photo-matrix` 通过。该图册不含 HEIC 和带 ICC 的色块。检查工作流摘要和各架构的 `iris-photo-*` 附件，区分硬件阻塞、测试失败和实际通过。CI 不上传截图或原始日志。大目录响应与持续翻页的测量方法见[性能基准](PERFORMANCE.md#目录规模与同尺寸翻页)。
+
+### 双窗翻页与反向对照
+
+在干净提交和可见的隔离桌面上运行。以下命令适用于 macOS。Windows 请将 `--binary` 改为 `target/debug/iris.exe`，并仅在允许采集桌面矩形时给第二条命令加 `--allow-desktop-capture`。使用 release 开发版时，构建和走查命令都加 `--release` 并改用对应程序路径。
+
+```bash
+cargo build --locked -p iris --features iris/devtools
+python3 -B scripts/behavior_walk.py --binary target/debug/iris --seed 17 --output target/v2-contracts/behavior-walk.json
+python3 -B scripts/dev.py report --require-behavior
+```
+
+脚本以临时配置打开两扇窗口，用合成按键、胶片栏点击和窗口切换访问四张合成图。每步检查活动窗口、焦点、画面代次、已提交索引和四角采样。第二个独立进程重做开场并反向翻页。必须看到反向目标，且同一画面按原方向判定时必须因 `displayed-content` 失败。超时、缺帧、未正常退出或缺少对照都不能通过。自动走查未验证物理键鼠、系统输入法或实体多屏布局。
+
+走查退出码 `0` 表示两轮均符合预期，`1` 表示观察到错误画面，`2` 表示缺证。失败时先保留 `behavior-walk.json` 和 `behavior-walk.evidence.json`，再按结果里的 `seed` 重跑。检查 `failure` 的预期和实际图号、`trials` 的操作与采样，以及有限次重放找到的 `shortest` 序列。后者为空表示未确认可重复复现。跳过时查看 `reason` 和中断阶段。
+
+`report --require-behavior` 离线复核这对记录、当前构建的程序摘要和重新生成的四张图，再按种子重算两轮结果。缺证、跳过、历史提交或校验失败均返回非零。只在同一干净提交、平台和架构上复用。手动 CI 用 `GITHUB_RUN_ID` 作种子，重试沿用同一操作顺序，但证据必须属于本次运行和本次尝试。本地与 CI 不能互借记录。常规 PR 通过 `check-project.py` 自动运行离线正反例，无需桌面。
 
 ### 复制图片、文件及筛选结果
 

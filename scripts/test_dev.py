@@ -17,8 +17,10 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import acceptance_bundle as bundle  # noqa: E402
 import acceptance_report as report  # noqa: E402
+import behavior_walk as walk  # noqa: E402
 import dev  # noqa: E402
 import run_evidence as evidence  # noqa: E402
+from test_behavior_walk import trial as walk_trial  # noqa: E402
 
 
 def libtest(*names, code=0):
@@ -30,7 +32,8 @@ def libtest(*names, code=0):
 
 class Commands(unittest.TestCase):
     def test_windows_capture_instructions_only_accompany_real_desktop_sampling(self):
-        for kind in ("photo-pipeline", "photo-detail", "photo-matrix", "photo-mode", "photo-gallery", "photo-animation", "photo-previews", "photo-reading"):
+        for kind in ("behavior-walk", "photo-pipeline", "photo-detail", "photo-matrix", "photo-mode",
+                     "photo-gallery", "photo-animation", "photo-previews", "photo-reading"):
             self.assertIn("--allow-desktop-capture", evidence.command_for(kind, "windows", "release"))
             self.assertNotIn("--allow-desktop-capture", evidence.command_for(kind, "macos"))
         self.assertNotIn("--allow-desktop-capture", evidence.command_for("photo-culling", "windows"))
@@ -565,7 +568,8 @@ class Reports(unittest.TestCase):
         self.assertEqual(set(data["records"]),
                          {"jit-smoke", "ignored-tests", "adaptive-receipt", "transport-receipt",
                           "ab-receipt", "folder-skips", "photo-mode", "photo-culling", "photo-pipeline", "photo-matrix", "photo-detail",
-                          "photo-gallery", "photo-transfer", "photo-animation", "photo-previews", "photo-reading"})
+                          "photo-gallery", "photo-transfer", "photo-animation", "photo-previews", "photo-reading",
+                          "behavior-walk"})
         self.assertEqual(set(data["matrix"]), {f"A{i:02d}" for i in range(1, 16)} | {f"L-{i:02d}" for i in range(1, 10)})
         self.assertEqual({row["status"] for row in data["matrix"].values()}, {"not_run"})
         self.assertIn("1.25", data["matrix"]["L-04"]["title"])
@@ -872,6 +876,125 @@ class CullingAndBundle(unittest.TestCase):
             host = run.watch(self.binary)
             raw = dict(observations=observed, fixtures=fixtures, executable_sha256=host)
             run.passed("photo-culling", raw, host, fixtures)
+
+    def publish_walk(self, replay=walk_trial):
+        path = self.path.with_name("behavior-walk.json")
+        with (patch.object(walk, "ROOT", self.root),
+              patch.object(walk, "play", side_effect=lambda binary, paths, steps: replay(steps))):
+            walk.collect(self.binary, path, 17, release=True)
+        return path
+
+    def test_walk_requires_both_trials_and_exports_only_verified_facts(self):
+        self.enterContext(patch.object(evidence, "host", return_value=("macos", "arm64")))
+        args = ["report", "--require-behavior", "--output", str(self.output)]
+        self.assertEqual(dev.main(["report"]), 0)
+        self.assertEqual(dev.main(args), 1)
+        path = self.publish_walk()
+        sidecar = evidence.evidence_path(path)
+        meta = json.loads(sidecar.read_bytes())
+        evidence.write_json(sidecar, dict(meta, log="/private-home/sample.png"))
+        self.assertEqual(dev.main([*args, "--github-summary", "--bundle", str(self.zip)]), 0, self.err.getvalue())
+        data = json.loads(self.output.read_bytes())
+        row = data["records"][walk.KIND]
+        self.assertEqual(row["status"], "passed")
+        self.assertEqual(row["observations"]["seed"], 17)
+        self.assertEqual(row["observations"]["steps"], len(walk.schedule(17)))
+        self.assertEqual(row["observations"]["control_steps"], 3)
+        self.assertEqual(row["observations"]["control"]["check"], "displayed-content")
+        self.assertEqual({r["status"] for k, r in data["records"].items() if k != walk.KIND}, {"not_run"})
+        self.assertEqual({r["status"] for r in data["matrix"].values()}, {"not_run"})
+        archive = bundle.verify_bundle(self.zip)
+        self.assertEqual(archive["records"][walk.KIND]["status"], "passed")
+        self.assertEqual(archive["attachments"], [])
+        self.assertIn("Seed 17", self.summary.read_text(encoding="utf-8"))
+        for private in ("private-home", '"trials"', '"samples"', str(self.root)):
+            self.assertNotIn(private, json.dumps([data, archive]))
+        self.assertEqual(dev.main([*args, "--require-photo"]), 1)
+
+        original = path.read_bytes()
+        for label, change in (
+            ("empty run", lambda d: d.update(trials=[])),
+            ("no primary frames", lambda d: d["trials"][0].update(frames=[])),
+            ("unfinished primary", lambda d: d["trials"][0]["frames"].pop()),
+            ("missing control", lambda d: d["trials"].pop()),
+            ("reused primary", lambda d: d["trials"][1].update(frames=d["trials"][0]["frames"][:3])),
+            ("control exit", lambda d: d["trials"][1].update(exit_code=1)),
+            ("forged verdict", lambda d: d["control"].update(actual=d["control"]["expected"])),
+            ("wrong inputs", lambda d: d["fixtures"].update({"guard.png": "9" * 64})),
+            ("wrong host", lambda d: d.update(executable_sha256="7" * 64)),
+        ):
+            with self.subTest(label=label):
+                raw = json.loads(original)
+                change(raw)
+                evidence.write_json(sidecar, dict(meta, result_sha256=evidence.write_json(path, raw),
+                                                  fixtures=raw["fixtures"], executable_sha256=raw["executable_sha256"]))
+                self.assertEqual(dev.main(args), 1)
+                self.assertEqual(json.loads(self.output.read_bytes())["records"][walk.KIND]["status"], "invalid")
+        path.write_bytes(original)
+        evidence.write_json(sidecar, meta)
+        self.binary.write_bytes(b"rebuilt")
+        self.assertEqual(dev.main(args), 1)
+
+    def test_walk_cannot_cross_checkouts_platforms_or_ci_attempts(self):
+        self.enterContext(patch.object(evidence, "host", return_value=("macos", "arm64")))
+        path = self.publish_walk()
+        sidecar = evidence.evidence_path(path)
+        meta = json.loads(sidecar.read_bytes())
+
+        def status():
+            return report.collect(self.target)["records"][walk.KIND]["status"]
+
+        for key, value in (("arch", "x86_64"), ("source_dirty", True), ("source_commit", "b" * 40)):
+            evidence.write_json(sidecar, dict(meta, **{key: value}))
+            self.assertEqual(status(), "historical" if key == "source_commit" else "invalid")
+        evidence.write_json(sidecar, meta)
+        with patch.object(evidence, "host", return_value=("windows", "arm64")):
+            self.assertEqual(status(), "invalid")
+        with patch.dict(os.environ, GITHUB_ACTIONS="true", GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",
+                        GITHUB_SHA=meta["source_commit"]):
+            self.assertEqual(status(), "invalid")
+            self.publish_walk()
+            self.assertEqual(status(), "passed")
+            for key, value in (("GITHUB_RUN_ID", "18"), ("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_SHA", "c" * 40)):
+                with patch.dict(os.environ, {key: value}):
+                    self.assertEqual(status(), "invalid")
+        self.assertEqual(status(), "invalid")
+
+    def test_walk_distinguishes_confirmed_mismatch_from_incomplete_evidence(self):
+        self.enterContext(patch.object(evidence, "host", return_value=("macos", "arm64")))
+
+        def mismatch(steps):
+            trial = walk_trial(steps)
+            trial["frames"] = trial["frames"][:3]
+            trial["frames"][-1]["samples"] = trial["frames"][1]["samples"] * 2
+            return trial
+
+        def timeout(steps):
+            trial = walk_trial(steps)
+            if len(steps) == 3:
+                trial.update(reason="timeout", stage="observe", exit_code=None)
+            return trial
+
+        def rejected(status):
+            self.assertEqual(dev.main(["report", "--require-behavior", "--output", str(self.output)]), 1)
+            row = json.loads(self.output.read_bytes())["records"][walk.KIND]
+            self.assertEqual(row["status"], status)
+            return row
+
+        path = self.publish_walk(mismatch)
+        failed = rejected("failed")
+        self.assertEqual(failed["observations"]["shortest"], walk.schedule(17)[:3])
+        sidecar = evidence.evidence_path(path)
+        raw = json.loads(path.read_bytes())
+        digest = evidence.write_json(path, dict(raw, shortest=[]))
+        evidence.write_json(sidecar, dict(json.loads(sidecar.read_bytes()), result_sha256=digest))
+        rejected("invalid")
+        self.publish_walk(timeout)
+        self.assertEqual(rejected("skipped")["summary"], "timeout")
+        with self.assertRaises(InterruptedError), evidence.record_run(self.root, {walk.KIND: path}):
+            raise InterruptedError("private")
+        self.assertFalse(path.exists())
+        self.assertEqual(rejected("skipped")["summary"], "interrupted")
 
     def test_real_receipt_and_synthetic_cards_round_trip_without_plugin_or_photo_mode_credit(self):
         self.assertEqual(dev.main(["report", "--require-culling"]), 1)
