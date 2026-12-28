@@ -1,0 +1,45 @@
+name: Inspect Pipi APK channel parser
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-channel-parser.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        run: |
+          curl --fail --location --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile channel helper classes
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -uo pipefail
+          mkdir -p review
+          for spec in 'wx.c:wx-c' 'wx.b:wx-b' 'cn.xiaochuankeji.base.utils.c:base-utils-c' 'com.thefrodo.leak.canary.v:channel-v'; do
+            cls="${spec%%:*}"; out="${spec##*:}"
+            jadx/bin/jadx -r -j 8 --single-class "$cls" --single-class-output "review/$out.java" pipigx.apk || true
+          done
+          for f in review/*.java; do echo "===== $f ====="; sed -n '1,420p' "$f"; done > review/sources.txt
+          tar -czf pipigx-channel-parser.tar.gz review
+      - name: Upload channel sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-channel-parser
+          path: pipigx-channel-parser.tar.gz
+          retention-days: 2
