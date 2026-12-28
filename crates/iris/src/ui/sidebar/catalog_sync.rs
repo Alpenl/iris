@@ -75,9 +75,10 @@ impl WindowShell {
     /// A directory mutation must scroll the row that Enter will open into view.
     pub(in crate::ui) fn restore_directory_focus(&self) {
         if let Some(index) = self.directory_focus_index() {
-            self.catalog_ui
-                .dir_scroll
-                .scroll_to_item(index, ScrollStrategy::Center);
+            self.catalog_ui.dir_scroll.scroll_to_item(
+                index.saturating_sub(self.catalog().list_offset()),
+                ScrollStrategy::Center,
+            );
         } else if self.catalog_ui.dir_focus.is_none() {
             self.scroll_directory_to_current();
         }
@@ -86,9 +87,10 @@ impl WindowShell {
     pub(in crate::ui) fn scroll_directory_to_current(&self) {
         let cur = self.playback_view().current_media_uri();
         if let Some(ix) = self.catalog().current_row_index(cur.as_ref()) {
-            self.catalog_ui
-                .dir_scroll
-                .scroll_to_item(ix, ScrollStrategy::Center);
+            self.catalog_ui.dir_scroll.scroll_to_item(
+                ix.saturating_sub(self.catalog().list_offset()),
+                ScrollStrategy::Center,
+            );
         }
     }
 

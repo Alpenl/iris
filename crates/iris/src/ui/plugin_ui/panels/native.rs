@@ -83,16 +83,8 @@ impl WindowShell {
     pub(super) fn panel_title(&self, key: PanelKey) -> Option<String> {
         let loc = self.ui_locale();
         Some(match key {
-            Native(Browse) => loc.pick("文件目录", "Files").into(),
-            Native(Playlist) => {
-                let label = loc.pick("播放列表", "Playlist");
-                let count = self.catalog().queue().len();
-                if count == 0 {
-                    label.into()
-                } else {
-                    format!("{label} · {count}")
-                }
-            }
+            Native(Browse) => loc.pick("文件", "Files").into(),
+            Native(Playlist) => loc.pick("播放列表", "Playlist").into(),
             Mounted(id) => self.panels.mounts.get(&id)?.spec.title.clone(),
         })
     }
@@ -226,6 +218,7 @@ impl WindowShell {
         self.panels.deck.entries.retain(|(k, _)| *k != key);
         self.panels.menu = None;
         if mode == Browse {
+            self.panels.files_confirm = None;
             self.on_sidebar_hidden(None, cx);
         }
         if self.panels.any_native() {
@@ -240,6 +233,18 @@ impl WindowShell {
         self.sync_view_timer(cx);
         self.broadcast_workspace_changed_now(None, cx);
         self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn horizontal_playlist(&self) -> bool {
+        self.chrome.last_viewport_w >= 540.
+            && self
+                .visible_deck()
+                .get(Native(Playlist))
+                .is_some_and(|p| p.mode == Placement::Docked && matches!(p.edge, Top | Bottom))
+    }
+
+    pub(in crate::ui) fn playlist_panel_detached(&self) -> bool {
+        self.detached_owner(Native(Playlist)).is_some()
     }
 
     pub(in crate::ui) fn native_panel_visible(&self, mode: SidebarMode) -> bool {

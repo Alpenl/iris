@@ -3,7 +3,7 @@
 //! virtual scrollbar drag coordination.
 
 use gpui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollStrategy, Window};
-use iris_app::catalog::{CatalogItemKey, DirParent};
+use iris_app::catalog::CatalogItemKey;
 use iris_app::sidebar_pages::PlaylistEdit;
 use iris_app::{CatalogController, DirRow};
 use iris_core::catalog::SidebarMode;
@@ -12,7 +12,7 @@ use super::WindowShell;
 use super::actions::ContentIntent;
 use super::kit::list_row::drag_scrollbar;
 use super::kit::text_field::TextFieldKind;
-use super::sidebar::{PlaylistNavKey, initial_playlist_focus, step_playlist_focus};
+use super::sidebar::{PlaylistNavKey, initial_playlist_focus};
 use super::state::{
     ActiveOverlayLayer, BrowsePage, BuiltinDialog, OverlayStackSnapshot, ScrollbarDrag,
     ScrollbarTarget, settings_keys,
@@ -21,7 +21,6 @@ use super::state::{
 /// An entry follows the same file through reorder and rescan. Only the
 /// pagination control hands its old position to the first newly appended row.
 pub(in crate::ui) enum DirectoryFocus {
-    Up(DirParent),
     Item(CatalogItemKey),
     LoadMore(usize),
 }
@@ -29,7 +28,7 @@ pub(in crate::ui) enum DirectoryFocus {
 impl DirectoryFocus {
     fn at(catalog: &CatalogController, index: usize) -> Option<Self> {
         Some(match catalog.row_at(index)? {
-            DirRow::Up(parent) => Self::Up(parent.clone()),
+            DirRow::Up(_) => return None,
             DirRow::Item(item) => Self::Item(CatalogItemKey::new(item)),
             DirRow::LoadMore(_) => Self::LoadMore(index),
         })
@@ -37,7 +36,6 @@ impl DirectoryFocus {
 
     fn index(&self, catalog: &CatalogController) -> Option<usize> {
         match self {
-            Self::Up(parent) => (catalog.row_at(0) == Some(DirRow::Up(parent))).then_some(0),
             Self::Item(key) => key.resolve(catalog).map(|(index, _)| index),
             Self::LoadMore(index) => {
                 matches!(catalog.row_at(*index), Some(DirRow::LoadMore(_))).then_some(*index)
@@ -352,6 +350,10 @@ impl WindowShell {
         let key = ev.keystroke.key.as_str();
         self.reconcile_app_menu();
         let settings = self.is_settings_window(window);
+        if !settings && self.dismiss_sidebar_menu_key(key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let layer = resolve_root_nav_layer(RootNavSnapshot {
             recording_shortcut: settings && self.overlays.recording_shortcut.is_some(),
             text_input_focused: self.text_inputs.is_any_focused(window),
@@ -512,12 +514,18 @@ impl WindowShell {
         delta: isize,
         cx: &mut Context<Self>,
     ) {
-        let len = self.catalog().row_count();
-        let Some(next) = ListCursor::move_by(self.directory_focus_index(), delta, len) else {
+        let len = self.catalog().list_len();
+        let Some(next) = ListCursor::move_by(
+            self.directory_focus_index()
+                .and_then(|i| i.checked_sub(self.catalog().list_offset())),
+            delta,
+            len,
+        ) else {
             self.catalog_ui.dir_focus = None;
             return;
         };
-        self.catalog_ui.dir_focus = DirectoryFocus::at(self.catalog(), next);
+        self.catalog_ui.dir_focus =
+            DirectoryFocus::at(self.catalog(), next + self.catalog().list_offset());
         self.catalog_ui
             .dir_scroll
             .scroll_to_item(next, ScrollStrategy::Nearest);
@@ -534,18 +542,20 @@ impl WindowShell {
         } else {
             ""
         };
-        let focused = self.directory_focus_index();
+        let focused = self
+            .directory_focus_index()
+            .and_then(|i| i.checked_sub(self.catalog().list_offset()));
         if self.catalog_ui.dir_focus.is_some() && focused.is_none() {
             return;
         }
         if let Some(ix) = directory_search_target(
             focused,
-            self.catalog().row_count(),
+            self.catalog().list_len(),
             query,
             self.catalog().supports_remote_search(),
         ) {
             self.leave_directory_search(window, cx);
-            self.activate_dir_row(ix, cx);
+            self.activate_dir_row(ix + self.catalog().list_offset(), cx);
         } else {
             self.submit_directory_search(cx);
         }
@@ -569,7 +579,8 @@ impl WindowShell {
             return false;
         }
         let view = self.app.playlist_view();
-        view.number_grid() && self.playlist_expansion(&view).upcoming
+        (view.number_grid() || self.horizontal_playlist())
+            && self.playlist_expansion(&view).upcoming
     }
 
     pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self, cx: &mut Context<Self>) {
@@ -607,7 +618,7 @@ impl WindowShell {
     pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self, cx: &mut Context<Self>) {
         match self.catalog().sidebar_mode() {
             SidebarMode::Browse => {
-                let len = self.catalog().row_count();
+                let len = self.catalog().list_len();
                 if len == 0 {
                     self.catalog_ui.dir_focus = None;
                 } else {
@@ -616,11 +627,12 @@ impl WindowShell {
                         .catalog()
                         .current_row_index(cur.as_ref())
                         .or_else(|| self.directory_focus_index())
-                        .unwrap_or(0);
+                        .unwrap_or(self.catalog().list_offset());
+                    let row = ix.saturating_sub(self.catalog().list_offset());
                     self.catalog_ui.dir_focus = DirectoryFocus::at(self.catalog(), ix);
                     self.catalog_ui
                         .dir_scroll
-                        .scroll_to_item(ix, ScrollStrategy::Center);
+                        .scroll_to_item(row, ScrollStrategy::Center);
                 }
             }
             SidebarMode::Playlist => {
@@ -704,16 +716,7 @@ impl WindowShell {
     }
 
     fn move_playlist_focus(&mut self, nav_key: PlaylistNavKey, cx: &mut Context<Self>) {
-        let Some(next) = ({
-            let view = self.app.playlist_view();
-            let upcoming = self.playlist_expansion(&view).upcoming;
-            step_playlist_focus(
-                &view,
-                self.focused_playlist_target(&view),
-                nav_key,
-                upcoming,
-            )
-        }) else {
+        let Some(next) = self.playlist_step(nav_key) else {
             self.catalog_ui.playlist_selection.reset(None);
             return;
         };
@@ -743,7 +746,7 @@ impl WindowShell {
 
         match self.catalog().sidebar_mode() {
             SidebarMode::Browse if self.effective_browse_page() == BrowsePage::Location => {
-                let len = self.catalog().row_count();
+                let len = self.catalog().list_len();
                 match key {
                     "up" => {
                         self.move_directory_search_focus(-1, cx);
@@ -755,7 +758,10 @@ impl WindowShell {
                     }
                     "home" | "end" => {
                         if let Some(next) = ListCursor::edge(key == "end", len) {
-                            self.catalog_ui.dir_focus = DirectoryFocus::at(self.catalog(), next);
+                            self.catalog_ui.dir_focus = DirectoryFocus::at(
+                                self.catalog(),
+                                next + self.catalog().list_offset(),
+                            );
                             self.catalog_ui.dir_scroll.scroll_to_item(
                                 next,
                                 if key == "end" {
@@ -772,7 +778,7 @@ impl WindowShell {
                         // A removed entry must not turn Enter into an action on another file.
                         let target = match &self.catalog_ui.dir_focus {
                             Some(focus) => focus.index(self.catalog()),
-                            None => (len > 0).then_some(0),
+                            None => (len > 0).then_some(self.catalog().list_offset()),
                         };
                         if let Some(ix) = target {
                             self.activate_dir_row(ix, cx);
@@ -782,6 +788,8 @@ impl WindowShell {
                     "backspace" => {
                         if matches!(self.catalog().row_at(0), Some(DirRow::Up(_))) {
                             self.activate_dir_row(0, cx);
+                        } else if self.app.exclusive_sidebar_plugin().is_none() {
+                            self.show_browse_page(BrowsePage::Home, cx);
                         }
                         true
                     }
@@ -792,7 +800,8 @@ impl WindowShell {
             SidebarMode::Playlist => {
                 let grid_nav = {
                     let view = self.app.playlist_view();
-                    view.number_grid() && self.playlist_expansion(&view).upcoming
+                    (view.number_grid() || self.horizontal_playlist())
+                        && self.playlist_expansion(&view).upcoming
                 };
                 match key {
                     "up" => {

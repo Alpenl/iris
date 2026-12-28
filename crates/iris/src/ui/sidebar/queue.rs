@@ -131,6 +131,7 @@ fn drop_target(
             move |this, drag: &QueueDrag, window, cx| {
                 cx.stop_propagation();
                 if !this.has_active_modal()
+                    && this.panels.files_confirm.is_none()
                     && this.window_id == drag.window
                     && this.app.privacy_epoch() == drag.epoch
                 {
@@ -244,7 +245,7 @@ impl WindowShell {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(loc.pick("追加到播放队列", "Append to Play Queue").into()),
+            prompt: Some(loc.pick("添加到队列", "Add to Queue").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -265,7 +266,7 @@ impl WindowShell {
         target: QueueDrop,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_active_modal() {
+        if !self.has_active_modal() && self.panels.files_confirm.is_none() {
             self.queue_paths(paths.paths().to_vec(), target, cx);
         }
     }
@@ -341,11 +342,11 @@ impl WindowShell {
         }
         self.notify_ui(cx);
         let msg = match (self.ui_locale(), added) {
-            (loc, 0) if queued => loc.pick("已在播放队列中", "Already in queue").to_owned(),
+            (loc, 0) if queued => loc.pick("已在队列中", "Already in queue").to_owned(),
             (loc, 0) => loc
                 .pick("没有可加入队列的媒体", "No playable media to queue")
                 .to_owned(),
-            (UiLocale::ZhHans, _) => format!("已加入 {added} 个项目到播放队列"),
+            (UiLocale::ZhHans, _) => format!("已加入 {added} 个项目到队列"),
             (UiLocale::En, _) => format!("Added {added} item(s) to queue"),
         };
         self.show_queue_update(msg, cx);
@@ -400,7 +401,7 @@ impl WindowShell {
             }
         } else {
             match loc {
-                UiLocale::ZhHans => format!("已导入 {} 个项目到播放队列", out.added),
+                UiLocale::ZhHans => format!("已导入 {} 个项目到队列", out.added),
                 UiLocale::En => format!("Imported {} item(s) to queue", out.added),
             }
         };

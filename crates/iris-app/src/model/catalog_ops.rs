@@ -471,6 +471,13 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn cycle_sort(&mut self) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
+        self.select_catalog_sort(self.catalog.next_sort())
+    }
+
+    pub fn select_catalog_sort(
+        &mut self,
+        sort: Option<(SortBy, SortOrder)>,
+    ) -> (Option<(SortBy, SortOrder)>, WorkbenchDomainChanges) {
         self.photo_edits.cancel_advance();
         let cur_uri = self.playback.session().current_media_uri();
         let cur_local = self.playback.session().current();
@@ -478,7 +485,7 @@ impl<S: SessionPort> AppModel<S> {
             self.catalog.active_source().is_local() || self.catalog.active_source().is_archive();
         let next = self
             .catalog
-            .cycle_sort(&self.plugins, cur_uri.as_ref(), cur_local);
+            .select_sort(sort, &self.plugins, cur_uri.as_ref(), cur_local);
         let changes = match (persist_sort, next) {
             (true, Some((by, ord))) => self.workbench.set_sort_preference(by, ord),
             _ => WorkbenchDomainChanges::empty(),
@@ -782,6 +789,22 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.replace_queue_from_entries(entries);
         self.queue_pause_after_each = false;
         self.save_queue_if_allowed();
+    }
+
+    pub fn clear_queue_with_undo(&mut self, expected: u64) -> Option<u64> {
+        if self.catalog.queue().is_empty() || self.catalog.queue().revision() != expected {
+            return None;
+        }
+        self.catalog
+            .prepare_queue_removal(self.playback.session(), true);
+        let revision = self.catalog.clear_with_undo();
+        self.save_queue_if_allowed();
+        Some(revision)
+    }
+
+    pub fn undo_queue_clear(&mut self, revision: u64) -> bool {
+        let restored = self.catalog.undo_queue_clear(revision, &self.plugins);
+        self.save_queue_change(restored)
     }
 
     pub fn clear_queue(&mut self) {
